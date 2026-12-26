@@ -27,6 +27,7 @@
 
 #include "../video_defines.h"
 #include "../video_views.h"
+#include "../video_frame_held.h"
 
 /* A DIB section views draw into, and its pixels */
 struct gdi_views_dib
@@ -83,6 +84,12 @@ typedef struct gdi
    HBITMAP bmp_menu_old;
    uint32_t *menu_pixels;          /* DIB-backing pointer; passed straight to SetDIBitsToDevice in the present path. */
    unsigned menu_surface_dims;
+   /* What a readback stretches the frame into, @read_dims large: kept
+    * from one to the next while @read_recording */
+   HDC read_dc;
+   struct gdi_views_dib read_image;
+   unsigned read_dims;
+   bool read_recording;
 
    /* Pre-allocated brushes for solid-fill quads. The current brush is
     * cached and reused when consecutive quads share a colour, which
@@ -238,6 +245,8 @@ typedef struct gdi
    /* overlays[].bmp are the overlay pack's (load_textures) */
    bool overlays_borrowed;
 #endif
+   /* The frame bmp holds, for its redraws */
+   video_frame_held_t frame_held;
 } gdi_t;
 
 #endif

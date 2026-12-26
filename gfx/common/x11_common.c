@@ -126,6 +126,9 @@ Display *g_x11_dpy                          = NULL;
 unsigned g_x11_screen                       = 0;
 Window   g_x11_win                          = None;
 static const char *x11_clipboard_text;
+static size_t x11_clipboard_length;
+enum x11_text_kind { X11_UNCHECKED, X11_ASCII, X11_LATIN1, X11_UTF8_ONLY };
+static enum x11_text_kind x11_clipboard_kind;
 #ifdef HAVE_CLIPBOARD_PNG_WRITE
 static size_t x11_clipboard_png_size;
 #endif
@@ -152,8 +155,9 @@ bool x11_clipboard_active(void)
 bool x11_clipboard_offer(const char *text, void *owner, frontend_clipboard_release_t release)
 {
    Atom selection = XInternAtom(g_x11_dpy, "CLIPBOARD", False);
+   size_t length = text ? strlen(text) : 0;
    /* One property per transfer. Leave ownership alone for larger values. */
-   if (!text || strlen(text) > (size_t)(XMaxRequestSize(g_x11_dpy) - 8) * 4)
+   if (!text || length > (size_t)(XMaxRequestSize(g_x11_dpy) - 8) * 4)
       return false;
    XSetSelectionOwner(g_x11_dpy, selection, g_x11_win, CurrentTime);
    if (XGetSelectionOwner(g_x11_dpy, selection) != g_x11_win)
@@ -162,11 +166,14 @@ bool x11_clipboard_offer(const char *text, void *owner, frontend_clipboard_relea
    x11_clipboard_owner = owner;
    x11_clipboard_release = release;
    x11_clipboard_text = text;
+   x11_clipboard_length = length;
+   x11_clipboard_kind = X11_UNCHECKED;
    return true;
 }
 
 #ifdef HAVE_CLIPBOARD_PNG_WRITE
-bool x11_clipboard_offer_png(uint8_t *png, size_t size)
+bool x11_clipboard_offer_png(uint8_t *png, size_t size,
+      frontend_clipboard_release_t release)
 {
    Atom selection = XInternAtom(g_x11_dpy, "CLIPBOARD", False);
    XSetSelectionOwner(g_x11_dpy, selection, g_x11_win, CurrentTime);
@@ -174,37 +181,70 @@ bool x11_clipboard_offer_png(uint8_t *png, size_t size)
       return false;
    x11_clipboard_clear();
    x11_clipboard_owner = png;
-   x11_clipboard_release = free;
+   x11_clipboard_release = release;
    x11_clipboard_png_size = size;
    return true;
 }
 #endif
 
-/* ICCCM STRING is ISO-8859-1. Advertise it when every character fits. */
-static char *x11_clipboard_latin1(const char *text)
+/* The selection is immutable. Classify it once, without materializing
+ * an ISO-8859-1 copy just to answer TARGETS. */
+static enum x11_text_kind x11_clipboard_classify(void)
 {
-   const unsigned char *src = (const unsigned char*)text;
-   char *result = (char*)malloc(strlen(text) + 1);
-   char *dst = result;
-   if (!result)
-      return NULL;
+   const unsigned char *src = (const unsigned char*)x11_clipboard_text;
+   enum x11_text_kind kind = X11_ASCII;
+   if (x11_clipboard_kind != X11_UNCHECKED)
+      return x11_clipboard_kind;
    while (*src)
    {
       if (*src < 128)
-         *dst++ = *src++;
+         src++;
       else if ((*src == 0xc2 || *src == 0xc3) && (src[1] & 0xc0) == 0x80)
       {
-         *dst++ = ((*src & 3) << 6) | (src[1] & 63);
+         kind = X11_LATIN1;
          src += 2;
       }
       else
       {
-         free(result);
-         return NULL;
+         kind = X11_UTF8_ONLY;
+         break;
       }
    }
-   *dst = 0;
-   return result;
+   x11_clipboard_kind = kind;
+   return kind;
+}
+
+static bool x11_clipboard_send_latin1(Window window, Atom prop)
+{
+   const unsigned char *src = (const unsigned char*)x11_clipboard_text;
+   enum x11_text_kind kind = x11_clipboard_classify();
+   unsigned char bytes[1024];
+   int mode = PropModeReplace;
+   if (kind == X11_UTF8_ONLY)
+      return false;
+   if (kind == X11_ASCII)
+   {
+      XChangeProperty(g_x11_dpy, window, prop, XA_STRING, 8,
+            mode, src, (int)x11_clipboard_length);
+      return true;
+   }
+   while (*src)
+   {
+      unsigned n = 0;
+      while (*src && n < sizeof(bytes))
+      {
+         if (*src < 128)
+            bytes[n++] = *src++;
+         else
+         {
+            bytes[n++] = ((*src & 3) << 6) | (src[1] & 63);
+            src += 2;
+         }
+      }
+      XChangeProperty(g_x11_dpy, window, prop, XA_STRING, 8, mode, bytes, n);
+      mode = PropModeAppend;
+   }
+   return true;
 }
 
 static void x11_clipboard_request(XSelectionRequestEvent *request)
@@ -252,31 +292,24 @@ static void x11_clipboard_request(XSelectionRequestEvent *request)
    {
       if (request->target == targets)
       {
-         char *latin1 = x11_clipboard_latin1(x11_clipboard_text);
+         bool latin1 = x11_clipboard_classify() != X11_UTF8_ONLY;
          Atom types[3];
          types[0] = targets;
          types[1] = utf8;
          types[2] = XA_STRING;
          XChangeProperty(g_x11_dpy, request->requestor, prop, XA_ATOM,
                32, PropModeReplace, (unsigned char*)types, latin1 ? 3 : 2);
-         free(latin1);
          reply.xselection.property = prop;
       }
       else if (request->target == XA_STRING)
       {
-         char *latin1 = x11_clipboard_latin1(x11_clipboard_text);
-         if (latin1)
-         {
-            XChangeProperty(g_x11_dpy, request->requestor, prop, XA_STRING, 8,
-                  PropModeReplace, (unsigned char*)latin1, strlen(latin1));
+         if (x11_clipboard_send_latin1(request->requestor, prop))
             reply.xselection.property = prop;
-            free(latin1);
-         }
       }
       else if (request->target == utf8)
       {
          XChangeProperty(g_x11_dpy, request->requestor, prop, utf8, 8,
-               PropModeReplace, (unsigned char*)x11_clipboard_text, strlen(x11_clipboard_text));
+               PropModeReplace, (unsigned char*)x11_clipboard_text, (int)x11_clipboard_length);
          reply.xselection.property = prop;
       }
    }
@@ -306,15 +339,15 @@ static Bool x11_clipboard_property(Display *dpy, XEvent *event, XPointer arg)
          event->xproperty.state == PropertyNewValue;
 }
 
-static bool x11_clipboard_chunks(Window window, Atom prop, Atom target,
-      frontend_clipboard_reader_t reader, void *userdata)
+static unsigned char *x11_clipboard_chunks(Window window, Atom prop, Atom target,
+      size_t *length)
 {
    size_t size = 0, cap = 0;
    unsigned char *buf = NULL;
    retro_time_t deadline = cpu_features_get_time_usec() + 2000000;
-   bool ok = false;
    XEvent event;
    struct x11_property_match match;
+   *length = 0;
    match.window   = window;
    match.property = prop;
    /* Discard the notification for the initial size before inviting data. */
@@ -349,9 +382,8 @@ static bool x11_clipboard_chunks(Window window, Atom prop, Atom target,
       {
          if (chunk)
             XFree(chunk);
-         if (buf)
-            ok = reader((const char*)buf, size, userdata);
-         break;
+         *length = size;
+         return buf;
       }
       if (size + len > cap)
       {
@@ -372,6 +404,45 @@ static bool x11_clipboard_chunks(Window window, Atom prop, Atom target,
       XFree(chunk);
    }
    free(buf);
+   return NULL;
+}
+
+/* XGetWindowProperty supplies a trailing zero. Lend ASCII directly;
+ * only a high byte requires a separate UTF-8 destination. */
+static bool x11_clipboard_read_latin1(const unsigned char *data, size_t len,
+      frontend_clipboard_reader_t reader, void *userdata)
+{
+   char local[512];
+   size_t i = 0, prefix, extra = 0;
+   char *result, *out;
+   bool ok;
+   while (i < len && data[i] && data[i] < 128)
+      i++;
+   if (i == len || !data[i])
+      return reader((const char*)data, i, userdata);
+   prefix = i;
+   for (; i < len && data[i]; i++)
+      extra += data[i] >= 128;
+   len = i;
+   result = len + extra < sizeof(local) ? local : (char*)malloc(len + extra + 1);
+   if (!result)
+      return false;
+   memcpy(result, data, prefix);
+   out = result + prefix;
+   for (i = prefix; i < len; i++)
+   {
+      if (data[i] < 128)
+         *out++ = data[i];
+      else
+      {
+         *out++ = 0xc0 | (data[i] >> 6);
+         *out++ = 0x80 | (data[i] & 63);
+      }
+   }
+   *out = 0;
+   ok = reader(result, out - result, userdata);
+   if (result != local)
+      free(result);
    return ok;
 }
 
@@ -383,7 +454,6 @@ bool x11_clipboard_read_format(const char *mime, frontend_clipboard_reader_t rea
    Atom target = mime ? XInternAtom(g_x11_dpy, mime, False) : utf8;
    Window window;
    XEvent event;
-   char *result = NULL;
    bool ok = false;
    retro_time_t deadline;
    if (!owner)
@@ -395,7 +465,7 @@ bool x11_clipboard_read_format(const char *mime, frontend_clipboard_reader_t rea
          return mime && !strcmp(mime, "image/png") && reader(
                (const char*)x11_clipboard_owner, x11_clipboard_png_size, userdata);
 #endif
-      return !mime && x11_clipboard_text && reader(x11_clipboard_text, strlen(x11_clipboard_text), userdata);
+      return !mime && x11_clipboard_text && reader(x11_clipboard_text, x11_clipboard_length, userdata);
    }
    window = XCreateSimpleWindow(g_x11_dpy, DefaultRootWindow(g_x11_dpy),
          0, 0, 1, 1, 0, 0, 0);
@@ -432,29 +502,19 @@ bool x11_clipboard_read_format(const char *mime, frontend_clipboard_reader_t rea
                ok = reader((const char*)data, len, userdata);
             else if (target == utf8)
                ok = reader((const char*)data, strlen((const char*)data), userdata);
-            else if ((result = (char*)malloc(2 * len + 1)) != NULL)
-            {
-               unsigned long i;
-               char *out = result;
-               for (i = 0; i < len && data[i]; i++)
-               {
-                  if (data[i] < 128)
-                     *out++ = data[i];
-                  else
-                  {
-                     *out++ = 0xc0 | (data[i] >> 6);
-                     *out++ = 0x80 | (data[i] & 63);
-                  }
-               }
-               *out = 0;
-               ok = reader(result, out - result, userdata);
-               free(result);
-            }
+            else
+               ok = x11_clipboard_read_latin1(data, len, reader, userdata);
          }
          else if (mime && event.xselection.property == selection &&
                type == XInternAtom(g_x11_dpy, "INCR", False))
          {
-            ok = x11_clipboard_chunks(window, selection, target, reader, userdata);
+            size_t size;
+            unsigned char *bytes = x11_clipboard_chunks(window, selection, target, &size);
+            if (bytes)
+            {
+               ok = reader((const char*)bytes, size, userdata);
+               free(bytes);
+            }
          }
          if (data)
             XFree(data);
@@ -506,6 +566,10 @@ enum x11_dnd_atom
    X11_DND_SELECTION,
    X11_DND_TYPE_LIST,
    X11_DND_ACTION_COPY,
+#ifdef HAVE_RQR
+   X11_DND_PROXY,
+   X11_DND_TARGETS,
+#endif
    X11_DND_PNG,
    X11_DND_JPEG,
    X11_DND_WEBP,
@@ -520,6 +584,9 @@ static Atom   g_x11_dnd_atoms[X11_DND_ATOM_LAST];
 static int g_x11_dnd_x = -1, g_x11_dnd_y = -1;
 static Window g_x11_dnd_source              = None;
 static Atom   g_x11_dnd_target              = None;
+#ifdef HAVE_RQR
+#include "x11_qr_drag.h"
+#endif
 #endif
 static XIM g_x11_xim;
 static XIC g_x11_xic;
@@ -1404,9 +1471,9 @@ static void x11_dnd_client_message(const XClientMessageEvent *m)
    }
 }
 
-static bool x11_dnd_image(const char *data, size_t size, void *userdata)
+static void x11_drop_free(void *data)
 {
-   return menu_driver_drop_image(data, size, g_x11_dnd_x, g_x11_dnd_y);
+   XFree(data);
 }
 
 static void x11_dnd_selection(const XSelectionEvent *s)
@@ -1434,20 +1501,27 @@ static void x11_dnd_selection(const XSelectionEvent *s)
             XWindowAttributes attr;
             if (XGetWindowAttributes(g_x11_dpy, g_x11_win, &attr))
             {
+               size_t size;
+               unsigned char *bytes;
                XSelectInput(g_x11_dpy, g_x11_win, attr.your_event_mask | PropertyChangeMask);
-               dropped = x11_clipboard_chunks(g_x11_win, s->property,
-                     g_x11_dnd_target, x11_dnd_image, NULL);
+               bytes = x11_clipboard_chunks(g_x11_win, s->property,
+                     g_x11_dnd_target, &size);
                XSelectInput(g_x11_dpy, g_x11_win, attr.your_event_mask);
+               if (bytes)
+                  dropped = menu_driver_drop_take((char*)bytes, size, false,
+                        g_x11_dnd_x, g_x11_dnd_y, free);
             }
          }
          else if (data && format == 8 && !after && type == g_x11_dnd_target)
          {
-            if (image)
-               dropped = x11_dnd_image((char*)data, n, NULL);
-            else if (type == g_x11_dnd_atoms[X11_DND_URI_LIST])
+            if (type == g_x11_dnd_atoms[X11_DND_URI_LIST])
                dropped = menu_driver_drop_uri_list((char*)data, g_x11_dnd_x, g_x11_dnd_y);
             else
-               dropped = menu_driver_drop_text((char*)data, n, g_x11_dnd_x, g_x11_dnd_y);
+            {
+               dropped = menu_driver_drop_take((char*)data, n, !image,
+                     g_x11_dnd_x, g_x11_dnd_y, x11_drop_free);
+               data = NULL;
+            }
          }
          XDeleteProperty(g_x11_dpy, g_x11_win, s->property);
       }
@@ -2623,6 +2697,9 @@ bool x11_alive(void *data)
    }
 #endif
 
+#if defined(HAVE_MENU) && defined(HAVE_RQR)
+   x11_qr_tick();
+#endif
    while (XPending(g_x11_dpy))
    {
       XEvent event;
@@ -2656,6 +2733,10 @@ bool x11_alive(void *data)
          continue;
 #endif
 
+#if defined(HAVE_MENU) && defined(HAVE_RQR)
+      if (x11_qr_event(&event))
+         continue;
+#endif
       /* IMPORTANT - Get keycode before XFilterEvent
          because the event is localizated after the call */
       keycode = event.xkey.keycode;
@@ -3036,6 +3117,9 @@ void x11_input_ctx_destroy(void)
 
 void x11_window_destroy(bool fullscreen)
 {
+#if defined(HAVE_MENU) && defined(HAVE_RQR)
+   x11_qr_cancel();
+#endif
 #ifdef RARCH_HAVE_X11_MONITORS
    x11_monitors_window(0);
 #endif
@@ -3086,7 +3170,11 @@ void x11_install_quit_atom(void)
       static char *names[X11_DND_ATOM_LAST] = {
          "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus",
          "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection",
-         "XdndTypeList", "XdndActionCopy", "image/png", "image/jpeg",
+         "XdndTypeList", "XdndActionCopy",
+#ifdef HAVE_RQR
+         "XdndProxy", "TARGETS",
+#endif
+         "image/png", "image/jpeg",
          "image/webp", "image/gif", "text/uri-list",
          "UTF8_STRING", "text/plain;charset=utf-8", "text/plain" };
       Atom version = 5;

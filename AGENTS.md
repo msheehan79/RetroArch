@@ -120,6 +120,15 @@ writing the code:
   no proof. `tools/win_macro_names_check.py` covers `small`, `hyper`,
   `near` and `far`. To check a file by hand, compile it with
   `-Dsmall=char -Dhyper=__int64 -Dnear= -Dfar=`.
+- Reserve Qt's `slots`, `signals` and `emit` in headers reachable from
+  the Qt companion, including transitive C headers. Macros expand even
+  after `.` and `->`. Use descriptive names such as `notice_entries`
+  and update every consumer, including test harnesses. Never undefine
+  Qt keywords or change include order to hide a collision.
+  Before pushing shared header changes, run `sh tools/qt_keyword_check.sh`
+  from the repository root with a C++ compiler. This checks the companion
+  include chain without Qt. Also compile `ui_qt.cpp` and `ui_qt_widgets.cpp`
+  in a Qt-enabled build when available. Report any skipped checks.
 - The griffin builds (MSVC, UWP and most consoles) compile almost every
   .c file as one translation unit through `griffin/griffin.c`. So
   file-scope `static` names must be unique across all the files griffin
@@ -157,10 +166,23 @@ writing the code:
   conditional loop bound to the counter type. For a mutable callback
   context that walks read-only data, pass a cursor struct instead of
   converting a pointer to a pointer-to-const to void *. MinGW and Clang
-  can accept both mistakes. Run `python3 tools/msvc2005_types_check.py`
-  on Linux with Clang for file watch or menu button changes. When fixing
-  another VC8-only diagnostic, show the regression check fails before
-  the fix and passes afterwards.
+  can accept both mistakes.
+- Before pushing C, C++, header, include fragment or Griffin build changes,
+  run `python3 tools/msvc2005_types_check.py --griffin` on Linux or WSL
+  with Clang and i686 MinGW installed. Enable the repository pre-commit
+  hook. Check its output for skips and run the scan separately if needed.
+  Report missing tools. A normal MinGW build alone cannot verify VC8.
+- VC8 C4090 also applies when a mutable array of read-only pointers
+  (`const char **`) is passed to `void *`. Check allocation macros,
+  callbacks, sorting, clearing and cleanup, including error paths. Keep
+  a mutable allocation owner separate from the read-only view, wrap
+  borrowed pointers in a struct, or clear pointer elements individually.
+  Preserve pointee constness and keep C4090 enabled. The Griffin scan
+  uses the Windows 2005 make target and checks implicit conversions
+  across the translation unit. It cannot cover all VC8 diagnostics.
+  For new failures, reproduce the error before the fix and demonstrate
+  the regression check passes afterwards. Extend coverage if it missed
+  the failure and check the native GitLab job after pushing.
 - For shared headers, identify all consuming translation units and check
   the affected C, C++ (including Qt) and Griffin configurations. Compile
   optimized release objects as well as running syntax checks. Debug and

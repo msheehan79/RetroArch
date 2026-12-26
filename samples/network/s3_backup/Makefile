@@ -35,6 +35,7 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
 	$(LIBRETRO_COMM_DIR)/formats/json/rjson.c \
 	$(LIBRETRO_COMM_DIR)/string/stdstring.c \
+	$(LIBRETRO_COMM_DIR)/formats/xml/rxml.c \
 	$(LIBRETRO_COMM_DIR)/string/rstrtod.c \
 	$(LIBRETRO_COMM_DIR)/compat/compat_strl.c \
 	$(LIBRETRO_COMM_DIR)/compat/compat_strldup.c \
@@ -46,7 +47,7 @@ CFLAGS += -Wall $(INCDIRS)
 CFLAGS += -DHAVE_NETWORKING -DHAVE_CLOUDSYNC -DHAVE_S3 -D_GNU_SOURCE
 LDFLAGS += -lm
 # net_http and its sockets need Winsock on Windows
-ifneq (,$(findstring mingw,$(CC))$(findstring MINGW,$(MSYSTEM))$(findstring Windows,$(OS)))
+ifneq (,$(findstring mingw,$(sample_machine))$(findstring MINGW,$(MSYSTEM))$(findstring Windows,$(OS)))
    LDFLAGS += -lws2_32
 endif
 

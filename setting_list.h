@@ -162,15 +162,15 @@ struct rarch_setting_group_info
 struct rarch_setting
 {
 
-   float               min;
-   float               max;
-   /* Disjoint by type: float entries store their printf rounding
-    * string; option rows their '|'-separated choices, path and
-    * browser-action rows their extension filter. */
+   /* Numeric bounds and string choices / path filters are disjoint. */
    union
    {
-      const char        *rounding_fraction;   /* ST_FLOAT */
-      const char        *values;
+      struct
+      {
+         float min;
+         float max;
+      } range;
+      const char *values;
    } aux;
    const char           *name;
    const char           *short_description;
@@ -195,37 +195,69 @@ struct rarch_setting
    } value;
 
 
+   /* Only numeric settings have a step. Their defaults fit in a word
+    * (the ST_SIZE default is the rewind buffer size in bytes). */
    union
    {
-      const char                 *string;
+      const char *string;
       const struct retro_keybind_def *keybind;
-      size_t                     sizet;
-      int                        integer;
-      unsigned int               unsigned_integer;
-      float                      fraction;
-      bool                       boolean;
-   } default_value;
+      struct
+      {
+         union
+         {
+            uint32_t     sizet;
+            int          integer;
+            unsigned int unsigned_integer;
+            float        fraction;
+            bool         boolean;
+         } initial;
+         float step;
+      } number;
+   } data;
 
-   float                step;
-
-   /* Narrow storage; every value in use fits, reads promote back to
-    * int, and nothing takes their address. enum event_command tops
-    * out below 1024, the setting and ui type enums below 64, the hash
-    * enums below 65536, the largest string target is 8 KiB, and
-    * index_offset holds a user, an entry or a hash enum base. */
    uint16_t             index_offset;
    uint16_t             size;
-   uint16_t             bind_type;
-   uint16_t             cmd_trigger_idx;   /* enum event_command      */
-   uint16_t             enum_idx;          /* enum msg_hash_enums     */
-   uint16_t             enum_value_idx;    /* enum msg_hash_enums     */
+   uint16_t             enum_idx;
+   uint16_t             enum_value_idx;
    uint16_t             flags;
-   int16_t              offset_by;
-   uint8_t              ui_type;           /* enum ui_setting_type    */
-   uint8_t              browser_selection_type; /* enum setting_type  */
-   uint8_t              type;              /* enum setting_type       */
-   uint8_t              free_flags;
+   union
+   {
+      uint16_t          format;    /* ST_FLOAT */
+      uint16_t          bind_type; /* ST_BIND */
+      int16_t           offset_by; /* Numeric dropdowns */
+   } detail;
+
+   /* Use one unsigned allocation unit, including on MSVC. */
+   unsigned cmd_trigger_idx        : 12;
+   unsigned ui_type                : 5;
+   unsigned browser_selection_type : 4;
+   unsigned type                   : 4;
+   unsigned free_flags             : 7;
 };
+
+enum setting_float_format_id
+{
+   SETTING_FMT_NONE,
+   SETTING_FMT_0,
+   SETTING_FMT_1,
+   SETTING_FMT_2,
+   SETTING_FMT_3,
+   SETTING_FMT_1X,
+   SETTING_FMT_2X,
+   SETTING_FMT_HZ,
+   SETTING_FMT_METRES,
+   SETTING_FMT_DEGREES,
+   SETTING_FMT_PERCENT,
+   SETTING_FMT_COUNT
+};
+
+extern const char setting_float_formats[SETTING_FMT_COUNT][9];
+
+static INLINE const char *setting_float_format(const rarch_setting_t *setting)
+{
+   return setting->type == ST_FLOAT && setting->detail.format
+         ? setting_float_formats[setting->detail.format] : NULL;
+}
 
 /* An ST_UINT or ST_INT row's value. Most rows own the word their
  * target addresses; a row flagged SD_FREE_FLAG_PACKED_HI or _LO owns

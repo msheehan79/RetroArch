@@ -225,6 +225,7 @@ typedef struct gfx_widgets_task_cmd
    uint8_t   style;
    int8_t    progress;
    bool      rebind;      /* a transfer: the new owner and nothing else */
+   bool      heap_owned;
    uint16_t  title_len;
 } gfx_widgets_task_cmd_t;
 
@@ -243,19 +244,29 @@ static bool gfx_widgets_task_cmds_backlogged(dispgfx_widget_t *widgets)
          >= TASK_CMDS_SOFT_MAX;
 }
 
-/* The singleton's first outstanding update can use this slot. Count
- * reservations through the last consumer access, including commands
- * already drained from the stack but still being applied. */
-static gfx_widgets_task_cmd_t gfx_widgets_first_cmd;
+/* Only the main thread reserves commands, including transfers. The
+ * owner counts each command through its last access, even after drain.
+ * Only a zero count lets us reuse slots: a partial drain says nothing
+ * about which slots are still in use. */
+static gfx_widgets_task_cmd_t gfx_widgets_task_slots[8];
+/* Loaned only to the first outstanding command. Its lifetime ends
+ * at the same count decrement as the command slot's. */
+static char gfx_widgets_completion_title[128];
 
 static gfx_widgets_task_cmd_t *gfx_widgets_task_cmd_alloc(
       dispgfx_widget_t *widgets)
 {
+   static unsigned used;
    gfx_widgets_task_cmd_t *cmd;
    if (!retro_atomic_fetch_add_int(&widgets->task_cmds_count, 1))
-      return &gfx_widgets_first_cmd;
+      used = 0;
+   if (used < ARRAY_SIZE(gfx_widgets_task_slots))
+      return &gfx_widgets_task_slots[used++];
+
    cmd = (gfx_widgets_task_cmd_t*)malloc(sizeof(*cmd));
-   if (!cmd)
+   if (cmd)
+      cmd->heap_owned = true;
+   else
       retro_atomic_fetch_sub_int(&widgets->task_cmds_count, 1);
    return cmd;
 }
@@ -275,9 +286,10 @@ static gfx_widgets_task_cmd_t *gfx_widgets_task_cmds_take(
 static void gfx_widgets_task_cmd_free(dispgfx_widget_t *p_dispwidget,
       gfx_widgets_task_cmd_t *cmd)
 {
-   free(cmd->title);
+   if (cmd->title != gfx_widgets_completion_title)
+      free(cmd->title);
    free(cmd->error);
-   if (cmd != &gfx_widgets_first_cmd)
+   if (cmd->heap_owned)
       free(cmd);
    retro_atomic_fetch_sub_int(&p_dispwidget->task_cmds_count, 1);
 }
@@ -517,6 +529,18 @@ static void gfx_widgets_task_cmd_apply(dispgfx_widget_t *p_dispwidget,
    if (cmd->rebind)
       return;
 
+   /* Usually the owner already has this title. If the widget went
+    * away or changed, give it an independent copy before releasing
+    * the command. No widget or animation may retain the loan. */
+   if (cmd->title == gfx_widgets_completion_title)
+   {
+      if (msg_widget && string_is_equal(cmd->title, msg_widget->msg_new
+               ? msg_widget->msg_new : msg_widget->msg))
+         cmd->title = NULL;
+      else if (!(cmd->title = strdup(gfx_widgets_completion_title)))
+         gfx_widgets_task_text_lost();
+   }
+
    if (!msg_widget)
    {
       char **text = (cmd->error && *cmd->error) ? &cmd->error : &cmd->title;
@@ -715,6 +739,38 @@ void gfx_widgets_push_notification(const char *msg, size_t len,
    p_dispwidget->msg_seq++;
 }
 
+/* The last update cannot retry lost text. Reuse it only on the
+ * widget owner, after earlier commands have been applied. A widget
+ * showing an error can have different text from the task title. */
+static bool gfx_widgets_task_can_finish_without_text(
+      dispgfx_widget_t *widgets, uintptr_t key, const retro_task_t *task,
+      unsigned text_gen)
+{
+#ifdef HAVE_THREADS
+   bool waiting;
+   disp_widget_msg_t *widget;
+   if (!widgets->video_st
+         || ((video_driver_state_t*)widgets->video_st)->thread_wrapper_active
+         || retro_atomic_load_acquire_int(&widgets->task_cmds_count)
+         /* Recheck after acquiring FINISHED: the handler may have
+          * published its last title or error since the first read. */
+         || task_get_text_gen(task) != text_gen)
+      return false;
+   widget = gfx_widgets_task_widget_find(widgets, key, &waiting);
+   return widget && widget->task_ident == task->ident
+         && !(widget->flags & (DISPWIDG_FLAG_TASK_ERROR
+                            | DISPWIDG_FLAG_TASK_CANCELLED
+                            | DISPWIDG_FLAG_TASK_FINISHED
+                            | DISPWIDG_FLAG_EXPIRED | DISPWIDG_FLAG_DYING));
+#else
+   (void)widgets;
+   (void)key;
+   (void)task;
+   (void)text_gen;
+   return false;
+#endif
+}
+
 void gfx_widgets_msg_queue_push(retro_task_t *task, const char *msg,
       unsigned duration, enum message_queue_category category)
 {
@@ -748,19 +804,27 @@ void gfx_widgets_msg_queue_push(retro_task_t *task, const char *msg,
             && task->frontend_shown_text_gen == text_gen
             && task->frontend_shown_epoch    == epoch;
       bool text_copied    = false;
+      bool buffer_title   = false;
       unsigned state;
 
       if (text_shown)
       {
          /* Progress only, as most frames of a running task are: the
           * strings are not copied, and an update that changes nothing
-          * is not sent. A finished task is always sent whole. */
+          * is not sent. Always send the final flags. */
          snapshot.title    = NULL;
          snapshot.error    = NULL;
          snapshot.flags    = task_get_flags(task);
          snapshot.progress = task_get_progress(task);
          if (snapshot.flags & RETRO_TASK_FLG_FINISHED)
-            text_shown     = false;
+         {
+            text_shown = gfx_widgets_task_can_finish_without_text(
+                  p_dispwidget, key, task, text_gen);
+            /* Only the main thread pushes. No other producer can
+             * claim the first slot between this load and allocation. */
+            buffer_title = !text_shown && !retro_atomic_load_acquire_int(
+                  &p_dispwidget->task_cmds_count);
+         }
       }
       /* Progress is retried next frame. Avoid taking an owned snapshot
        * just to discard it. A final update must always get through. */
@@ -770,7 +834,10 @@ void gfx_widgets_msg_queue_push(retro_task_t *task, const char *msg,
 
       /* Terminal flags are published even if copying a string fails;
        * the text then counts as not sent */
-      if (!text_shown)
+      if (buffer_title)
+         text_copied = task_get_progress_snapshot_buffered(task, &snapshot,
+               gfx_widgets_completion_title, sizeof(gfx_widgets_completion_title));
+      else if (!text_shown)
          text_copied = task_get_progress_snapshot(task, &snapshot);
 
       /* progress, flags, style and category: all a cmd carries besides
@@ -781,15 +848,17 @@ void gfx_widgets_msg_queue_push(retro_task_t *task, const char *msg,
             | ((unsigned)(uint8_t)category     << 24);
       /* The progress-only path checks capacity after suppressing
        * unchanged updates, without another load on idle frames. */
-      if (text_shown && (task->frontend_shown_state == state
-            || gfx_widgets_task_cmds_backlogged(p_dispwidget)))
+      if (text_shown && !(snapshot.flags & RETRO_TASK_FLG_FINISHED)
+            && (task->frontend_shown_state == state
+               || gfx_widgets_task_cmds_backlogged(p_dispwidget)))
          return;
 
       if (     (!key && (!snapshot.title
                   || (snapshot.flags & RETRO_TASK_FLG_MUTE)))
             || !(cmd = gfx_widgets_task_cmd_alloc(p_dispwidget)))
       {
-         free(snapshot.title);
+         if (snapshot.title != gfx_widgets_completion_title)
+            free(snapshot.title);
          free(snapshot.error);
          return;
       }
@@ -2144,14 +2213,14 @@ static void gfx_widgets_frame_state(void *data)
 
    /* Second-pass icon layout: when async widget icons finish loading,
     * detect the transition and recompute icon-dependent layout.
-    * Wait until ALL icons are loaded before flipping the flag —
+    * Wait until all queue icons are loaded before flipping the flag —
     * the layout function checks individual textures (e.g. hourglass)
     * so partial loads produce wrong text offsets. */
    if (!(p_dispwidget->flags & DISPGFX_WIDGET_FLAG_MSG_QUEUE_HAS_ICONS))
    {
       size_t _i;
       bool all_loaded = true;
-      for (_i = 0; _i < MENU_WIDGETS_ICON_LAST; _i++)
+      for (_i = 0; _i < MENU_WIDGETS_ICON_QUEUE_END; _i++)
       {
          if (!GFX_SURFACE_HANDLE(p_dispwidget->gfx_widgets_icons_textures[_i]))
          {
@@ -2614,7 +2683,7 @@ static void gfx_widgets_free(dispgfx_widget_t *p_dispwidget)
 
 /* Reuse the scanline workspace across a batch. As with the menu
  * textures, fall back to disk if rendering or uploading fails. */
-void gfx_widgets_load_monochrome(gfx_surface_t **slots,
+static void gfx_widgets_load_monochrome(gfx_surface_t **slots,
       const char *const *names, size_t count, const char *dir)
 {
    struct gfx_mono_work *work = (struct gfx_mono_work*)malloc(sizeof(*work));
@@ -2666,7 +2735,12 @@ static void gfx_widgets_load_icons(dispgfx_widget_t *p_dispwidget)
 
          "menu_info.png",
 
-         "menu_achievements.png"
+         "menu_achievements.png",
+
+         "menu_volume_med.png",
+         "menu_volume_max.png",
+         "menu_volume_min.png",
+         "menu_volume_mute.png"
       };
 
    p_dispwidget->flags &= ~DISPGFX_WIDGET_FLAG_MSG_QUEUE_HAS_ICONS;
@@ -2715,44 +2789,11 @@ static void gfx_widgets_context_reset(
    video_driver_monitor_reset();
 }
 
-/* The icons, and the widgets that load their own from the assets
- * directory, reloaded on the thread that draws the widgets: none is
- * mid-draw while a slot changes. Under the wrapper an unload is
- * retired behind the frames that may still name the texture. */
-static void gfx_widgets_reload_assets_now(dispgfx_widget_t *p_dispwidget,
-      bool is_threaded, bool fullscreen, const char *dir_assets,
-      const char *font_path)
-{
-   size_t i;
-
-   gfx_widgets_load_icons(p_dispwidget);
-
-   for (i = 0; i < ARRAY_SIZE(widgets); i++)
-   {
-      const gfx_widget_t *widget = widgets[i];
-
-      /* The others hold live state (popups, badges, a screenshot)
-       * that their context_destroy throws away. The load content
-       * animation loads its icon again when it next runs. */
-      if (widget != &gfx_widget_volume)
-         continue;
-      if (widget->context_destroy)
-         widget->context_destroy();
-      if (widget->context_reset)
-         widget->context_reset(is_threaded,
-               p_dispwidget->last_video_dims,
-               fullscreen,
-               dir_assets,
-               (char*)font_path,
-               p_dispwidget->monochrome_png_path,
-               p_dispwidget->gfx_widgets_path);
-   }
-}
-
+/* Reload shared icons on the drawing thread. Leave live widget state
+ * (popups, badges, screenshots and volume timers) intact. */
 void gfx_widgets_reload_assets(void)
 {
    dispgfx_widget_t *p_dispwidget = &dispwidget_st;
-   settings_t *settings           = config_get_ptr();
 
    if (     !p_dispwidget->active
          || !(p_dispwidget->flags & DISPGFX_WIDGET_FLAG_INITED))
@@ -2763,10 +2804,7 @@ void gfx_widgets_reload_assets(void)
       retro_atomic_store_release_int(&widget_assets_reload, 1);
    else
 #endif
-      gfx_widgets_reload_assets_now(p_dispwidget, false,
-            settings->bools.video_fullscreen,
-            settings->paths.directory_assets,
-            settings->paths.path_font);
+      gfx_widgets_load_icons(p_dispwidget);
 
    /* Fonts are rebuilt by the next layout pass, on the thread that
     * drives the widgets, which retires the old ones */
@@ -3112,18 +3150,27 @@ void gfx_widgets_ai_service_overlay_set_state(int state)
 
 bool gfx_widgets_ai_service_overlay_load(
       char* buffer, unsigned buffer_len,
-      enum image_type_enum image_type)
+      enum image_type_enum image_type, bool replace)
 {
    dispgfx_widget_t *p_dispwidget   = &dispwidget_st;
-   if (gfx_widgets_ai_service_overlay_get_state() == 0)
+   int state = gfx_widgets_ai_service_overlay_get_state();
+   if (!state || (state == 1 && replace))
    {
-      gfx_surface_t *s = gfx_surface_still(
+      gfx_surface_t *s = p_dispwidget->ai_service_overlay_texture;
+      /* An older queued upload must not land over its replacement. */
+      if (s && s->inflight)
+         gfx_widgets_ai_service_overlay_unload();
+      s = gfx_surface_still(
             &p_dispwidget->ai_service_overlay_texture,
             gfx_display_texture_filter());
       if (!gfx_surface_submit_buffer(s, image_type, buffer, buffer_len,
                gfx_surface_wants_rgba()))
+      {
+         gfx_surface_free(s);
+         p_dispwidget->ai_service_overlay_texture = NULL;
+         gfx_widgets_ai_service_overlay_set_state(0);
          return false;
-      p_dispwidget->ai_service_overlay_dims = s->dims;
+      }
       gfx_widgets_ai_service_overlay_set_state(1);
    }
    return true;
@@ -3184,9 +3231,7 @@ void gfx_widgets_worker_step(void *data,
       retro_atomic_store_release_int(&widget_relayout_done, 1);
    if (     retro_atomic_load_relaxed_int(&widget_assets_reload)
          && retro_atomic_cas_int(&widget_assets_reload, 1, 0))
-      gfx_widgets_reload_assets_now(p_dispwidget, true,
-            video_info->fullscreen, video_info->widget_dir_assets,
-            video_info->widget_path_font);
+      gfx_widgets_load_icons(p_dispwidget);
 
    /* The panels' text, carried with the frame */
    if (status_text_len)

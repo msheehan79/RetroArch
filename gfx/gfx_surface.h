@@ -92,6 +92,13 @@ struct gfx_surface
    video_thread_async_load_t node; /* the one handoff, embedded */
 #endif
    struct texture_image img;       /* the frame in flight */
+#ifdef HAVE_RBMP
+   struct rbmp *bmp;
+   size_t bmp_bytes; /* allocation held by the current upload */
+#endif
+#ifdef HAVE_RPNG
+   struct rpng_pool *png_pool;      /* repeated synchronous buffer decodes */
+#endif
    gfx_surface_release_t release;
    void *user;
    /* What a QUEUED external submit took ownership of. The completion
@@ -172,9 +179,20 @@ struct gfx_surface
    /* A planar surface (I420, NV12): the colour space its frames are
     * in, as IMAGE_YUV_FLAG_* (BT709, FULL_RANGE, VU). */
    uint8_t yuv;
-   /* A planar surface's frame as the driver is given it, when the
-    * driver converts YCbCr itself (TEXTURE_GPU_FORMAT_YUV420). */
-   struct texture_planar planar;
+   uint8_t pending_type; /* decoder owning the queued pixels, or IMAGE_TYPE_NONE */
+   /* Only planar surfaces submit planes. A non-planar still can use
+    * the same space to hold a replacement until the upload completes. */
+   union
+   {
+      struct texture_planar planar;
+      struct
+      {
+         struct texture_image img;
+#if defined(HAVE_RPNG) || defined(HAVE_RBMP)
+         size_t bytes; /* owned allocation including inflate padding */
+#endif
+      } pending;
+   } frame;
    /* A planar surface under a driver that does not: the frame
     * converted for upload, made on the first such frame. The
     * conversion reads the planes where they lie, so it is the one pass
@@ -351,6 +369,15 @@ bool gfx_surface_submit_image_now(gfx_surface_t *s, struct texture_image *img);
 /* Upload before returning. The caller retains the image, including on failure.
  * Fitting it to the driver may change its pixel format in place. */
 bool gfx_surface_submit_image_now_borrowed(gfx_surface_t *s, struct texture_image *img);
+#ifdef HAVE_THREADS
+/* Optional batch loader on the video thread. Declining a batch leaves
+ * each still on the ordinary load path. */
+typedef bool (*gfx_surface_load_set_t)(const struct texture_image *images,
+      unsigned count, enum texture_filter_type filter, uintptr_t *ids);
+/* Fresh, distinct stills only. Pixels remain caller-owned through return. */
+unsigned gfx_surface_submit_stills_now(gfx_surface_t *const *slots,
+      struct texture_image *imgs, unsigned count, gfx_surface_load_set_t load_set);
+#endif
 
 /* gfx_surface_submit_image for an image the caller keeps: the pixels
  * move to the surface and @img is left without them, for the caller

@@ -361,6 +361,8 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_game_focus_toggle,     ME
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_fullscreen_toggle_key, MENU_ENUM_SUBLABEL_INPUT_META_FULLSCREEN_TOGGLE_KEY)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_ui_companion_toggle,   MENU_ENUM_SUBLABEL_INPUT_META_UI_COMPANION_TOGGLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_blank_unused_toggle,   MENU_ENUM_SUBLABEL_INPUT_META_BLANK_UNUSED_TOGGLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_swap_screens,          MENU_ENUM_SUBLABEL_INPUT_META_SWAP_SCREENS)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_screen_layout_next,    MENU_ENUM_SUBLABEL_INPUT_META_SCREEN_LAYOUT_NEXT)
 
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_vrr_runloop_toggle,    MENU_ENUM_SUBLABEL_INPUT_META_VRR_RUNLOOP_TOGGLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_runahead_toggle,       MENU_ENUM_SUBLABEL_INPUT_META_RUNAHEAD_TOGGLE)
@@ -581,6 +583,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_thumbnails_rgui,               MENU_
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_left_thumbnails_ozone,                   MENU_ENUM_SUBLABEL_LEFT_THUMBNAILS_OZONE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_menu_color_theme,                  MENU_ENUM_SUBLABEL_OZONE_MENU_COLOR_THEME)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_padding_factor,                    MENU_ENUM_SUBLABEL_OZONE_PADDING_FACTOR)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_layout,                            MENU_ENUM_SUBLABEL_OZONE_MAIN_MENU_LAYOUT)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_header_icon,                       MENU_ENUM_SUBLABEL_OZONE_HEADER_ICON)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_header_separator,                  MENU_ENUM_SUBLABEL_OZONE_HEADER_SEPARATOR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_collapse_sidebar,                  MENU_ENUM_SUBLABEL_OZONE_COLLAPSE_SIDEBAR)
@@ -621,6 +624,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_vertical_thumbnails,            
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_alpha_factor,                 MENU_ENUM_SUBLABEL_XMB_ALPHA_FACTOR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_vertical_fade_factor,         MENU_ENUM_SUBLABEL_MENU_XMB_VERTICAL_FADE_FACTOR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_show_horizontal_list,         MENU_ENUM_SUBLABEL_MENU_XMB_SHOW_HORIZONTAL_LIST)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_submenu_background_icons,          MENU_ENUM_SUBLABEL_XMB_SUBMENU_BACKGROUND_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_show_title_header,            MENU_ENUM_SUBLABEL_MENU_XMB_SHOW_TITLE_HEADER)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_title_margin,                 MENU_ENUM_SUBLABEL_MENU_XMB_TITLE_MARGIN)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_title_margin_horizontal_offset, MENU_ENUM_SUBLABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET)
@@ -1151,6 +1155,41 @@ static int action_bind_sublabel_audio_mixer_stream(
 }
 #endif
 
+/* Preserve the bounded label and strtoul semantics for other spellings. */
+static VIDEO_NOINLINE bool menu_sublabel_remap_port_parse(const char *digits,
+      unsigned *display_port)
+{
+   char suffix[MENU_LABEL_MAX_LENGTH - STRLEN_CONST("input_remap_port_p")];
+   char *end;
+   strlcpy(suffix, digits, sizeof(suffix));
+   *display_port = (unsigned)strtoul(suffix, &end, 10);
+   return end != suffix && *display_port <= MAX_USERS;
+}
+
+/* Read the same active selection row as menu_entry_get(), borrowing its
+ * label only while decoding the frontend port. */
+static bool menu_sublabel_remap_port(unsigned i, unsigned *display_port)
+{
+   static const char prefix[] = "input_remap_port_p";
+   struct menu_state *menu_st = menu_state_get_ptr();
+   const menu_rows_t *list = MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, 0);
+   const char *label, *digits;
+   unsigned port;
+   if (!list || i >= list->size || !(label = list->list[i].label)
+         || !string_starts_with_size(label, prefix, STRLEN_CONST(prefix)))
+      return false;
+   digits = label + STRLEN_CONST(prefix);
+   if (*digits < '0' || *digits > '9')
+      return menu_sublabel_remap_port_parse(digits, display_port);
+   port = (unsigned)(*digits++ - '0');
+   if (*digits >= '0' && *digits <= '9')
+      port = port * 10 + (unsigned)(*digits++ - '0');
+   if (*digits)
+      return menu_sublabel_remap_port_parse(label + STRLEN_CONST(prefix), display_port);
+   *display_port = port;
+   return port <= MAX_USERS;
+}
+
 static int action_bind_sublabel_input_remap_port(
       menu_rows_t *list,
       unsigned type, unsigned i,
@@ -1161,40 +1200,9 @@ static int action_bind_sublabel_input_remap_port(
    unsigned with, core;
    unsigned user_idx     = 0;
    unsigned display_port = 0;
-   menu_entry_t entry;
 
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-   menu_entry_get(&entry, 0, i, NULL, false);
-
-   /* We need the actual frontend port index.
-    * This is difficult to obtain here - the only
-    * way to get it is to parse the entry label
-    * (input_remap_port_p<port_index+1>).
-    *
-    * The label format string is "input_remap_port_p%u"
-    * (MENU_ENUM_LABEL_INPUT_REMAP_PORT_STR). Match the literal
-    * prefix and then parse the trailing %u with strtoul to avoid
-    * the per-call strlen()/malloc() overhead some libcs incur on
-    * sscanf. */
-   {
-      static const char prefix[] = "input_remap_port_p";
-      const char       *p;
-      char             *endp;
-      unsigned long     v;
-
-      if (   !*entry.label
-          || !string_starts_with_size(entry.label, prefix,
-                STRLEN_CONST(prefix)))
-         return 0;
-      p = entry.label + STRLEN_CONST(prefix);
-      v = strtoul(p, &endp, 10);
-      if (endp == p)
-         return 0;
-      display_port = (unsigned)v;
-      if (display_port >= MAX_USERS + 1)
-         return 0;
-   }
+   if (!menu_sublabel_remap_port(i, &display_port))
+      return 0;
 
    if (display_port)
       user_idx = display_port - 1;
@@ -1241,40 +1249,9 @@ static int action_bind_sublabel_input_remap_port_tagged(
    unsigned with, core;
    unsigned user_idx     = 0;
    unsigned display_port = 0;
-   menu_entry_t entry;
 
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-   menu_entry_get(&entry, 0, i, NULL, false);
-
-   /* We need the actual frontend port index.
-    * This is difficult to obtain here - the only
-    * way to get it is to parse the entry label
-    * (input_remap_port_p<port_index+1>).
-    *
-    * The label format string is "input_remap_port_p%u"
-    * (MENU_ENUM_LABEL_INPUT_REMAP_PORT_STR). Match the literal
-    * prefix and then parse the trailing %u with strtoul to avoid
-    * the per-call strlen()/malloc() overhead some libcs incur on
-    * sscanf. */
-   {
-      static const char prefix[] = "input_remap_port_p";
-      const char       *p;
-      char             *endp;
-      unsigned long     v;
-
-      if (   !*entry.label
-          || !string_starts_with_size(entry.label, prefix,
-                STRLEN_CONST(prefix)))
-         return 0;
-      p = entry.label + STRLEN_CONST(prefix);
-      v = strtoul(p, &endp, 10);
-      if (endp == p)
-         return 0;
-      display_port = (unsigned)v;
-      if (display_port >= MAX_USERS + 1)
-         return 0;
-   }
+   if (!menu_sublabel_remap_port(i, &display_port))
+      return 0;
 
    if (display_port)
       user_idx = display_port - 1;
@@ -1719,11 +1696,16 @@ static int action_bind_sublabel_core_updater_entry(
             msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_SYSTEM_NAME), len);
       _len += strlcpy_lit(s + _len, ": ", len - _len);
       _len += strlcpy(s + _len, entry->system_name, len - _len);
+      /* The name is the server's, and may fill @s */
+      if (_len + 1 >= len)
+         return 1;
       _len += strlcpy_lit(s + _len, "\n", len - _len);
    }
 
    _len += strlcpy(s + _len,
          msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_LICENSES), len - _len);
+   if (_len + 2 >= len)
+      return 1;
    _len += strlcpy_lit(s + _len, ": ", len - _len);
 
    if (entry && entry->licenses)
@@ -1877,6 +1859,23 @@ static int action_bind_sublabel_from_enum(
    if (cbs && cbs->sublabel_enum != MSG_UNKNOWN)
       strlcpy(s, msg_hash_to_str(cbs->sublabel_enum), len);
    return 1;
+}
+
+const char *menu_cbs_borrow_sublabel(const menu_file_list_cbs_t *cbs,
+      const struct core_option *option)
+{
+   if (option && cbs->action_sublabel == action_bind_sublabel_core_option)
+   {
+      const char *info = option->info_categorized;
+      if (!info || !*info)
+         info = option->info;
+      /* Row heights are measured on the truncated copy */
+      return (info && strlen(info) < MENU_LABEL_MAX_LENGTH) ? info : NULL;
+   }
+   if (cbs->action_sublabel == action_bind_sublabel_from_enum
+         && cbs->sublabel_enum != MSG_UNKNOWN)
+      return msg_hash_to_str(cbs->sublabel_enum);
+   return NULL;
 }
 
 size_t menu_cbs_sublabel_for_enum(enum msg_hash_enums enum_idx,
@@ -2346,6 +2345,12 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             case RARCH_BLANK_UNUSED_TOGGLE:
                BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_blank_unused_toggle);
                return 0;
+            case RARCH_SWAP_SCREENS:
+               BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_swap_screens);
+               return 0;
+            case RARCH_SCREEN_LAYOUT_NEXT:
+               BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_screen_layout_next);
+               return 0;
 
             case RARCH_VRR_RUNLOOP_TOGGLE:
                BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_vrr_runloop_toggle);
@@ -2680,6 +2685,12 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_STEREO_SWAP_EYES, MENU_ENUM_SUBLABEL_VIDEO_STEREO_SWAP_EYES },
       { MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_GAME_SCREENS_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SWAP, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SWAP },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_RATIO, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_RATIO },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_POSITION, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SMALL_POSITION },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SMALL_SIZE },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_GAP, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_GAP },
+      { MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_NEXT_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS, MENU_ENUM_SUBLABEL_VIDEO_SPLIT_SCREENS },
       { MENU_ENUM_LABEL_VIDEO_SPLIT_GAP, MENU_ENUM_SUBLABEL_VIDEO_SPLIT_GAP },
       { MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS, MENU_ENUM_SUBLABEL_VIDEO_MENU_FOLLOWS },
@@ -2846,6 +2857,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_SETTINGS_SHOW_USER, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_USER },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_DIRECTORY, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_DIRECTORY },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_STEAM, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_STEAM },
+      { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SESSION_START_WITH_CONTENT, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SESSION_START_WITH_CONTENT },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_PYROWAVE_DEVICES, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_PYROWAVE_DEVICES },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVESTATE_SUBMENU, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SAVESTATE_SUBMENU },
@@ -2972,6 +2984,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_NETPLAY_DISCONNECT, MENU_ENUM_SUBLABEL_NETPLAY_DISCONNECT },
       { MENU_ENUM_LABEL_NETPLAY_KICK, MENU_ENUM_SUBLABEL_NETPLAY_KICK },
       { MENU_ENUM_LABEL_NETPLAY_BAN, MENU_ENUM_SUBLABEL_NETPLAY_BAN },
+      { MENU_ENUM_LABEL_MENU_ICON_RESOLUTION, MENU_ENUM_SUBLABEL_MENU_ICON_RESOLUTION },
       { MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING, MENU_ENUM_SUBLABEL_MENU_TEXTURE_MIPMAPPING },
       { MENU_ENUM_LABEL_PAUSE_LIBRETRO, MENU_ENUM_SUBLABEL_PAUSE_LIBRETRO },
       { MENU_ENUM_LABEL_MENU_SAVESTATE_RESUME, MENU_ENUM_SUBLABEL_MENU_SAVESTATE_RESUME },
@@ -2993,6 +3006,8 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_AUDIO_DEVICE, MENU_ENUM_SUBLABEL_AUDIO_DEVICE },
       { MENU_ENUM_LABEL_AUDIO_OUTPUT_RATE, MENU_ENUM_SUBLABEL_AUDIO_OUTPUT_RATE },
       { MENU_ENUM_LABEL_AUDIO_DSP_PLUGIN, MENU_ENUM_SUBLABEL_AUDIO_DSP_PLUGIN },
+      { MENU_ENUM_LABEL_NFC_TAG, MENU_ENUM_SUBLABEL_NFC_TAG },
+      { MENU_ENUM_LABEL_NFC_HARDWARE_READER, MENU_ENUM_SUBLABEL_NFC_HARDWARE_READER },
       { MENU_ENUM_LABEL_AUDIO_DSP_PLUGIN_REMOVE, MENU_ENUM_SUBLABEL_AUDIO_DSP_PLUGIN_REMOVE },
       { MENU_ENUM_LABEL_AUDIO_MUTE, MENU_ENUM_SUBLABEL_AUDIO_MUTE },
       { MENU_ENUM_LABEL_AUDIO_FASTFORWARD_MUTE, MENU_ENUM_SUBLABEL_AUDIO_FASTFORWARD_MUTE },
@@ -3087,6 +3102,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_NETPLAY_ALLOW_PAUSING, MENU_ENUM_SUBLABEL_NETPLAY_ALLOW_PAUSING },
       { MENU_ENUM_LABEL_NETPLAY_ANALOG_JOYPADS, MENU_ENUM_SUBLABEL_NETPLAY_ANALOG_JOYPADS },
       { MENU_ENUM_LABEL_NETPLAY_LOCKSTEP, MENU_ENUM_SUBLABEL_NETPLAY_LOCKSTEP },
+      { MENU_ENUM_LABEL_NETPLAY_LINK, MENU_ENUM_SUBLABEL_NETPLAY_LINK },
       { MENU_ENUM_LABEL_NETPLAY_ALLOW_SLAVES, MENU_ENUM_SUBLABEL_NETPLAY_ALLOW_SLAVES },
       { MENU_ENUM_LABEL_NETPLAY_REQUIRE_SLAVES, MENU_ENUM_SUBLABEL_NETPLAY_REQUIRE_SLAVES },
       { MENU_ENUM_LABEL_NETPLAY_CHECK_FRAMES, MENU_ENUM_SUBLABEL_NETPLAY_CHECK_FRAMES },
@@ -3282,6 +3298,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_CONTENT_VIDEO_HISTORY_DIRECTORY, MENU_ENUM_SUBLABEL_CONTENT_VIDEO_HISTORY_DIRECTORY },
       { MENU_ENUM_LABEL_RUNTIME_LOG_DIRECTORY, MENU_ENUM_SUBLABEL_RUNTIME_LOG_DIRECTORY },
       { MENU_ENUM_LABEL_SYSTEM_DIRECTORY, MENU_ENUM_SUBLABEL_SYSTEM_DIRECTORY },
+      { MENU_ENUM_LABEL_NFC_TAG_DIRECTORY, MENU_ENUM_SUBLABEL_NFC_TAG_DIRECTORY },
       { MENU_ENUM_LABEL_CORE_ASSETS_DIRECTORY, MENU_ENUM_SUBLABEL_CORE_ASSETS_DIRECTORY },
       { MENU_ENUM_LABEL_ASSETS_DIRECTORY, MENU_ENUM_SUBLABEL_ASSETS_DIRECTORY },
       { MENU_ENUM_LABEL_DYNAMIC_WALLPAPERS_DIRECTORY, MENU_ENUM_SUBLABEL_DYNAMIC_WALLPAPERS_DIRECTORY },
@@ -3361,6 +3378,8 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_ONSCREEN_DISPLAY_SETTINGS, MENU_ENUM_SUBLABEL_ONSCREEN_DISPLAY_SETTINGS },
       { MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS, MENU_ENUM_SUBLABEL_ONSCREEN_OVERLAY_SETTINGS },
       { MENU_ENUM_LABEL_OVERLAY_LIGHTGUN_SETTINGS, MENU_ENUM_SUBLABEL_OVERLAY_LIGHTGUN_SETTINGS },
+      { MENU_ENUM_LABEL_OVERLAY_EDITOR, MENU_ENUM_SUBLABEL_OVERLAY_EDITOR },
+      { MENU_ENUM_LABEL_OVERLAY_PARAMETERS, MENU_ENUM_SUBLABEL_OVERLAY_PARAMETERS },
       { MENU_ENUM_LABEL_OVERLAY_MOUSE_SETTINGS, MENU_ENUM_SUBLABEL_OVERLAY_MOUSE_SETTINGS },
       { MENU_ENUM_LABEL_OSK_OVERLAY_SETTINGS, MENU_ENUM_SUBLABEL_OSK_OVERLAY_SETTINGS },
       { MENU_ENUM_LABEL_ONSCREEN_NOTIFICATIONS_SETTINGS, MENU_ENUM_SUBLABEL_ONSCREEN_NOTIFICATIONS_SETTINGS },
@@ -3800,6 +3819,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_xmb_show_horizontal_list);
 #endif
             break;
+         case MENU_ENUM_LABEL_XMB_SUBMENU_BACKGROUND_ICONS:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_submenu_background_icons);
+#endif
+            break;
          case MENU_ENUM_LABEL_MENU_XMB_SHOW_TITLE_HEADER:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_xmb_show_title_header);
@@ -3823,6 +3847,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_OZONE_PADDING_FACTOR:
 #ifdef HAVE_OZONE
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_ozone_padding_factor);
+#endif
+            break;
+         case MENU_ENUM_LABEL_OZONE_MAIN_MENU_LAYOUT:
+#ifdef HAVE_OZONE
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_ozone_layout);
 #endif
             break;
          case MENU_ENUM_LABEL_OZONE_HEADER_ICON:

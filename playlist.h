@@ -83,6 +83,24 @@ enum playlist_sort_mode
    PLAYLIST_SORT_MODE_OFF
 };
 
+enum playlist_view_sort_mode
+{
+   PLAYLIST_VIEW_SORT_DEFAULT = 0,
+   PLAYLIST_VIEW_SORT_ORIGINAL,
+   PLAYLIST_VIEW_SORT_TITLE,
+   PLAYLIST_VIEW_SORT_TITLE_DESCENDING,
+   PLAYLIST_VIEW_SORT_LAST
+};
+
+enum playlist_view_group_mode
+{
+   PLAYLIST_VIEW_GROUP_NONE = 0,
+   PLAYLIST_VIEW_GROUP_SYSTEM,
+   PLAYLIST_VIEW_GROUP_CORE,
+   PLAYLIST_VIEW_GROUP_FOLDER,
+   PLAYLIST_VIEW_GROUP_LAST
+};
+
 /* Note: We already have a left/right enum defined
  * in gfx_thumbnail_path.h - but we can't include
  * menu code here, so have to make a 'duplicate'... */
@@ -240,6 +258,12 @@ playlist_config_t *playlist_get_config(playlist_t *playlist);
  * Returns: handle to new playlist if successful, otherwise NULL
  **/
 playlist_t *playlist_init(const playlist_config_t *config);
+
+/* In-memory thumbnail metadata for mixed-source views. Never saved.
+ * Entries own copies of the strings and are released by playlist_free(). */
+playlist_t *playlist_view_new(void);
+bool playlist_view_append(playlist_t *view, const struct playlist_entry *entry,
+      const char *fallback_db);
 
 /* Resumable playlist parse.
  *
@@ -642,6 +666,13 @@ enum playlist_thumbnail_mode playlist_get_thumbnail_mode(
       playlist_t *playlist, enum playlist_thumbnail_id thumbnail_id);
 bool playlist_thumbnail_match_with_filename(playlist_t *playlist);
 enum playlist_sort_mode playlist_get_sort_mode(playlist_t *playlist);
+enum playlist_view_sort_mode playlist_get_view_sort_mode(const playlist_t *playlist);
+enum playlist_view_group_mode playlist_get_view_group_mode(const playlist_t *playlist);
+/* Borrowed from entry or playlist until that owner changes. Folder keys
+ * are spans and need not end at NUL. */
+const char *playlist_entry_group_key(const playlist_t *playlist,
+      const struct playlist_entry *entry, enum playlist_view_group_mode mode,
+      size_t *length);
 const char *playlist_get_scan_content_dir(playlist_t *playlist);
 const char *playlist_get_scan_file_exts(playlist_t *playlist);
 const char *playlist_get_scan_dat_file_path(playlist_t *playlist);
@@ -660,6 +691,8 @@ void playlist_set_label_display_mode(playlist_t *playlist, enum playlist_label_d
 void playlist_set_thumbnail_mode(
       playlist_t *playlist, enum playlist_thumbnail_id thumbnail_id, enum playlist_thumbnail_mode thumbnail_mode);
 void playlist_set_sort_mode(playlist_t *playlist, enum playlist_sort_mode sort_mode);
+void playlist_set_view_sort_mode(playlist_t *playlist, enum playlist_view_sort_mode mode);
+void playlist_set_view_group_mode(playlist_t *playlist, enum playlist_view_group_mode mode);
 void playlist_set_scan_content_dir(playlist_t *playlist, const char *content_dir);
 void playlist_set_scan_file_exts(playlist_t *playlist, const char *file_exts);
 void playlist_set_scan_dat_file_path(playlist_t *playlist, const char *dat_file_path);

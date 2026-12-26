@@ -485,13 +485,13 @@ void FormLayout::addUIntSpinBox(rarch_setting_t *setting)
        * are enumerations, not numeric quantities. Use the same labels as
        * RetroArch's menu instead of exposing their internal integer values. */
       if (setting->actions && setting->actions->repr
-            && setting->step == 1.0f
+            && setting->data.number.step == 1.0f
             && (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
             && (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
-            && setting->max >= setting->min
-            && (setting->max - setting->min) <= 32.0f)
+            && setting->aux.range.max >= setting->aux.range.min
+            && (setting->aux.range.max - setting->aux.range.min) <= 32.0f)
          addRow(form_label(setting), new UIntComboBox(setting,
-                  setting->min, setting->max));
+                  setting->aux.range.min, setting->aux.range.max));
       else
       {
          UIntSpinBox *spinBox = new UIntSpinBox(setting);
@@ -903,8 +903,8 @@ UIntComboBox::UIntComboBox(rarch_setting_t *setting, QWidget *parent) :
    QComboBox(parent)
    ,m_setting(setting)
 {
-   float min = (setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->min : 0.00f;
-   float max = (setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->max : 999.00f;
+   float min = (setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->aux.range.min : 0.00f;
+   float max = (setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->aux.range.max : 999.00f;
 
    populate(min, max);
 
@@ -928,7 +928,7 @@ void UIntComboBox::populate(double min, double max)
 {
    float i;
    unsigned orig_value = setting_uint_get(m_setting);
-   float          step = m_setting->step;
+   float          step = m_setting->data.number.step;
    bool  checked_found = false;
    unsigned      count = 0;
 
@@ -990,10 +990,10 @@ UIntSpinBox::UIntSpinBox(rarch_setting_t *setting, QWidget *parent) :
    ,m_setting(setting)
 {
    setRange(
-         qt_setting_bound(setting, SD_FLAG_ENFORCE_MINRANGE, setting->min, 0),
-         qt_setting_bound(setting, SD_FLAG_ENFORCE_MAXRANGE, setting->max, INT_MAX));
+         qt_setting_bound(setting, SD_FLAG_ENFORCE_MINRANGE, setting->aux.range.min, 0),
+         qt_setting_bound(setting, SD_FLAG_ENFORCE_MAXRANGE, setting->aux.range.max, INT_MAX));
 
-   setSingleStep(setting->step);
+   setSingleStep(setting->data.number.step);
    /* a setting that runs its command on change takes the typed number
     * once it is finished, not each digit on the way */
    setKeyboardTracking(!(setting->flags & SD_FLAG_CMD_APPLY_AUTO));
@@ -1036,11 +1036,11 @@ SizeSpinBox::SizeSpinBox(rarch_setting_t *setting, unsigned scale, QWidget *pare
 {
    setRange(
          qt_setting_bound(setting, SD_FLAG_ENFORCE_MINRANGE,
-            (double)setting->min / m_scale, 0),
+            (double)setting->aux.range.min / m_scale, 0),
          qt_setting_bound(setting, SD_FLAG_ENFORCE_MAXRANGE,
-            (double)setting->max / m_scale, INT_MAX));
+            (double)setting->aux.range.max / m_scale, INT_MAX));
 
-   setSingleStep(setting->step / m_scale);
+   setSingleStep(setting->data.number.step / m_scale);
 
    setValue(*m_value / m_scale);
 
@@ -1142,17 +1142,17 @@ UIntRadioButtons::UIntRadioButtons(rarch_setting_t *setting, QWidget *parent) :
     * maximum. */
    unsigned orig_value = setting_uint_get(setting);
    unsigned        min = (unsigned)qt_setting_bound(setting,
-         SD_FLAG_ENFORCE_MINRANGE, setting->min < 0.0f ? 0.0 : setting->min, 0);
+         SD_FLAG_ENFORCE_MINRANGE, setting->aux.range.min < 0.0f ? 0.0 : setting->aux.range.min, 0);
    unsigned        max = (unsigned)qt_setting_bound(setting,
-         SD_FLAG_ENFORCE_MAXRANGE, setting->max < 0.0f ? 0.0 : setting->max,
+         SD_FLAG_ENFORCE_MAXRANGE, setting->aux.range.max < 0.0f ? 0.0 : setting->aux.range.max,
          INT_MAX);
    unsigned       step = 1;
    bool  checked_found = false;
 
-   if (setting->step >= (float)INT_MAX)
+   if (setting->data.number.step >= (float)INT_MAX)
       step = INT_MAX;
-   else if (setting->step >= 1.0f)
-      step = (unsigned)setting->step;
+   else if (setting->data.number.step >= 1.0f)
+      step = (unsigned)setting->data.number.step;
 
    if (setting->actions->repr && min <= max)
    {
@@ -1217,10 +1217,10 @@ IntSpinBox::IntSpinBox(rarch_setting_t *setting, QWidget *parent) :
    ,m_setting(setting)
 {
    setRange(
-         qt_setting_bound(setting, SD_FLAG_ENFORCE_MINRANGE, setting->min, INT_MIN),
-         qt_setting_bound(setting, SD_FLAG_ENFORCE_MAXRANGE, setting->max, INT_MAX));
+         qt_setting_bound(setting, SD_FLAG_ENFORCE_MINRANGE, setting->aux.range.min, INT_MIN),
+         qt_setting_bound(setting, SD_FLAG_ENFORCE_MAXRANGE, setting->aux.range.max, INT_MAX));
 
-   setSingleStep(setting->step);
+   setSingleStep(setting->data.number.step);
    setKeyboardTracking(!(setting->flags & SD_FLAG_CMD_APPLY_AUTO));
 
    connect(this, SIGNAL(valueChanged(int)), this, SLOT(onValueChanged(int)));
@@ -1261,7 +1261,7 @@ RefreshRateControl::RefreshRateControl(rarch_setting_t *setting, QWidget *parent
    int i;
    m_slider->setObjectName("refreshRateSlider");
    QPushButton *setButton = new QPushButton(QObject::tr("Set"), this);
-   const char *fmt        = setting->aux.rounding_fraction;
+   const char *fmt        = setting_float_format(setting);
    /* "%.Nf" - read N directly instead of compiling a regex per widget. */
    int decimals           = (fmt && fmt[0] == '%' && fmt[1] == '.'
          && fmt[2] >= '0' && fmt[2] <= '9' && fmt[3] == 'f')
@@ -1271,9 +1271,9 @@ RefreshRateControl::RefreshRateControl(rarch_setting_t *setting, QWidget *parent
       m_scale *= 10;
    m_spinBox->setDecimals(decimals);
    m_spinBox->setRange(
-         (setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->min : 0.0,
-         (setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->max : 999.0);
-   m_spinBox->setSingleStep(setting->step > 0.0f ? setting->step : 0.001f);
+         (setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->aux.range.min : 0.0,
+         (setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->aux.range.max : 999.0);
+   m_spinBox->setSingleStep(setting->data.number.step > 0.0f ? setting->data.number.step : 0.001f);
    m_spinBox->setValue(*setting->value.target.fraction);
 
    m_slider->setRange(
@@ -1372,18 +1372,18 @@ FloatSpinBox::FloatSpinBox(rarch_setting_t *setting, QWidget *parent) :
    ,m_setting(setting)
    ,m_value(setting->value.target.fraction)
 {
-   QRegularExpressionMatch match = DECIMALS_REGEX.match(setting->aux.rounding_fraction);
+   QRegularExpressionMatch match = DECIMALS_REGEX.match(setting_float_format(setting));
 
    if (match.hasMatch())
       setDecimals(match.captured(1).toInt());
 
-   setMinimum((setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->min : 0.00f);
-   setMaximum((setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->max :
+   setMinimum((setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->aux.range.min : 0.00f);
+   setMaximum((setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->aux.range.max :
          999.00f);
 
    setValue(*m_value);
    m_synced = *m_value;
-   setSingleStep(setting->step);
+   setSingleStep(setting->data.number.step);
    /* Commit typed values when the user presses Return or leaves the
     * field: with keyboard tracking off, QAbstractSpinBox emits
     * valueChanged() exactly once at that point (and only if the value
@@ -1423,7 +1423,7 @@ void FloatSpinBox::paintEvent(QPaintEvent *event)
 
       if (*m_value < minimum() || *m_value > maximum())
       {
-         *m_value = m_setting->default_value.fraction;
+         *m_value = m_setting->data.number.initial.fraction;
          m_synced = *m_value;
       }
 
@@ -1439,7 +1439,7 @@ PathButton::PathButton(rarch_setting_t *setting, QWidget *parent) :
    QPushButton("Browse...", parent)
    ,m_setting(setting)
    ,m_value(setting->value.target.string)
-   ,m_dir(setting->default_value.string)
+   ,m_dir(setting->data.string)
 {
    connect(this, SIGNAL(clicked(bool)), this, SLOT(onClicked(bool)));
 
@@ -1450,7 +1450,7 @@ QString PathButton::currentPath()
 {
    QString current(m_setting->value.target.string);
    if (current.isEmpty())
-      current = m_setting->default_value.string;
+      current = m_setting->data.string;
    return current;
 }
 
@@ -1522,19 +1522,19 @@ FloatSlider::FloatSlider(rarch_setting_t *setting, QWidget *parent) :
    ,m_value(setting->value.target.fraction)
    ,m_decimalsRegEx("%.(\\d)f")
 {
-   QRegularExpressionMatch match = m_decimalsRegEx.match(setting->aux.rounding_fraction);
+   QRegularExpressionMatch match = m_decimalsRegEx.match(setting_float_format(setting));
 
    if (match.hasMatch())
       m_precision = pow(10, match.captured(1).toInt());
    else
       m_precision = 10 * 10 * 10;
 
-   setMinimum((setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->min *
+   setMinimum((setting->flags & SD_FLAG_ENFORCE_MINRANGE) ? setting->aux.range.min *
          m_precision : 0.00f * m_precision);
-   setMaximum((setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->max *
+   setMaximum((setting->flags & SD_FLAG_ENFORCE_MAXRANGE) ? setting->aux.range.max *
          m_precision : 999.00f * m_precision);
 
-   setSingleStep(setting->step * m_precision);
+   setSingleStep(setting->data.number.step * m_precision);
 
    setValue(*m_value * m_precision);
    m_synced = *m_value;
@@ -7502,7 +7502,7 @@ QWidget *AchievementsPage::widget()
       if (cbs->enum_idx == MENU_ENUM_LABEL_CHEEVOS_ENABLE)
          continue;
 
-      m_generalGroup->add(cbs->enum_idx);
+      m_generalGroup->add(static_cast<msg_hash_enums>(cbs->enum_idx));
    }
    menu_rows_free(generalList);
 
@@ -7514,7 +7514,7 @@ QWidget *AchievementsPage::widget()
       menu_file_list_cbs_t* cbs = (menu_file_list_cbs_t*)
          menu_rows_get_actiondata_at_offset(appearanceList, i);
 
-      m_appearanceGroup->add(cbs->enum_idx);
+      m_appearanceGroup->add(static_cast<msg_hash_enums>(cbs->enum_idx));
    }
    menu_rows_free(appearanceList);
 
@@ -7526,7 +7526,7 @@ QWidget *AchievementsPage::widget()
       menu_file_list_cbs_t* cbs = (menu_file_list_cbs_t*)
          menu_rows_get_actiondata_at_offset(visibilityList, i);
 
-      m_visibilityGroup->add(cbs->enum_idx);
+      m_visibilityGroup->add(static_cast<msg_hash_enums>(cbs->enum_idx));
    }
    menu_rows_free(visibilityList);
 
@@ -7887,8 +7887,8 @@ QWidget *AudioPage::widget()
          QHBoxLayout *midiVolumeLayout = new QHBoxLayout;
          QSlider *slider = new QSlider(Qt::Horizontal);
          QSpinBox *spinBox = new QSpinBox;
-         slider->setRange((int)midiVolume->min, (int)midiVolume->max);
-         spinBox->setRange((int)midiVolume->min, (int)midiVolume->max);
+         slider->setRange((int)midiVolume->aux.range.min, (int)midiVolume->aux.range.max);
+         spinBox->setRange((int)midiVolume->aux.range.min, (int)midiVolume->aux.range.max);
          slider->setValue((int)*midiVolume->value.target.unsigned_integer);
          spinBox->setValue((int)*midiVolume->value.target.unsigned_integer);
          {
@@ -8050,7 +8050,7 @@ QWidget *HotkeyBindsPage::widget()
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
          menu_rows_get_actiondata_at_offset(list, i);
 
-      mainLayout->add(menu_setting_find_enum(cbs->enum_idx));
+      mainLayout->add(menu_setting_find_enum(static_cast<msg_hash_enums>(cbs->enum_idx)));
    }
 
    menu_rows_free(list);
@@ -8273,6 +8273,7 @@ QWidget *NetplayPage::widget()
       MENU_ENUM_LABEL_NETWORK_ON_DEMAND_THUMBNAILS,
       MENU_ENUM_LABEL_NETPLAY_ANALOG_JOYPADS,
       MENU_ENUM_LABEL_NETPLAY_LOCKSTEP,
+      MENU_ENUM_LABEL_NETPLAY_LINK,
       MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICES,
 #ifdef HAVE_SMBCLIENT
       MENU_ENUM_LABEL_SMB_CLIENT_SETTINGS,
@@ -8288,6 +8289,7 @@ QWidget *NetplayPage::widget()
    checksLayout->add(menu_setting_find_enum(MENU_ENUM_LABEL_NETPLAY_ALLOW_PAUSING));
    checksLayout->add(menu_setting_find_enum(MENU_ENUM_LABEL_NETPLAY_ANALOG_JOYPADS));
    checksLayout->add(menu_setting_find_enum(MENU_ENUM_LABEL_NETPLAY_LOCKSTEP));
+   checksLayout->add(menu_setting_find_enum(MENU_ENUM_LABEL_NETPLAY_LINK));
    checksLayout->add(menu_setting_find_enum(MENU_ENUM_LABEL_NETWORK_ON_DEMAND_THUMBNAILS));
    {
       const enum msg_hash_enums colorSettings[] = {
@@ -9144,7 +9146,7 @@ QWidget *ViewsPage::widget()
             break;
          }
 
-         mainMenu->add(cbs->enum_idx);
+         mainMenu->add(static_cast<msg_hash_enums>(cbs->enum_idx));
       }
 
       for (i = tabs_begin; i < list->size; i++)
@@ -9158,7 +9160,7 @@ QWidget *ViewsPage::widget()
             break;
          }
 
-         tabs->add(cbs->enum_idx);
+         tabs->add(static_cast<msg_hash_enums>(cbs->enum_idx));
       }
 
       for (i = status_begin; i < list->size; i++)
@@ -9169,7 +9171,7 @@ QWidget *ViewsPage::widget()
          if (cbs->enum_idx == MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS)
             break;
 
-         status->add(cbs->enum_idx);
+         status->add(static_cast<msg_hash_enums>(cbs->enum_idx));
       }
 
       menu_rows_free(list);
@@ -9186,7 +9188,7 @@ QWidget *ViewsPage::widget()
          menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
             menu_rows_get_actiondata_at_offset(list, i);
 
-         settings->add(cbs->enum_idx);
+         settings->add(static_cast<msg_hash_enums>(cbs->enum_idx));
       }
 
       menu_rows_free(list);
@@ -9273,7 +9275,7 @@ QWidget *AppearancePage::widget()
    {
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
          menu_rows_get_actiondata_at_offset(list, i);
-      enum msg_hash_enums entry = cbs->enum_idx;
+      enum msg_hash_enums entry = static_cast<msg_hash_enums>(cbs->enum_idx);
 
       if (qt_setting_list_contains(entry, tickerEntries,
                ARRAY_SIZE(tickerEntries)))
@@ -9508,15 +9510,15 @@ static void qt_settings_group_add_list(SettingsGroup *group,
       if (!cbs)
          continue;
 
-      if (only_count && !qt_setting_list_contains(cbs->enum_idx,
+      if (only_count && !qt_setting_list_contains(static_cast<msg_hash_enums>(cbs->enum_idx),
                only_entries, only_count))
          continue;
 
-      if (qt_setting_list_contains(cbs->enum_idx,
+      if (qt_setting_list_contains(static_cast<msg_hash_enums>(cbs->enum_idx),
                skip_entries, skip_count))
          continue;
 
-      if ((setting = menu_setting_find_enum(cbs->enum_idx)))
+      if ((setting = menu_setting_find_enum(static_cast<msg_hash_enums>(cbs->enum_idx))))
          group->add(setting);
    }
 }
@@ -9578,6 +9580,8 @@ QWidget *VideoPage::widget()
          msg_hash_to_str(MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_SETTINGS));
    SettingsGroup *gameScreensGroup = new SettingsGroup(
          msg_hash_to_str(MENU_ENUM_LABEL_VALUE_VIDEO_GAME_SCREENS_SETTINGS));
+   SettingsGroup *layoutNextGroup = new SettingsGroup(
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_VIDEO_LAYOUT_NEXT_SETTINGS));
 #ifdef HAVE_OPENXR
    SettingsGroup *headsetGroup = new SettingsGroup(
          msg_hash_to_str(MENU_ENUM_LABEL_VALUE_VIDEO_HEADSET_SETTINGS));
@@ -9827,6 +9831,8 @@ QWidget *VideoPage::widget()
          DISPLAYLIST_VIDEO_STEREO_SETTINGS_LIST, NULL, 0, NULL, 0);
    qt_settings_group_add_displaylist(gameScreensGroup,
          DISPLAYLIST_VIDEO_GAME_SCREENS_SETTINGS_LIST, NULL, 0, NULL, 0);
+   qt_settings_group_add_displaylist(layoutNextGroup,
+         DISPLAYLIST_VIDEO_LAYOUT_NEXT_SETTINGS_LIST, NULL, 0, NULL, 0);
 #ifdef HAVE_OPENXR
    qt_settings_group_add_displaylist(headsetGroup,
          DISPLAYLIST_VIDEO_HEADSET_SETTINGS_LIST, NULL, 0, NULL, 0);
@@ -9895,6 +9901,7 @@ QWidget *VideoPage::widget()
 #endif
    rightColumn->addWidget(stereo3dGroup);
    rightColumn->addWidget(gameScreensGroup);
+   rightColumn->addWidget(layoutNextGroup);
 #ifdef HAVE_OPENXR
    rightColumn->addWidget(headsetGroup);
 #endif

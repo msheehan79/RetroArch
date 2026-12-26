@@ -1,3 +1,5 @@
+#include <compat/intrinsics.h>
+
 /* Only follow Settings links emitted by the active build. Never run
  * deferred pushes: these can open browsers, scan devices or start tasks. */
 #define SETTINGS_PAGE(name) { MENU_ENUM_LABEL_##name, \
@@ -65,6 +67,7 @@ static const struct
    SETTINGS_PAGE(VIDEO_GAME_SCREENS_SETTINGS),
    SETTINGS_PAGE(VIDEO_HDR_SETTINGS),
    SETTINGS_PAGE(VIDEO_HEADSET_SETTINGS),
+   SETTINGS_PAGE(VIDEO_LAYOUT_NEXT_SETTINGS),
    SETTINGS_PAGE(VIDEO_OUTPUT_SETTINGS),
    SETTINGS_PAGE(VIDEO_SCALING_SETTINGS),
    SETTINGS_PAGE(VIDEO_SETTINGS),
@@ -109,6 +112,12 @@ bool menu_settings_search_active(void)
 /* Transient rows have no driver nodes, pooled callbacks or stack state.
  * entry_idx holds the enum for the duration of a screen scan only. */
 static menu_rows_t settings_scan;
+
+/* Settings owns the descriptors borrowed for one synchronous page scan. */
+static void settings_search_release_borrow(void *setting)
+{
+   (void)setting;
+}
 
 /* Split once for the entire settings scan. Each word needs at least
  * one byte and a separator or terminator in the original terms. */
@@ -216,6 +225,61 @@ static bool settings_search_match(settings_search_query_t *query,
    return true;
 }
 
+/* A scan borrows canonical rows until the search returns. Match the
+ * enum lookup's description check and refresh the value on each use. */
+static bool settings_search_read(rarch_setting_t *setting)
+{
+   if (!setting->short_description || !*setting->short_description)
+      return false;
+   if (setting->actions->read)
+      setting->actions->read(setting);
+   return true;
+}
+
+/* Split 1024 descriptor slots into 32 groups. Each group records the
+ * slots that have appeared and the
+ * blocks of 32 result rows containing them. A hit in both masks still
+ * requires a pointer comparison. Block bits repeat after 1024 rows. */
+struct settings_search_group
+{
+   uint32_t members;
+   uint32_t blocks;
+};
+
+static INLINE unsigned settings_search_slot(const rarch_setting_t *setting)
+{
+   return (unsigned)((uintptr_t)setting / sizeof(*setting)) & 1023;
+}
+
+static INLINE void settings_search_record(struct settings_search_group *group,
+      uint32_t member, size_t row)
+{
+   group->members |= member;
+   group->blocks |= (uint32_t)1 << ((row / 32) & 31);
+}
+
+static bool settings_search_has_result(const menu_rows_t *out,
+      const rarch_setting_t *setting, uint32_t blocks)
+{
+   while (blocks)
+   {
+      size_t first = (size_t)compat_ctz(blocks) * 32;
+      for (; first < out->size; first += 1024)
+      {
+         size_t i, end = MIN(first + 32, out->size);
+         for (i = first; i < end; i++)
+         {
+            const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+                  out->list[i].actiondata;
+            if (cbs && cbs->setting == setting)
+               return true;
+         }
+      }
+      blocks &= blocks - 1;
+   }
+   return false;
+}
+
 unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
       const menu_search_terms_t *terms)
 {
@@ -223,39 +287,64 @@ unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
     * breadcrumb needs a text buffer. Each page is visited at most once. */
    struct search_page
    {
-      size_t parent;
-      enum msg_hash_enums link;
+      rarch_setting_t *group;
+      unsigned parent;
       enum menu_displaylist_ctl_state screen;
-   } queue[ARRAY_SIZE(settings_pages) + MAX_USERS + 1];
+   } *queue;
+   const unsigned queue_max = ARRAY_SIZE(settings_pages) + MAX_USERS + 1;
+   struct settings_search_group groups[32] = {{0}};
+   size_t existing;
    bool seen[ARRAY_SIZE(settings_pages)] = {false};
-   size_t head = 0, tail = 1;
+   unsigned head = 0, tail = 1;
    settings_search_query_t query;
+   if (!(queue = (struct search_page*)malloc(queue_max * sizeof(*queue))))
+      return (unsigned)out->size;
+   for (existing = 0; existing < out->size; existing++)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+            out->list[existing].actiondata;
+      if (cbs && cbs->setting)
+      {
+         unsigned slot = settings_search_slot(cbs->setting);
+         settings_search_record(&groups[slot >> 5],
+               (uint32_t)1 << (slot & 31), existing);
+      }
+   }
+   settings_scan.userdata_free = settings_search_release_borrow;
    settings_search_prepare(&query, terms);
    queue[0].screen = DISPLAYLIST_SETTINGS_ALL;
-   queue[0].link   = MENU_ENUM_LABEL_SETTINGS;
+   queue[0].group  = NULL;
+   /* The scratch list is reused for each page and released after the
+    * search. Most pages fit without repeated row-array growth. */
+   if (!settings->bools.kiosk_mode_enable)
+      menu_rows_reserve(&settings_scan, 80);
    while (head < tail && !settings->bools.kiosk_mode_enable)
    {
-      size_t i, page = head++;
+      unsigned page = head++, ancestor;
+      size_t i, used = 0;
+      const char *row_section = NULL;
       char section[MENU_LABEL_MAX_LENGTH] = {0};
-      size_t path[ARRAY_SIZE(settings_pages) + 1];
+      unsigned path[ARRAY_SIZE(settings_pages) + 1];
       size_t depth = 0;
-      for (i = page; i; i = queue[i].parent)
-         path[depth++] = i;
+      for (ancestor = page; ancestor; ancestor = queue[ancestor].parent)
+         path[depth++] = ancestor;
       while (depth)
       {
-         rarch_setting_t *group = menu_setting_find_enum(queue[path[--depth]].link);
-         if (group && group->short_description)
+         rarch_setting_t *group = queue[path[--depth]].group;
+         if (settings_search_read(group) && group->short_description
+               && used < sizeof(section) - 1)
          {
-            if (*section)
-               strlcat(section, " / ", sizeof(section));
-            strlcat(section, group->short_description, sizeof(section));
+            if (used)
+               used += strlcpy_lit(section + used, " / ", sizeof(section) - used);
+            if (used < sizeof(section) - 1)
+               used += strlcpy(section + used, group->short_description, sizeof(section) - used);
          }
       }
       if (queue[page].screen == DISPLAYLIST_USER_BINDS_LIST)
       {
          /* Same named group and row types as the Port N Controls page. */
          MENU_DISPLAYLIST_PARSE_SETTINGS(&settings_scan,
-               msg_hash_to_str(queue[page].link), PARSE_NONE, false,
+               msg_hash_to_str(queue[page].group->enum_idx), PARSE_NONE, false,
                MENU_SETTINGS_INPUT_BEGIN);
       }
       else
@@ -265,11 +354,21 @@ unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
       for (i = 0; i < settings_scan.size; i++)
       {
          size_t j;
+         unsigned slot;
+         uint32_t member;
+         struct settings_search_group *group;
          enum msg_hash_enums id = (enum msg_hash_enums)
                settings_scan.list[i].entry_idx;
-         rarch_setting_t *setting = id == MSG_UNKNOWN
-               ? menu_setting_find(settings_scan.list[i].label)
-               : menu_setting_find_enum(id);
+         rarch_setting_t *setting = (rarch_setting_t*)settings_scan.list[i].userdata;
+         if (setting)
+         {
+            if (!settings_search_read(setting))
+               continue;
+         }
+         else
+            setting = id == MSG_UNKNOWN
+                  ? menu_setting_find(settings_scan.list[i].label)
+                  : menu_setting_find_enum(id);
          if (!setting)
             continue;
          if (setting->type == ST_ACTION)
@@ -277,10 +376,10 @@ unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
             if (queue[page].screen == DISPLAYLIST_INPUT_RETROPAD_BINDS_LIST
                   && id >= MENU_ENUM_LABEL_INPUT_USER_1_BINDS
                   && id < MENU_ENUM_LABEL_INPUT_USER_1_BINDS + MAX_USERS
-                  && tail < ARRAY_SIZE(queue))
+                  && tail < queue_max)
             {
                queue[tail].parent = page;
-               queue[tail].link = id;
+               queue[tail].group = setting;
                queue[tail++].screen = DISPLAYLIST_USER_BINDS_LIST;
                continue;
             }
@@ -289,7 +388,7 @@ unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
                {
                   seen[j] = true;
                   queue[tail].parent = page;
-                  queue[tail].link = id;
+                  queue[tail].group = setting;
                   queue[tail++].screen = settings_pages[j].screen;
                   break;
                }
@@ -300,19 +399,31 @@ unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
                || !settings_search_match(&query, setting, section,
                      id, settings_scan.list[i].type))
             continue;
-         for (j = 0; j < out->size; j++)
-         {
-            const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
-                  out->list[j].actiondata;
-            if (cbs && cbs->setting == setting)
-               break;
-         }
-         if (j == out->size && menu_entries_append(out, setting->short_description,
+         slot = settings_search_slot(setting);
+         group = &groups[slot >> 5];
+         member = (uint32_t)1 << (slot & 31);
+         if ((group->members & member)
+               && settings_search_has_result(out, setting, group->blocks))
+            continue;
+         j = out->size;
+         /* A second result amortises the store allocation across row
+          * names, labels and shared breadcrumbs. */
+         if (j == 1 && !out->strings)
+            menu_rows_set_strings(out, 1024);
+         if (menu_entries_append(out, setting->short_description,
                   setting->name, id, settings_scan.list[i].type, 0, 0, setting))
-            menu_rows_set_alt_at_offset(out, j, section);
+         {
+            settings_search_record(group, member, j);
+            /* All results from this page have the same breadcrumb.
+             * The row setter copies as usual if the store is unavailable. */
+            if (out->strings && !row_section)
+               row_section = menu_rows_shared_label(out, section);
+            menu_rows_set_alt_at_offset(out, j, row_section ? row_section : section);
+         }
       }
       menu_rows_clear(&settings_scan);
    }
+   free(queue);
    menu_rows_deinitialize(&settings_scan);
    memset(&settings_scan, 0, sizeof(settings_scan));
    if (!out->size)

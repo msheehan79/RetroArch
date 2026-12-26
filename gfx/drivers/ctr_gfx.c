@@ -43,6 +43,7 @@
 
 #include "../font_driver.h"
 #include "../video_views.h"
+#include "../video_frame_held.h"
 #define DEPRECATED
 #include "../../os/ctr/gpu_old.h"
 #undef DEPRECATED
@@ -162,6 +163,8 @@ typedef struct ctr_video
    uint32_t *display_list;
    void *texture_linear;
    void *texture_swizzled;
+   /* The frame the texture holds, for its redraws */
+   video_frame_held_t frame_held;
    int display_list_size;
    unsigned int texture_width;
    unsigned int texture_height;
@@ -202,7 +205,7 @@ typedef struct ctr_video
 
    struct
    {
-      /* Each target's quads, RETRO_VIDEO_VIEWS_MAX apiece, in linear
+      /* Each target's quads, VIDEO_VIEWS_MAX_SHOWN apiece, in linear
        * memory the GPU reads; made on the first frame with views */
       ctr_vertex_t *coords;
       unsigned count[CTR_VIEWS_TARGETS];
@@ -1911,10 +1914,10 @@ static void ctr_views_quads(ctr_video_t *ctr, const video_views_map_t *map,
    for (e = 0; e < 2 && targets[e] < CTR_VIEWS_TARGETS; e++)
    {
       ctr_vertex_t *q = ctr->views.coords
-         + targets[e] * RETRO_VIDEO_VIEWS_MAX;
+         + targets[e] * VIDEO_VIEWS_MAX_SHOWN;
       unsigned *n     = &ctr->views.count[targets[e]];
       for (i = 0; i < layout->num_placements
-            && *n < RETRO_VIDEO_VIEWS_MAX; i++)
+            && *n < VIDEO_VIEWS_MAX_SHOWN; i++)
       {
          const video_views_placement_t *p = &layout->placements[i];
          int k;
@@ -1944,7 +1947,7 @@ static bool ctr_views_setup(ctr_video_t *ctr, const video_views_map_t *map)
    if (views && !ctr->views.coords)
    {
       ctr->views.coords = (ctr_vertex_t*)linearAlloc(CTR_VIEWS_TARGETS
-            * RETRO_VIDEO_VIEWS_MAX * sizeof(ctr_vertex_t));
+            * VIDEO_VIEWS_MAX_SHOWN * sizeof(ctr_vertex_t));
       views             = ctr->views.coords != NULL;
       ctr->views.failed = !views;
    }
@@ -2119,11 +2122,11 @@ static void ctr_views_draw(ctr_video_t *ctr,
       ctr_views_quads(ctr, map, ctr->bottom_layout, CTR_VIEWS_BOTTOM,
             CTR_VIEWS_TARGETS);
    GSPGPU_FlushDataCache(ctr->views.coords, CTR_VIEWS_TARGETS
-         * RETRO_VIDEO_VIEWS_MAX * sizeof(ctr_vertex_t));
+         * VIDEO_VIEWS_MAX_SHOWN * sizeof(ctr_vertex_t));
 
    for (t = CTR_VIEWS_TARGETS; t-- > 0; )
    {
-      ctr_vertex_t *q = ctr->views.coords + t * RETRO_VIDEO_VIEWS_MAX;
+      ctr_vertex_t *q = ctr->views.coords + t * VIDEO_VIEWS_MAX_SHOWN;
       if (!ctr->views.count[t])
          continue;
       if (t == CTR_VIEWS_BOTTOM)
@@ -2781,7 +2784,8 @@ static bool ctr_frame(void* data, const void* frame,
    if (height > ctr->texture_height)
       height = ctr->texture_height;
 
-   if (frame)
+   if (frame && !video_frame_held_is(&ctr->frame_held, frame, dims, pitch,
+            video_info))
    {
       if ( ((((u32)(frame)) >= 0x14000000 && ((u32)(frame)) < 0x40000000)) /* Frame in linear memory */
          && !((u32)frame & 0x7F)                                           /* 128-byte aligned */
@@ -2826,6 +2830,7 @@ static bool ctr_frame(void* data, const void* frame,
       ctr->frame_coords->u1 = width;
       ctr->frame_coords->v1 = height;
       GSPGPU_FlushDataCache(ctr->frame_coords, sizeof(ctr_vertex_t));
+      video_frame_held_set(&ctr->frame_held, frame, dims, pitch, video_info);
    }
 
    if (ctr->state_capture_pending)

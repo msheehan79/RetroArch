@@ -38,6 +38,9 @@
 
 #include <boolean.h>
 #include <formats/image.h>
+#ifdef HAVE_RPNG
+#include <formats/rpng.h>
+#endif
 #include <formats/image_orientation.h>
 #include <formats/data_transfer.h>
 #include "image_transfer_rows.h"
@@ -193,6 +196,7 @@ struct image_loader
    size_t window_header;
 #endif
 #ifdef HAVE_RPNG
+   struct rpng_pool *png_pool;
    bool png_stream;
 #endif
 #ifdef HAVE_RJPEG
@@ -203,6 +207,7 @@ struct image_loader
    size_t orientation_at;
    unsigned orientation;
    bool orientation_ready;
+   bool borrowed_storage;
    struct image_orientation_pixels orientation_pixels;
    unsigned width;
    unsigned height;
@@ -320,6 +325,23 @@ static void image_loader_init(image_loader_t *l, enum image_type_enum type,
       l->req = *req;
 }
 
+size_t image_loader_size(void)
+{
+   return sizeof(image_loader_t);
+}
+
+image_loader_t *image_loader_init_inplace(void *storage, size_t size,
+      enum image_type_enum type, const image_texture_request_t *req)
+{
+   image_loader_t *l = (image_loader_t*)storage;
+   if (!l || size < sizeof(*l) || type == IMAGE_TYPE_NONE)
+      return NULL;
+   memset(l, 0, sizeof(*l));
+   image_loader_init(l, type, req);
+   l->borrowed_storage = true;
+   return l;
+}
+
 image_loader_t *image_loader_new(enum image_type_enum type,
       const image_texture_request_t *req)
 {
@@ -337,7 +359,13 @@ image_loader_t *image_loader_new(enum image_type_enum type,
  * steps against the frontier). */
 static bool image_loader_open(image_loader_t *l, bool rows)
 {
-   if (!(l->xfer = image_transfer_new(l->type)))
+#ifdef HAVE_RPNG
+   if (l->png_pool && l->type == IMAGE_TYPE_PNG)
+      l->xfer = rpng_alloc_pooled(l->png_pool);
+   else
+#endif
+      l->xfer = image_transfer_new(l->type);
+   if (!l->xfer)
       return false;
    image_transfer_set_buffer_ptr(l->xfer, l->type,
          (uint8_t*)l->buf, l->len);
@@ -882,7 +910,8 @@ void image_loader_free(image_loader_t *l)
    if (!l)
       return;
    image_loader_release(l);
-   free(l);
+   if (!l->borrowed_storage)
+      free(l);
 }
 
 static void image_texture_clear(struct texture_image *img)
@@ -930,6 +959,18 @@ bool image_texture_load_buffer_sink_probe(data_transfer_t *keep,
       bool (*should_abort)(void *ud), void *abort_ud, int *png_probe,
       unsigned cap, const struct image_row_sink *sink)
 {
+   return image_texture_load_buffer_sink_pooled(NULL, keep, kept, out_img,
+         type, ptr, len, req, should_abort, abort_ud, png_probe, cap, sink);
+}
+
+bool image_texture_load_buffer_sink_pooled(struct rpng_pool *pool,
+      data_transfer_t *keep,
+      bool *kept, struct texture_image *out_img,
+      enum image_type_enum type, const void *ptr, size_t len,
+      const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *abort_ud, int *png_probe,
+      unsigned cap, const struct image_row_sink *sink)
+{
    image_loader_t loader;
    image_loader_t *l = &loader;
    enum image_loader_state st;
@@ -947,6 +988,11 @@ bool image_texture_load_buffer_sink_probe(data_transfer_t *keep,
    image_loader_init(l, type, req);
    image_loader_set_abort(l, should_abort, abort_ud);
    image_loader_set_row_sink(l, cap, sink);
+#ifdef HAVE_RPNG
+   l->png_pool = pool;
+#else
+   (void)pool;
+#endif
    image_loader_keep_source(l, keep);
    if (!image_loader_start(l, ptr, len, len))
    {

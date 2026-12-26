@@ -1216,6 +1216,10 @@ MSG_HASH(
    "deferred_video_game_screens_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_NEXT_SETTINGS_LIST,
+   "deferred_video_layout_next_settings_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST,
    "deferred_video_headset_settings_list"
    )
@@ -4068,4 +4072,33 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_PYROWAVE_STOP,
    "pyrowave_stop"
+   )
+
+MSG_HASH(
+   MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT,
+   "playlist_view_sort"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP,
+   "playlist_view_group"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER,
+   "playlist_view_folder"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER,
+   "deferred_playlist_view_folder"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS,
+   "deferred_playlist_view_options"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT,
+   "deferred_playlist_view_sort"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP,
+   "deferred_playlist_view_group"
    )

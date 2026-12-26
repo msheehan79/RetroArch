@@ -98,6 +98,30 @@ public class RetroActivityCommon extends NativeActivity
          return manager != null ? manager.getPrimaryClip() : null;
       }
 
+      static boolean copyPng(RetroActivityCommon activity, java.nio.ByteBuffer png)
+      {
+         Uri uri = com.retroarch.browser.provider.QrImageProvider.stageClipboard(
+               activity.getPackageName(), png);
+         if (uri == null)
+            return false;
+         boolean success = false;
+         try
+         {
+            android.content.ClipboardManager manager =
+                  (android.content.ClipboardManager)activity.clipboard;
+            if (manager == null)
+               return false;
+            manager.setPrimaryClip(new android.content.ClipData("QR",
+                  new String[]{"image/png"}, new android.content.ClipData.Item(uri)));
+            success = true;
+            return true;
+         }
+         finally
+         {
+            com.retroarch.browser.provider.QrImageProvider.finishClipboard(uri, success);
+         }
+      }
+
       static Uri first(RetroActivityCommon activity)
       {
          android.content.ClipData clip = primary(activity);
@@ -230,9 +254,264 @@ public class RetroActivityCommon extends NativeActivity
       return uri.getPath().getBytes("UTF-8");
    }
 
-   public int[] readClipboardImage() throws java.io.IOException
+   private native boolean qrDropActive(boolean requireSession);
+   private native boolean queueQrDrop(String text, Object image);
+
+   @SuppressWarnings("deprecation")
+   public void writeQrString(String text)
+   {
+      clipboard.setText(text);
+   }
+
+   public boolean copyQrPng(java.nio.ByteBuffer png)
+   {
+      return Build.VERSION.SDK_INT >= 11 && ClipboardUris.copyPng(this, png);
+   }
+
+   @SuppressWarnings("deprecation")
+   public String readQrString()
+   {
+      CharSequence text = clipboard.getText();
+      return text == null || text.length() > 2953 ? null : text.toString();
+   }
+
+   public java.nio.ByteBuffer acquireQrBuffer(int size)
+   {
+      return com.retroarch.browser.provider.QrImageProvider.acquire(size);
+   }
+
+   public void startQrDrag(final java.nio.ByteBuffer payload, final String text)
+   {
+      if (Build.VERSION.SDK_INT >= 24)
+         runOnUiThread(new Runnable()
+         {
+            @Override public void run()
+            {
+               if (!isFinishing() && qrDropActive(true))
+                  QrDrop.start(RetroActivityCommon.this, payload, text);
+               else if (payload != null)
+                  com.retroarch.browser.provider.QrImageProvider.recycle(payload);
+            }
+         });
+   }
+
+   /* Keep drag grants out of the verifier path on pre-N devices. */
+   @android.annotation.TargetApi(24)
+   private static final class QrDrop implements View.OnDragListener
+   {
+      private final RetroActivityCommon activity;
+      private final Uri uri;
+      private android.view.DragAndDropPermissions grant;
+
+      static void start(RetroActivityCommon activity, java.nio.ByteBuffer payload,
+            String text)
+      {
+         View view = activity.findViewById(android.R.id.content);
+         if (view == null || !view.isAttachedToWindow())
+         {
+            if (payload != null)
+               com.retroarch.browser.provider.QrImageProvider.recycle(payload);
+            return;
+         }
+         int flags = View.DRAG_FLAG_GLOBAL;
+         android.content.ClipData clip;
+         Uri published = null;
+         boolean started = false;
+         try
+         {
+            if (text != null)
+               clip = android.content.ClipData.newPlainText("QR", text);
+            else
+            {
+               published = com.retroarch.browser.provider.QrImageProvider.publish(
+                     activity.getPackageName(), payload);
+               clip = new android.content.ClipData("QR", new String[]{"image/png"},
+                     new android.content.ClipData.Item(published));
+               flags |= View.DRAG_FLAG_GLOBAL_URI_READ;
+            }
+            android.widget.TextView label = new android.widget.TextView(activity);
+            label.setText(text != null ? "QR · TXT" : "QR · PNG");
+            label.setTextColor(android.graphics.Color.BLACK);
+            label.setBackgroundColor(android.graphics.Color.WHITE);
+            label.setPadding(12, 8, 12, 8);
+            label.measure(0, 0);
+            label.layout(0, 0, label.getMeasuredWidth(), label.getMeasuredHeight());
+            started = view.startDragAndDrop(clip, new View.DragShadowBuilder(label),
+                  new QrDrop(activity, published), flags);
+         }
+         catch (RuntimeException ignored) { /* Window lost during dispatch. */ }
+         finally
+         {
+            if (!started && published != null)
+               com.retroarch.browser.provider.QrImageProvider.discard(published);
+         }
+      }
+
+      static void install(RetroActivityCommon activity)
+      {
+         View content = activity.findViewById(android.R.id.content);
+         if (content != null)
+            content.setOnDragListener(new QrDrop(activity, null));
+      }
+
+      QrDrop(RetroActivityCommon activity, Uri uri)
+      {
+         this.activity = activity;
+         this.uri = uri;
+      }
+
+      public void release()
+      {
+         if (grant != null)
+         {
+            grant.release();
+            grant = null;
+         }
+      }
+
+      public java.nio.ByteBuffer png() throws java.io.IOException
+      {
+         return activity.readQrPng(uri);
+      }
+
+      public android.graphics.Bitmap image() throws java.io.IOException
+      {
+         return activity.readImageUri(uri);
+      }
+
+      @Override
+      public boolean onDrag(View view, android.view.DragEvent event)
+      {
+         int action = event.getAction();
+         if (event.getLocalState() instanceof QrDrop)
+         {
+            if (action == android.view.DragEvent.ACTION_DRAG_ENDED && !event.getResult())
+               com.retroarch.browser.provider.QrImageProvider.discard(
+                     ((QrDrop)event.getLocalState()).uri);
+            return action != android.view.DragEvent.ACTION_DROP;
+         }
+         if (action == android.view.DragEvent.ACTION_DRAG_ENDED)
+            return true;
+         if (!activity.qrDropActive(true))
+            return false;
+         if (action == android.view.DragEvent.ACTION_DRAG_STARTED)
+         {
+            android.content.ClipDescription desc = event.getClipDescription();
+            return desc != null && (desc.hasMimeType("text/plain") ||
+                  desc.hasMimeType("image/*"));
+         }
+         if (action != android.view.DragEvent.ACTION_DROP)
+            return true;
+
+         android.content.ClipData clip = event.getClipData();
+         if (clip == null || clip.getItemCount() != 1)
+            return false;
+         android.content.ClipData.Item item = clip.getItemAt(0);
+         Uri source = item.getUri();
+         if (source != null && "content".equals(source.getScheme()) &&
+               clip.getDescription().hasMimeType("image/*"))
+         {
+            QrDrop drop = new QrDrop(activity, source);
+            boolean accepted = false;
+            try
+            {
+               drop.grant = activity.requestDragAndDropPermissions(event);
+               accepted = activity.queueQrDrop(null, drop);
+               return accepted;
+            }
+            catch (SecurityException denied) { return false; }
+            finally { if (!accepted) drop.release(); }
+         }
+         CharSequence text = item.getText();
+         if (text == null || text.length() == 0 || text.length() > 2953)
+            return false;
+         return activity.queueQrDrop(text.toString(), null);
+      }
+   }
+
+   /* The QR menu serializes reads and finishes scanning before the next
+    * request. Lend only the bytes read, never the unused capacity. */
+   private java.nio.ByteBuffer clipboardPng;
+
+   public java.nio.ByteBuffer readClipboardPng() throws java.io.IOException
    {
       Uri uri = Build.VERSION.SDK_INT >= 11 ? ClipboardUris.first(this) : null;
+      java.nio.ByteBuffer local = com.retroarch.browser.provider.QrImageProvider.localClipboard(uri);
+      return local != null ? local : readQrPng(uri);
+   }
+
+   private java.nio.ByteBuffer readQrPng(Uri uri) throws java.io.IOException
+   {
+      if (uri == null || !"content".equals(uri.getScheme()))
+         return null;
+      android.content.res.AssetFileDescriptor asset =
+            getContentResolver().openAssetFileDescriptor(uri, "r");
+      if (asset == null)
+         return null;
+      try
+      {
+         long size = asset.getLength();
+         if (size < 68 || size > 65536)
+            return null;
+         if (clipboardPng == null)
+            clipboardPng = java.nio.ByteBuffer.allocateDirect(65536);
+         java.nio.Buffer bounds = clipboardPng;
+         bounds.clear();
+         bounds.limit((int)size);
+         java.io.FileInputStream stream = asset.createInputStream();
+         try
+         {
+            java.nio.channels.FileChannel channel = stream.getChannel();
+            while (bounds.hasRemaining())
+               if (channel.read(clipboardPng) <= 0)
+                  return null;
+         }
+         finally { stream.close(); }
+         bounds.flip();
+         return clipboardPng.slice();
+      }
+      finally { asset.close(); }
+   }
+
+   public int[] readClipboardImage() throws java.io.IOException
+   {
+      android.graphics.Bitmap bitmap = readClipboardBitmap();
+      if (bitmap == null)
+         return null;
+      try { return copyQrBitmap(bitmap); }
+      finally { recycleQrBitmap(bitmap); }
+   }
+
+   public android.graphics.Bitmap readClipboardBitmap() throws java.io.IOException
+   {
+      return readImageUri(Build.VERSION.SDK_INT >= 11 ? ClipboardUris.first(this) : null);
+   }
+
+   /* Keep at most one 4 MiB software allocation. Only the QR visitor
+    * returns a bitmap here, after the native pixel lock has ended. */
+   private android.graphics.Bitmap spareQrBitmap;
+
+   private synchronized android.graphics.Bitmap takeQrBitmap(int width, int height)
+   {
+      android.graphics.Bitmap bitmap = spareQrBitmap;
+      if (bitmap == null || bitmap.getWidth() != width || bitmap.getHeight() != height)
+         return null;
+      spareQrBitmap = null;
+      return bitmap;
+   }
+
+   private android.graphics.Bitmap decodeQrStream(Uri uri,
+         android.graphics.BitmapFactory.Options options) throws java.io.IOException
+   {
+      java.io.InputStream stream = getContentResolver().openInputStream(uri);
+      if (stream == null)
+         return null;
+      try { return android.graphics.BitmapFactory.decodeStream(stream, null, options); }
+      finally { stream.close(); }
+   }
+
+   private android.graphics.Bitmap readImageUri(Uri uri) throws java.io.IOException
+   {
       if (uri == null || !"content".equals(uri.getScheme()))
          return null;
       android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
@@ -250,26 +529,71 @@ public class RetroActivityCommon extends NativeActivity
          return null;
       options.inJustDecodeBounds = false;
       options.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
-      stream = getContentResolver().openInputStream(uri);
-      if (stream == null)
-         return null;
-      android.graphics.Bitmap bitmap;
-      try { bitmap = android.graphics.BitmapFactory.decodeStream(stream, null, options); }
-      finally { stream.close(); }
-      if (bitmap == null)
-         return null;
+      android.graphics.Bitmap bitmap = null;
+      if (Build.VERSION.SDK_INT >= 19 && (long)options.outWidth * options.outHeight <= 1024 * 1024)
+      {
+         options.inMutable = true;
+         options.inBitmap = takeQrBitmap(options.outWidth, options.outHeight);
+      }
       try
       {
-         int w = bitmap.getWidth(), h = bitmap.getHeight();
-         if ((long)w * h > 64L * 1024 * 1024)
-            return null;
-         int[] pixels = new int[2 + w * h];
-         pixels[0] = w;
-         pixels[1] = h;
-         bitmap.getPixels(pixels, 2, w, 0, 0, w, h);
-         return pixels;
+         try { bitmap = decodeQrStream(uri, options); }
+         catch (IllegalArgumentException incompatible)
+         {
+            if (options.inBitmap == null)
+               throw incompatible;
+         }
       }
-      finally { bitmap.recycle(); }
+      finally
+      {
+         if (options.inBitmap != null && options.inBitmap != bitmap)
+            options.inBitmap.recycle();
+      }
+      if (bitmap == null && options.inBitmap != null)
+      {
+         options.inBitmap = null;
+         bitmap = decodeQrStream(uri, options);
+      }
+      if (bitmap != null && (long)bitmap.getWidth() * bitmap.getHeight() > 64L * 1024 * 1024)
+      {
+         bitmap.recycle();
+         return null;
+      }
+      return bitmap;
+   }
+
+   public synchronized void recycleQrBitmap(android.graphics.Bitmap bitmap)
+   {
+      if (Build.VERSION.SDK_INT >= 19 && bitmap.isMutable() &&
+            bitmap.getConfig() == android.graphics.Bitmap.Config.ARGB_8888 &&
+            bitmap.getByteCount() <= 4 * 1024 * 1024)
+      {
+         if (spareQrBitmap != null)
+            spareQrBitmap.recycle();
+         spareQrBitmap = bitmap;
+      }
+      else
+         bitmap.recycle();
+   }
+
+   @Override public synchronized void onLowMemory()
+   {
+      if (spareQrBitmap != null)
+      {
+         spareQrBitmap.recycle();
+         spareQrBitmap = null;
+      }
+      super.onLowMemory();
+   }
+
+   public int[] copyQrBitmap(android.graphics.Bitmap bitmap)
+   {
+      int w = bitmap.getWidth(), h = bitmap.getHeight();
+      int[] pixels = new int[2 + w * h];
+      pixels[0] = w;
+      pixels[1] = h;
+      bitmap.getPixels(pixels, 2, w, 0, 0, w, h);
+      return pixels;
    }
 
    @SuppressWarnings("deprecation")
@@ -463,6 +787,8 @@ public class RetroActivityCommon extends NativeActivity
     PlayCoreManager.getInstance().onCreate(this);
     clipboard = (android.text.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
     super.onCreate(savedInstanceState);
+    if (Build.VERSION.SDK_INT >= 24 && qrDropActive(false))
+       QrDrop.install(this);
     if (Build.VERSION.SDK_INT >= 17)
       secondDisplay = new SecondDisplayController(this);
 
@@ -711,6 +1037,8 @@ public class RetroActivityCommon extends NativeActivity
   @Override
   public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults)
   {
+    if (requestCode == REQUEST_MICROPHONE)
+      microphoneRequestPending = false;
     if (requestCode == REQUEST_CODE_STARTUP_PERMISSIONS)
     {
       startupPermissionResolved(hasStoragePermission());
@@ -2186,10 +2514,10 @@ public class RetroActivityCommon extends NativeActivity
   @TargetApi(23)
   private static final class AudioOutputs
   {
-    static AudioDeviceInfo[] devices(Context context)
+    static AudioDeviceInfo[] devices(Context context, int direction)
     {
       AudioManager manager = (AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
-      return manager == null ? null : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+      return manager == null ? null : manager.getDevices(direction);
     }
 
     static long info(Object device)
@@ -2208,7 +2536,7 @@ public class RetroActivityCommon extends NativeActivity
 
     static long caps(Context context, int id)
     {
-      AudioDeviceInfo[] outputs = devices(context);
+      AudioDeviceInfo[] outputs = devices(context, AudioManager.GET_DEVICES_OUTPUTS);
       if (outputs != null)
       {
         for (AudioDeviceInfo output : outputs)
@@ -2235,9 +2563,35 @@ public class RetroActivityCommon extends NativeActivity
     }
   }
 
+  private static final int REQUEST_MICROPHONE = 2137;
+  private boolean microphoneRequestPending;
+
+  public boolean ensureMicrophonePermission()
+  {
+    if (Build.VERSION.SDK_INT < 23 || checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+          == android.content.pm.PackageManager.PERMISSION_GRANTED)
+      return true;
+    runOnUiThread(new Runnable() {
+      @Override public void run() {
+        if (!microphoneRequestPending && !isFinishing() &&
+              checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+              != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+          microphoneRequestPending = true;
+          requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQUEST_MICROPHONE);
+        }
+      }
+    });
+    return false;
+  }
+
+  public Object[] getAudioInputs()
+  {
+    return Build.VERSION.SDK_INT >= 23 ? AudioOutputs.devices(this, AudioManager.GET_DEVICES_INPUTS) : null;
+  }
+
   public Object[] getAudioOutputs()
   {
-    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? AudioOutputs.devices(this) : null;
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? AudioOutputs.devices(this, AudioManager.GET_DEVICES_OUTPUTS) : null;
   }
 
   /** Device ID in the high word and type in the low word. */

@@ -229,7 +229,19 @@ enum microphone_driver_enum
    MICROPHONE_SDL3,
    MICROPHONE_WASAPI,
    MICROPHONE_PIPEWIRE,
+   MICROPHONE_PULSE,
+   MICROPHONE_JACK,
+   MICROPHONE_OPENAL,
+   MICROPHONE_TINYALSA,
+   MICROPHONE_AAUDIO,
    MICROPHONE_COREAUDIO,
+   MICROPHONE_OPENSL,
+   MICROPHONE_OSS,
+   MICROPHONE_AUDIOIO,
+   MICROPHONE_WAVEIN,
+   MICROPHONE_VITA,
+   MICROPHONE_SWITCH,
+   MICROPHONE_WEBAUDIO,
    MICROPHONE_NULL
 };
 
@@ -469,6 +481,8 @@ const struct input_bind_map input_config_bind_map[RARCH_BIND_LIST_END_NULL] = {
    DECLARE_META_BIND(2, toggle_fullscreen,     RARCH_FULLSCREEN_TOGGLE_KEY,  MENU_ENUM_LABEL_VALUE_INPUT_META_FULLSCREEN_TOGGLE_KEY),
    DECLARE_META_BIND(2, desktop_menu_toggle,   RARCH_UI_COMPANION_TOGGLE,    MENU_ENUM_LABEL_VALUE_INPUT_META_UI_COMPANION_TOGGLE),
    DECLARE_META_BIND(2, blank_unused_toggle,   RARCH_BLANK_UNUSED_TOGGLE,    MENU_ENUM_LABEL_VALUE_INPUT_META_BLANK_UNUSED_TOGGLE),
+   DECLARE_META_BIND(2, swap_screens,          RARCH_SWAP_SCREENS,           MENU_ENUM_LABEL_VALUE_INPUT_META_SWAP_SCREENS),
+   DECLARE_META_BIND(2, screen_layout_next,    RARCH_SCREEN_LAYOUT_NEXT,     MENU_ENUM_LABEL_VALUE_INPUT_META_SCREEN_LAYOUT_NEXT),
 
    DECLARE_META_BIND(2, toggle_vrr_runloop,    RARCH_VRR_RUNLOOP_TOGGLE,     MENU_ENUM_LABEL_VALUE_INPUT_META_VRR_RUNLOOP_TOGGLE),
    DECLARE_META_BIND(2, runahead_toggle,       RARCH_RUNAHEAD_TOGGLE,        MENU_ENUM_LABEL_VALUE_INPUT_META_RUNAHEAD_TOGGLE),
@@ -667,6 +681,30 @@ static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_
 #elif defined(HAVE_SDL2)
 /* The default fallback driver is SDL2, if available. */
 static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_SDL2;
+#elif defined(HAVE_PULSE)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_PULSE;
+#elif defined(HAVE_JACK)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_JACK;
+#elif defined(HAVE_AL)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_OPENAL;
+#elif defined(HAVE_TINYALSA)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_TINYALSA;
+#elif defined(HAVE_AAUDIO)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_AAUDIO;
+#elif defined(HAVE_SL) && defined(ANDROID)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_OPENSL;
+#elif defined(HAVE_OSS) || defined(HAVE_OSS_BSD)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_OSS;
+#elif defined(HAVE_AUDIOIO)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_AUDIOIO;
+#elif defined(HAVE_WAVEOUT)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_WAVEIN;
+#elif defined(VITA)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_VITA;
+#elif defined(SWITCH) && defined(HAVE_LIBNX)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_SWITCH;
+#elif defined(__EMSCRIPTEN__)
+static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_WEBAUDIO;
 #else
 static const enum microphone_driver_enum MICROPHONE_DEFAULT_DRIVER = MICROPHONE_NULL;
 #endif
@@ -1408,6 +1446,23 @@ struct defaults g_defaults;
 
 static settings_t *config_st = NULL;
 
+#ifdef HAVE_OVERLAY
+const char *config_overlay_path(void)
+{
+   return config_st->paths.path_overlay;
+}
+
+const char *config_overlay_directory(void)
+{
+   return config_st->paths.directory_overlay;
+}
+
+void config_set_overlay_path(const char *path)
+{
+   configuration_set_string(config_st, config_st->paths.path_overlay, path);
+}
+#endif
+
 settings_t *config_get_ptr(void)
 {
    return config_st;
@@ -1522,6 +1577,30 @@ const char *config_get_default_microphone(void)
    {
       case MICROPHONE_ALSA:
          return "alsa";
+      case MICROPHONE_AAUDIO:
+         return "aaudio";
+      case MICROPHONE_OPENSL:
+         return "opensl";
+      case MICROPHONE_OSS:
+         return "oss";
+      case MICROPHONE_AUDIOIO:
+         return "audioio";
+      case MICROPHONE_WAVEIN:
+         return "wavein";
+      case MICROPHONE_VITA:
+         return "vita";
+      case MICROPHONE_SWITCH:
+         return "switch";
+      case MICROPHONE_WEBAUDIO:
+         return "webaudio";
+      case MICROPHONE_TINYALSA:
+         return "tinyalsa";
+      case MICROPHONE_OPENAL:
+         return "openal";
+      case MICROPHONE_JACK:
+         return "jack";
+      case MICROPHONE_PULSE:
+         return "pulse";
       case MICROPHONE_PIPEWIRE:
          return "pipewire";
       case MICROPHONE_WASAPI:
@@ -2299,6 +2378,7 @@ static struct config_path_setting *populate_settings_path_into(
    SETTING_PATH("cheat_database_path",           settings->paths.path_cheat_database, false, NULL, true);
    SETTING_PATH("cheat_user_path",               settings->paths.path_cheat_user, false, NULL, true);
    SETTING_PATH("system_directory",              settings->paths.directory_system, true, NULL, true);
+   SETTING_PATH("nfc_tag_directory",             settings->paths.directory_nfc_tag, true, NULL, true);
    SETTING_PATH("cache_directory",               settings->paths.directory_cache, false, NULL, true);
    SETTING_PATH("audio_dsp_plugin",              settings->paths.path_audio_dsp_plugin, false, NULL, true);
    SETTING_PATH("audio_filter_dir",              settings->paths.directory_audio_filter, true, NULL, true);
@@ -2788,6 +2868,7 @@ static const struct config_bool_row config_bool_rows[] = {
 #include "settings/settings_def_notification_font_path.h"
 #include "settings/settings_def_menu_wallpaper_path.h"
 #include "settings/settings_def_audio_dsp_path.h"
+#include "settings/settings_def_nfc_tag_path.h"
 #include "settings/settings_def_video_filter_path.h"
 #include "settings/settings_def_dir_user.h"
 #include "settings/settings_def_dir_core.h"
@@ -3646,6 +3727,7 @@ static const struct config_float_row config_float_rows[] = {
 #include "settings/settings_def_notification_font_path.h"
 #include "settings/settings_def_menu_wallpaper_path.h"
 #include "settings/settings_def_audio_dsp_path.h"
+#include "settings/settings_def_nfc_tag_path.h"
 #include "settings/settings_def_video_filter_path.h"
 #include "settings/settings_def_dir_user.h"
 #include "settings/settings_def_dir_core.h"
@@ -3903,6 +3985,7 @@ static struct config_float_setting *populate_settings_float_into(
    SETTING_FLOAT("menu_footer_opacity",          &settings->floats.menu_footer_opacity,      true, DEFAULT_MENU_FOOTER_OPACITY, false);
    SETTING_FLOAT("menu_header_opacity",          &settings->floats.menu_header_opacity,      true, DEFAULT_MENU_HEADER_OPACITY, false);
 #ifdef HAVE_OZONE
+   SETTING_FLOAT("ozone_grid_zoom",             &settings->floats.menu_ozone_grid_zoom, true, 2.0f, false);
    SETTING_FLOAT("ozone_thumbnail_scale_factor", &settings->floats.ozone_thumbnail_scale_factor, true, DEFAULT_OZONE_THUMBNAIL_SCALE_FACTOR, false);
 #endif
 #endif /* HAVE_MENU */
@@ -4303,6 +4386,7 @@ static const struct config_uint_row config_uint_rows[] = {
 #include "settings/settings_def_notification_font_path.h"
 #include "settings/settings_def_menu_wallpaper_path.h"
 #include "settings/settings_def_audio_dsp_path.h"
+#include "settings/settings_def_nfc_tag_path.h"
 #include "settings/settings_def_video_filter_path.h"
 #include "settings/settings_def_dir_user.h"
 #include "settings/settings_def_dir_core.h"
@@ -4599,6 +4683,8 @@ static struct config_uint_setting *populate_settings_uint_into(
 #ifdef HAVE_MENU
    SETTING_UINT("menu_thumbnails",               &settings->uints.gfx_thumbnails, true, DEFAULT_GFX_THUMBNAILS_DEFAULT, false);
    SETTING_UINT("menu_left_thumbnails",          &settings->uints.menu_left_thumbnails, true, DEFAULT_MENU_LEFT_THUMBNAILS_DEFAULT, false);
+#ifdef HAVE_OZONE
+#endif
    SETTING_UINT("menu_icon_thumbnails",          &settings->uints.menu_icon_thumbnails, true, DEFAULT_MENU_ICON_THUMBNAILS_DEFAULT, false);
 #ifdef HAVE_XMB
    SETTING_UINT("menu_xmb_animation_opening_main_menu",    &settings->uints.menu_xmb_animation_opening_main_menu, true, DEFAULT_XMB_ANIMATION, false);
@@ -5122,6 +5208,7 @@ static const struct config_int_row config_int_rows[] = {
 #include "settings/settings_def_notification_font_path.h"
 #include "settings/settings_def_menu_wallpaper_path.h"
 #include "settings/settings_def_audio_dsp_path.h"
+#include "settings/settings_def_nfc_tag_path.h"
 #include "settings/settings_def_video_filter_path.h"
 #include "settings/settings_def_dir_user.h"
 #include "settings/settings_def_dir_core.h"
@@ -5770,6 +5857,7 @@ static struct config_int_setting *populate_settings_int_into(
 #include "settings/settings_def_notification_font_path.h"
 #include "settings/settings_def_menu_wallpaper_path.h"
 #include "settings/settings_def_audio_dsp_path.h"
+#include "settings/settings_def_nfc_tag_path.h"
 #include "settings/settings_def_video_filter_path.h"
 #include "settings/settings_def_dir_user.h"
 #include "settings/settings_def_dir_core.h"
@@ -6695,6 +6783,8 @@ static void config_set_defaults_with_rows(settings_t *target,
    *settings->paths.directory_libretro = '\0';
    *settings->paths.directory_screenshot = '\0';
    *settings->paths.directory_system = '\0';
+   *settings->paths.directory_nfc_tag = '\0';
+   *settings->paths.path_nfc_tag = '\0';
    *settings->paths.directory_cache = '\0';
    *settings->paths.directory_input_remapping = '\0';
    *settings->paths.directory_core_assets = '\0';
@@ -6848,11 +6938,9 @@ static void config_set_defaults_with_rows(settings_t *target,
             g_defaults.dirs[DEFAULT_DIR_CORE_INFO],
             sizeof(settings->paths.path_libretro_info));
 #ifdef HAVE_OVERLAY
-#ifdef RARCH_MOBILE
    if (!*settings->paths.path_overlay)
       strlcpy(settings->paths.path_overlay, OVERLAY_V2_BUILTIN_PATH,
             sizeof(settings->paths.path_overlay));
-#endif
    if (*g_defaults.dirs[DEFAULT_DIR_OVERLAY])
    {
       fill_pathname_expand_special(settings->paths.directory_overlay,
@@ -7932,6 +8020,32 @@ static bool config_baseline_path_differs(const char *a, const char *b,
    return a_len != b_len || memcmp(a, b, a_len) != 0;
 }
 
+/* Where in @current the baseline keeps what @setting is compared with. A
+ * screen layout row's @value is a copy: the running core's own, where it
+ * has one. */
+static const void *config_baseline_field(const struct settings *current,
+      const struct rarch_setting *setting, const void *value)
+{
+   switch (setting->enum_idx)
+   {
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT:
+         return &current->uints.video_screen_layout;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SWAP:
+         return &current->bools.video_screen_swap;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_RATIO:
+         return &current->floats.video_screen_ratio;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_POSITION:
+         return &current->uints.video_screen_small_position;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE:
+         return &current->uints.video_screen_small_size;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_GAP:
+         return &current->uints.video_screen_gap;
+      default:
+         break;
+   }
+   return value;
+}
+
 /* Any thread drawing the menu */
 bool config_baseline_compare_setting(const struct settings *current,
       const struct rarch_setting *setting, int source, bool *differs)
@@ -8018,9 +8132,9 @@ bool config_baseline_compare_setting(const struct settings *current,
             unsigned user = setting->index_offset;
             unsigned bind;
             if (     user >= MAX_USERS
-                  || setting->bind_type < MENU_SETTINGS_BIND_BEGIN)
+                  || setting->detail.bind_type < MENU_SETTINGS_BIND_BEGIN)
                return false;
-            bind = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+            bind = setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
             if (     bind >= RARCH_BIND_LIST_END
                   || !RETRO_KEYBIND_VALID(&baseline->binds[user][bind])
                   || !input_config_bind_map_get_valid(bind)
@@ -8042,7 +8156,7 @@ bool config_baseline_compare_setting(const struct settings *current,
 
    if (!value)
       return false;
-   at = (uintptr_t)value;
+   at = (uintptr_t)config_baseline_field(current, setting, value);
    if (at < start || at - start >= sizeof(*current))
    {
       uint32_t i;
@@ -9368,6 +9482,8 @@ static bool config_load_conf(config_file_t *conf, const char *path,
 #endif
    if (config_path_is_default(settings->paths.directory_system))
       *settings->paths.directory_system = '\0';
+   if (config_path_is_default(settings->paths.directory_nfc_tag))
+      *settings->paths.directory_nfc_tag = '\0';
 
    /* Log directory is a special case, since it must contain
     * a valid path as soon as possible - if config file
@@ -9389,6 +9505,12 @@ static bool config_load_conf(config_file_t *conf, const char *path,
    config_normalize_speed_scalars(settings);
 
 #ifdef HAVE_OZONE
+   /* Existing full and minimal configurations predate the launcher. */
+   if (!config_get_entry(conf, "ozone_main_menu_layout")
+         && (config_get_entry(conf, "rgui_show_start_screen")
+            || config_get_entry(conf, "menu_driver")))
+      settings->uints.menu_ozone_main_menu_layout = 1;
+
    /* Convert legacy numeric values of Ozone color themes to string identifiers.
     * Necessary to avoid breaking existing configs. */
    {
@@ -9713,9 +9835,25 @@ static float *config_video_screen_prefs_xr(video_screen_xr_t *xr,
    return NULL;
 }
 
+/* @pref's key, the global setting's */
+static const char *config_video_layout_key(unsigned pref)
+{
+   static const char *const keys[VIDEO_LAYOUT_PREF_COUNT] = {
+      "video_screen_layout",
+      "video_screen_swap",
+      "video_screen_ratio",
+      "video_screen_gap",
+      "video_screen_small_position",
+      "video_screen_small_size"
+   };
+   return keys[pref];
+}
+
 bool config_load_video_screen_prefs(const char *library_name,
       video_screen_prefs_t *prefs, video_screen_shaders_t *shaders)
 {
+   video_layout_values_t layout;
+   unsigned layout_bits = 0;
    unsigned i, p;
    config_file_t *conf;
    char *path;
@@ -9729,6 +9867,38 @@ bool config_load_video_screen_prefs(const char *library_name,
       return false;
    }
    free(path);
+   memset(&layout, 0, sizeof(layout));
+   for (p = 0; p < VIDEO_LAYOUT_PREF_COUNT; p++)
+   {
+      const char *key = config_video_layout_key(p);
+      bool found      = false;
+      switch (p)
+      {
+         case VIDEO_LAYOUT_PREF_LAYOUT:
+            found = config_get_uint(conf, key, &layout.layout);
+            break;
+         case VIDEO_LAYOUT_PREF_SWAP:
+            found = config_get_bool(conf, key, &layout.swap);
+            break;
+         case VIDEO_LAYOUT_PREF_RATIO:
+            found = config_get_float(conf, key, &layout.ratio);
+            break;
+         case VIDEO_LAYOUT_PREF_GAP:
+            found = config_get_uint(conf, key, &layout.gap);
+            break;
+         case VIDEO_LAYOUT_PREF_SMALL_POSITION:
+            found = config_get_uint(conf, key, &layout.small_position);
+            break;
+         case VIDEO_LAYOUT_PREF_SMALL_SIZE:
+            found = config_get_uint(conf, key, &layout.small_size);
+            break;
+         default:
+            break;
+      }
+      if (found && video_layout_pref_valid(&layout, p))
+         layout_bits |= VIDEO_LAYOUT_PREF_BIT(p);
+   }
+   video_layout_prefs_set(prefs, layout_bits, &layout);
    /* Each entry checked as the global load checks its key, if it has one */
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
    {
@@ -11798,6 +11968,10 @@ bool config_save_file(const char *path)
     * TODO: Remove this force-write when the default at line 2095 is fixed. */
    if (minimal)
    {
+#ifdef HAVE_OZONE
+      /* Preserve an explicit Home choice through minimal saves. */
+      config_set_int(conf, "ozone_main_menu_layout", settings->uints.menu_ozone_main_menu_layout);
+#endif
       config_set_string(conf, "rgui_show_start_screen",
             settings->bools.menu_show_start_screen ? "true" : "false");
    }
@@ -11967,7 +12141,7 @@ bool config_save_video_screen_prefs(const char *library_name,
    unsigned i, p;
    config_file_t *conf;
    char *path;
-   bool any = false;
+   bool any = prefs->layout_set != 0;
    bool ret = false;
    if (!prefs->dirty)
       return false;
@@ -11995,6 +12169,36 @@ bool config_save_video_screen_prefs(const char *library_name,
       return false;
    }
    conf->flags |= CONF_FILE_FLG_POOL_STRINGS;
+   for (p = 0; p < VIDEO_LAYOUT_PREF_COUNT; p++)
+   {
+      const char *key = config_video_layout_key(p);
+      if (!(prefs->layout_set & VIDEO_LAYOUT_PREF_BIT(p)))
+         continue;
+      switch (p)
+      {
+         case VIDEO_LAYOUT_PREF_LAYOUT:
+            config_set_uint(conf, key, prefs->layout.layout);
+            break;
+         case VIDEO_LAYOUT_PREF_SWAP:
+            config_set_string(conf, key,
+                  prefs->layout.swap ? "true" : "false");
+            break;
+         case VIDEO_LAYOUT_PREF_RATIO:
+            config_set_float(conf, key, prefs->layout.ratio);
+            break;
+         case VIDEO_LAYOUT_PREF_GAP:
+            config_set_uint(conf, key, prefs->layout.gap);
+            break;
+         case VIDEO_LAYOUT_PREF_SMALL_POSITION:
+            config_set_uint(conf, key, prefs->layout.small_position);
+            break;
+         case VIDEO_LAYOUT_PREF_SMALL_SIZE:
+            config_set_uint(conf, key, prefs->layout.small_size);
+            break;
+         default:
+            break;
+      }
+   }
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
    {
       video_screen_values_t *values = &prefs->values[i];

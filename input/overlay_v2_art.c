@@ -7,6 +7,7 @@
  * https://creativecommons.org/licenses/by/4.0/
  */
 #include "overlay_v2_art.h"
+#include "../gfx/gfx_icon_coverage.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,48 +27,58 @@ struct overlay_contour_art
 #include "overlay_v2_contours.inc"
 /* Each pixel temporarily stores the crossing bits of its 4x4 samples.
  * Mark only the scanlines spanned by an edge, then resolve in place. */
-static const uint16_t *overlay_art_edges(const uint16_t *recipe,
-      uint32_t *pixels, unsigned width, unsigned height, unsigned bit)
+static void overlay_art_edge(uint32_t *pixels, unsigned width, unsigned height,
+      unsigned shift, unsigned rows, int x0, int y0, int x1, int y1)
+{
+   unsigned first, end, j;
+   if (y0 > y1)
+   {
+      int tmp = x0;
+      x0 = x1;
+      x1 = tmp;
+      tmp = y0;
+      y0 = y1;
+      y1 = tmp;
+   }
+   y0 *= height * rows * 2;
+   y1 *= height * rows * 2;
+   first = (y0 + 4094) / 8190;
+   end   = (y1 + 4094) / 8190;
+   for (j = first; j < end; j++)
+   {
+      float t = (float)((int)(j * 8190 + 4095) - y0) / (y1 - y0);
+      float x = x0 + t * (x1 - x0);
+      unsigned k = (unsigned)(x * (width * 4.0f / 4095.0f) + 0.5f);
+      if (k < width * 4)
+         pixels[(j >> (rows == 4 ? 2 : 1)) * width + (k >> 2)] ^=
+               gfx_icon_crossing(k) << ((j & (rows - 1)) * 4 + shift);
+   }
+}
+
+static const uint16_t *overlay_art_edges(const uint8_t *points,
+      const uint16_t *recipe,
+      uint32_t *pixels, unsigned width, unsigned height, unsigned shift)
 {
    while (*recipe != 65535)
    {
-      const uint8_t *p = contour_points + *recipe++;
+      const uint8_t *p = points + *recipe++;
       unsigned n = *p++;
       const uint8_t *prev = p + (n - 1) * 3;
       for (; n; n--, p += 3)
       {
-         unsigned prev_y = ((prev[1] & 15) << 8) | prev[2];
-         unsigned next_y = ((p[1] & 15) << 8) | p[2];
-         const uint8_t *lo = prev_y < next_y ? prev : p;
-         const uint8_t *hi = lo == p ? prev : p;
-         int x0 = (lo[0] << 4) | (lo[1] >> 4);
-         int x1 = (hi[0] << 4) | (hi[1] >> 4);
-         int y0 = (lo == prev ? prev_y : next_y) * height * 8;
-         int y1 = (lo == prev ? next_y : prev_y) * height * 8;
-         unsigned first = (y0 + 4094) / 8190;
-         unsigned end   = (y1 + 4094) / 8190;
-         unsigned j;
-         for (j = first; j < end; j++)
-         {
-            float t = (float)((int)(j * 8190 + 4095) - y0) / (y1 - y0);
-            float x = x0 + t * (x1 - x0);
-            unsigned k = (unsigned)(x * (width * 4.0f / 4095.0f) + 0.5f);
-            if (k < width * 4)
-               pixels[(j >> 2) * width + (k >> 2)] ^=
-                     bit << ((j & 3) * 8 + (k & 3) * 2);
-         }
+         overlay_art_edge(pixels, width, height, shift, 4,
+               (prev[0] << 4) | (prev[1] >> 4), ((prev[1] & 15) << 8) | prev[2],
+               (p[0] << 4) | (p[1] >> 4), ((p[1] & 15) << 8) | p[2]);
          prev = p;
       }
    }
    return recipe + 1;
 }
 
-static bool overlay_art_contours(struct texture_image *image,
-      const struct overlay_contour_art *art, const struct overlay_v2_style *style,
-      unsigned width, unsigned height)
+static void overlay_art_resolve(struct texture_image *image,
+      const struct overlay_v2_style *style, unsigned width, unsigned height)
 {
    unsigned y;
-   const uint16_t *recipe;
    uint32_t fill = style->fill;
    uint32_t ink = style->stroke;
    unsigned rs = image->supports_rgba ? 0 : 16, bs = 16 - rs;
@@ -75,37 +86,30 @@ static bool overlay_art_contours(struct texture_image *image,
          | ((fill >> 8) & 0xff00) | (((fill >> 8) & 255) << bs);
    uint32_t solid_ink = ((ink & 255) << 24) | ((ink >> 24) << rs)
          | ((ink >> 8) & 0xff00) | (((ink >> 8) & 255) << bs);
-   image->pixels = (uint32_t*)calloc(width * height, sizeof(*image->pixels));
-   if (!image->pixels)
-      return false;
-   recipe = overlay_art_edges(art->contours, image->pixels, width, height, 1);
-   overlay_art_edges(recipe, image->pixels, width, height, 2);
    for (y = 0; y < height; y++)
    {
-      unsigned x, state = 0;
+      unsigned x;
+      uint32_t state = 0;
       uint32_t *row = image->pixels + y * width;
-      for (x = 0; x < width; x++)
+      for (x = 0; x < width;)
       {
-         unsigned marks = row[x];
-         unsigned f = 0, k = 0, a, sample;
-         if (!marks && (state == 0 || state == 0x01010101u
-                  || (state & 0x02020202u) == 0x02020202u))
+         uint32_t mask = row[x];
+         unsigned f, k, a;
+         /* Low half holds fill samples, high half holds ink samples.
+          * Only crossings change the coverage of the following pixel. */
+         if (!mask && (state == 0 || state == 0xffffu
+                  || (state >> 16) == 0xffffu))
          {
-            row[x] = !state ? 0 : state == 0x01010101u ? solid_fill : solid_ink;
+            uint32_t color = !state ? 0 : state == 0xffffu ? solid_fill : solid_ink;
+            do
+               row[x++] = color;
+            while (x < width && !row[x]);
             continue;
          }
-         /* Each byte tracks one subpixel row. Count four rows together. */
-         for (sample = 0; sample < 4; sample++, marks >>= 2)
-         {
-            unsigned ink_rows, fill_rows;
-            state ^= marks & 0x03030303u;
-            ink_rows = (state >> 1) & 0x01010101u;
-            fill_rows = state & ~ink_rows & 0x01010101u;
-            k += (ink_rows * 0x01010101u) >> 24;
-            f += (fill_rows * 0x01010101u) >> 24;
-         }
-         k *= ink & 255;
-         f *= fill & 255;
+         mask ^= state;
+         state = gfx_icon_carry(mask);
+         k = gfx_icon_samples(mask >> 16) * (ink & 255);
+         f = gfx_icon_samples(mask & ~(mask >> 16) & 0xffffu) * (fill & 255);
          a = f + k;
          if (a)
          {
@@ -116,16 +120,31 @@ static bool overlay_art_contours(struct texture_image *image,
          }
          else
             row[x] = 0;
+         x++;
       }
    }
    image->width  = width;
    image->height = height;
    image->pix10  = false;
-   return true;
 }
 
 static const char *const primitives[] = {
-   "ring", "thumb", "circle", "square", "rounded-rect"
+   "ring", "thumb", "circle", "square", "rounded-rect", "star-circle",
+   "archive", "back", "add", "information", "keycap",
+   "button_c", "button_z", "button_triangle", "button_square",
+   "button_cross", "button_circle", "button_1", "button_2", "button_l", "button_r",
+   "button_i", "button_ii", "button_c_up", "button_c_down",
+   "button_c_left", "button_c_right", "button_screens", "button_iii", "button_iv",
+   "button_v", "button_vi", "button_d",
+   "label_SELECT", "label_RESET", "label_PAUSE", "label_TV_UP", "label_TV_DOWN",
+   "label_LEFT_UP", "label_LEFT_DOWN", "label_RIGHT_UP", "label_RIGHT_DOWN", "label_FIRE", "label_BOOST", "label_TRIG",
+   "label_X1", "label_X2", "label_X3", "label_X4",
+   "label_Y1", "label_Y2", "label_Y3", "label_Y4", "label_POWER", "label_SHAKE",
+   "round_L1", "round_R1", "round_L2", "round_R2",
+   "paddle-left", "paddle-right", "diamond", "hexagon", "octagon", "capsule",
+   "handlebar", "label_THROTTLE",
+   "wheel", "label_GAS", "label_BRAKE", "label_GEAR_DOWN", "label_GEAR_UP",
+   "label_HANDBRAKE"
 };
 
 static bool overlay_art_hex(const char *s, uint32_t *value)
@@ -154,7 +173,7 @@ bool input_overlay_v2_style_parse(const char *ref, struct overlay_v2_style *styl
 {
    size_t i, n;
    const char *suffix;
-   unsigned width = 0;
+   unsigned *percent;
    bool inverted = false;
    if (!ref || !style)
       return false;
@@ -181,6 +200,8 @@ bool input_overlay_v2_style_parse(const char *ref, struct overlay_v2_style *styl
    if (inverted)
       style->fill = 0xd7d7d7ffu;
    style->stroke = inverted ? 0x3f3f3fffu : 0xc0c0c0ffu;
+   style->gradient = false;
+   style->radius = OVERLAY_V2_DEFAULT_RADIUS; /* Original corner spans 65 of 240 units. */
    style->width = i == 0 ? 2 : 4;
    if (!suffix)
       return true;
@@ -188,17 +209,30 @@ bool input_overlay_v2_style_parse(const char *ref, struct overlay_v2_style *styl
          || !overlay_art_hex(suffix + 10, &style->stroke))
       return false;
    suffix += 19;
-   if (!*suffix)
-      return false;
-   for (; *suffix; suffix++)
+   percent = &style->width;
+   for (;;)
    {
       if (*suffix < '0' || *suffix > '9')
          return false;
-      width = width * 10 + (*suffix - '0');
-      if (width > 100)
+      *percent = 0;
+      do
+      {
+         *percent = *percent * 10 + (*suffix++ - '0');
+         if (*percent > 100)
+            return false;
+      } while (*suffix >= '0' && *suffix <= '9');
+      if (!*suffix)
+         break;
+      if (!strcmp(suffix, "/gradient"))
+      {
+         style->gradient = true;
+         break;
+      }
+      if (*suffix++ != '/' || percent == &style->radius ||
+            strcmp(style->kind, "rounded-rect"))
          return false;
+      percent = &style->radius;
    }
-   style->width = width;
    return true;
 }
 
@@ -214,82 +248,661 @@ bool input_overlay_v2_style_format(const struct overlay_v2_style *style,
       return false;
    n = snprintf(out, size, "@shape/%s/%08lx/%08lx/%u", style->kind,
          (unsigned long)style->fill, (unsigned long)style->stroke, style->width);
-   return n >= 0 && (size_t)n < size;
+   if (n < 0 || (size_t)n >= size)
+      return false;
+   if (!strcmp(style->kind, "rounded-rect") && style->radius != parsed.radius)
+   {
+      if (style->radius > 100)
+         return false;
+      out += n;
+      size -= n;
+      n = snprintf(out, size, "/%u", style->radius);
+      if (n < 0 || (size_t)n >= size)
+         return false;
+   }
+   if (style->gradient)
+   {
+      size -= n;
+      n = snprintf(out + n, size, "/gradient");
+      return n >= 0 && (size_t)n < size;
+   }
+   return true;
 }
 
-/* Signed distance tests in quarter pixels about the texture centre.
- * The rounded rectangle is the sum of an axis-aligned box and a disc. */
-static bool overlay_art_inside(int x, int y, int extent, int flat)
+/* Use the shorter axis for both end caps. Offset the scanline
+ * coordinates along the long axis by half the straight section. */
+static void overlay_art_capsule(uint32_t *pixels, unsigned width, unsigned height,
+      int extent, uint32_t layers)
 {
-   int radius;
-   if (extent <= 0 || x > extent || y > extent)
+   unsigned y, side = width < height ? width : height;
+   int radius = (int)side * extent / 16;
+   if (radius <= 0)
+      return;
+   for (y = 0; y < 2 * height; y++)
+   {
+      int dy = abs((int)(2 * y + 1) - (int)height * 2) - (int)(height - side) * 2;
+      int lo = 0, hi = radius;
+      unsigned left, right;
+      uint32_t *row, mask;
+      dy = dy > 0 ? dy * 8 : 0;
+      if (dy > radius)
+         continue;
+      while (lo < hi)
+      {
+         int mid = (lo + hi + 1) / 2;
+         if ((unsigned)mid * mid <= (unsigned)radius * radius - (unsigned)dy * dy)
+            lo = mid;
+         else
+            hi = mid - 1;
+      }
+      left = (side * 16 - lo + 7) / 16;
+      right = 2 * width - left;
+      row = pixels + (y >> 1) * width;
+      mask = layers << ((y & 1) * 8);
+      row[left >> 1] ^= mask * ((left & 1) ? 0xccu : 0xffu);
+      if (right < 2 * width)
+         row[right >> 1] ^= mask * ((right & 1) ? 0xccu : 0xffu);
+   }
+}
+
+/* Mark a rounded box on the original 2x2 grid. Duplicate each sample
+ * into a 2x2 block so the contour resolver can blend both layers. */
+static void overlay_art_box(uint32_t *pixels, unsigned width, unsigned height,
+      int extent, int flat, uint32_t layers)
+{
+   unsigned y;
+   if (extent <= 0)
+      return;
+   for (y = 0; y < 2 * height; y++)
+   {
+      int dy = abs((int)((2 * y + 1) * 2048 / height) - 4096);
+      int x = extent;
+      unsigned left, right;
+      uint32_t *row;
+      uint32_t mask;
+      if (dy > extent)
+         continue;
+      if (dy > flat)
+      {
+         int radius = extent - flat;
+         int limit = radius * radius - (dy - flat) * (dy - flat);
+         int lo = 0, hi = radius;
+         while (lo < hi)
+         {
+            int mid = (lo + hi + 1) / 2;
+            if (mid * mid <= limit)
+               lo = mid;
+            else
+               hi = mid - 1;
+         }
+         x = flat + lo;
+      }
+      /* Invert floor((2*s+1)*2048/width) for the inclusive interval
+       * [4096-x,4096+x]. The first excluded sample can be off the row. */
+      left  = ((4096 - x) * width + 2047) >> 12;
+      right = ((4097 + x) * width + 2047) >> 12;
+      if (left == right)
+         continue;
+      row = pixels + (y >> 1) * width;
+      mask = layers << ((y & 1) * 8);
+      row[left >> 1] ^= mask * ((left & 1) ? 0xccu : 0xffu);
+      if (right < 2 * width)
+         row[right >> 1] ^= mask * ((right & 1) ? 0xccu : 0xffu);
+   }
+}
+
+/* Three or four colours share a 4x2 sample grid. Each byte holds
+ * one contour so crossings and resolved pixels use the same storage. */
+static void overlay_art_resolve_palette(struct texture_image *image,
+      const uint32_t *colors, unsigned width, unsigned height)
+{
+   unsigned x, y, rs = image->supports_rgba ? 0 : 16;
+   for (y = 0; y < height; y++)
+   {
+      uint32_t *row = image->pixels + y * width;
+      uint32_t state = 0;
+      for (x = 0; x < width; x++)
+      {
+         uint32_t mask = row[x] ^ state;
+         bool uniform = !row[x];
+         unsigned left = 255, a = 0, r = 0, g = 0, b = 0;
+         unsigned i = OVERLAY_PATH_COLORS;
+         state = gfx_icon_carry(mask);
+         while (i && left && mask)
+         {
+            uint32_t color = colors[--i];
+            unsigned bits = (mask >> (i * 8)) & left;
+            unsigned weight = gfx_icon_samples(bits) * (color & 255);
+            left ^= bits;
+            a += weight;
+            r += weight * (color >> 24);
+            g += weight * ((color >> 16) & 255);
+            b += weight * ((color >> 8) & 255);
+         }
+         row[x] = a ? (((a + 4u) / 8) << 24) | ((r / a) << rs)
+               | ((g / a) << 8) | ((b / a) << (16 - rs)) : 0;
+         if (uniform)
+            while (x + 1 < width && !row[x + 1])
+            {
+               row[x + 1] = row[x];
+               x++;
+            }
+      }
+   }
+   image->width = width;
+   image->height = height;
+   image->pix10 = false;
+}
+
+/* Read the preset directly, retaining only the first and previous
+ * vertices. Even-odd coverage handles holes regardless of winding. */
+static bool overlay_art_path(const char *p, uint32_t *pixels,
+      unsigned width, unsigned height, uint32_t *colors, unsigned rows)
+{
+   static const char digits[] = OVERLAY_PATH_DIGITS;
+   unsigned remaining = OVERLAY_PATH_LIMIT, shift = 0, layer = 0;
+   for (;;)
+   {
+      unsigned n = 0;
+      int first_x = 0, first_y = 0, x = 0, y = 0;
+      while (*p && *p != '.' && *p != '/')
+      {
+         unsigned j, v = 0;
+         if (remaining < 4)
+            return false;
+         remaining -= 4;
+         for (j = 0; j < 4; j++)
+         {
+            const char *d;
+            if (!*p || !(d = strchr(digits, *p++)))
+               return false;
+            v = (v << 6) | (unsigned)(d - digits);
+         }
+         if (n++)
+            overlay_art_edge(pixels, width, height, shift, rows, x, y, v >> 12, v & 4095);
+         else
+         {
+            first_x = v >> 12;
+            first_y = v & 4095;
+         }
+         x = v >> 12;
+         y = v & 4095;
+      }
+      if (n < 3)
+         return false;
+      overlay_art_edge(pixels, width, height, shift, rows, x, y, first_x, first_y);
+      if (!*p)
+         return true;
+      if (*p == '/')
+      {
+         if (++layer >= OVERLAY_PATH_COLORS || remaining < 15
+               || strncmp(p, "/path/", 6)
+               || !overlay_art_hex(p + 6, colors + layer))
+            return false;
+         shift += rows * 4;
+         remaining -= 15;
+         p += 15;
+         continue;
+      }
+      if (!remaining)
+         return false;
+      remaining--;
+      p++;
+   }
+}
+
+/* Glyph paths use a 64-unit grid. Toggle ink samples directly in the
+ * round button's coverage buffer, including the holes in outlined symbols. */
+static void overlay_art_button_mark(const char *kind, uint32_t *pixels,
+      unsigned width, unsigned height)
+{
+   static const uint8_t c[] = {
+      21, 44,20, 40,24, 36,21, 30,21, 26,24, 24,29, 24,35, 26,40,
+      30,43, 36,43, 40,40, 44,44, 38,48, 29,48, 22,44, 18,36,
+      18,28, 22,20, 29,16, 38,16, 42,18, 0 };
+   static const uint8_t z[] = {
+      10, 20,16, 44,16, 44,21, 27,43, 44,43, 44,48, 20,48, 20,43,
+      37,21, 20,21, 0 };
+   static const uint8_t triangle[] = {
+      3, 32,12, 52,47, 12,47, 3, 32,21, 44,42, 20,42, 0 };
+   static const uint8_t square[] = {
+      4, 16,16, 48,16, 48,48, 16,48, 4, 21,21, 43,21, 43,43, 21,43, 0 };
+   static const uint8_t cross[] = {
+      12, 16,20, 20,16, 32,28, 44,16, 48,20, 36,32, 48,44, 44,48,
+      32,36, 20,48, 16,44, 28,32, 0 };
+   static const uint8_t roman_one[] = {
+      4, 29,16, 35,16, 35,48, 29,48, 0 };
+   static const uint8_t roman_two[] = {
+      4, 22,16, 28,16, 28,48, 22,48,
+      4, 36,16, 42,16, 42,48, 36,48, 0 };
+   static const uint8_t roman_three[] = {
+      4, 17,16, 23,16, 23,48, 17,48,
+      4, 29,16, 35,16, 35,48, 29,48,
+      4, 41,16, 47,16, 47,48, 41,48, 0 };
+   static const uint8_t roman_four[] = {
+      4, 14,16, 20,16, 20,48, 14,48,
+      7, 24,16, 30,16, 38,39, 46,16, 52,16, 41,48, 35,48, 0 };
+   static const uint8_t roman_five[] = {
+      7, 17,16, 24,16, 32,39, 40,16, 47,16, 35,48, 29,48, 0 };
+   static const uint8_t roman_six[] = {
+      7, 12,16, 18,16, 26,39, 34,16, 40,16, 29,48, 23,48,
+      4, 44,16, 50,16, 50,48, 44,48, 0 };
+   static const uint8_t d[] = {
+      8, 20,16, 32,16, 40,19, 45,26, 45,38, 40,45, 32,48, 20,48,
+      8, 26,21, 32,21, 37,24, 39,29, 39,35, 37,40, 32,43, 26,43, 0 };
+   static const uint8_t one[] = {
+      11, 21,23, 31,16, 36,16, 36,43, 44,43, 44,48, 21,48, 21,43,
+      30,43, 30,23, 24,27, 0 };
+   static const uint8_t two[] = {
+      23, 20,23, 24,18, 30,16, 36,16, 42,19, 44,24, 44,28, 41,33,
+      29,43, 44,43, 44,48, 20,48, 20,44, 36,30, 38,27, 38,24,
+      36,22, 33,21, 30,21, 27,22, 24,26, 22,25, 21,24, 0 };
+   /* Narrow letters compensate for the wide shoulder buttons. */
+   static const uint8_t left[] = {
+      6, 26,15, 30,15, 30,43, 39,43, 39,49, 26,49, 0 };
+   static const uint8_t right[] = {
+      11, 25,15, 34,15, 38,20, 38,29, 35,34, 40,49, 35,49, 31,35,
+      29,35, 29,49, 25,49,
+      6, 29,21, 33,21, 34,23, 34,27, 33,29, 29,29, 0 };
+   static const uint8_t up[] = { 3, 32,14, 50,44, 14,44, 0 };
+   static const uint8_t down[] = { 3, 32,50, 50,20, 14,20, 0 };
+   static const uint8_t west[] = { 3, 14,32, 44,14, 44,50, 0 };
+   static const uint8_t east[] = { 3, 50,32, 20,14, 20,50, 0 };
+   static const uint8_t screens[] = {
+      4, 17,12, 47,12, 47,30, 17,30, 4, 21,16, 43,16, 43,26, 21,26,
+      4, 17,34, 47,34, 47,52, 17,52, 4, 21,38, 43,38, 43,48, 21,48, 0 };
+   const uint8_t *p = !strcmp(kind, "button_screens") ? screens :
+         !strcmp(kind, "button_c_up") ? up :
+         !strcmp(kind, "button_c_down") ? down :
+         !strcmp(kind, "button_c_left") ? west :
+         !strcmp(kind, "button_c_right") ? east :
+         !strcmp(kind, "button_i") ? roman_one :
+         !strcmp(kind, "button_ii") ? roman_two :
+         !strcmp(kind, "button_iii") ? roman_three :
+         !strcmp(kind, "button_iv") ? roman_four :
+         !strcmp(kind, "button_v") ? roman_five :
+         !strcmp(kind, "button_vi") ? roman_six :
+         !strcmp(kind, "button_d") ? d :
+         !strcmp(kind, "button_1") ? one :
+         !strcmp(kind, "button_2") ? two :
+         !strcmp(kind, "button_l") ? left :
+         !strcmp(kind, "button_r") ? right :
+         !strcmp(kind, "button_c") ? c :
+         !strcmp(kind, "button_z") ? z :
+         !strcmp(kind, "button_triangle") ? triangle :
+         !strcmp(kind, "button_square") ? square : cross;
+   if (!strcmp(kind, "button_circle"))
+   {
+      overlay_art_box(pixels, width, height, 2304, 0, 0x10000u);
+      overlay_art_box(pixels, width, height, 1664, 0, 0x10000u);
+      return;
+   }
+   while (*p)
+   {
+      unsigned n = *p++;
+      const uint8_t *prev = p + (n - 1) * 2;
+      for (; n; n--, p += 2)
+      {
+         overlay_art_edge(pixels, width, height, 16, 4,
+               prev[0] * 64, prev[1] * 64, p[0] * 64, p[1] * 64);
+         prev = p;
+      }
+   }
+}
+
+/* Fixed console legends. Each column encodes seven rows, top bit first.
+ * Mark the vertical edges straight into the button's ink coverage layer. */
+static void overlay_art_legend(const char *text, uint32_t *pixels,
+      unsigned width, unsigned height)
+{
+   static const char alphabet[] = "ABCEFGHILOPRSTUV^v1234XYWKDN";
+   static const uint8_t columns[][5] = {
+      {63,72,72,72,63}, {127,73,73,73,54}, {62,65,65,65,34},
+      {127,73,73,73,65}, {127,72,72,72,64}, {62,65,73,73,46},
+      {127,8,8,8,127}, {0,65,127,65,0}, {127,1,1,1,1}, {62,65,65,65,62},
+      {127,72,72,72,48}, {127,72,76,74,49}, {49,73,73,73,70},
+      {64,64,127,64,64}, {126,1,1,1,126}, {120,6,1,6,120},
+      {16,32,127,32,16}, {4,2,127,2,4},
+      {0,33,127,1,0}, {33,67,69,73,49}, {34,65,73,73,54}, {12,20,36,127,4},
+      {99,20,8,20,99}, {96,16,15,16,96}, {126,1,14,1,126}, {127,8,20,34,65},
+      {127,65,65,34,28}, {127,48,8,6,127}
+   };
+   const char *suffix = strchr(text, '_');
+   int cells = (int)(suffix ? (size_t)(suffix - text) + 1 : strlen(text)) * 6 - 1;
+   int step = cells > 20 ? 3200 / cells : cells == 11 ? 224 : 154;
+   int row_step = !strcmp(text, "BRAKE") || !strcmp(text, "GAS") ||
+         !strcmp(text, "THROTTLE") ? 100 :
+         !strcmp(text, "HANDBRAKE") ? 216 : 300;
+   int x = (4096 - cells * step) / 2;
+   for (; *text; text++, x += 6 * step)
+   {
+      const char *letter = strchr(alphabet, text == suffix ?
+            (text[1] == 'U' ? '^' : 'v') : *text);
+      unsigned row, col;
+      if (!letter)
+         continue;
+      for (row = 0; row < 7; row++)
+      {
+         bool inside = false;
+         for (col = 0; col <= 5; col++)
+         {
+            bool set = col < 5 && (columns[letter - alphabet][col] & (64 >> row));
+            if (inside != set)
+            {
+               int x0 = x + col * step;
+               int y0 = 2048 - 7 * row_step / 2 + row * row_step;
+               overlay_art_edge(pixels, width, height, 16, 4, x0, y0, x0, y0 + row_step);
+               inside = set;
+            }
+         }
+      }
+      if (text == suffix)
+         break;
+   }
+}
+
+/* Fade the stroke into the face from each silhouette edge. Alpha is
+ * immutable so all four sweeps can use the destination as their mask. */
+static void overlay_art_gradient(struct texture_image *image, uint32_t stroke)
+{
+   unsigned w = image->width, h = image->height, pass;
+   unsigned reach = (w < h ? w : h) / 4 + 1;
+   unsigned rs = image->supports_rgba ? 0 : 16;
+   uint32_t ink = ((stroke >> 24) << rs) | ((stroke >> 8) & 0xff00)
+         | (((stroke >> 8) & 255) << (16 - rs));
+   for (pass = 0; pass < 4; pass++)
+   {
+      unsigned lines = pass < 2 ? h : w;
+      unsigned length = pass < 2 ? w : h;
+      unsigned stride = pass < 2 ? 1 : w;
+      unsigned i;
+      for (i = 0; i < lines; i++)
+      {
+         unsigned j, dist = 0, start = pass < 2 ? i * w : i;
+         for (j = 0; j < length; j++)
+         {
+            unsigned k = pass & 1 ? length - 1 - j : j;
+            uint32_t *p = image->pixels + start + k * stride;
+            if (!(*p >> 24))
+               dist = 0;
+            else if (dist < reach)
+            {
+               unsigned a = (reach - dist++) * 192 / reach;
+               unsigned b = 256 - a;
+               *p = (*p & 0xff000000u)
+                  | ((((*p & 0xff00ff) * b + (ink & 0xff00ff) * a) >> 8) & 0xff00ff)
+                  | ((((*p & 0xff00) * b + (ink & 0xff00) * a) >> 8) & 0xff00);
+            }
+         }
+      }
+   }
+}
+
+static bool overlay_art_render(struct texture_image *image, const char *name,
+      unsigned width, unsigned height, uint32_t *tile)
+{
+   struct overlay_v2_style style;
+   const struct overlay_contour_art *art = NULL;
+   size_t i;
+   if (!name || width > 4096 || height > 4096 || ((width == 0) != (height == 0)))
       return false;
-   if (flat >= extent)
+   if (!strncmp(name, "@shape/", 7))
+      name += 7;
+   if (!strncmp(name, "path/", 5))
+   {
+      uint32_t colors[OVERLAY_PATH_COLORS] = {0};
+      const char *next;
+      unsigned rows = 4;
+      if (!overlay_art_hex(name + 5, colors))
+         return false;
+      next = strstr(name + 14, "/path/");
+      if (next && strstr(next + 6, "/path/"))
+         rows = 2;
+      if (!width)
+         width = height = 256;
+      image->pixels = tile ? tile : (uint32_t*)calloc(width * height, sizeof(uint32_t));
+      if (!image->pixels || !overlay_art_path(name + 14, image->pixels,
+               width, height, colors, rows))
+      {
+         if (!tile)
+            free(image->pixels);
+         image->pixels = NULL;
+         return false;
+      }
+      if (rows == 2)
+         overlay_art_resolve_palette(image, colors, width, height);
+      else
+      {
+         style.fill = colors[0];
+         style.stroke = colors[1];
+         overlay_art_resolve(image, &style, width, height);
+      }
       return true;
-   radius = extent - flat;
-   x = x > flat ? x - flat : 0;
-   y = y > flat ? y - flat : 0;
-   return x * x + y * y <= radius * radius;
+   }
+   if (!input_overlay_v2_style_parse(name, &style))
+      return false;
+   for (i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
+      if (!strcmp(controls[i].name, style.kind))
+      {
+         art = &controls[i];
+         break;
+      }
+   if (!width)
+   {
+      width  = art ? art->width  : 128;
+      height = art ? art->height : 128;
+   }
+   image->pixels = tile ? tile : (uint32_t*)calloc(width * height, sizeof(*image->pixels));
+   if (!image->pixels)
+      return false;
+   if (art)
+   {
+      const uint16_t *recipe = overlay_art_edges(contour_points, art->contours,
+            image->pixels, width, height, 0);
+      overlay_art_edges(contour_points, recipe, image->pixels, width, height, 16);
+   }
+   else if (!strcmp(style.kind, "capsule"))
+   {
+      overlay_art_capsule(image->pixels, width, height, 240, 0x10000u);
+      overlay_art_capsule(image->pixels, width, height,
+            240 - (int)((style.width * 512 + 50) / 100), 0x10001u);
+   }
+   else if (!strncmp(style.kind, "paddle-", 7) || !strcmp(style.kind, "diamond") ||
+         !strcmp(style.kind, "hexagon") || !strcmp(style.kind, "octagon"))
+   {
+      /* Mirror one curved cap, drawing its border and face directly
+       * into the two coverage layers used by the other primitives. */
+      static const int8_t paddle[][2] = {
+         {-117, 52}, {-110, 17}, {-96,-16}, {-75,-47}, {-48,-73},
+         {-17,-94}, {17,-109}, {52,-117}, {73,-116}, {92,-108},
+         {107,-93}, {115,-74}, {116,-53}, {110,-33}, {97,-16},
+         {78,-5}, {51,2}, {32,11}, {15,25}, {3,43}, {-4,67},
+         {-11,87}, {-26,104}, {-46,114}, {-68,116}, {-88,109},
+         {-105,95}, {-115,75}
+      };
+      static const int8_t diamond[][2] = {{0,-120},{120,0},{0,120},{-120,0}};
+      static const int8_t hexagon[][2] = {
+         {-60,-104},{60,-104},{120,0},{60,104},{-60,104},{-120,0}
+      };
+      static const int8_t octagon[][2] = {
+         {-50,-120},{50,-120},{120,-50},{120,50},
+         {50,120},{-50,120},{-120,50},{-120,-50}
+      };
+      const int8_t (*points)[2] = !strcmp(style.kind, "diamond") ? diamond :
+            !strcmp(style.kind, "hexagon") ? hexagon :
+            !strcmp(style.kind, "octagon") ? octagon : paddle;
+      unsigned count = points == diamond ? 4 : points == hexagon ? 6 :
+            points == octagon ? 8 : sizeof(paddle) / sizeof(*paddle);
+      int mirror = !strcmp(style.kind, "paddle-left") ? -1 : 1;
+      unsigned pass;
+      for (pass = 0; pass < 3; pass++)
+      {
+         int radius = pass ? 1920 - (int)style.width * 41 : 1920;
+         unsigned j, prev = count - 1;
+         if (radius <= 0)
+            break;
+         for (j = 0; j < count; prev = j++)
+            overlay_art_edge(image->pixels, width, height, pass == 2 ? 0 : 16, 4,
+                  2048 + mirror * points[prev][0] * radius / 120,
+                  2048 + points[prev][1] * radius / 120,
+                  2048 + mirror * points[j][0] * radius / 120,
+                  2048 + points[j][1] * radius / 120);
+      }
+   }
+   else if (!strcmp(style.kind, "keycap"))
+   {
+      /* 15 units of padding and a two-unit rim on a 256-unit key. */
+      overlay_art_box(image->pixels, width, height, 113 * 32, 96 * 32, 0x10000u);
+      overlay_art_box(image->pixels, width, height, 111 * 32, 96 * 32, 0x10001u);
+   }
+   else if (!strcmp(style.kind, "archive") || !strcmp(style.kind, "back")
+         || !strcmp(style.kind, "add") || !strcmp(style.kind, "information"))
+   {
+      /* Pack the 192-unit icon grid into the renderer's 12-bit coordinates.
+       * The archive lid, body and handle share one even-odd layer. */
+#define ICON_POS(v) (((v) * 4095 + 96) / 192)
+#define ICON_PT(x,y) (ICON_POS(x) >> 4), (((ICON_POS(x) & 15) << 4) | (ICON_POS(y) >> 8)), (ICON_POS(y) & 255)
+      static const uint8_t archive[] = {
+         4, ICON_PT(24,24), ICON_PT(168,24), ICON_PT(168,56), ICON_PT(24,56),
+         4, ICON_PT(32,64), ICON_PT(160,64), ICON_PT(160,168), ICON_PT(32,168),
+         12, ICON_PT(72,104), ICON_PT(72,96), ICON_PT(73,93), ICON_PT(74,90),
+         ICON_PT(77,89), ICON_PT(80,88), ICON_PT(112,88), ICON_PT(115,89),
+         ICON_PT(118,90), ICON_PT(119,93), ICON_PT(120,96), ICON_PT(120,104)
+      };
+      static const uint8_t back[] = {
+         9, ICON_PT(64,96), ICON_PT(96,64), ICON_PT(102,70),
+         ICON_PT(80,92), ICON_PT(128,92), ICON_PT(128,100),
+         ICON_PT(80,100), ICON_PT(102,122), ICON_PT(96,128)
+      };
+      static const uint8_t add[] = {
+         12, ICON_PT(88,40), ICON_PT(104,40), ICON_PT(104,88), ICON_PT(152,88),
+         ICON_PT(152,104), ICON_PT(104,104), ICON_PT(104,152), ICON_PT(88,152),
+         ICON_PT(88,104), ICON_PT(40,104), ICON_PT(40,88), ICON_PT(88,88)
+      };
+      static const uint8_t info[] = {
+         4, ICON_PT(88,56), ICON_PT(104,56), ICON_PT(104,72), ICON_PT(88,72),
+         4, ICON_PT(88,88), ICON_PT(104,88), ICON_PT(104,136), ICON_PT(88,136)
+      };
+#undef ICON_PT
+#undef ICON_POS
+      static const uint16_t layers[] = {0, 13, 26, 65535};
+      static const uint16_t holes[] = {0, 13, 65535};
+      const uint8_t *points = !strcmp(style.kind, "archive") ? archive
+            : !strcmp(style.kind, "back") ? back
+            : !strcmp(style.kind, "add") ? add : info;
+      static const uint16_t single[] = {0, 65535};
+      if (points == info)
+         overlay_art_box(image->pixels, width, height, 3413, 0, 1);
+      overlay_art_edges(points, points == archive ? layers : points == info ? holes : single,
+            image->pixels, width, height, 0);
+   }
+#define ART_PT(x, y) ((x) >> 4), ((((x) & 15) << 4) | ((y) >> 8)), ((y) & 255)
+   else if (!strcmp(style.kind, "handlebar"))
+   {
+      /* Bent bar, clutch and brake levers, with inset rubber grips. */
+      static const uint8_t bar[] = {
+         12, ART_PT(144,1120), ART_PT(1110,1120), ART_PT(1690,1900),
+         ART_PT(2406,1900), ART_PT(2986,1120), ART_PT(3952,1120),
+         ART_PT(3952,1680), ART_PT(3030,1680), ART_PT(2610,2240),
+         ART_PT(1486,2240), ART_PT(1066,1680), ART_PT(144,1680),
+         4, ART_PT(224,700), ART_PT(1050,930), ART_PT(1050,1080), ART_PT(224,860),
+         4, ART_PT(3872,700), ART_PT(3046,930), ART_PT(3046,1080), ART_PT(3872,860)
+      };
+      static const uint8_t grips[] = {
+         4, ART_PT(260,1230), ART_PT(960,1230), ART_PT(960,1570), ART_PT(260,1570),
+         4, ART_PT(3136,1230), ART_PT(3836,1230), ART_PT(3836,1570), ART_PT(3136,1570)
+      };
+      static const uint16_t outline[] = {0, 37, 50, 65535};
+      static const uint16_t inset[] = {0, 13, 65535};
+      overlay_art_edges(bar, outline, image->pixels, width, height, 16);
+      overlay_art_edges(grips, inset, image->pixels, width, height, 16);
+      overlay_art_edges(grips, inset, image->pixels, width, height, 0);
+   }
+   else if (!strcmp(style.kind, "star-circle"))
+   {
+      /* Material-style 24-unit disc with a five-point knockout. Toggle
+       * the star in the same coverage layer to keep its centre clear. */
+      static const uint8_t star[] = {
+         10, ART_PT(2048, 896), ART_PT(2389, 1640),
+         ART_PT(3220, 1700), ART_PT(2560, 2250),
+         ART_PT(2750, 3040), ART_PT(2048, 2610),
+         ART_PT(1346, 3040), ART_PT(1536, 2250),
+         ART_PT(876, 1700), ART_PT(1707, 1640)
+      };
+      static const uint16_t recipe[] = {0, 65535};
+      overlay_art_box(image->pixels, width, height, 3413, 0, 1);
+      overlay_art_edges(star, recipe, image->pixels, width, height, 0);
+   }
+   else
+   {
+      bool legend = !strncmp(style.kind, "label_", 6);
+      int flat = !strcmp(style.kind, "square") ? 240
+         : !strcmp(style.kind, "rounded-rect") ? 240 - (int)((style.radius * 240 + 50) / 100)
+         : (legend ||
+            !strcmp(style.kind, "button_l") || !strcmp(style.kind, "button_r") ? 175 : 0);
+      int inner = 240 - (int)((style.width * 512 + 50) / 100);
+      /* The outer box paints ink. The inner box toggles ink off and
+       * fill on. Transparent primitives have always stored zero RGB. */
+      overlay_art_box(image->pixels, width, height, 240 * 16, flat * 16, 0x10000u);
+      overlay_art_box(image->pixels, width, height, inner * 16, flat * 16, 0x10001u);
+      if (!strcmp(style.kind, "wheel"))
+      {
+         /* Three spokes inside the rim. */
+         static const uint16_t recipe[] = {0, 65535};
+         static const uint8_t spokes[] = {
+            8, ART_PT(375,1872), ART_PT(3721,1872),
+            ART_PT(3721,2150), ART_PT(2340,2400),
+            ART_PT(2180,3721), ART_PT(1916,3721),
+            ART_PT(1756,2400), ART_PT(375,2150)
+         };
+         overlay_art_edges(spokes, recipe, image->pixels, width, height, 16);
+      }
+#undef ART_PT
+      else if (legend || !strncmp(style.kind, "round_", 6))
+         overlay_art_legend(style.kind + 6, image->pixels, width, height);
+      else if (!strncmp(style.kind, "button_", 7))
+         overlay_art_button_mark(style.kind, image->pixels, width, height);
+      if (!(style.fill & 255))
+         style.fill = 0;
+      if (!(style.stroke & 255))
+         style.stroke = 0;
+   }
+   overlay_art_resolve(image, &style, width, height);
+   if (!strcmp(style.kind, "keycap"))
+   {
+      /* Shade the top lip in place, keeping the resolved alpha. */
+      unsigned y;
+      for (y = (17 * height + 128) / 256; y < (19 * height + 128) / 256; y++)
+      {
+         unsigned x;
+         for (x = (32 * width + 128) / 256; x < (224 * width + 128) / 256; x++)
+         {
+            uint32_t *p = image->pixels + y * width + x;
+            unsigned shift;
+            for (shift = 0; shift < 24; shift += 8)
+            {
+               unsigned c = (*p >> shift) & 255;
+               *p += (c > 235 ? 255 - c : 20) << shift;
+            }
+         }
+      }
+   }
+   if (style.gradient)
+      overlay_art_gradient(image, style.stroke);
+   return true;
+}
+
+bool input_overlay_v2_render_tile(uint32_t *pixels, const char *name)
+{
+   struct texture_image image = {0};
+   memset(pixels, 0, 32 * 32 * sizeof(*pixels));
+   return overlay_art_render(&image, name, 32, 32, pixels);
 }
 
 bool input_overlay_v2_render_art_sized(struct texture_image *image, const char *name,
       unsigned width, unsigned height)
 {
-   struct overlay_v2_style style;
-   unsigned x, y;
-   int flat, inner;
-   unsigned rs = image->supports_rgba ? 0 : 16;
-   unsigned bs = 16 - rs;
-   if (!name || width > 4096 || height > 4096 || ((width == 0) != (height == 0)))
-      return false;
-   if (!strncmp(name, "@shape/", 7))
-      name += 7;
-   if (!input_overlay_v2_style_parse(name, &style))
-      return false;
-   {
-      size_t i;
-      for (i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
-         if (!strcmp(controls[i].name, style.kind))
-            return overlay_art_contours(image, &controls[i], &style,
-                  width ? width : controls[i].width, height ? height : controls[i].height);
-   }
-   flat = !strcmp(style.kind, "square") ? 240
-      : (!strcmp(style.kind, "rounded-rect") ? 175 : 0);
-   inner = 240 - (int)((style.width * 512 + 50) / 100);
-   if (!width)
-      width = height = 128;
-   image->pixels = (uint32_t*)malloc(width * height * sizeof(*image->pixels));
-   if (!image->pixels)
-      return false;
-   for (y = 0; y < height; y++)
-      for (x = 0; x < width; x++)
-      {
-         unsigned sx, sy, alpha = 0, red = 0, green = 0, blue = 0;
-         for (sy = 0; sy < 2; sy++)
-            for (sx = 0; sx < 2; sx++)
-            {
-               int dx = abs((int)((4 * x + 2 * sx + 1) * 2048 / width) - 4096);
-               int dy = abs((int)((4 * y + 2 * sy + 1) * 2048 / height) - 4096);
-               uint32_t c;
-               unsigned a;
-               if (!overlay_art_inside(dx, dy, 240 * 16, flat * 16))
-                  continue;
-               c = overlay_art_inside(dx, dy, inner * 16, flat * 16)
-                  ? style.fill : style.stroke;
-               a = c & 255;
-               alpha += a;
-               red   += a * (c >> 24);
-               green += a * ((c >> 16) & 255);
-               blue  += a * ((c >> 8) & 255);
-            }
-         image->pixels[y * width + x] = alpha
-            ? ((uint32_t)((alpha + 2) / 4) << 24) | ((red / alpha) << rs)
-               | ((green / alpha) << 8) | ((blue / alpha) << bs) : 0;
-      }
-   image->width  = width;
-   image->height = height;
-   image->pix10  = false;
-   return true;
+   return overlay_art_render(image, name, width, height, NULL);
 }
 
 bool input_overlay_v2_render_art(struct texture_image *image, const char *name)

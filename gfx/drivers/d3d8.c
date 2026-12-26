@@ -32,6 +32,7 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <retro_inline.h>
+#include "../common/video_mvp.h"
 
 #include <formats/image.h>
 #include <compat/strl.h>
@@ -40,7 +41,7 @@
 #include <string/stdstring.h>
 #include <retro_math.h>
 #include <encodings/utf.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 
 #include <d3d8.h>
 
@@ -68,6 +69,8 @@
 
 #include "../font_driver.h"
 #include "../gfx_display.h"
+#include "../gfx_instrument.h"
+#include "../video_frame_held.h"
 #ifdef HAVE_GFX_WIDGETS
 #include "../gfx_widgets.h"
 #endif
@@ -114,6 +117,7 @@ typedef struct d3d8_video
 {
    overlay_t *menu;
    void *renderchain_data;
+   void *kept_chain;            /* renderchain_data, while a reset runs */
 
    struct video_viewport vp;
    struct video_shader shader;
@@ -124,6 +128,12 @@ typedef struct d3d8_video
    LPDIRECT3DDEVICE8 dev;
    LPDIRECT3D8 d3d8;
    D3DVIEWPORT8 out_vp;
+#ifndef _XBOX
+   LPDIRECT3DSURFACE8 read_surface;
+   unsigned read_width, read_height;
+   bool read_recording;
+   D3DFORMAT read_format;
+#endif
 
    char *shader_path;
 
@@ -157,9 +167,7 @@ typedef struct d3d8_video
    size_t overlays_size;
    unsigned cur_mon_id;
    unsigned dev_rotation;
-   math_matrix_4x4 mvp; /* float alignment */
    math_matrix_4x4 mvp_rotate; /* float alignment */
-   math_matrix_4x4 mvp_transposed; /* float alignment */
 
    bool keep_aspect;
    bool should_resize;
@@ -239,6 +247,12 @@ typedef struct d3d8_renderchain
    /* The frame the texture holds as the core wrote it there, so a redraw
     * of it uploads nothing; NULL once anything else is written */
    const uint8_t *held;
+   /* Where in the texture it lies: its corner at lent_pitch, but for a
+    * window the views read where the core pushed it */
+   size_t held_off;
+   unsigned held_pitch;
+   /* The frame last copied in, for its redraws */
+   video_frame_held_t copied;
    unsigned last_dims;
    void *vertex_decl;
    unsigned tex_dims;
@@ -457,19 +471,16 @@ static void *d3d8_texture_new(LPDIRECT3DDEVICE8 dev,
    return NULL;
 }
 
-static void d3d8_set_mvp(void *data, const void *mat_data)
+static const math_matrix_4x4 d3d8_ortho = {{
+   2,0,0,0, 0,2,0,0, 0,0,1,0, -1,-1,0,1
+}};
+
+static void d3d8_set_world(LPDIRECT3DDEVICE8 dev, const D3DMATRIX *world)
 {
-   math_matrix_4x4 matrix;
-   LPDIRECT3DDEVICE8 d3dr     = (LPDIRECT3DDEVICE8)data;
-
-   matrix_4x4_identity(matrix);
-
-   IDirect3DDevice8_SetTransform(d3dr,
-         D3DTS_PROJECTION, (D3DMATRIX*)&matrix);
-   IDirect3DDevice8_SetTransform(d3dr,
-         D3DTS_VIEW, (D3DMATRIX*)&matrix);
-   matrix_4x4_transpose(matrix, (*(const math_matrix_4x4*)mat_data));
-   IDirect3DDevice8_SetTransform(d3dr, D3DTS_WORLD, (D3DMATRIX*)&matrix);
+   static const math_matrix_4x4 identity = VIDEO_MVP_IDENTITY;
+   IDirect3DDevice8_SetTransform(dev, D3DTS_PROJECTION, (const D3DMATRIX*)&identity);
+   IDirect3DDevice8_SetTransform(dev, D3DTS_VIEW, (const D3DMATRIX*)&identity);
+   IDirect3DDevice8_SetTransform(dev, D3DTS_WORLD, world);
 }
 
 static void d3d8_set_vertices(
@@ -566,10 +577,73 @@ static void d3d8_clear_past(d3d8_renderchain_t *chain, unsigned dims)
    IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)chain->tex, 0);
 }
 
+/* Whether @frame lies in the loan */
+static bool d3d8_sw_fb_lies_in(const d3d8_renderchain_t *chain,
+      const void *frame, unsigned width, unsigned height, unsigned pitch)
+{
+   const uint8_t *src = (const uint8_t*)frame;
+   size_t row         = (size_t)width * chain->pixel_size;
+   return chain->lent && src >= chain->lent && height && row <= pitch
+      && width  <= VIDEO_SCALE_W(chain->lent_dims)
+      && height <= VIDEO_SCALE_H(chain->lent_dims)
+      && (size_t)(src - chain->lent) + (size_t)(height - 1) * pitch + row
+         <= (size_t)(VIDEO_SCALE_H(chain->lent_dims) - 1) * chain->lent_pitch
+          + (size_t)VIDEO_SCALE_W(chain->lent_dims) * chain->pixel_size;
+}
+
+/* A frame that lies in the loan, @off into it, to the texture's corner,
+ * and what the core drew past it cleared, all under the loan's lock */
+static void d3d8_sw_fb_settle(d3d8_renderchain_t *chain, size_t off,
+      unsigned width, unsigned height, unsigned pitch)
+{
+   uint8_t *bits      = chain->lent;
+   size_t dst_pitch   = chain->lent_pitch;
+   size_t row         = (size_t)width * chain->pixel_size;
+   size_t lent_row    = (size_t)VIDEO_SCALE_W(chain->lent_dims)
+      * chain->pixel_size;
+   unsigned lent_h    = VIDEO_SCALE_H(chain->lent_dims);
+   unsigned dims      = VIDEO_SCALE_PACK(width, height);
+   bool past          = chain->content_dims != dims
+      && (  !chain->content_dims
+         || VIDEO_SCALE_W(chain->content_dims) > VIDEO_SCALE_W(chain->lent_dims)
+         || VIDEO_SCALE_H(chain->content_dims) > lent_h);
+   unsigned y;
+
+   /* Rows at a pitch of their own may run past the loan's
+    * right edge */
+   if (pitch % dst_pitch)
+      past = true;
+   if (off || pitch != dst_pitch)
+   {
+      unsigned split = height;
+      /* Rows closer together than the texture's: from the split on each
+       * lands past where it is read, and the last goes first */
+      if (pitch < dst_pitch && off / (dst_pitch - pitch) + 1 < height)
+         split = (unsigned)(off / (dst_pitch - pitch)) + 1;
+      for (y = 0; y < split; y++)
+         memmove(bits + y * dst_pitch, bits + off + (size_t)y * pitch, row);
+      for (y = height; y-- > split;)
+         memmove(bits + y * dst_pitch, bits + off + (size_t)y * pitch, row);
+   }
+   if (row < lent_row)
+      for (y = 0; y < height; y++)
+         memset(bits + y * dst_pitch + row, 0, lent_row - row);
+   for (y = height; y < lent_h; y++)
+      memset(bits + y * dst_pitch, 0, lent_row);
+
+   d3d8_sw_fb_unlock(chain);
+   if (past)
+      d3d8_clear_past(chain, dims);
+   chain->content_dims = dims;
+   chain->held_off     = 0;
+   chain->held_pitch   = chain->lent_pitch;
+}
+
 static void d3d8_blit_to_texture(
       d3d8_renderchain_t *chain,
       const void *frame,
-      unsigned width, unsigned height, unsigned pitch)
+      unsigned width, unsigned height, unsigned pitch,
+      const video_frame_info_t *info)
 {
    D3DLOCKED_RECT lr;
    RECT r;
@@ -585,24 +659,35 @@ static void d3d8_blit_to_texture(
    /* Set the texture to NULL so D3D doesn't complain about it being in use... */
    IDirect3DDevice8_SetTexture(d3dr, 0, NULL);
 
-   /* Written where the upload would have copied to: nothing to copy */
-   if (     chain->lent
-         && (const uint8_t*)frame == chain->lent
-         && pitch  == chain->lent_pitch
-         && width  <= VIDEO_SCALE_W(chain->lent_dims)
-         && height <= VIDEO_SCALE_H(chain->lent_dims))
+   /* Written into the texture by the core: nothing to upload from */
+   if (d3d8_sw_fb_lies_in(chain, frame, width, height, pitch))
    {
-      d3d8_sw_fb_unlock(chain);
-      if (chain->content_dims != dims)
-         d3d8_clear_past(chain, dims);
-      chain->content_dims = dims;
-      chain->held      = (const uint8_t*)frame;
+      GFX_INSTR_INC(GFX_INSTR_FRAME_LENT_WINDOW);
+      d3d8_sw_fb_settle(chain, (size_t)((const uint8_t*)frame - chain->lent),
+            width, height, pitch);
+      chain->held   = (const uint8_t*)frame;
+      chain->copied.held_src = NULL;
       return;
    }
    /* The frame the texture already holds, drawn again */
-   if (     !chain->lent && chain->held
-         && (const uint8_t*)frame == chain->held
-         && chain->content_dims == dims)
+   if (!chain->lent && chain->held && (const uint8_t*)frame == chain->held)
+   {
+      if (     chain->content_dims == dims && !chain->held_off
+            && chain->held_pitch == chain->lent_pitch)
+         return;
+      /* As the views left it: settled now */
+      lr.pBits = NULL;
+      if (IDirect3DTexture8_LockRect(tex, 0, &lr, NULL,
+               D3DLOCK_NOSYSLOCK) == D3D_OK && lr.pBits)
+      {
+         chain->lent = (uint8_t*)lr.pBits;
+         d3d8_sw_fb_settle(chain, chain->held_off, width, height,
+               chain->held_pitch);
+      }
+      return;
+   }
+   if (     !chain->lent && chain->content_dims == dims
+         && video_frame_held_is(&chain->copied, frame, dims, pitch, info))
       return;
    /* A loan the core did not push: what it left is overwritten below */
    if (chain->lent)
@@ -610,7 +695,8 @@ static void d3d8_blit_to_texture(
       d3d8_sw_fb_unlock(chain);
       chain->content_dims = 0;
    }
-   chain->held = NULL;
+   chain->held   = NULL;
+   chain->copied.held_src = NULL;
 
    if (chain->content_dims != dims)
    {
@@ -624,6 +710,7 @@ static void d3d8_blit_to_texture(
       chain->content_dims = dims;
    }
 
+   GFX_INSTR_INC(GFX_INSTR_FRAME_COPY_HOST);
    /* Only the frame's rectangle: a managed texture sends what was locked */
    r.left   = 0;
    r.top    = 0;
@@ -638,8 +725,59 @@ static void d3d8_blit_to_texture(
          memcpy((uint8_t*)lr.pBits + (size_t)y * lr.Pitch,
                (const uint8_t*)frame + (size_t)y * pitch, row);
       IDirect3DTexture8_UnlockRect(tex, 0);
+      video_frame_held_set(&chain->copied, frame, dims, pitch, info);
    }
 }
+
+#ifdef D3D8_VIEWS
+/* Where the views read @frame: in the texture, locked until
+ * d3d8_sw_fb_read_end, where it holds a frame the core wrote there */
+static const uint8_t *d3d8_sw_fb_read_begin(d3d8_renderchain_t *chain,
+      const void *frame, unsigned *pitch, bool *locked)
+{
+   D3DLOCKED_RECT lr;
+   *locked = false;
+   if (chain->lent || !chain->held || (const uint8_t*)frame != chain->held)
+      return (const uint8_t*)frame;
+   lr.pBits = NULL;
+   if (IDirect3DTexture8_LockRect((LPDIRECT3DTEXTURE8)chain->tex, 0, &lr,
+            NULL, D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK) != D3D_OK
+         || !lr.pBits)
+      return (const uint8_t*)frame;
+   *locked = true;
+   *pitch  = chain->held_pitch;
+   return (const uint8_t*)lr.pBits + chain->held_off;
+}
+
+/* Past the views' read of @frame, NULL for none, @pitch as pushed. One
+ * in the loan stays as the core left it, for its redraws. */
+static void d3d8_sw_fb_read_end(d3d8_renderchain_t *chain,
+      const void *frame, unsigned width, unsigned height, unsigned pitch,
+      bool locked)
+{
+   if (locked)
+   {
+      IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)chain->tex, 0);
+      return;
+   }
+   if (frame)
+   {
+      chain->copied.held_src = NULL;
+      chain->held   = NULL;
+      if (d3d8_sw_fb_lies_in(chain, frame, width, height, pitch))
+      {
+         chain->held       = (const uint8_t*)frame;
+         chain->held_off   = (size_t)(chain->held - chain->lent);
+         chain->held_pitch = pitch;
+      }
+   }
+   if (chain->lent)
+   {
+      d3d8_sw_fb_unlock(chain);
+      chain->content_dims = 0;
+   }
+}
+#endif
 
 static void d3d8_draw_frame(d3d8_video_t *d3d, LPDIRECT3DDEVICE8 d3dr,
       d3d8_renderchain_t *chain);
@@ -650,7 +788,7 @@ static void d3d8_render(
       d3d8_renderchain_t *chain,
       const void *frame,
       unsigned frame_width, unsigned frame_height,
-      unsigned pitch, unsigned rotation)
+      unsigned pitch, unsigned rotation, const video_frame_info_t *info)
 {
    /* A frame past the size the core declared grows the texture rather
     * than run past it, or is cut to it when it can't grow. */
@@ -682,7 +820,9 @@ static void d3d8_render(
          frame_height = MIN(frame_height, VIDEO_SCALE_H(chain->tex_dims));
       }
    }
-   d3d8_blit_to_texture(chain, frame, frame_width, frame_height, pitch);
+   if (frame)
+      d3d8_blit_to_texture(chain, frame, frame_width, frame_height, pitch,
+            info);
    d3d8_set_vertices(d3d, chain, 1, frame_width, frame_height, chain->frame_count);
    d3d8_draw_frame(d3d, d3dr, chain);
    chain->frame_count++;
@@ -711,7 +851,7 @@ static void d3d8_draw_frame(d3d8_video_t *d3d, LPDIRECT3DDEVICE8 d3dr,
          D3DFVF_XYZ | D3DFVF_TEX1 | D3DFVF_DIFFUSE);
    IDirect3DDevice8_SetStreamSource(d3dr,
          0, chain->vertex_buf, sizeof(Vertex));
-   d3d8_set_mvp(d3d->dev, &d3d->mvp_rotate);
+   d3d8_set_world(d3d->dev, (const D3DMATRIX*)&d3d->mvp_rotate);
    IDirect3DDevice8_BeginScene(d3dr);
    IDirect3DDevice8_DrawPrimitive(d3dr, D3DPT_TRIANGLESTRIP, 0, 2);
    IDirect3DDevice8_EndScene(d3dr);
@@ -729,6 +869,17 @@ static INLINE void *d3d8_vertex_buffer_new(
                (struct IDirect3DVertexBuffer8**)&buf)))
       return NULL;
    return buf;
+}
+
+static void d3d8_setup_states(LPDIRECT3DDEVICE8 d3dr)
+{
+   IDirect3DDevice8_SetTextureStageState(d3dr, 0,
+         (D3DTEXTURESTAGESTATETYPE)D3DTSS_ADDRESSU, D3DTADDRESS_BORDER);
+   IDirect3DDevice8_SetTextureStageState(d3dr, 0,
+         (D3DTEXTURESTAGESTATETYPE)D3DTSS_ADDRESSV, D3DTADDRESS_BORDER);
+   IDirect3DDevice8_SetRenderState(d3dr, D3DRS_LIGHTING, 0);
+   IDirect3DDevice8_SetRenderState(d3dr, D3DRS_CULLMODE, D3DCULL_NONE);
+   IDirect3DDevice8_SetRenderState(d3dr, D3DRS_ZENABLE,  FALSE);
 }
 
 static bool d3d8_setup_init(void *data,
@@ -772,14 +923,6 @@ static bool d3d8_setup_init(void *data,
 
    if (!chain->tex)
       return false;
-
-   IDirect3DDevice8_SetTextureStageState(d3dr, 0,
-         (D3DTEXTURESTAGESTATETYPE)D3DTSS_ADDRESSU, D3DTADDRESS_BORDER);
-   IDirect3DDevice8_SetTextureStageState(d3dr, 0,
-         (D3DTEXTURESTAGESTATETYPE)D3DTSS_ADDRESSV, D3DTADDRESS_BORDER);
-   IDirect3DDevice8_SetRenderState(d3dr, D3DRS_LIGHTING, 0);
-   IDirect3DDevice8_SetRenderState(d3dr, D3DRS_CULLMODE, D3DCULL_NONE);
-   IDirect3DDevice8_SetRenderState(d3dr, D3DRS_ZENABLE,  FALSE);
 
    /* FIXME */
    if (!VIDEO_SCALE_W(custom_vp->dims))
@@ -852,13 +995,8 @@ static void gfx_display_d3d8_draw(gfx_display_ctx_draw_t *draw,
 {
    unsigned video_width  = VIDEO_SCALE_W(video_dims);
    unsigned video_height = VIDEO_SCALE_H(video_dims);
-   static float default_mvp[] ={ 1.0f, 0.0f, 0.0f, 0.0f,
-                                 0.0f, 1.0f, 0.0f, 0.0f,
-                                 0.0f, 0.0f, 1.0f, 0.0f,
-                                 0.0f, 0.0f, 0.0f, 1.0f
-                               };
    unsigned i;
-   math_matrix_4x4 mop, m1, m2;
+   math_matrix_4x4 world;
    LPDIRECT3DVERTEXBUFFER8 vbo;
    LPDIRECT3DDEVICE8 dev;
    unsigned start                = 0;
@@ -1081,27 +1219,44 @@ static void gfx_display_d3d8_draw(gfx_display_ctx_draw_t *draw,
    IDirect3DVertexBuffer8_Unlock(vbo);
 
    if (!draw->matrix_data)
-      draw->matrix_data = &default_mvp;
+      draw->matrix_data = gfx_display_d3d8_get_default_mvp(data);
 
-   /* ugh */
-   matrix_4x4_scale(m1,       2.0,  2.0, 0);
-   matrix_4x4_translate(mop, -1.0, -1.0, 0);
-   matrix_4x4_multiply(m2, mop, m1);
-   matrix_4x4_multiply(m1,
-         *((math_matrix_4x4*)draw->matrix_data), m2);
-   matrix_4x4_scale(mop,
-         (VIDEO_SCALE_W(draw->dims)  / 2.0) / video_width,
-         (VIDEO_SCALE_H(draw->dims) / 2.0) / video_height, 0);
-   matrix_4x4_multiply(m2, mop, m1);
-   matrix_4x4_translate(mop,
-         (VIDEO_POS_X(draw->pos) + (VIDEO_SCALE_W(draw->dims)  / 2.0)) / video_width,
-         (VIDEO_POS_Y(draw->pos) + (VIDEO_SCALE_H(draw->dims) / 2.0)) / video_height,
-         0);
-   matrix_4x4_multiply(m1, mop, m2);
-   matrix_4x4_multiply(m2, d3d->mvp_transposed, m1);
-   matrix_4x4_transpose(m1, m2);
-
-   d3d8_set_mvp(dev, &m1);
+   /* Fold the unit quad, viewport and orthographic transforms into
+    * the world matrix in the order SetTransform consumes it. */
+   {
+      const float *m = (const float*)draw->matrix_data;
+      float sx = (VIDEO_SCALE_W(draw->dims) / 2.0) / video_width;
+      float sy = (VIDEO_SCALE_H(draw->dims) / 2.0) / video_height;
+      float tx = (VIDEO_POS_X(draw->pos) + VIDEO_SCALE_W(draw->dims) / 2.0) / video_width;
+      float ty = (VIDEO_POS_Y(draw->pos) + VIDEO_SCALE_H(draw->dims) / 2.0) / video_height;
+      for (i = 0; i < 4; i++)
+      {
+         float *col = world.data + 4 * i;
+         float x, y, w;
+         if (i == 2)
+         {
+            col[0] = col[1] = col[2] = col[3] = 0.0f;
+            continue;
+         }
+         if (i == 3)
+         {
+            x = -m[0] - m[4] + m[12];
+            y = -m[1] - m[5] + m[13];
+            w = -m[3] - m[7] + m[15];
+         }
+         else
+         {
+            x = 2.0f * m[4 * i];
+            y = 2.0f * m[4 * i + 1];
+            w = 2.0f * m[4 * i + 3];
+         }
+         col[0] = 2.0f * (sx * x + tx * w) - w;
+         col[1] = 2.0f * (sy * y + ty * w) - w;
+         col[2] = 0.0f;
+         col[3] = w;
+      }
+   }
+   d3d8_set_world(dev, (const D3DMATRIX*)&world);
 
    if (draw->texture)
    {
@@ -1592,9 +1747,7 @@ static void d3d8_font_render_msg(
     * (0,0) is the top-left corner.  D3D uses row-vector convention
     * (v_clip = v · M) and stores D3DMATRIX in row-major order, so
     * we write the matrix below in its natural row layout and pass
-    * it directly to SetTransform (bypassing d3d8_set_mvp which is
-    * tuned for column-major math_matrix_4x4 input from the menu
-    * draw path). */
+    * it directly to SetTransform. */
    static const D3DMATRIX topdown_ortho_d3d = {
       {{
           2.0f,  0.0f, 0.0f, 0.0f,  /* row 0 */
@@ -1603,12 +1756,6 @@ static void d3d8_font_render_msg(
          -1.0f,  1.0f, 0.0f, 1.0f   /* row 3 */
       }}
    };
-   static const math_matrix_4x4 identity = {{
-      1.0f, 0.0f, 0.0f, 0.0f,
-      0.0f, 1.0f, 0.0f, 0.0f,
-      0.0f, 0.0f, 1.0f, 0.0f,
-      0.0f, 0.0f, 0.0f, 1.0f
-   }};
 
    if (!font || !msg || !*msg)
       return;
@@ -1657,12 +1804,7 @@ static void d3d8_font_render_msg(
    /* Apply top-down ortho. SetTransform consumes a row-major
     * D3DMATRIX directly. PROJ and VIEW are forced to identity so
     * the WORLD transform alone produces clip space. */
-   IDirect3DDevice8_SetTransform(d3d->dev, D3DTS_PROJECTION,
-         (D3DMATRIX*)&identity);
-   IDirect3DDevice8_SetTransform(d3d->dev, D3DTS_VIEW,
-         (D3DMATRIX*)&identity);
-   IDirect3DDevice8_SetTransform(d3d->dev, D3DTS_WORLD,
-         &topdown_ortho_d3d);
+   d3d8_set_world(d3d->dev, &topdown_ortho_d3d);
 
    /* Refresh the atlas if the glyph cache has grown or new glyphs
     * have been emitted since the last frame. */
@@ -2026,6 +2168,13 @@ static void d3d8_deinitialize(d3d8_video_t *d3d)
    d3d8_renderchain_t *chain = NULL;
    if (!d3d)
       return;
+#ifndef _XBOX
+   if (d3d->read_surface)
+   {
+      IDirect3DSurface8_Release(d3d->read_surface);
+      d3d->read_surface = NULL;
+   }
+#endif
    chain                     = (d3d8_renderchain_t*)d3d->renderchain_data;
 #ifdef D3D8_VIEWS
    /* The canvas is in the default pool, which a reset drops. */
@@ -2326,11 +2475,6 @@ static void d3d8_set_viewport(void *data,
    int y               = 0;
    d3d8_video_t *d3d = (d3d8_video_t*)data;
 
-   /* Pre-computed transpose(ortho(0,1,0,1,0,1)) — constant */
-   static const math_matrix_4x4 k_ortho_mvp = {{
-      2, 0, 0,-1,   0, 2, 0,-1,   0, 0, 1, 0,   0, 0, 0, 1
-   }};
-
    d3d8_calculate_rect(data, &dims, &x, &y,
          force_full, allow_rotate);
 
@@ -2347,21 +2491,18 @@ static void d3d8_set_viewport(void *data,
    d3d->out_vp.MinZ   = 0.0f;
    d3d->out_vp.MaxZ   = 0.0f;
 
-   d3d->mvp = k_ortho_mvp;
-
-   /* Compute rotated MVP: transpose(ortho(0,1,0,1,0,1) * rot_z(angle))
-    * Folded into a single analytical formula. */
+   /* Store the rotated projection in SetTransform order. */
    {
       float angle = d3d->dev_rotation * (M_PI / 2.0);
       float c     = cosf(angle);
       float s     = sinf(angle);
       memset(&d3d->mvp_rotate, 0, sizeof(d3d->mvp_rotate));
       MAT_ELEM_4X4(d3d->mvp_rotate, 0, 0) =  2.0f * c;
-      MAT_ELEM_4X4(d3d->mvp_rotate, 1, 0) = -2.0f * s;
-      MAT_ELEM_4X4(d3d->mvp_rotate, 3, 0) = -c + s;
-      MAT_ELEM_4X4(d3d->mvp_rotate, 0, 1) =  2.0f * s;
+      MAT_ELEM_4X4(d3d->mvp_rotate, 0, 1) = -2.0f * s;
+      MAT_ELEM_4X4(d3d->mvp_rotate, 0, 3) = -c + s;
+      MAT_ELEM_4X4(d3d->mvp_rotate, 1, 0) =  2.0f * s;
       MAT_ELEM_4X4(d3d->mvp_rotate, 1, 1) =  2.0f * c;
-      MAT_ELEM_4X4(d3d->mvp_rotate, 3, 1) = -s - c;
+      MAT_ELEM_4X4(d3d->mvp_rotate, 1, 3) = -s - c;
       MAT_ELEM_4X4(d3d->mvp_rotate, 2, 2) =  1.0f;
       MAT_ELEM_4X4(d3d->mvp_rotate, 3, 3) =  1.0f;
    }
@@ -2383,6 +2524,9 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
       d3d8_make_d3dpp(d3d, info, &d3dpp);
       if (!d3d8_reset(d3d->dev, &d3dpp))
       {
+         /* Another device: nothing of the old one's is any use */
+         d3d->renderchain_data = d3d->kept_chain;
+         d3d->kept_chain       = NULL;
          d3d8_deinitialize(d3d);
          IDirect3D8_Release(d3d->d3d8);
          d3d->d3d8 = NULL;
@@ -2413,16 +2557,25 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
          info->input_scale * RARCH_SCALE_BASE);
    link_info.pass               = &d3d->shader.pass[0];
 
-   d3d->renderchain_data        = d3d8_renderchain_new();
+   if (d3d->kept_chain)
+   {
+      d3d->renderchain_data     = d3d->kept_chain;
+      d3d->kept_chain           = NULL;
+   }
+   else
+   {
+      d3d->renderchain_data     = d3d8_renderchain_new();
 
-   if (
-         !d3d8_setup_init(
-            d3d,
-            &d3d->video_info,
-            d3d->dev, &link_info,
-            d3d->video_info.rgb32)
-      )
-      return false;
+      if (
+            !d3d8_setup_init(
+               d3d,
+               &d3d->video_info,
+               d3d->dev, &link_info,
+               d3d->video_info.rgb32)
+         )
+         return false;
+   }
+   d3d8_setup_states(d3d->dev);
 
    /* d3d->vp.full_* was written by the caller (d3d8_init_internal
     * has already called set_size at this point). */
@@ -2447,18 +2600,6 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
    if (!d3d->menu_display.buffer)
       return false;
 
-   /* Pre-computed D3D left-handed orthographic projection (0,1,0,1,0,1) */
-   {
-      static const math_matrix_4x4 k_ortho_transposed = {{
-         2, 0, 0, 0,   0, 2, 0, 0,   0, 0, 1, 0,   -1, -1, 0, 1
-      }};
-      static const math_matrix_4x4 k_ortho = {{
-         2, 0, 0,-1,   0, 2, 0,-1,   0, 0, 1, 0,   0, 0, 0, 1
-      }};
-      d3d->mvp_transposed = k_ortho_transposed;
-      d3d->mvp            = k_ortho;
-   }
-
    IDirect3DDevice8_SetRenderState(d3d->dev, D3DRS_CULLMODE, D3DCULL_NONE);
 
    return true;
@@ -2467,9 +2608,27 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
 static bool d3d8_restore(void *data)
 {
    d3d8_video_t            *d3d = (d3d8_video_t*)data;
+   d3d8_renderchain_t    *chain = NULL;
 
    if (!d3d)
       return false;
+
+   /* The frame's texture is managed, and comes through a reset with the
+    * last frame in it: a dupe, or a redraw, may be all that follows */
+   if ((chain = (d3d8_renderchain_t*)d3d->renderchain_data))
+   {
+      if (chain->lent)
+      {
+         /* The core may have written over it, and is to let go of it */
+         d3d8_sw_fb_unlock(chain);
+         chain->content_dims = 0;
+         chain->held         = NULL;
+         video_driver_cached_frame_retire();
+      }
+      IDirect3DDevice8_SetTexture(d3d->dev, 0, NULL);
+      d3d->kept_chain       = chain;
+      d3d->renderchain_data = NULL;
+   }
 
    d3d8_deinitialize(d3d);
 
@@ -2630,6 +2789,9 @@ static bool d3d8_init_internal(d3d8_video_t *d3d,
     * family says what creating the window sets up */
    d3d->windowClass.lpfnWndProc = win32_window_proc;
    win32_window_proc_setup(WIN32_WINDOW_D3D);
+   /* the window may be left up for the next d3d8 driver, and taken from
+    * the last (win32_window_keep()) */
+   win32_window_tag("d3d8");
    win32_window_init(&d3d->windowClass, true, NULL);
 #endif
 
@@ -2694,7 +2856,21 @@ static bool d3d8_init_internal(d3d8_video_t *d3d,
 
    d3d->video_info                       = *info;
    if (!d3d8_initialize(d3d, &d3d->video_info))
-      return false;
+   {
+#if defined(HAVE_WINDOW) && defined(HAVE_MONITOR)
+      /* No device on a window the last driver left up: a new window,
+       * and once more */
+      if (     d3d->dev
+            || !win32_window_was_taken())
+         return false;
+      if (d3d->d3d8)
+         IDirect3D8_Release(d3d->d3d8);
+      d3d->d3d8 = NULL;
+      if (     !win32_window_remake(d3d, d3d->vp.full_dims, info->fullscreen)
+            || !d3d8_initialize(d3d, &d3d->video_info))
+#endif
+         return false;
+   }
 
    /* no input driver of this driver's own: the frontend starts the
     * one that goes with a Windows window */
@@ -2849,10 +3025,17 @@ static void d3d8_free(void *data)
    d3d8_deinitialize_symbols();
 #endif
 
-#ifndef _XBOX
-   win32_monitor_from_window();
-   win32_destroy_window();
+#if defined(HAVE_WINDOW) && defined(HAVE_MONITOR)
+   /* left up for the next d3d8 driver, where it can be: the device and
+    * everything made on it are gone by now */
+   if (!win32_window_keep())
 #endif
+   {
+#ifndef _XBOX
+      win32_monitor_from_window();
+      win32_destroy_window();
+#endif
+   }
 #ifdef HAVE_THREADS
    gfx_cpu_menu_memory_destroy(&d3d->menu_mem);
 #endif
@@ -3690,6 +3873,8 @@ static bool d3d8_frame(void *data, const void *frame,
    bool menu_is_alive                  = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
 #endif
    bool views_per_eye                  = false;
+   bool redraw                         = false;
+   bool held                           = false;
 #ifdef D3D8_VIEWS
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
@@ -3700,15 +3885,22 @@ static bool d3d8_frame(void *data, const void *frame,
    bool views_ui                       = false;
 #endif
 
-   if (!frame
-#ifdef D3D8_VIEWS
-         /* Drawn again from the views' textures when it moved them */
-         && !(   d3d->views.active && !d3d->needs_restore
-              && dims == d3d->views.frame_dims
-              && !video_views_layout_same(&video_info->views_layout,
-                    &d3d->views.layout))
+#ifndef _XBOX
+   d3d->read_recording = video_info->gpu_recording;
+   if (!d3d->read_recording && d3d->read_surface)
+   {
+      IDirect3DSurface8_Release(d3d->read_surface);
+      d3d->read_surface = NULL;
+   }
 #endif
-      )
+#ifdef D3D8_VIEWS
+   /* Drawn again from the views' textures when it moved them */
+   redraw = !frame && d3d->views.active && !d3d->needs_restore
+         && dims == d3d->views.frame_dims
+         && !video_views_layout_same(&video_info->views_layout,
+               &d3d->views.layout);
+#endif
+   if (!frame && !redraw && !video_info->frame_repeat)
       return true;
 
    /* We cannot recover in fullscreen. */
@@ -3730,6 +3922,20 @@ static bool d3d8_frame(void *data, const void *frame,
       }
    }
 
+   /* No frame, but the last one asked for again: from the texture, unless
+    * the core has it or the views left it where it was pushed */
+   if (!frame && !redraw)
+   {
+      d3d8_renderchain_t *chain = (d3d8_renderchain_t*)d3d->renderchain_data;
+      if (     !chain || !chain->content_dims || chain->lent
+            || (chain->held && (chain->held_off
+                  || chain->held_pitch != chain->lent_pitch)))
+         return true;
+      frame_width  = VIDEO_SCALE_W(chain->content_dims);
+      frame_height = VIDEO_SCALE_H(chain->content_dims);
+      held         = true;
+   }
+
 #ifdef D3D8_VIEWS
    d3d->views.frame_dims = dims;
    views = d3d8_views_setup(d3d, video_info, msg, &views_blend,
@@ -3747,7 +3953,7 @@ static bool d3d8_frame(void *data, const void *frame,
    views_per_eye = video_views_ui_per_eye(&video_info->views,
          &video_info->views_layout, true);
    /* Nothing to draw the frame whole from */
-   if (!frame && !views)
+   if (!frame && !views && !held)
       return true;
 #endif
 
@@ -3782,33 +3988,37 @@ static bool d3d8_frame(void *data, const void *frame,
       unsigned v;
       settings_t *settings = config_get_ptr();
       d3d->views.map       = video_info->views;
-      d3d->views.layout    = video_info->views_layout;
+      video_views_layout_copy(&d3d->views.layout,
+            &video_info->views_layout);
       d3d->views.dims      = video_info->dims;
       d3d->views.blend     = views_blend;
       for (v = 0; v < RETRO_VIDEO_VIEWS_MAX; v++)
          d3d->views.drawn[v] = view_chains[v];
       d3d->views.picks     = view_picks;
-      if (frame)
-         d3d8_views_write(d3d, &video_info->views, view_chains, frame,
-               pitch, d3d->video_info.rgb32);
-      d3d8_views_render(d3d,
-            settings->bools.video_smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-      /* Read where the core wrote it; the frame texture is the upload's
-       * again */
       if (d3d->renderchain_data)
       {
          d3d8_renderchain_t *chain =
             (d3d8_renderchain_t*)d3d->renderchain_data;
-         d3d8_sw_fb_unlock(chain);
-         chain->content_dims = 0;
-         chain->held         = NULL;
+         bool locked        = false;
+         unsigned src_pitch = pitch;
+         if (frame)
+         {
+            const uint8_t *src = d3d8_sw_fb_read_begin(chain, frame,
+                  &src_pitch, &locked);
+            d3d8_views_write(d3d, &video_info->views, view_chains, src,
+                  src_pitch, d3d->video_info.rgb32);
+         }
+         d3d8_sw_fb_read_end(chain, frame, frame_width, frame_height,
+               pitch, locked);
       }
+      d3d8_views_render(d3d,
+            settings->bools.video_smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT);
    }
    else
 #endif
    d3d8_render(d3d, d3d->dev, (d3d8_renderchain_t*)d3d->renderchain_data, frame,
             frame_width, frame_height,
-            pitch, d3d->dev_rotation);
+            pitch, d3d->dev_rotation, video_info);
 
    if (black_frame_insertion && !d3d->menu->enabled)
    {
@@ -3846,7 +4056,7 @@ static bool d3d8_frame(void *data, const void *frame,
 #ifdef HAVE_MENU
    if (d3d->menu && d3d->menu->enabled)
    {
-      d3d8_set_mvp(d3d->dev, &d3d->mvp);
+      d3d8_set_world(d3d->dev, (const D3DMATRIX*)&d3d8_ortho);
 #ifdef D3D8_VIEWS
       if (views || views_ui)
          d3d8_views_menu_viewport(d3d, video_info->dims);
@@ -3872,7 +4082,7 @@ static bool d3d8_frame(void *data, const void *frame,
    /* Touch overlays would straddle both eyes. */
    if (d3d->overlays_enabled && !views_per_eye)
    {
-      d3d8_set_mvp(d3d->dev, &d3d->mvp);
+      d3d8_set_world(d3d->dev, (const D3DMATRIX*)&d3d8_ortho);
       for (i = 0; i < d3d->overlays_size; i++)
          d3d8_overlay_render(d3d, width, height, &d3d->overlays[i], true);
    }
@@ -3945,28 +4155,19 @@ static bool d3d8_set_shader(void *data,
 }
 
 #ifndef _XBOX
-/* The out viewport's pixels, bottom row first as BGR24. A presented
- * back buffer holds nothing, and D3D8 reads back no render target but
- * by a copy into system memory, so the last frame - or its views - is
- * drawn again first; the menu and messages are not. Nothing is
- * presented: the next frame clears it. */
-static bool d3d8_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+/* A presented back buffer holds nothing, so the last frame - or its
+ * views - is drawn again to be read; the menu and messages are not.
+ * Nothing is presented: the next frame clears it. */
+static LPDIRECT3DSURFACE8 d3d8_read_draw(d3d8_video_t *d3d)
 {
-   D3DSURFACE_DESC desc;
-   D3DLOCKED_RECT lr;
-   unsigned x, y;
    LPDIRECT3DSURFACE8 back = NULL;
-   LPDIRECT3DSURFACE8 surf = NULL;
-   d3d8_video_t *d3d       = (d3d8_video_t*)data;
    d3d8_renderchain_t *chain;
-   bool ok                 = false;
 
-   if (!d3d || !d3d->dev || !(chain = (d3d8_renderchain_t*)
-            d3d->renderchain_data))
-      return false;
-   if (FAILED(IDirect3DDevice8_GetBackBuffer(d3d->dev, 0,
+   if (     !d3d || !d3d->dev
+         || !(chain = (d3d8_renderchain_t*)d3d->renderchain_data)
+         || FAILED(IDirect3DDevice8_GetBackBuffer(d3d->dev, 0,
                D3DBACKBUFFER_TYPE_MONO, &back)))
-      return false;
+      return NULL;
    IDirect3DDevice8_Clear(d3d->dev, 0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
 #ifdef D3D8_VIEWS
    if (d3d->views.active)
@@ -3978,13 +4179,46 @@ static bool d3d8_read_viewport(void *data, uint8_t *buffer, bool is_idle)
    else
 #endif
    {
-      d3d8_set_mvp(d3d->dev, &d3d->mvp_rotate);
+      d3d8_set_world(d3d->dev, (const D3DMATRIX*)&d3d->mvp_rotate);
       d3d8_draw_frame(d3d, d3d->dev, chain);
    }
-   if (     SUCCEEDED(IDirect3DSurface8_GetDesc(back, &desc))
-         && SUCCEEDED(IDirect3DDevice8_CreateImageSurface(d3d->dev,
-               desc.Width, desc.Height, desc.Format, &surf))
-         && SUCCEEDED(IDirect3DDevice8_CopyRects(d3d->dev, back, NULL, 0,
+   return back;
+}
+
+/* Read the output viewport for screenshots or recording: D3D8 reads back
+ * no render target but by a copy into system memory. */
+static bool d3d8_read_viewport_internal(void *data, uint8_t *buffer,
+      bool is_idle, bool bgrx)
+{
+   D3DSURFACE_DESC desc;
+   D3DLOCKED_RECT lr;
+   LPDIRECT3DSURFACE8 back = NULL;
+   LPDIRECT3DSURFACE8 surf = NULL;
+   d3d8_video_t *d3d       = (d3d8_video_t*)data;
+   bool ok                 = false;
+
+   if (!(back = d3d8_read_draw(d3d)))
+      return false;
+   if (FAILED(IDirect3DSurface8_GetDesc(back, &desc)))
+      goto end;
+   /* Recording consumes one image per frame. Only its layout matters,
+    * since LockRect supplies the current pitch. */
+   surf = d3d->read_surface;
+   if (!surf || d3d->read_width != desc.Width
+         || d3d->read_height != desc.Height || d3d->read_format != desc.Format)
+   {
+      if (surf)
+         IDirect3DSurface8_Release(surf);
+      d3d->read_surface = NULL;
+      if (FAILED(IDirect3DDevice8_CreateImageSurface(d3d->dev,
+                  desc.Width, desc.Height, desc.Format, &surf)))
+         goto end;
+      d3d->read_surface = surf;
+      d3d->read_width   = desc.Width;
+      d3d->read_height  = desc.Height;
+      d3d->read_format  = desc.Format;
+   }
+   if (     SUCCEEDED(IDirect3DDevice8_CopyRects(d3d->dev, back, NULL, 0,
                surf, NULL))
          && SUCCEEDED(IDirect3DSurface8_LockRect(surf, &lr, NULL,
                D3DLOCK_READONLY)))
@@ -3993,42 +4227,125 @@ static bool d3d8_read_viewport(void *data, uint8_t *buffer, bool is_idle)
       unsigned h   = d3d->out_vp.Height;
       bool wide    = desc.Format == D3DFMT_X8R8G8B8
                   || desc.Format == D3DFMT_A8R8G8B8;
-      for (y = 0; y < h; y++)
-      {
-         unsigned sy = d3d->out_vp.Y + (h - 1 - y);
-         const uint8_t *row = (const uint8_t*)lr.pBits + (size_t)sy * lr.Pitch;
-         for (x = 0; x < w; x++)
-         {
-            unsigned sx = d3d->out_vp.X + x;
-            uint32_t px = 0;
-            if (sy < desc.Height && sx < desc.Width)
-            {
-               if (wide)
-                  px = ((const uint32_t*)row)[sx];
-               else
-               {
-                  /* R5G6B5, its bits repeated */
-                  uint16_t p = ((const uint16_t*)row)[sx];
-                  uint32_t r = (p >> 11) & 0x1f;
-                  uint32_t g = (p >> 5)  & 0x3f;
-                  uint32_t b =  p        & 0x1f;
-                  px = (((r << 3) | (r >> 2)) << 16)
-                     | (((g << 2) | (g >> 4)) << 8)
-                     |  ((b << 3) | (b >> 2));
-               }
-            }
-            *buffer++ = (uint8_t)(px);
-            *buffer++ = (uint8_t)(px >> 8);
-            *buffer++ = (uint8_t)(px >> 16);
-         }
-      }
+      ok = d3d_read_locked_pixels(buffer, lr.pBits, lr.Pitch,
+            desc.Width, desc.Height, d3d->out_vp.X, d3d->out_vp.Y,
+            w, h, wide, bgrx);
       IDirect3DSurface8_UnlockRect(surf);
-      ok = true;
    }
-   if (surf)
-      IDirect3DSurface8_Release(surf);
+end:
+   if (d3d->read_surface && (!ok || !d3d->read_recording))
+   {
+      IDirect3DSurface8_Release(d3d->read_surface);
+      d3d->read_surface = NULL;
+   }
    IDirect3DSurface8_Release(back);
    return ok;
+}
+
+static bool d3d8_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+{
+   return d3d8_read_viewport_internal(data, buffer, is_idle, false);
+}
+
+static bool d3d8_read_viewport_bgrx(void *data, uint8_t *buffer,
+      bool is_idle, bool *bottom_up)
+{
+   *bottom_up = false;
+   return d3d8_read_viewport_internal(data, buffer, is_idle, true);
+}
+
+/* A screenshot's rows, read where D3D8 put them. It has no query to ask
+ * whether the GPU is there, so the copy waits for it. */
+typedef struct
+{
+   LPDIRECT3DSURFACE8 surf;
+   D3DLOCKED_RECT lock;
+} d3d8_screenshot_t;
+
+/* There from the start: this is for release() on the driver's thread */
+static bool d3d8_screenshot_poll(void *handle, bool block)
+{
+   (void)handle;
+   (void)block;
+   return true;
+}
+
+static const void *d3d8_screenshot_wait(void *handle, ptrdiff_t *pitch)
+{
+   d3d8_screenshot_t *shot = (d3d8_screenshot_t*)handle;
+   *pitch                  = (ptrdiff_t)shot->lock.Pitch;
+   return shot->lock.pBits;
+}
+
+static void d3d8_screenshot_release(void *handle)
+{
+   d3d8_screenshot_t *shot = (d3d8_screenshot_t*)handle;
+   if (shot->lock.pBits)
+      IDirect3DSurface8_UnlockRect(shot->surf);
+   if (shot->surf)
+      IDirect3DSurface8_Release(shot->surf);
+   free(shot);
+}
+
+static bool d3d8_read_viewport_begin(void *data, video_readback_t *rb,
+      bool hdr)
+{
+   D3DSURFACE_DESC desc;
+   RECT rect;
+   POINT at;
+   LPDIRECT3DSURFACE8 back = NULL;
+   d3d8_video_t *d3d       = (d3d8_video_t*)data;
+   d3d8_screenshot_t *shot = NULL;
+   unsigned width          = 0;
+   unsigned height         = 0;
+
+   (void)hdr;
+   if (     !d3d || !d3d->dev
+         || FAILED(IDirect3DDevice8_GetBackBuffer(d3d->dev, 0,
+               D3DBACKBUFFER_TYPE_MONO, &back)))
+      return false;
+   if (     SUCCEEDED(IDirect3DSurface8_GetDesc(back, &desc))
+         && (  desc.Format == D3DFMT_X8R8G8B8
+            || desc.Format == D3DFMT_A8R8G8B8))
+   {
+      rect.left   = (LONG)MIN(d3d->out_vp.X, desc.Width);
+      rect.top    = (LONG)MIN(d3d->out_vp.Y, desc.Height);
+      rect.right  = (LONG)MIN(d3d->out_vp.X + d3d->out_vp.Width, desc.Width);
+      rect.bottom = (LONG)MIN(d3d->out_vp.Y + d3d->out_vp.Height,
+            desc.Height);
+      width       = (unsigned)(rect.right - rect.left);
+      height      = (unsigned)(rect.bottom - rect.top);
+   }
+   IDirect3DSurface8_Release(back);
+   if (     !width || !height
+         || !(shot = (d3d8_screenshot_t*)calloc(1, sizeof(*shot))))
+      return false;
+   at.x = 0;
+   at.y = 0;
+   if (     SUCCEEDED(IDirect3DDevice8_CreateImageSurface(d3d->dev,
+                  width, height, desc.Format, &shot->surf))
+         && (back = d3d8_read_draw(d3d)))
+   {
+      if (     FAILED(IDirect3DDevice8_CopyRects(d3d->dev, back, &rect, 1,
+                  shot->surf, &at))
+            || FAILED(IDirect3DSurface8_LockRect(shot->surf, &shot->lock,
+                  NULL, D3DLOCK_READONLY)))
+         shot->lock.pBits = NULL;
+      IDirect3DSurface8_Release(back);
+   }
+   if (!shot->lock.pBits)
+   {
+      d3d8_screenshot_release(shot);
+      return false;
+   }
+   rb->handle       = shot;
+   rb->poll         = d3d8_screenshot_poll;
+   rb->wait         = d3d8_screenshot_wait;
+   rb->wait_hdr     = NULL;
+   rb->release      = d3d8_screenshot_release;
+   rb->dims         = VIDEO_SCALE_PACK(width, height);
+   rb->holds_driver = true;
+   return true;
 }
 #endif
 
@@ -4465,6 +4782,18 @@ static bool d3d8_get_current_software_framebuffer(void *data,
    return true;
 }
 
+#ifndef _XBOX
+/* On the wrapper's thread, of the frame it has just drawn */
+static bool d3d8_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   d3d8_video_t *d3d = (d3d8_video_t*)data;
+   *bottom_up = !bgrx;
+   return d3d && d3d->read_recording
+      && d3d8_read_viewport_internal(d3d, buffer, true, bgrx);
+}
+#endif
+
 static const video_poke_interface_t d3d_poke_interface = {
    d3d8_get_flags,
    d3d8_load_texture,
@@ -4535,7 +4864,11 @@ static const video_poke_interface_t d3d_poke_interface = {
    NULL, /* get_device */
    NULL, /* import_texture */
    NULL, /* get_last_present_sync */
+#ifdef _XBOX
    NULL, /* record_read */
+#else
+   d3d8_record_read,
+#endif
    NULL, /* import_movie_frame */
    NULL, /* get_menu_framebuffer */
 #ifdef HAVE_THREADS
@@ -4543,7 +4876,21 @@ static const video_poke_interface_t d3d_poke_interface = {
 #else
    NULL, /* menu_mem_alloc */
 #endif
-   0 /* menu_mem_pitch_align */
+   0, /* menu_mem_pitch_align */
+   false, /* texture_lend_per_write */
+   NULL, /* driver_pacing_set */
+   NULL, /* driver_pacing_wait */
+   NULL, /* driver_pacing_mark */
+   NULL, /* prepare_import_texture */
+   NULL, /* frame_mem_map */
+   NULL, /* present_immediate */
+   NULL, /* hw_context_destroyed */
+   NULL, /* get_last_present_frame */
+#ifdef _XBOX
+   NULL  /* read_viewport_begin */
+#else
+   d3d8_read_viewport_begin
+#endif
 };
 
 static void d3d8_get_poke_interface(void *data,
@@ -4623,7 +4970,13 @@ video_driver_t video_d3d8 = {
 #endif
    NULL, /* invalidate_hw_render_cache */
    NULL, /* read_viewport_hdr */
-   &d3d8_font
+   &d3d8_font,
+#ifdef HAVE_OPENXR
+   NULL, /* set_vr_content_info */
+#endif
+#ifndef _XBOX
+   d3d8_read_viewport_bgrx,
+#endif
 };
 
 gfx_display_ctx_driver_t gfx_display_ctx_d3d8 = {

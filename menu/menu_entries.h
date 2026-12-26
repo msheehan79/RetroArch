@@ -39,12 +39,14 @@ RETRO_BEGIN_DECLS
 #define MENU_SEARCH_FILTER_MAX_LENGTH 64
 
 #define MENU_ENTRY_INITIALIZE(entry) \
-   entry.path[0]            = '\0'; \
-   entry.label[0]           = '\0'; \
-   entry.rich_label[0]      = '\0'; \
-   entry.sublabel[0]        = '\0'; \
-   entry.value[0]           = '\0'; \
-   entry.password_value[0]  = '\0'; \
+   entry.path               = ""; \
+   entry.path_buffer        = NULL; \
+   entry.label              = ""; \
+   entry.rich_label         = NULL; \
+   entry.sublabel           = ""; \
+   entry.sublabel_buffer    = NULL; \
+   entry.value              = ""; \
+   entry.value_buffer       = NULL; \
    entry.enum_idx           = MSG_UNKNOWN; \
    entry.entry_idx          = 0; \
    entry.idx                = 0; \
@@ -63,29 +65,11 @@ enum menu_list_type
    MENU_LIST_TABS
 };
 
-enum menu_entry_type
-{
-   MENU_ENTRY_ACTION = 0,
-   MENU_ENTRY_BOOL,
-   MENU_ENTRY_INT,
-   MENU_ENTRY_UINT,
-   MENU_ENTRY_FLOAT,
-   MENU_ENTRY_PATH,
-   MENU_ENTRY_DIR,
-   MENU_ENTRY_STRING,
-   MENU_ENTRY_HEX,
-   MENU_ENTRY_BIND,
-   MENU_ENTRY_ENUM,
-   MENU_ENTRY_SIZE
-};
-
 enum menu_entry_flags
 {
    MENU_ENTRY_FLAG_PATH_ENABLED       = (1 << 0),
    MENU_ENTRY_FLAG_LABEL_ENABLED      = (1 << 1),
-   MENU_ENTRY_FLAG_RICH_LABEL_ENABLED = (1 << 2),
    MENU_ENTRY_FLAG_VALUE_ENABLED      = (1 << 3),
-   MENU_ENTRY_FLAG_SUBLABEL_ENABLED   = (1 << 4),
    MENU_ENTRY_FLAG_CHECKED            = (1 << 5),
    MENU_ENTRY_FLAG_BASELINE_ENABLED   = (1 << 6),
    MENU_ENTRY_FLAG_BASELINE_DIFFERS   = (1 << 7)
@@ -126,8 +110,29 @@ static INLINE void menu_search_set_term(menu_search_terms_t *search,
          MENU_SEARCH_FILTER_MAX_LENGTH, term, MENU_SEARCH_FILTER_MAX_LENGTH);
 }
 
-typedef struct menu_entry
+/* Scratch for consumers that need both a represented path and a value. */
+struct menu_row_text
 {
+   char path[NAME_MAX_LENGTH];
+   char value[NAME_MAX_LENGTH];
+};
+
+/* Consumer-owned output for generated text and row metadata.
+ * Draw callers may also borrow the resolver's returned path. */
+struct menu_row_view
+{
+   const char *path;
+   const char *value;
+   /* Optional NAME_MAX_LENGTH outputs. Metadata-only callers omit both. */
+   char *path_buffer;
+   char *value_buffer;
+   const char *label; /* Borrowed until the list changes. */
+   /* Optional writable title storage, MENU_LABEL_MAX_LENGTH bytes. */
+   char *rich_label;
+   const char *sublabel;
+   /* Supply MENU_LABEL_MAX_LENGTH bytes to request a sublabel.
+    * Read sublabel afterwards: live draws may borrow catalog text. */
+   char *sublabel_buffer;
    size_t entry_idx;
    unsigned idx;
    unsigned type;
@@ -141,21 +146,21 @@ typedef struct menu_entry
    enum msg_hash_enums dropdown_id;
    unsigned dropdown_value;
    float shader_fraction; /* Negative for fixed shader rows. */
-   char sublabel[MENU_LABEL_MAX_LENGTH];
-   char path[NAME_MAX_LENGTH];
-   char label[MENU_LABEL_MAX_LENGTH];
-   char rich_label[MENU_LABEL_MAX_LENGTH];
-   char value[NAME_MAX_LENGTH];
-   char password_value[NAME_MAX_LENGTH];
-} menu_entry_t;
+};
+
+/* An action can replace the source list while its callback still uses
+ * the label. Only these callers need a stable copy. */
+void menu_entry_keep_label(struct menu_row_view *entry,
+      char storage[MENU_LABEL_MAX_LENGTH]);
+
+/* Only real message IDs are stored here. MSG_DUMMY forces enum width. */
+typedef char menu_cbs_id_range_check[(MSG_LAST <= 0xffffu) ? 1 : -1];
 
 typedef struct menu_file_list_cbs
 {
    rarch_setting_t *setting;
-   int (*action_iterate)(const char *label, unsigned action);
    int (*action_deferred_push)(menu_displaylist_info_t *info);
-   int (*action_select)(const char *path, const char *label, unsigned type,
-         size_t idx, size_t entry_idx);
+   int (*action_select)(struct menu_row_view *entry, size_t idx);
    int (*action_get_title)(const char *path, const char *label,
          unsigned type, char *s, size_t len);
    int (*action_ok)(const char *path, const char *label, unsigned type,
@@ -204,14 +209,9 @@ typedef struct menu_file_list_cbs
       uint32_t file_value;
       size_t binding_refs; /* shared playlist and dropdown rows */
    } data;
-   enum msg_hash_enums enum_idx;
-   /* When the generic sublabel handler is bound from the data map,
-    * this carries the description enum to look up. */
-   enum msg_hash_enums sublabel_enum;
-   /* When the generic title handler is bound from the data map,
-    * these carry the title enum and formatting variant. */
-   enum msg_hash_enums title_enum;
-   unsigned title_variant : 7;
+   uint16_t enum_idx;
+   /* Description ID for the table-driven sublabel handler. */
+   uint16_t sublabel_enum;
    unsigned shared_binding : 1;
    unsigned checked : 1;
    unsigned action_ok_full_path : 1;
@@ -253,6 +253,9 @@ bool menu_entries_append_option(menu_rows_t *list,
       const char *path, const char *label, unsigned type,
       size_t directory_ptr, size_t entry_idx, bool selected);
 
+bool menu_entries_append_named_setting(menu_rows_t *list, const char *path,
+      const char *name, unsigned type, rarch_setting_t *resolved);
+
 bool menu_entries_append(menu_rows_t *list,
       const char *path, const char *label,
       enum msg_hash_enums enum_idx,
@@ -278,8 +281,13 @@ unsigned menu_entries_append_dropdown_stored(menu_rows_t *list,
       char *path, const char *label, enum msg_hash_enums id,
       unsigned type, size_t directory_ptr, size_t entry_idx, bool selected);
 
+/* Only share immutable bindings. A non-NULL owned_path transfers on success. */
+bool menu_entries_append_file(menu_rows_t *list, const char *path,
+      char *owned_path, enum msg_hash_enums id, unsigned type, bool share);
+
 /* As menu_entries_append(), but a non-empty heap @path is handed to
- * the list rather than copied; on false it stays the caller's. */
+ * the list rather than copied; on false it stays the caller's. A path
+ * already in the list's own or borrowed string store stays there. */
 bool menu_entries_append_owned(menu_rows_t *list,
       char *path, const char *label,
       enum msg_hash_enums enum_idx,
@@ -328,7 +336,7 @@ bool menu_entries_list_search(const char *needle, size_t *idx);
 size_t menu_entries_restorable_selection(const menu_rows_t *list,
       size_t selection);
 
-void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
+void menu_entry_get(struct menu_row_view *entry, size_t stack_idx,
       size_t i, void *userdata, bool use_representation);
 
 /* Borrow a standard file badge and its column count. The standard
@@ -338,19 +346,24 @@ const char *menu_cbs_get_file_badge(const struct menu_row *item, unsigned *width
 /* Resolve a live row and return its display path. This may borrow the
  * list's string instead of filling entry->path. Consume before the next
  * entry or list mutation. Actions and snapshots must use menu_entry_get. */
-const char *menu_entry_get_draw(menu_entry_t *entry, size_t i, menu_rows_t *list);
+const char *menu_entry_get_draw(struct menu_row_view *entry, size_t i, menu_rows_t *list);
 
-void menu_entry_get_dropdown_preview(menu_entry_t *entry, size_t i, const menu_rows_t *list);
+void menu_entry_get_dropdown_preview(struct menu_row_view *entry, size_t i, const menu_rows_t *list);
+
+/* Resolve only the visible title. An empty rich label requests the
+ * represented path. Consume before reusing the view or changing the list. */
+const char *menu_entry_title(struct menu_row_view *entry, size_t i,
+      menu_rows_t *list, char title[MENU_LABEL_MAX_LENGTH], char path[NAME_MAX_LENGTH]);
 
 /* Caption-only draw of a list whose paths are already display text.
  * Borrows the live path unless PATH_ENABLED requests generated text.
  * Consume before the next entry or list mutation, as with get_draw. */
-const char *menu_entry_get_caption(menu_entry_t *entry, size_t i, menu_rows_t *list);
+const char *menu_entry_get_caption(struct menu_row_view *entry, size_t i, menu_rows_t *list);
 
 size_t menu_file_browser_stem_length(const char *path, menu_file_list_cbs_t *cbs);
 
 int menu_entry_action(
-      menu_entry_t *entry, size_t i, enum menu_action action);
+      struct menu_row_view *entry, size_t i, enum menu_action action);
 
 /* Main thread only, outside platform event dispatch:
  * a drop may reinitialise the drivers. */

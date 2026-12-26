@@ -73,11 +73,11 @@ typedef struct sdl3_input
    bool mouse_wl;
    bool mouse_wr;
 
-   /* Number of connected touch devices. Saves having to query them
-    * every frame. */
+   /* Only the ID survives a poll, never an SDL-owned list. */
+   SDL_TouchID single_touch;
    int num_touch_devices;
    unsigned touch_recheck;
-   /* Fingers were read once; they change only with finger events. */
+   /* A complete snapshot established the current finger order. */
    bool touch_read;
    /* The video driver's window last polled through, 0 for none */
    SDL_WindowID window_id;
@@ -93,6 +93,8 @@ typedef struct sdl3_input
    int num_touches;
    struct
    {
+      SDL_TouchID touch;
+      SDL_FingerID finger;
       float x;
       float y;
    } touches[SDL3_MAX_TOUCH];
@@ -244,13 +246,6 @@ static void *sdl3_input_init(const char *joypad_driver)
 
    sdl->kb_state = SDL_GetKeyboardState(&sdl->kb_num_keys);
    sdl3_build_scancode_lut(sdl);
-
-   /* Prime the touch probe so a present touchscreen works from the
-    * first frame (see sdl3_poll_touch). */
-   {
-      SDL_TouchID *devices = SDL_GetTouchDevices(&sdl->num_touch_devices);
-      SDL_free(devices);
-   }
 
    return sdl;
 }
@@ -482,26 +477,11 @@ static bool sdl3_set_sensor_state(void *data, unsigned port,
 /* SDL reports mouse and pen coordinates in window coordinates,
  * while the video driver's viewport metrics are in output
  * pixels. */
-#ifdef HAVE_VIDEO_WINDOWS
 static float sdl3_density_of(SDL_Window *win)
 {
-   float density = SDL_GetWindowPixelDensity(win);
+   float density = win ? SDL_GetWindowPixelDensity(win) : 1.0f;
    return density > 0.0f ? density : 1.0f;
 }
-#endif
-
-static float sdl3_window_pixel_density(sdl3_input_t *sdl)
-{
-   if (sdl->window)
-   {
-      float density = SDL_GetWindowPixelDensity(sdl->window);
-      if (density > 0.0f)
-         return density;
-   }
-
-   return 1.0f;
-}
-
 
 static float sdl3_get_sensor_input(void *data, unsigned port, unsigned id)
 {
@@ -530,6 +510,7 @@ static float sdl3_get_sensor_input(void *data, unsigned port, unsigned id)
 
 static void sdl3_poll_mouse(sdl3_input_t *sdl)
 {
+   SDL_Window *mouse_window = sdl->window;
    float density;
    float dx = 0.0f;
    float dy = 0.0f;
@@ -554,7 +535,6 @@ static void sdl3_poll_mouse(sdl3_input_t *sdl)
    sdl->mouse_rel_x -= (float)VIDEO_POS_X(sdl->mouse_delta);
    sdl->mouse_rel_y -= (float)VIDEO_POS_Y(sdl->mouse_delta);
 
-   density = sdl3_window_pixel_density(sdl);
 #ifdef HAVE_VIDEO_WINDOWS
    {
       /* Over a screen's own window, the place is in that window */
@@ -562,9 +542,10 @@ static void sdl3_poll_mouse(sdl3_input_t *sdl)
       sdl->mouse_window.window = sdl3_video_window_screen(focus, 0,
             &sdl->mouse_window.generation);
       if (sdl->mouse_window.window && focus)
-         density = sdl3_density_of(focus);
+         mouse_window = focus;
    }
 #endif
+   density = sdl3_density_of(mouse_window);
    sdl->mouse_abs_x = ax * density;
    sdl->mouse_abs_y = ay * density;
 
@@ -575,51 +556,93 @@ static void sdl3_poll_mouse(sdl3_input_t *sdl)
    sdl->mouse_b5 = (SDL_BUTTON_MASK(SDL_BUTTON_X2) & btn) != 0;
 }
 
-#ifdef HAVE_VIDEO_WINDOWS
-/* Takes the finger events, keeping the fingers that went down on a
- * screen's window and which window. True when there were any. */
+/* Drain before taking the snapshot. Events queued later by threaded
+ * video must remain for the next poll. Return true if SDL must supply
+ * a fresh list to establish contact order. */
 static bool sdl3_take_fingers(sdl3_input_t *sdl)
 {
-   SDL_Event event;
-   bool took = false;
-   while (SDL_PeepEvents(&event, 1, SDL_GETEVENT,
-         SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_CANCELED) > 0)
+   SDL_Event events[8];
+   int next_event = 0;
+   int count = 0;
+   bool rescan = false;
+   for (;;)
    {
+      const SDL_Event *event;
+      SDL_TouchDeviceType type = SDL_TOUCH_DEVICE_DIRECT;
+#ifdef HAVE_VIDEO_WINDOWS
       int i;
-      took = true;
-      if (event.type == SDL_EVENT_FINGER_MOTION)
+#endif
+
+      if (next_event == count)
+      {
+         count = SDL_PeepEvents(events, sizeof(events) / sizeof(events[0]),
+               SDL_GETEVENT, SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_CANCELED);
+         if (count <= 0)
+            break;
+         next_event = 0;
+      }
+      event = &events[next_event++];
+      if (event->tfinger.touchID == SDL_PEN_TOUCHID)
+         continue;
+      /* SDL reports normalized motion in the same space as SDL_Finger.
+       * IDs are local to a device. Never infer a slot from an ID. */
+      if (event->type == SDL_EVENT_FINGER_MOTION && sdl->touch_read && !rescan)
+      {
+         int slot;
+         for (slot = 0; slot < sdl->num_touches; slot++)
+            if (     sdl->touches[slot].finger == event->tfinger.fingerID
+                  && sdl->touches[slot].touch  == event->tfinger.touchID)
+            {
+               sdl->touches[slot].x = event->tfinger.x;
+               sdl->touches[slot].y = event->tfinger.y;
+               break;
+            }
+         if (slot < sdl->num_touches)
+            continue;
+      }
+      if (event->tfinger.touchID != sdl->single_touch)
+      {
+         type = SDL_GetTouchDeviceType(event->tfinger.touchID);
+         if (type == SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE
+               || type == SDL_TOUCH_DEVICE_INDIRECT_RELATIVE)
+            continue;
+         sdl->single_touch = 0;
+      }
+      rescan = true;
+#ifdef HAVE_VIDEO_WINDOWS
+      if (event->type == SDL_EVENT_FINGER_MOTION)
          continue;
       for (i = 0; i < sdl->num_screen_fingers; i++)
-         if (     sdl->screen_fingers[i].touch  == event.tfinger.touchID
-               && sdl->screen_fingers[i].finger == event.tfinger.fingerID)
+         if (     sdl->screen_fingers[i].touch  == event->tfinger.touchID
+               && sdl->screen_fingers[i].finger == event->tfinger.fingerID)
          {
             sdl->screen_fingers[i] =
                sdl->screen_fingers[--sdl->num_screen_fingers];
             break;
          }
       /* Only a touchscreen's: no other finger is counted */
-      if (     event.type == SDL_EVENT_FINGER_DOWN
+      if (     event->type == SDL_EVENT_FINGER_DOWN
             && sdl->num_screen_fingers < SDL3_MAX_TOUCH
-            && event.tfinger.touchID != SDL_PEN_TOUCHID
-            && SDL_GetTouchDeviceType(event.tfinger.touchID)
-               == SDL_TOUCH_DEVICE_DIRECT)
+            && type == SDL_TOUCH_DEVICE_DIRECT)
       {
          unsigned generation;
          unsigned window = sdl3_video_window_screen(NULL,
-               event.tfinger.windowID, &generation);
+               event->tfinger.windowID, &generation);
          if (!window)
             continue;
          i = sdl->num_screen_fingers++;
-         sdl->screen_fingers[i].touch             = event.tfinger.touchID;
-         sdl->screen_fingers[i].finger            = event.tfinger.fingerID;
+         sdl->screen_fingers[i].touch             = event->tfinger.touchID;
+         sdl->screen_fingers[i].finger            = event->tfinger.fingerID;
          sdl->screen_fingers[i].window.window     = window;
          sdl->screen_fingers[i].window.generation = generation;
          sdl->screen_fingers[i].missed            = false;
       }
+#endif
    }
-   return took;
+   return rescan;
 }
 
+#ifdef HAVE_VIDEO_WINDOWS
 /* The finger's place in the screen fingers, -1 when it is none */
 static int sdl3_screen_finger(const sdl3_input_t *sdl,
       SDL_TouchID touch, SDL_FingerID finger)
@@ -682,31 +705,31 @@ static void sdl3_poll_touch(sdl3_input_t *sdl)
    unsigned held    = 0;
 #endif
 
-   /* Without finger events the fingers last read still hold, so the
-    * lists SDL allocates are only asked for when one moves. */
-   if (     sdl->num_touch_devices
-         && sdl->touch_read
-         && !SDL_HasEvents(SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_CANCELED))
-      return;
+   bool rescan = sdl3_take_fingers(sdl);
+   bool cached = sdl->touch_read && sdl->single_touch != 0;
+   SDL_TouchID direct_id = 0;
+   bool complete = true;
 
-#ifdef HAVE_VIDEO_WINDOWS
-   sdl3_take_fingers(sdl);
-#endif
+   /* Confirm held fingers periodically in case a lift was lost. Keep
+    * the slower silent-hotplug probe when no screen is present. */
+   if (sdl->touch_read && !rescan)
+   {
+      if (sdl->num_touches)
+      {
+         if (++sdl->touch_recheck < 32)
+            return;
+      }
+      else if (sdl->num_touch_devices || ++sdl->touch_recheck < 600)
+         return;
+   }
+   sdl->touch_recheck = 0;
    sdl->num_touches = 0;
 
-   /* Skip the per-frame device query on touch-less setups; re-probe
-    * every ~10s since SDL3 has no touch hotplug event. */
-   if (sdl->num_touch_devices == 0)
+   if (cached)
+      num_devices = 1;
+   else if (!(devices = SDL_GetTouchDevices(&num_devices)))
    {
-      if (++sdl->touch_recheck < 600)
-         return;
-      sdl->touch_recheck = 0;
-   }
-
-   devices = SDL_GetTouchDevices(&num_devices);
-   if (!devices)
-   {
-      sdl->num_touch_devices = 0;
+      sdl->touch_read = false;
       return;
    }
 
@@ -714,31 +737,37 @@ static void sdl3_poll_touch(sdl3_input_t *sdl)
    {
       int j, num_fingers = 0;
       SDL_Finger **fingers;
+      SDL_TouchID touch = cached ? sdl->single_touch : devices[i];
 
       /* Pen events are read elsewhere. */
-      if (devices[i] == SDL_PEN_TOUCHID)
+      if (touch == SDL_PEN_TOUCHID)
          continue;
 
       /* Only SDL_TOUCH_DEVICE_DIRECT is a touchscreen. The two indirect
        * types are trackpads, whose fingers are device or cursor-relative. */
-      if (SDL_GetTouchDeviceType(devices[i]) != SDL_TOUCH_DEVICE_DIRECT)
+      if (!cached && SDL_GetTouchDeviceType(touch) != SDL_TOUCH_DEVICE_DIRECT)
          continue;
 
+      direct_id = touch;
       num_direct++;
 
       if (sdl->num_touches >= SDL3_MAX_TOUCH)
          continue;
 
-      if (!(fingers = SDL_GetTouchFingers(devices[i], &num_fingers)))
+      if (!(fingers = SDL_GetTouchFingers(touch, &num_fingers)))
+      {
+         /* A cached screen may have gone away since its last event. */
+         complete = false;
          continue;
+      }
 #ifdef HAVE_VIDEO_WINDOWS
-      scanned |= sdl3_screen_fingers_on(sdl, devices[i]);
+      scanned |= sdl3_screen_fingers_on(sdl, touch);
 #endif
 
       for (j = 0; j < num_fingers; j++)
       {
 #ifdef HAVE_VIDEO_WINDOWS
-         int k = sdl3_screen_finger(sdl, devices[i], fingers[j]->id);
+         int k = sdl3_screen_finger(sdl, touch, fingers[j]->id);
          if (k >= 0)
             held |= 1u << k;
 #endif
@@ -754,19 +783,23 @@ static void sdl3_poll_touch(sdl3_input_t *sdl)
             sdl->touch_windows[sdl->num_touches].generation = 0;
          }
 #endif
-         sdl->touches[sdl->num_touches].x = fingers[j]->x;
-         sdl->touches[sdl->num_touches].y = fingers[j]->y;
+         sdl->touches[sdl->num_touches].touch  = touch;
+         sdl->touches[sdl->num_touches].finger = fingers[j]->id;
+         sdl->touches[sdl->num_touches].x      = fingers[j]->x;
+         sdl->touches[sdl->num_touches].y      = fingers[j]->y;
          sdl->num_touches++;
       }
 
       SDL_free(fingers);
    }
 
-   SDL_free(devices);
+   if (devices)
+      SDL_free(devices);
+   sdl->single_touch = complete && num_direct == 1 ? direct_id : 0;
 #ifdef HAVE_VIDEO_WINDOWS
    sdl3_screen_fingers_drop(sdl, scanned, held);
 #endif
-   sdl->touch_read = true;
+   sdl->touch_read = complete;
 
    /* Count touchscreens only, so a machine whose sole touch device is
     * a trackpad still takes the cheap early-out above. */
@@ -776,19 +809,34 @@ static void sdl3_poll_touch(sdl3_input_t *sdl)
 /* Polls the pen events. */
 static void sdl3_poll_pen(sdl3_input_t *sdl)
 {
-   SDL_Event event;
+   SDL_Event events[8];
+   int next_event = 0;
+   int count = 0;
    float density;
+   SDL_Window *pen_window = sdl->window;
+#ifdef HAVE_VIDEO_WINDOWS
+   bool have_pen_event = false;
+#endif
 
-   while (SDL_PeepEvents(&event, 1, SDL_GETEVENT,
-         SDL_EVENT_PEN_PROXIMITY_IN, SDL_EVENT_PEN_AXIS) > 0)
+   for (;;)
    {
+      const SDL_Event *event;
+
+      if (next_event == count)
+      {
+         count = SDL_PeepEvents(events, sizeof(events) / sizeof(events[0]),
+               SDL_GETEVENT, SDL_EVENT_PEN_PROXIMITY_IN, SDL_EVENT_PEN_AXIS);
+         if (count <= 0)
+            break;
+         next_event = 0;
+      }
+      event = &events[next_event++];
 #ifdef HAVE_VIDEO_WINDOWS
       /* Every pen event starts as a proximity event does */
-      sdl->pen_window_id     = event.pproximity.windowID;
-      sdl->pen_window.window = sdl3_video_window_screen(NULL,
-            sdl->pen_window_id, &sdl->pen_window.generation);
+      sdl->pen_window_id = event->pproximity.windowID;
+      have_pen_event = true;
 #endif
-      switch (event.type)
+      switch (event->type)
       {
          case SDL_EVENT_PEN_PROXIMITY_IN:
             sdl->pen_in_proximity = true;
@@ -802,25 +850,32 @@ static void sdl3_poll_pen(sdl3_input_t *sdl)
          case SDL_EVENT_PEN_DOWN:
          case SDL_EVENT_PEN_UP:
             sdl->pen_in_proximity = true;
-            sdl->pen_raw_x = event.ptouch.x;
-            sdl->pen_raw_y = event.ptouch.y;
-            sdl->pen_down = event.ptouch.down;
+            sdl->pen_raw_x = event->ptouch.x;
+            sdl->pen_raw_y = event->ptouch.y;
+            sdl->pen_down = event->ptouch.down;
             break;
          case SDL_EVENT_PEN_MOTION:
             sdl->pen_in_proximity = true;
-            sdl->pen_raw_x = event.pmotion.x;
-            sdl->pen_raw_y = event.pmotion.y;
+            sdl->pen_raw_x = event->pmotion.x;
+            sdl->pen_raw_y = event->pmotion.y;
             break;
          case SDL_EVENT_PEN_BUTTON_DOWN:
          case SDL_EVENT_PEN_BUTTON_UP:
             sdl->pen_in_proximity = true;
-            if (event.pbutton.button == 1)
-               sdl->pen_b1 = event.pbutton.down;
-            else if (event.pbutton.button == 2)
-               sdl->pen_b2 = event.pbutton.down;
+            if (event->pbutton.button == 1)
+               sdl->pen_b1 = event->pbutton.down;
+            else if (event->pbutton.button == 2)
+               sdl->pen_b2 = event->pbutton.down;
             break;
       }
    }
+
+#ifdef HAVE_VIDEO_WINDOWS
+   /* Only the final event's window is used to publish the pen. */
+   if (have_pen_event)
+      sdl->pen_window.window = sdl3_video_window_screen(NULL,
+            sdl->pen_window_id, &sdl->pen_window.generation);
+#endif
 
    /* Barrel buttons act as the right/middle mouse buttons (the
     * usual OS mapping). sdl3_poll_mouse has already run, so this
@@ -837,16 +892,16 @@ static void sdl3_poll_pen(sdl3_input_t *sdl)
    if (!sdl->pen_in_proximity)
       return;
 
-   density = sdl3_window_pixel_density(sdl);
 #ifdef HAVE_VIDEO_WINDOWS
    if (     sdl->pen_window.window
          && sdl->pen_window.window < RETRO_VIDEO_VIEWS_MAX)
    {
       SDL_Window *win = SDL_GetWindowFromID(sdl->pen_window_id);
       if (win)
-         density = sdl3_density_of(win);
+         pen_window = win;
    }
 #endif
+   density = sdl3_density_of(pen_window);
    sdl->pen_abs_x = sdl->pen_raw_x * density;
    sdl->pen_abs_y = sdl->pen_raw_y * density;
 }
@@ -1271,18 +1326,6 @@ static void sdl3_input_poll(void *data)
       else if (event.type == SDL_EVENT_KEYMAP_CHANGED)
          sdl3_build_scancode_lut(sdl);
    }
-
-   /* Fingers are reported as pointer input from polled state
-    * (sdl3_poll_touch / SDL_GetTouchFingers), rather than these
-    * events, so flush the finger events. */
-#ifdef HAVE_VIDEO_WINDOWS
-   /* Taken instead: under threaded video the video thread may have
-    * queued a screen's finger since sdl3_poll_touch. */
-   if (sdl3_take_fingers(sdl))
-      sdl->touch_read = false;
-#else
-   SDL_FlushEvents(SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_CANCELED);
-#endif
 
    sdl3_poll_pen(sdl);
 

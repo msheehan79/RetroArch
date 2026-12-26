@@ -38,11 +38,13 @@ typedef struct _sdl2_joypad
    SDL_Joystick *joypad;
    SDL_GameController *controller;
    SDL_Haptic *haptic;
+   SDL_JoystickID instance_id;
    int rumble_effect; /* -1 = not initialized, -2 = error/unsupported, -3 = use SDL_JoystickRumble instead of haptic */
    unsigned num_axes;
    unsigned num_buttons;
    unsigned num_hats;
    unsigned num_balls;
+   uint16_t rumble[2];
    uint8_t touch_fingers; /* the first touchpad's, at most two */
 } sdl2_joypad_t;
 
@@ -56,8 +58,8 @@ static const char *sdl2_joypad_name(unsigned pad)
       return NULL;
 
    if (sdl2_pads[pad].controller)
-      return SDL_GameControllerNameForIndex(pad);
-   return SDL_JoystickNameForIndex(pad);
+      return SDL_GameControllerName(sdl2_pads[pad].controller);
+   return sdl2_pads[pad].joypad ? SDL_JoystickName(sdl2_pads[pad].joypad) : NULL;
 }
 
 static uint8_t sdl2_pad_get_button(sdl2_joypad_t *pad, unsigned button)
@@ -66,20 +68,6 @@ static uint8_t sdl2_pad_get_button(sdl2_joypad_t *pad, unsigned button)
    if (pad->controller)
       return SDL_GameControllerGetButton(pad->controller, (SDL_GameControllerButton)button);
    return SDL_JoystickGetButton(pad->joypad, button);
-}
-
-static uint8_t sdl2_pad_get_hat(sdl2_joypad_t *pad, unsigned hat)
-{
-   if (pad->controller)
-   {
-      /* Stock code called get_button(hat) here, which is wrong for a hat
-       * index. Read the real joystick hat so h0* autoconfigs work (webOS
-       * Switch Pro reports the D-pad as hat 0). */
-      if (hat != 0 || !pad->joypad || SDL_JoystickNumHats(pad->joypad) <= 0)
-         return 0;
-      return SDL_JoystickGetHat(pad->joypad, 0);
-   }
-   return SDL_JoystickGetHat(pad->joypad, hat);
 }
 
 static int16_t sdl2_pad_get_axis(sdl2_joypad_t *pad, unsigned axis)
@@ -102,59 +90,82 @@ static int16_t sdl2_pad_get_axis(sdl2_joypad_t *pad, unsigned axis)
 }
 
 #if SDL_SUPPORTS_HIDAPI_PS3
-static bool sdl2_pad_has_pressure_axes(sdl2_joypad_t *pad,
+static unsigned sdl2_pad_mapped_axis_count(sdl2_joypad_t *pad,
       int32_t vendor, int32_t product)
 {
    /* 0x054c/0x0268 is a PS3 controller. */
-   return vendor  == 0x054c
+   if (vendor  == 0x054c
        && product == 0x0268
-       && SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_PS3, SDL_FALSE)
-       && SDL_JoystickNumAxes(pad->joypad) > SDL_CONTROLLER_AXIS_MAX;
+       && SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_PS3, SDL_FALSE))
+   {
+      int num_axes = SDL_JoystickNumAxes(pad->joypad);
+      if (num_axes > SDL_CONTROLLER_AXIS_MAX)
+         return (unsigned)num_axes;
+   }
+   return SDL_CONTROLLER_AXIS_MAX;
 }
 #endif
 
-static void sdl2_pad_connect(unsigned id)
+/* SDL adds by device index (which shifts on removal), but removes by
+ * instance ID. Keep the frontend port stable while the handle is open. */
+static unsigned sdl2_pad_find_instance(SDL_JoystickID instance_id)
 {
-   sdl2_joypad_t *pad         = (sdl2_joypad_t*)&sdl2_pads[id];
-   bool success               = false;
+   unsigned i;
+   for (i = 0; i < MAX_USERS; i++)
+      if (sdl2_pads[i].joypad && sdl2_pads[i].instance_id == instance_id)
+         return i;
+   return MAX_USERS;
+}
+
+static void sdl2_pad_connect(int device_index)
+{
+   unsigned id;
+   sdl2_joypad_t *pad;
    int32_t product            = 0;
    int32_t vendor             = 0;
    SDL_JoystickGUID guid;
    uint16_t *guid_ptr         = NULL;
+   SDL_JoystickID instance_id;
+   SDL_JoystickID expected_id = -1;
 
-   if (SDL_IsGameController(id))
+   if (device_index < 0)
+      return;
+#if SDL_VERSION_ATLEAST(2, 0, 6)
+   /* Startup enumeration and queued add events can name the same pad. */
+   expected_id = SDL_JoystickGetDeviceInstanceID(device_index);
+   if (expected_id < 0 || sdl2_pad_find_instance(expected_id) < MAX_USERS)
+      return;
+#endif
+   for (id = 0; id < MAX_USERS; id++)
+      if (!sdl2_pads[id].joypad)
+         break;
+   if (id == MAX_USERS)
+      return;
+   pad = &sdl2_pads[id];
+
+   pad->instance_id = -1;
+   if (SDL_IsGameController(device_index))
    {
-      pad->controller = SDL_GameControllerOpen(id);
-      pad->joypad     = SDL_GameControllerGetJoystick(pad->controller);
-
-      success = pad->joypad != NULL && pad->controller != NULL;
+      pad->controller = SDL_GameControllerOpen(device_index);
+      if (pad->controller)
+         pad->joypad = SDL_GameControllerGetJoystick(pad->controller);
    }
    else
+      pad->joypad = SDL_JoystickOpen(device_index);
+
+   if (!pad->joypad)
    {
-      pad->joypad = SDL_JoystickOpen(id);
-      success = pad->joypad != NULL;
+      RARCH_ERR("[SDL] Couldn't open joystick #%d: %s.\n", device_index, SDL_GetError());
+      goto reject;
    }
 
-   if (!success)
-   {
-      RARCH_ERR("[SDL] Couldn't open joystick #%u: %s.\n", id, SDL_GetError());
-
-      /* SDL_GameControllerOpen() may have returned a valid controller
-       * even though the overall open failed (e.g. the backing joystick
-       * could not be retrieved). Close it here, otherwise the handle is
-       * leaked and pad->controller is left dangling - which matters when
-       * a misbehaving device triggers a rapid connect/disconnect storm. */
-      if (pad->controller)
-         SDL_GameControllerClose(pad->controller);
-      else if (pad->joypad)
-         SDL_JoystickClose(pad->joypad);
-
-      /* Reset the whole slot so no stale handles survive, mirroring
-       * sdl2_pad_disconnect(). */
-      memset(pad, 0, sizeof(*pad));
-
-      return;
-   }
+   /* Older SDL can only identify an open device. Also handle an index
+    * changing between the lookup above and the open. */
+   instance_id = SDL_JoystickInstanceID(pad->joypad);
+   if (instance_id < 0 || (instance_id != expected_id
+         && sdl2_pad_find_instance(instance_id) < MAX_USERS))
+      goto reject;
+   pad->instance_id = instance_id;
 
    guid       = SDL_JoystickGetGUID(pad->joypad);
    guid_ptr   = (uint16_t*)guid.data;
@@ -164,11 +175,7 @@ static void sdl2_pad_connect(unsigned id)
    if (vendor == 0x9999 && product == 0x9999)
    {
       RARCH_WARN("[SDL] Ignoring pad #%d (vendor: %d; product: %d).\n", id, vendor, product);
-      if (pad->joypad)
-         SDL_JoystickClose(pad->joypad);
-
-      pad->joypad = NULL;
-      return;
+      goto reject;
    }
 #endif
 
@@ -188,22 +195,23 @@ static void sdl2_pad_connect(unsigned id)
        * So, we can claim to support all axes/buttons, and when we try to poll
        * an unbound ID, SDL simply returns the correct unpressed value.
        *
-       * Expose one hat so autoconfigs / remap that bind h0up/... work when
+       * Expose hat 0 if present so autoconfigs / remap that bind h0up/... work when
        * the platform reports the D-pad as a joystick hat (webOS uhid).
        *
        * -flibit (num_hats note updated for hat fallback)
        */
-      pad->num_axes    = SDL_CONTROLLER_AXIS_MAX;
       pad->num_buttons = SDL_CONTROLLER_BUTTON_MAX;
-      pad->num_hats    = 1;
+      pad->num_hats    = SDL_JoystickNumHats(pad->joypad) > 0 ? 1 : 0;
       pad->num_balls   = 0;
 #if SDL_SUPPORTS_HIDAPI_PS3
-      if (sdl2_pad_has_pressure_axes(pad, vendor, product))
+      pad->num_axes = sdl2_pad_mapped_axis_count(pad, vendor, product);
+      if (pad->num_axes > SDL_CONTROLLER_AXIS_MAX)
       {
-         pad->num_axes = SDL_JoystickNumAxes(pad->joypad);
          RARCH_LOG("[SDL] Pad #%u: reading %u pressure-sensitive button axes.\n",
                id, pad->num_axes - SDL_CONTROLLER_AXIS_MAX);
       }
+#else
+      pad->num_axes = SDL_CONTROLLER_AXIS_MAX;
 #endif
 
       /* SDL Device supports Game Controller API. */
@@ -270,6 +278,14 @@ static void sdl2_pad_connect(unsigned id)
             ? INPUT_PAD_VIEW_TOUCHES : fingers > 0 ? fingers : 0);
    }
 #endif
+   return;
+
+reject:
+   if (pad->controller)
+      SDL_GameControllerClose(pad->controller);
+   else if (pad->joypad)
+      SDL_JoystickClose(pad->joypad);
+   memset(pad, 0, sizeof(*pad));
 }
 
 static void sdl2_pad_disconnect(unsigned id)
@@ -367,7 +383,7 @@ static int32_t sdl2_joypad_button_state(
       if (hat >= pad->num_hats)
          return 0;
 
-      dir = sdl2_pad_get_hat(pad, hat);
+      dir = SDL_JoystickGetHat(pad->joypad, hat);
 
       switch (hat_dir)
       {
@@ -507,72 +523,79 @@ static void sdl2_joypad_poll(void)
                sdl2_pad_connect(events[i].jdevice.which);
                break;
             case SDL_JOYDEVICEREMOVED:
-               sdl2_pad_disconnect(events[i].jdevice.which);
+            {
+               unsigned id = sdl2_pad_find_instance(events[i].jdevice.which);
+               if (id < MAX_USERS)
+                  sdl2_pad_disconnect(id);
+            }
                break;
          }
       }
    }
 
-   SDL_FlushEvents(SDL_JOYAXISMOTION, SDL_CONTROLLERDEVICEREMAPPED);
+   /* Leave hotplug events queued after the last peep for the next poll. */
+   SDL_FlushEvents(SDL_JOYAXISMOTION, SDL_JOYBUTTONUP);
+   SDL_FlushEvents(SDL_JOYDEVICEREMOVED + 1, SDL_CONTROLLERDEVICEREMAPPED);
 }
 
 static bool sdl2_joypad_set_rumble(unsigned pad, enum retro_rumble_effect effect, uint16_t strength)
 {
-   SDL_HapticEffect efx;
-   sdl2_joypad_t *joypad = (sdl2_joypad_t*)&sdl2_pads[pad];
+   sdl2_joypad_t *joypad;
+   uint16_t low, high;
 
+   if (pad >= MAX_USERS || (effect != RETRO_RUMBLE_STRONG
+         && effect != RETRO_RUMBLE_WEAK))
+      return false;
+   joypad = &sdl2_pads[pad];
    if (!joypad->joypad)
       return false;
 
-   efx.leftright.type            = SDL_HAPTIC_LEFTRIGHT;
-   efx.leftright.length          = 5000;
-   efx.leftright.large_magnitude = 0;
-   efx.leftright.small_magnitude = 0;
-
-   switch (effect)
-   {
-      case RETRO_RUMBLE_STRONG:
-         efx.leftright.large_magnitude = strength;
-         break;
-      case RETRO_RUMBLE_WEAK:
-         efx.leftright.small_magnitude = strength;
-         break;
-      default:
-         return false;
-   }
+   /* SDL takes both motors together, libretro sets one at a time. */
+   low  = effect == RETRO_RUMBLE_STRONG ? strength : joypad->rumble[RETRO_RUMBLE_STRONG];
+   high = effect == RETRO_RUMBLE_WEAK   ? strength : joypad->rumble[RETRO_RUMBLE_WEAK];
 
 #if SDL_SUPPORTS_RUMBLE
    if (joypad->rumble_effect == -3)
    {
-      if (SDL_JoystickRumble(joypad->joypad, efx.leftright.large_magnitude, efx.leftright.small_magnitude, efx.leftright.length) == -1)
+      if (SDL_JoystickRumble(joypad->joypad, low, high, 5000) < 0)
       {
          RARCH_WARN("[SDL] Failed to rumble joypad %u: %s.\n",
                     pad, SDL_GetError());
          joypad->rumble_effect = -2;
          return false;
       }
+      joypad->rumble[effect] = strength;
+      return true;
    }
 #endif
 
-   if (!joypad->haptic)
+   if (!joypad->haptic || joypad->rumble_effect < -1)
       return false;
 
-   if (joypad->rumble_effect == -1)
+   /* Reuse the uploaded effect, but always restart its finite duration. */
+   if (joypad->rumble_effect == -1 || joypad->rumble[effect] != strength)
    {
-      joypad->rumble_effect = SDL_HapticNewEffect(joypad->haptic, &efx);
-      if (joypad->rumble_effect < 0)
-      {
-         RARCH_WARN("[SDL] Failed to create rumble effect for joypad %u: %s.\n",
-                    pad, SDL_GetError());
-         joypad->rumble_effect = -2;
-         return false;
-      }
-   }
-   else if (joypad->rumble_effect >= 0)
-      SDL_HapticUpdateEffect(joypad->haptic, joypad->rumble_effect, &efx);
+      SDL_HapticEffect efx;
+      efx.leftright.type            = SDL_HAPTIC_LEFTRIGHT;
+      efx.leftright.length          = 5000;
+      efx.leftright.large_magnitude = low;
+      efx.leftright.small_magnitude = high;
 
-   if (joypad->rumble_effect < 0)
-      return false;
+      if (joypad->rumble_effect == -1)
+      {
+         joypad->rumble_effect = SDL_HapticNewEffect(joypad->haptic, &efx);
+         if (joypad->rumble_effect < 0)
+         {
+            RARCH_WARN("[SDL] Failed to create rumble effect for joypad %u: %s.\n",
+                       pad, SDL_GetError());
+            joypad->rumble_effect = -2;
+            return false;
+         }
+      }
+      else if (SDL_HapticUpdateEffect(joypad->haptic, joypad->rumble_effect, &efx) < 0)
+         return false;
+      joypad->rumble[effect] = strength;
+   }
 
    if (SDL_HapticRunEffect(joypad->haptic, joypad->rumble_effect, 1) < 0)
    {

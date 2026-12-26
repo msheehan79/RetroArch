@@ -254,28 +254,53 @@ static int core_backup_copy_run(core_backup_handle_t *backup_handle)
    return status;
 }
 
-static void free_core_backup_handle(core_backup_handle_t *backup_handle)
+/* These input strings stay with the task through its final callback. */
+static retro_task_t *core_backup_task_new(const char *core_path,
+      const char *core_name, const char *assets, const char *staged)
+{
+   const char *inputs[4];
+   char *stored[4] = {NULL};
+   size_t lengths[4];
+   size_t size = sizeof(core_backup_handle_t);
+   core_backup_handle_t *handle;
+   retro_task_t *task;
+   char *tail;
+   unsigned i;
+
+   inputs[0] = core_path;
+   inputs[1] = core_name;
+   inputs[2] = assets;
+   inputs[3] = staged;
+   for (i = 0; i < 4; i++)
+   {
+      lengths[i] = inputs[i] ? strlen(inputs[i]) + 1 : 0;
+      if (lengths[i] > SIZE_MAX - size)
+         return NULL;
+      size += lengths[i];
+   }
+   if (!(task = task_init_with_state(size)))
+      return NULL;
+   handle = (core_backup_handle_t*)task->state;
+   memset(handle, 0, sizeof(*handle));
+   tail = (char*)(handle + 1);
+   for (i = 0; i < 4; i++)
+      if (lengths[i])
+      {
+         stored[i] = tail;
+         memcpy(tail, inputs[i], lengths[i]);
+         tail += lengths[i];
+      }
+   handle->core_path       = stored[0];
+   handle->core_name       = stored[1];
+   handle->dir_core_assets = stored[2];
+   handle->staged_path     = stored[3];
+   return task;
+}
+
+static void core_backup_handle_deinit(core_backup_handle_t *backup_handle)
 {
    if (!backup_handle)
       return;
-
-   if (backup_handle->dir_core_assets)
-   {
-      free(backup_handle->dir_core_assets);
-      backup_handle->dir_core_assets = NULL;
-   }
-
-   if (backup_handle->core_path)
-   {
-      free(backup_handle->core_path);
-      backup_handle->core_path = NULL;
-   }
-
-   if (backup_handle->core_name)
-   {
-      free(backup_handle->core_name);
-      backup_handle->core_name = NULL;
-   }
 
    if (backup_handle->backup_path)
    {
@@ -287,8 +312,6 @@ static void free_core_backup_handle(core_backup_handle_t *backup_handle)
    backup_handle->core_target_path = NULL;
    free(backup_handle->core_tmp_path);
    backup_handle->core_tmp_path    = NULL;
-   free(backup_handle->staged_path);
-   backup_handle->staged_path      = NULL;
 
 #ifdef HAVE_CORE_SIGNATURES
    core_install_check_free(&backup_handle->check);
@@ -300,9 +323,6 @@ static void free_core_backup_handle(core_backup_handle_t *backup_handle)
 #endif
 
    core_backup_handle_release_io(backup_handle);
-
-   free(backup_handle);
-   backup_handle = NULL;
 }
 
 /* The restore writes a temporary beside the core and renames it over
@@ -432,7 +452,7 @@ static bool core_restore_set_staged_paths(core_backup_handle_t *backup_handle)
  * at which no finder can still be reading task->state. */
 static void task_core_backup_cleanup(retro_task_t *task)
 {
-   free_core_backup_handle((core_backup_handle_t*)task->state);
+   core_backup_handle_deinit((core_backup_handle_t*)task->state);
    task->state = NULL;
 }
 
@@ -1163,13 +1183,11 @@ static void *task_push_core_backup_internal(
    }
 
    /* Configure handle */
-   if (!(backup_handle = (core_backup_handle_t*)calloc(1,
-               sizeof(core_backup_handle_t))))
+   if (!(task = core_backup_task_new(core_path, core_name,
+               dir_core_assets && *dir_core_assets ? dir_core_assets : NULL,
+               staged_path && *staged_path ? staged_path : NULL)))
       goto error;
-
-   backup_handle->dir_core_assets            = (!dir_core_assets || !*dir_core_assets) ? NULL : strdup(dir_core_assets);
-   backup_handle->core_path                  = strdup(core_path);
-   backup_handle->core_name                  = strdup(core_name);
+   backup_handle = (core_backup_handle_t*)task->state;
    backup_handle->backup_path                = NULL;
    backup_handle->backup_type                = CORE_BACKUP_TYPE_ARCHIVE;
    backup_handle->backup_mode                = backup_mode;
@@ -1187,14 +1205,8 @@ static void *task_push_core_backup_internal(
    backup_handle->backup_file                = NULL;
    backup_handle->backup_list                = NULL;
    backup_handle->done_cb                    = cb;
-   backup_handle->staged_path                = (staged_path && *staged_path)
-         ? strdup(staged_path) : NULL;
    backup_handle->installed                  = false;
    backup_handle->status                     = CORE_BACKUP_BEGIN;
-
-   /* Create task */
-   if (!(task = task_init()))
-      goto error;
 
    /* Get initial task title */
    _len = strlcpy(task_title, msg_hash_to_str(MSG_CORE_BACKUP_SCANNING_CORE),
@@ -1208,7 +1220,6 @@ static void *task_push_core_backup_internal(
    task->callback         = cb_task_core_backup;
    task->cleanup          = task_core_backup_cleanup;
    task->user_data        = user_data;
-   task->state            = backup_handle;
    task->title            = strdup(task_title);
    task->progress         = 0;
    task->progress_cb      = task_window_progress_cb;
@@ -1226,15 +1237,8 @@ static void *task_push_core_backup_internal(
 
 error:
 
-   /* Clean up task */
-   if (task)
-   {
-      free(task);
-      task = NULL;
-   }
-
-   /* Clean up handle */
-   free_core_backup_handle(backup_handle);
+   core_backup_handle_deinit(backup_handle);
+   free(task);
 
    return NULL;
 }
@@ -1270,13 +1274,13 @@ void *task_push_core_backup_install(
 /****************/
 
 #ifdef HAVE_CORE_SIGNATURES
-/* What Install and Trust needs to run the restore again */
+/* What Install and Trust needs to run the restore again. The display
+ * name follows the request; the two paths transfer from the finished task. */
 typedef struct
 {
    struct core_check warned;
    char *backup_path;
    char *dir_libretro;
-   char *core_name;
    enum core_backup_type backup_type;
    bool own_backup;
 } core_restore_request_t;
@@ -1285,7 +1289,6 @@ static void core_restore_request_free(core_restore_request_t *req)
 {
    free(req->backup_path);
    free(req->dir_libretro);
-   free(req->core_name);
    free(req);
 }
 
@@ -1317,28 +1320,28 @@ static void core_restore_warning_cb(enum core_warning_choice choice,
       /* Unflushed: a refusal may have put its reason up already */
       if (!task_push_core_restore(req->backup_path, req->dir_libretro,
                &core_loaded, req->own_backup, &req->warned))
-         core_restore_failed_msg(req->backup_type, req->core_name, false);
+         core_restore_failed_msg(req->backup_type, (const char*)(req + 1), false);
    }
    core_restore_request_free(req);
 }
 
 static void core_restore_warn(core_backup_handle_t *backup_handle)
 {
-   core_restore_request_t *req = (core_restore_request_t*)
-      calloc(1, sizeof(*req));
+   size_t name_size = strlen(backup_handle->core_name) + 1;
+   core_restore_request_t *req = name_size <= SIZE_MAX - sizeof(*req)
+         ? (core_restore_request_t*)malloc(sizeof(*req) + name_size) : NULL;
    if (req)
    {
       req->warned       = backup_handle->check.c;
       req->own_backup   = backup_handle->own_backup;
       req->backup_type  = backup_handle->backup_type;
-      req->backup_path  = strdup(backup_handle->backup_path);
-      req->dir_libretro = strdup(backup_handle->dir_libretro);
-      req->core_name    = strdup(backup_handle->core_name);
-      if (     req->backup_path
-            && req->dir_libretro
-            && req->core_name
-            && core_warning_push(&req->warned, CORE_WARNING_INSTALL,
-                  backup_handle->core_path, core_restore_warning_cb, req))
+      req->backup_path  = backup_handle->backup_path;
+      req->dir_libretro = backup_handle->dir_libretro;
+      backup_handle->backup_path  = NULL;
+      backup_handle->dir_libretro = NULL;
+      memcpy(req + 1, backup_handle->core_name, name_size);
+      if (core_warning_push(&req->warned, CORE_WARNING_INSTALL,
+               backup_handle->core_path, core_restore_warning_cb, req))
          return;
       core_restore_request_free(req);
    }
@@ -2154,13 +2157,11 @@ bool task_push_core_restore(const char *backup_path, const char *dir_libretro,
       goto error;
 
    /* Configure handle */
-   if (!(backup_handle = (core_backup_handle_t*)calloc(1, sizeof(core_backup_handle_t))))
+   if (!(task = core_backup_task_new(core_path, core_name, NULL, NULL)))
       goto error;
-
-   backup_handle->dir_core_assets            = NULL;
-   backup_handle->core_path                  = strdup(core_path);
-   backup_handle->core_name                  = strdup(core_name);
-   backup_handle->backup_path                = strdup(backup_path);
+   backup_handle = (core_backup_handle_t*)task->state;
+   if (!(backup_handle->backup_path = strdup(backup_path)))
+      goto error;
    backup_handle->backup_type                = backup_type;
    backup_handle->backup_mode                = CORE_BACKUP_MODE_MANUAL;
    backup_handle->auto_backup_history_size   = 0;
@@ -2200,10 +2201,6 @@ bool task_push_core_restore(const char *backup_path, const char *dir_libretro,
    (void)warned;
 #endif
 
-   /* Create task */
-   if (!(task = task_init()))
-      goto error;
-
    /* Get initial task title */
    _len = strlcpy(task_title,
          msg_hash_to_str(MSG_CORE_BACKUP_SCANNING_CORE),
@@ -2214,7 +2211,6 @@ bool task_push_core_restore(const char *backup_path, const char *dir_libretro,
 
    /* Configure task */
    task->handler          = task_core_restore_handler;
-   task->state            = backup_handle;
    task->title            = strdup(task_title);
    task->progress         = 0;
    task->progress_cb      = task_window_progress_cb;
@@ -2243,15 +2239,8 @@ bool task_push_core_restore(const char *backup_path, const char *dir_libretro,
 
 error:
 
-   /* Clean up task */
-   if (task)
-   {
-      free(task);
-      task = NULL;
-   }
-
-   /* Clean up handle */
-   free_core_backup_handle(backup_handle);
+   core_backup_handle_deinit(backup_handle);
+   free(task);
 
    return false;
 }

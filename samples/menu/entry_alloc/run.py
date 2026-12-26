@@ -27,7 +27,8 @@ program = r'''
 typedef int menu_ctx_list_t;
 typedef int menu_file_list_cbs_t;
 typedef int rarch_setting_t;
-typedef struct { unsigned size; } menu_rows_t;
+struct scan_row { void *userdata; };
+typedef struct { unsigned size; struct scan_row *list; } menu_rows_t;
 enum msg_hash_enums { MSG_UNKNOWN };
 struct menu_state { struct { void *list; } entries; };
 static struct menu_state menu_driver_state;
@@ -35,7 +36,10 @@ static menu_rows_t settings_scan;
 #define MENU_LIST_GET(a,b) NULL
 static int menu_cbs_pool, value;
 static unsigned live, fail_cbs, fail_list, continued, owned_calls;
+static rarch_setting_t *menu_setting_cached_enum(enum msg_hash_enums id)
+{ return id == 1 ? &value : NULL; }
 static char *expected_owned;
+static const char *last_path, *last_label;
 static menu_file_list_cbs_t *menu_cbs_shared_row(
       const struct menu_state *menu, const menu_rows_t *stack,
       const menu_rows_t *list, const char *label, enum msg_hash_enums id,
@@ -51,7 +55,7 @@ static void mempool_free(int *pool, void *p)
 static bool menu_rows_append(menu_rows_t *list, const char *p, const char *l,
       unsigned t, size_t d, size_t e)
 {
-   (void)p; (void)l; (void)t; (void)d; (void)e;
+   last_path = p; last_label = l; (void)t; (void)d; (void)e;
    if (fail_list) return false;
    list->size++; return true;
 }
@@ -68,6 +72,7 @@ static bool menu_rows_append_owned(menu_rows_t *list, char *p, const char *l,
 ''' + '\n'.join(functions) + r'''
 int main(void)
 {
+   struct scan_row scan_rows[4] = {{0}};
    menu_rows_t list;
    char path[] = "p";
    unsigned operation, failure, initial;
@@ -110,6 +115,16 @@ int main(void)
    fail_list = 0;
    assert(menu_entries_append_internal(&list,path,NULL,"l",MSG_UNKNOWN,0,0,0,NULL,true));
    assert(continued == 1 && !live && list.size == 2);
+   /* Search keeps a lookup label only for rows without an enum. */
+   settings_scan.list = scan_rows;
+   assert(menu_entries_append(&settings_scan,path,"key",1,0,0,0,NULL));
+   assert(!last_path && !last_label && scan_rows[0].userdata == &value);
+   assert(menu_entries_append(&settings_scan,path,"key",MSG_UNKNOWN,0,0,0,&value));
+   assert(!last_path && last_label && last_label[0] == 'k');
+   assert(!menu_entries_append(&settings_scan,path,"key",MSG_UNKNOWN,0,0,0,NULL));
+   owned_calls = 0;
+   assert(menu_entries_append_owned(&settings_scan,path,"key",1,0,0,0,NULL));
+   assert(owned_calls == 1 && last_path == path && !last_label);
    puts("PASS: menu append/owned append/prepend allocation failures and success controls");
    return 0;
 }

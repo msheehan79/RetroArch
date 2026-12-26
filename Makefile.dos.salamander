@@ -177,6 +177,10 @@ CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 
+# Objects of its own: RetroArch builds the same sources with other
+# defines, beside these
+OBJ := $(OBJ:.o=.salamander.o)
+
 export OFILES 	:=	$(OBJ)
 
 ifeq ($(strip $(HAVE_STATIC_DUMMY)),)
@@ -247,13 +251,17 @@ $(OUTPUT): $(OBJ)
 	@$(if $(Q), $(shell echo echo CXX $<),)
 	$(Q)$(CXX) -o $@ $(LDFLAGS) $(LIBDIRS) $(OBJ) $(PLATEXTRA) -L. $(LIB_CORE) $(LIBS)
 
-%.o: %.c
+%.salamander.o: %.c
 	@$(if $(Q), $(shell echo echo CC $<),)
-	$(Q)$(CC) -c -o $@ $(CFLAGS) $<
+	$(Q)$(CC) -MMD -MP -c -o $@ $(CFLAGS) $<
 
-%.o: %.cpp
+%.salamander.o: %.cpp
 	@$(if $(Q), $(shell echo echo CXX $<),)
-	$(Q)$(CXX) -c -o $@ $(CFLAGS) $<
+	$(Q)$(CXX) -MMD -MP -c -o $@ $(CFLAGS) $<
+
+# An object is out of date when a header it reads is: enums and structs
+# laid out differently from one object to the next, otherwise
+-include $(DEPENDS)
 
 clean:
 	@$(if $(Q), $(shell echo echo RM),)

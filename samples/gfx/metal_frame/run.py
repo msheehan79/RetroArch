@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from shader_source import movie_pipeline
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
@@ -47,9 +49,9 @@ def main():
             return
         source = (ROOT / "gfx/drivers/metal.m").read_text(encoding="utf-8")
         frame_methods = ""
-        for part in ("HISTORY", "FRONT", "TEXTURE"):
+        for part in ("HISTORY", "FRONT", "CORE", "TEXTURE"):
             frame_methods += source.split("/* METAL_FRAME_" + part + "_BEGIN */", 1)[1].split("/* METAL_FRAME_" + part + "_END */", 1)[0]
-        frame_methods = frame_methods.replace('- (void)_updateHistory\n{', '- (void)_updateHistory\n{\n   history_updates++;')
+        frame_methods = frame_methods.replace('update_history(metal_main_view_t *view)\n{', 'update_history(metal_main_view_t *view)\n{\n   view->history_updates++;')
         frame_methods += source.split("/* METAL_MOVIE_CLEAR_BEGIN */", 1)[1].split("/* METAL_MOVIE_CLEAR_END */", 1)[0]
         frame_methods += source.split("/* METAL_MOVIE_FRAME_BEGIN */", 1)[1].split("/* METAL_MOVIE_FRAME_END */", 1)[0]
         frame_view = (HERE / "frame_view_fixture.m").read_text(encoding="utf-8").replace("/* SHIPPING_FRAME_METHODS */", frame_methods)
@@ -65,7 +67,7 @@ def main():
         text = fixture.read_text(encoding="utf-8").replace("/* SHIPPING_LEASE */", preamble + section)
         if args.native:
             native_import = (HERE / "native_import.m").read_text(encoding="utf-8")
-            allocation = "- (Texture *)newImportedTexture:" + source.rsplit("- (Texture *)newImportedTexture:", 1)[1].split("\n}", 1)[0] + "\n}"
+            allocation = "static Texture *metal_context_new_imported_texture(" + source.rsplit("static Texture *metal_context_new_imported_texture(", 1)[1].split("\n}", 1)[0] + "\n}"
             native_import = native_import.replace("/* SHIPPING_IMPORT_ALLOCATION */", allocation)
         cv = source.split("/* METAL_FRAME_CV_BEGIN */", 1)[1].split("/* METAL_FRAME_CV_END */", 1)[0]
         cv += source.split("/* METAL_FRAME_CV_POOL_BEGIN */", 1)[1].split("/* METAL_FRAME_CV_POOL_END */", 1)[0]
@@ -79,7 +81,7 @@ def main():
         text = text.replace("/* COREVIDEO */", cv_fixture.replace("/* SHIPPING_CV */", cv))
         convert = source.split("/* METAL_FRAME_SDR_CONVERT_BEGIN */", 1)[1].split("/* METAL_FRAME_SDR_CONVERT_END */", 1)[0]
         convert = convert.replace('#include "../common/metal_frame_convert.h"', '#include "' + (ROOT / "gfx/common/metal_frame_convert.h").as_posix() + '"')
-        pipeline = source.split("/* METAL_FRAME_SDR_PIPELINE_BEGIN */", 1)[1].split("/* METAL_FRAME_SDR_PIPELINE_END */", 1)[0] if args.native else ""
+        pipeline = source.split("/* METAL_FRAME_SDR_PIPELINE_BEGIN */", 1)[1].split("/* METAL_FRAME_SDR_PIPELINE_END */", 1)[0] + movie_pipeline(ROOT) if args.native else ""
         sdr_fixture = (HERE / ("sdr_mock.m" if args.mock else "sdr_native.m")).read_text(encoding="utf-8")
         if args.native:
             run([sys.executable, str(HERE / "hdr_pixels.py"), "--verify"])
@@ -116,18 +118,47 @@ def main():
             flags += ["-fobjc-arc", "-mmacosx-version-min=10.14"]
             libs = ["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreFoundation", "-framework", "CoreVideo"]
         if args.mock:
+            capture = (HERE / "readback_mock.m").read_text(encoding="utf-8")
+            capture = capture.replace("/* SHIPPING_READBACK */", source.split("/* METAL_READBACK_BEGIN */", 1)[1].split("/* METAL_READBACK_END */", 1)[0])
+            capture = capture.replace('/* DISPLAY_HEADER */', '#include "' + (ROOT / "gfx/gfx_display.h").as_posix() + '"')
+            unit_capture, exe_capture = tmp / "readback.m", tmp / "readback"
+            unit_capture.write_text(capture, encoding="utf-8")
+            run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", "-I" + str(ROOT / "gfx/common"), str(unit_capture), str(ROOT / "gfx/common/hdr_readback.c"), "-o", str(exe_capture)] + libs)
+            run([str(exe_capture)])
+
             mesh = (HERE / "mesh_stream_mock.m").read_text(encoding="utf-8")
-            start = source.index('- (BOOL)drawMesh:', source.index('@implementation MenuDisplay'))
-            method = source[start:source.index('- (void)draw:', start)]
+            start = source.index('static bool metal_display_draw_mesh(')
+            method = source[start:source.index('static void metal_display_draw(', start)]
             mesh = mesh.replace('/* SHIPPING_MESH_DRAW */', method)
-            upload_start = source.index('- (enum video_texture_update)updateMusicTexture:')
-            upload_method = source[upload_start:source.index('- (int)_meshSlot:', upload_start)]
+            upload_start = source.index('static enum video_texture_update metal_display_update_music(')
+            upload_method = source[upload_start:source.index('static int metal_display_mesh_slot(', upload_start)]
             mesh = mesh.replace('/* SHIPPING_MUSIC_UPLOAD */', upload_method)
             mesh = mesh.replace('/* DISPLAY_HEADER */', '#include "' + (ROOT / 'gfx/gfx_display.h').as_posix() + '"')
             mesh_unit, mesh_exe = tmp / 'mesh.m', tmp / 'mesh'
             mesh_unit.write_text(mesh, encoding="utf-8")
             run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", str(mesh_unit), "-o", str(mesh_exe)] + libs)
             run([str(mesh_exe)])
+        hw_core = (HERE / "hw_core_mock.m").read_text(encoding="utf-8")
+        hw_core = hw_core.replace("/* SHIPPING_HW_CORE */", source.split("/* METAL_HW_CORE_BEGIN */", 1)[1].split("/* METAL_HW_CORE_END */", 1)[0])
+        hw_core_unit, hw_core_exe = tmp / "hw_core.m", tmp / "hw_core"
+        hw_core_unit.write_text(hw_core, encoding="utf-8")
+        run([os.environ.get("OBJC", "clang")] + flags + [str(hw_core_unit), "-o", str(hw_core_exe)] + libs)
+        run([str(hw_core_exe)])
+        if args.mock:
+            write = (HERE / "frame_write_mock.m").read_text(encoding="utf-8")
+            write = write.replace("/* DISPLAY_HEADER */", '#include "' + (ROOT / "gfx/gfx_display.h").as_posix() + '"')
+            write = write.replace("/* SHIPPING_WRITE */", source.split("/* METAL_FRAME_WRITE_BEGIN */", 1)[1].split("/* METAL_FRAME_WRITE_END */", 1)[0])
+            write_unit, write_exe = tmp / "frame_write.m", tmp / "frame_write"
+            write_unit.write_text(write, encoding="utf-8")
+            run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", str(write_unit), "-o", str(write_exe)] + libs)
+            run([str(write_exe)])
+        if args.mock:
+            (tmp / "Metal").mkdir()
+            (tmp / "Metal/Metal.h").write_text('#include "' + (HERE / "session_metal_stub.h").as_posix() + '"\n', encoding="utf-8")
+            session_exe = tmp / "session"
+            run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", "-Wno-unused-parameter", "-Wno-sign-compare",
+                 "-I" + str(ROOT), "-I" + str(ROOT / "deps"), str(HERE / "session_mock.m"), "-o", str(session_exe)] + libs)
+            run([str(session_exe)])
         # Compile the shipping selector and Texture teardown as Objective-C,
         # checking actual retained references in MRC (--mock) and ARC (--native).
         pool = (HERE / "history_pool.m").read_text(encoding="utf-8")

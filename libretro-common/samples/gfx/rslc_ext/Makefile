@@ -11,7 +11,8 @@ SOURCES := \
 	$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_front.c \
 	$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_ir.c \
 	$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_emit.c \
-	$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_dxbc.c
+	$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_dxbc.c \
+	$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_dxil.c
 
 OBJS := $(call sample_objs,$(SOURCES:.c=.o))
 
@@ -68,6 +69,12 @@ check: $(TARGET) $(TARGET_TEST2) plane-check
 		python3 validate_spirv.py obj; \
 	else \
 		echo "SKIP: independent Vulkan validation requires spirv-val"; \
+	fi
+	@if command -v dxv >/dev/null 2>&1; then \
+		for f in obj/*.dxil; do dxv $$f >/dev/null || { dxv $$f; exit 1; }; \
+			echo "[pass] DXIL: $$f"; done; \
+	else \
+		echo "SKIP: independent Direct3D 12 validation requires dxv"; \
 	fi
 	@if command -v glslangValidator >/dev/null 2>&1; then \
 		glslangValidator -S frag obj/subgroup.glsl && glslangValidator -S frag obj/depth_unchanged.glsl \

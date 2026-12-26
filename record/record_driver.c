@@ -33,6 +33,8 @@
 #include "../paths.h"
 #include "../retroarch.h"
 #include "../runloop.h"
+#include <retro_endianness.h>
+
 #include "../verbosity.h"
 #include "../defaults.h"
 
@@ -62,7 +64,7 @@ static const record_driver_t record_null = {
    NULL, /* push_video */
    NULL, /* push_audio */
    NULL, /* finalize */
-   "null", NULL,
+   "null", NULL, NULL,
 };
 
 const record_driver_t *record_drivers[] = {
@@ -771,7 +773,7 @@ bool recording_init(void)
    }
    else if (video_gpu_record && video_st->current_video->read_viewport)
    {
-      size_t gpu_size;
+      size_t pixel_size;
       struct video_viewport vp;
 
       vp.pos                      = VIDEO_POS_PACK(0, 0);
@@ -788,8 +790,8 @@ bool recording_init(void)
       }
 
       params.out_dims                     = vp.dims;
-      /* Every frame is exactly the viewport (a resize ends the
-       * recording), so size the encoder's queue to it. */
+      /* Every frame is this large, the viewport resized or not, so size
+       * the encoder's queue to it. */
       params.fb_dims                      = vp.dims;
 
       if (video_force_aspect &&
@@ -840,9 +842,10 @@ bool recording_init(void)
             VIDEO_SCALE_W(vp.dims), VIDEO_SCALE_H(vp.dims),
             recording_st->gpu_bgrx ? "BGRX" : "BGR24");
 
-      gpu_size = VIDEO_SCALE_AREA(vp.dims) * (recording_st->gpu_bgrx ? 4 : 3);
-      if (!(video_st->record_gpu_buffer = (uint8_t*)malloc(gpu_size)))
+      pixel_size = recording_st->gpu_bgrx ? 4 : 3;
+      if (VIDEO_SCALE_AREA(vp.dims) > (size_t)-1 / pixel_size)
          return false;
+      video_st->record_gpu_size = VIDEO_SCALE_AREA(vp.dims) * pixel_size;
    }
    else
    {

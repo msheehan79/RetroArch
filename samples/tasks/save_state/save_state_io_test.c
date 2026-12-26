@@ -203,7 +203,9 @@ static void core_fill(size_t n)
       core_mem[i] = (uint8_t)(i * 31u + 7u);
 }
 
-size_t core_serialize_size(void) { return core_len; }
+/* how often the core is asked for its state's size */
+static unsigned core_size_calls;
+size_t core_serialize_size(void) { core_size_calls++; return core_len; }
 
 /* Counting allocator, for the one property here that cannot be seen
  * any other way.
@@ -227,14 +229,14 @@ size_t core_serialize_size(void) { return core_len; }
 
 static int big_allocs     = 0;
 static int alloc_count_on = 0;
-/* Refuse the state's calloc (1) or task_init's malloc (2), once. */
+/* Refuse the combined task and path-carrying state allocation once. */
 static int alloc_fail_at_push = 0;
 
 extern void *__real_malloc(size_t n);
 
 void *__wrap_malloc(size_t n)
 {
-   if (alloc_fail_at_push == 2 && n == sizeof(retro_task_t))
+   if (alloc_fail_at_push && n >= sizeof(retro_task_t) + PATH_MAX_LENGTH)
    {
       alloc_fail_at_push = 0;
       return NULL;
@@ -262,11 +264,6 @@ extern void *__real_calloc(size_t n, size_t size);
 
 void *__wrap_calloc(size_t n, size_t size)
 {
-   if (alloc_fail_at_push == 1 && size && n >= PATH_MAX_LENGTH / size)
-   {
-      alloc_fail_at_push = 0;
-      return NULL;
-   }
    if (calloc_fail_big && size && n >= PATH_MAX_LENGTH / size)
       return NULL;
    return __real_calloc(n, size);
@@ -447,6 +444,29 @@ void RARCH_ERR(const char *fmt, ...)
 {
    if (strcmp(fmt, "[State] %s \"%s\".\n") == 0)
       load_errors++;
+}
+
+/* What the user is told beside the tasks' own titles */
+static unsigned osd_errors;
+void runloop_msg_queue_push(const char *msg, size_t len,
+      unsigned prio, unsigned duration, bool flush, char *title,
+      enum message_queue_icon icon, enum message_queue_category category)
+{
+   (void)msg; (void)len; (void)prio; (void)duration; (void)flush;
+   (void)title; (void)icon;
+   if (category == MESSAGE_QUEUE_CATEGORY_ERROR)
+      osd_errors++;
+}
+
+static unsigned thumbnails;
+bool take_screenshot(const char *screenshot_dir, const char *path,
+      bool silence, bool has_valid_framebuffer, bool fullpath,
+      bool use_thread)
+{
+   (void)screenshot_dir; (void)path; (void)silence;
+   (void)has_valid_framebuffer; (void)fullpath; (void)use_thread;
+   thumbnails++;
+   return true;
 }
 
 static void msg_push_stub(retro_task_t *task, const char *msg,
@@ -1615,14 +1635,13 @@ static void failed_conversion_cb(retro_task_t *task, void *task_data,
       void *user_data, const char *error)
 {
    told_cb(task, task_data, user_data, error);
-   calloc_fail_big = 0;
 }
 
 static void prune_and_fail_cb(retro_task_t *task, void *task_data,
       void *user_data, const char *error)
 {
    prune_queued_backup_cb(task, task_data, user_data, error);
-   calloc_fail_big = 1;
+   alloc_fail_at_push = 1;
 }
 
 static void test_queued_conversion_failure(void)
@@ -1641,7 +1660,7 @@ static void test_queued_conversion_failure(void)
    memset(core_mem, 0x77, core_len);
    okf(content_save_state(other, true), "conversion: an unrelated save is held");
    drain_states(false);
-   okf(told_calls == 1 && told_error && !calloc_fail_big,
+   okf(told_calls == 1 && told_error && !alloc_fail_at_push,
          "conversion: the failed transition reports once and clears the injection");
    okf(!content_state_file_in_use(fixture.path),
          "conversion: the failed transition releases ownership");
@@ -1759,7 +1778,7 @@ static void test_task_failure_recovery(bool threaded)
    const char *path = "sst_recovery.state";
    const char *missing = "sst_absent_review_directory/state";
    struct cycle_result result;
-   unsigned attempt, allocation;
+   unsigned attempt;
    frontend_reset();
    core_fill(3 * TEST_SAVE_STATE_CHUNK);
    filestream_delete(path);
@@ -1776,23 +1795,20 @@ static void test_task_failure_recovery(bool threaded)
       drain_states(threaded);
       okf(result.calls == 2 && result.errors == 1,
             "recovery: the write fails once and the unrelated load succeeds");
-      for (allocation = 0; allocation < 2; allocation++)
-      {
-         memset(core_mem, 0x44, core_len);
-         alloc_fail_at_push = (int)allocation + 1;
-         okf(!content_save_state(path, true) && !alloc_fail_at_push,
-               "recovery: each overwrite allocation failure refuses the request");
-         okf(!content_save_state_in_progress(NULL)
-               && !content_load_state_in_progress(NULL)
-               && !content_state_file_in_use(path),
-               "recovery: a refused overwrite owns no task or file");
-         okf(content_load_state(path, false, false),
-               "recovery: the earlier disk save remains loadable");
-         drain_states(threaded);
-         okf(core_mem[0] == 7
-               && core_mem[core_len - 1] == (uint8_t)((core_len - 1) * 31u + 7u),
-               "recovery: the consumer receives the earlier disk save's bytes");
-      }
+      memset(core_mem, 0x44, core_len);
+      alloc_fail_at_push = 1;
+      okf(!content_save_state(path, true) && !alloc_fail_at_push,
+            "recovery: overwrite task allocation failure refuses the request");
+      okf(!content_save_state_in_progress(NULL)
+            && !content_load_state_in_progress(NULL)
+            && !content_state_file_in_use(path),
+            "recovery: a refused overwrite owns no task or file");
+      okf(content_load_state(path, false, false),
+            "recovery: the earlier disk save remains loadable");
+      drain_states(threaded);
+      okf(core_mem[0] == 7
+            && core_mem[core_len - 1] == (uint8_t)((core_len - 1) * 31u + 7u),
+            "recovery: the consumer receives the earlier disk save's bytes");
       okf(content_save_state(path, true), "recovery: a later save is accepted");
       drain_states(threaded);
    }
@@ -1827,6 +1843,183 @@ static void test_ram_flush_retry(bool threaded)
    okf(core_mem[0] == 0x22 && core_mem[core_len - 1] == 0x22,
          "RAM: the actual consumer receives the retried snapshot");
    filestream_delete(path);
+}
+
+/* A save that failed left the state before it in place, with the
+ * thumbnail that shows it. */
+static void test_failed_save_keeps_thumbnail(void)
+{
+   frontend_reset();
+   core_fill(3 * TEST_SAVE_STATE_CHUNK);
+   stub_settings.bools.savestate_thumbnail_enable = true;
+   thumbnails = 0;
+   content_save_state("sst_absent_review_directory/state", true);
+   drain_states(false);
+   okf(!thumbnails, "thumbnail: a failed save takes none");
+   content_save_state("sst_thumbnail.state", true);
+   drain_states(false);
+   okf(thumbnails == 1, "thumbnail: a save takes one");
+   filestream_delete("sst_thumbnail.state");
+}
+
+/* A file that reads but holds a state the core refuses: the task says
+ * it was loaded, so the refusal is said after it. */
+static void test_refused_state_is_told(void)
+{
+   const char *path = "sst_refused.state";
+   frontend_reset();
+   stub_settings.bools.notification_show_save_state = true;
+   core_fill(3 * TEST_SAVE_STATE_CHUNK);
+   filestream_delete(path);
+   content_save_state(path, true);
+   drain_states(false);
+
+   osd_errors = 0;
+   content_load_state(path, false, false);
+   drain_states(false);
+   okf(!osd_errors, "refused: a state the core takes reports no error");
+
+   core_fill(2 * TEST_SAVE_STATE_CHUNK);
+   content_load_state(path, false, false);
+   drain_states(false);
+   okf(osd_errors == 1, "refused: a state the core does not take is said");
+
+   /* The task's own error is shown for a file that is not there */
+   content_load_state("sst_absent_review_directory/state", false, false);
+   drain_states(false);
+   okf(osd_errors == 1, "refused: a missing file is not said twice");
+
+   stub_settings.bools.notification_show_save_state = false;
+   content_load_state(path, false, false);
+   drain_states(false);
+   okf(osd_errors == 1, "refused: nothing with notifications off");
+   filestream_delete(path);
+}
+
+/* A state in RAM is loaded as one on disk is, SRAM kept if asked. */
+static void test_ram_load_keeps_sram(void)
+{
+   frontend_reset();
+   content_reset_savestate_backups();
+   core_fill(3 * TEST_SAVE_STATE_CHUNK);
+   okf(content_save_state_to_ram(), "RAM, SRAM kept: the state is written");
+   sram_fixture = true;
+   sram_bank    = 0;
+   memset(sram_bytes[0][0], 0x11, 8);
+   memset(sram_bytes[0][1], 0x22, 8);
+   memset(sram_bytes[1], 0x33, sizeof(sram_bytes[1]));
+   stub_settings.bools.block_sram_overwrite = true;
+   okf(content_load_state_from_ram() && sram_bank == 1
+         && !memcmp(sram_bytes[1][0], "\x11\x11\x11\x11\x33\x33\x33\x33", 8)
+         && !memcmp(sram_bytes[1][1], "\x22\x22\x22\x22\x33\x33\x33\x33", 8),
+         "RAM, SRAM kept: the load leaves each console's SRAM as it was");
+   sram_fixture = false;
+   content_reset_savestate_backups();
+}
+
+/* The timed save writes on the frame thread, to the auto slot; a save to
+ * that slot still being written has the same temporary file open. */
+static void test_automatic_save_waits(void)
+{
+   char path[256];
+   frontend_reset();
+   runloop_get_savestate_path(path, sizeof(path), -1);
+   filestream_delete(path);
+   stub_settings.uints.savestate_automatic_interval = 1;
+   core_fill(8 * TEST_SAVE_STATE_CHUNK);
+   memset(core_mem, 0x11, core_len);
+   clock_step = TEST_TICK_BUDGET_US;
+   content_save_state(path, true);
+   task_queue_check();
+   okf(content_state_file_in_use(path), "automatic: the save is part way");
+
+   memset(core_mem, 0x22, core_len);
+   okf(!content_save_state_automatic((retro_time_t)1 << 40),
+         "automatic: no save over one being written");
+   drain_states(false);
+   memset(core_mem, 0, core_len);
+   content_load_state(path, false, false);
+   drain_states(false);
+   okf(core_mem[0] == 0x11 && core_mem[core_len - 1] == 0x11,
+         "automatic: the save being written is whole");
+
+   memset(core_mem, 0x22, core_len);
+   okf(content_save_state_automatic((retro_time_t)1 << 40),
+         "automatic: the next frame saves");
+   memset(core_mem, 0, core_len);
+   content_load_state(path, false, false);
+   drain_states(false);
+   okf(core_mem[0] == 0x22 && core_mem[core_len - 1] == 0x22,
+         "automatic: its state is whole");
+   filestream_delete(path);
+}
+
+/* -----------------------------------------------------------------
+ *     A state is sized once, and with undo off a RAM state keeps its
+ *     allocation.
+ *
+ *     The core is asked for its size as the state is written, and not
+ *     once more ahead of that: for a core that serializes to answer,
+ *     each question is a state written and thrown away. With undo off
+ *     - a platform short of memory - a RAM state is written over the
+ *     one held, in the same allocation; one that cannot be written
+ *     leaves none, as freeing the old one first did.
+ * ----------------------------------------------------------------- */
+static void test_state_sized_once(void)
+{
+   int i, taken = 0;
+
+   frontend_reset();
+   core_fill(8 * TEST_SAVE_STATE_CHUNK);
+   content_reset_savestate_backups();
+
+   core_size_calls = 0;
+   for (i = 0; i < 4; i++)
+      if (content_save_state("RAM", false))
+         taken++;
+   okf(taken == 4 && core_size_calls == 4,
+         "sizing: an undo snapshot asks the core for its size once");
+   if (core_size_calls != 4)
+      printf("       (%u size queries for 4 snapshots)\n", core_size_calls);
+
+   core_size_calls = 0;
+   okf(content_save_state_to_ram() && core_size_calls == 1,
+         "sizing: a RAM state asks the core for its size once");
+   content_reset_savestate_backups();
+
+   set_save_state_disable_undo(true);
+   taken           = 0;
+   core_size_calls = 0;
+   alloc_count_begin();
+   for (i = 0; i < 8; i++)
+   {
+      memset(core_mem, 0x40 + i, core_len);
+      if (content_save_state_to_ram())
+         taken++;
+   }
+   alloc_count_end();
+   okf(taken == 8 && core_size_calls == 8,
+         "RAM, undo off: eight states, each sized once");
+   okf(big_allocs == 1,
+         "RAM, undo off: eight states allocate one state-sized buffer");
+   if (big_allocs != 1)
+      printf("       (%d state-sized allocations for 8 states)\n",
+            big_allocs);
+   memset(core_mem, 0, core_len);
+   okf(content_load_state_from_ram()
+         && core_mem[0] == 0x47 && core_mem[core_len - 1] == 0x47,
+         "RAM, undo off: the state held is the last one written");
+
+   core_ser_fails = 1;
+   okf(!content_save_state_to_ram(),
+         "RAM, undo off: a state the core cannot write is refused");
+   core_ser_fails = 0;
+   memset(core_mem, 0, core_len);
+   okf(!content_load_state_from_ram() && core_mem[0] == 0,
+         "RAM, undo off: a state that could not be written leaves none");
+
+   set_save_state_disable_undo(false);
+   content_reset_savestate_backups();
 }
 
 #ifdef HAVE_COMPRESSION
@@ -2302,6 +2495,11 @@ static int run_default_lane(void)
    test_close_after_backup(false);
    test_task_failure_recovery(false);
    test_ram_flush_retry(false);
+   test_failed_save_keeps_thumbnail();
+   test_refused_state_is_told();
+   test_ram_load_keeps_sram();
+   test_automatic_save_waits();
+   test_state_sized_once();
 #ifdef HAVE_COMPRESSION
    test_undo_save_restores_file(false);
 #endif

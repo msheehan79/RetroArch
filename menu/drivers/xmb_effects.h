@@ -81,8 +81,14 @@
 #if defined(HAVE_LIBNX) && defined(__SWITCH2__)
 #define XMB_EFFECTS_SM86
 #include "../../gfx/drivers/deko3d_shaders/menu_effects_sm86.h"
+#ifdef HAVE_DEKO3D
+#define XMB_EFFECTS_DKSH
+#define XMB_DKSH_BLOB(name) drako3d_fx_##name##_dksh
+#include "../../gfx/drivers/drako3d_shaders/menu_effects_dksh.h"
+#endif
 #elif defined(HAVE_LIBNX)
 #define XMB_EFFECTS_DKSH
+#define XMB_DKSH_BLOB(name) deko3d_fx_##name##_dksh
 #include "../../gfx/drivers/deko3d_shaders/menu_effects_dksh.h"
 #endif
 
@@ -109,15 +115,6 @@ enum xmb_effect
 };
 
 static gfx_display_effect_desc_t xmb_effect_descs[XMB_EFFECT_COUNT];
-
-#ifdef __APPLE__
-static const char *const xmb_effect_snow_constant_names[3] = {
-   "snowBaseScale", "snowDensity", "snowSpeed" };
-static const float xmb_effect_snow_simple_constants[3] = {
-   1.25f, 0.50f, 0.15f };
-static const float xmb_effect_snow_constants[3] = {
-   3.50f, 0.70f, 0.25f };
-#endif
 
 /* Fills the descriptions once: some sources are assembled at run time */
 static void xmb_effects_describe(void)
@@ -219,7 +216,7 @@ static void xmb_effects_describe(void)
    d[XMB_EFFECT_SNOWFLAKE].hlsl_sm3     = hlsl_snowflake_program;
 #endif
 
-#ifdef XMB_EFFECTS_SM4
+#if defined(XMB_EFFECTS_SM3) || defined(XMB_EFFECTS_SM4)
    d[XMB_EFFECT_RIBBON].d3d_program = "ribbon";
    d[XMB_EFFECT_RIBBON_SIMPLE].d3d_program = "ribbon_simple";
    d[XMB_EFFECT_SNOW_SIMPLE].d3d_program = "simple_snow";
@@ -244,36 +241,24 @@ static void xmb_effects_describe(void)
    d[XMB_EFFECT_RIBBON_SIMPLE].metal_fragment = "ribbon_simple_fragment";
    for (i = XMB_EFFECT_SNOW_SIMPLE; i < XMB_EFFECT_COUNT; i++)
       d[i].metal_vertex = "stock_vertex";
-   d[XMB_EFFECT_SNOW_SIMPLE].metal_fragment       = "snow_fragment";
-   d[XMB_EFFECT_SNOW_SIMPLE].metal_constant_names = xmb_effect_snow_constant_names;
-   d[XMB_EFFECT_SNOW_SIMPLE].metal_constants      = xmb_effect_snow_simple_constants;
-   d[XMB_EFFECT_SNOW_SIMPLE].metal_constant_count = 3;
+   d[XMB_EFFECT_SNOW_SIMPLE].metal_fragment       = "snow_simple_fragment";
    d[XMB_EFFECT_SNOW].metal_fragment              = "snow_fragment";
-   d[XMB_EFFECT_SNOW].metal_constant_names        = xmb_effect_snow_constant_names;
-   d[XMB_EFFECT_SNOW].metal_constants             = xmb_effect_snow_constants;
-   d[XMB_EFFECT_SNOW].metal_constant_count        = 3;
    d[XMB_EFFECT_BOKEH].metal_fragment             = "bokeh_fragment";
    d[XMB_EFFECT_SNOWFLAKE].metal_fragment         = "snowflake_fragment";
 #endif
 
 #ifdef XMB_EFFECTS_DKSH
 #define XMB_DKSH(e, v, f) \
-   d[e].dksh_vertex        = v; \
-   d[e].dksh_vertex_size   = sizeof(v); \
-   d[e].dksh_fragment      = f; \
-   d[e].dksh_fragment_size = sizeof(f)
-   XMB_DKSH(XMB_EFFECT_RIBBON, deko3d_fx_ribbon_vert_dksh,
-         deko3d_fx_ribbon_frag_dksh);
-   XMB_DKSH(XMB_EFFECT_RIBBON_SIMPLE, deko3d_fx_ribbon_simple_vert_dksh,
-         deko3d_fx_ribbon_simple_frag_dksh);
-   XMB_DKSH(XMB_EFFECT_SNOW_SIMPLE, deko3d_fx_quad_vert_dksh,
-         deko3d_fx_snow_simple_frag_dksh);
-   XMB_DKSH(XMB_EFFECT_SNOW, deko3d_fx_quad_vert_dksh,
-         deko3d_fx_snow_frag_dksh);
-   XMB_DKSH(XMB_EFFECT_BOKEH, deko3d_fx_quad_vert_dksh,
-         deko3d_fx_bokeh_frag_dksh);
-   XMB_DKSH(XMB_EFFECT_SNOWFLAKE, deko3d_fx_quad_vert_dksh,
-         deko3d_fx_snowflake_frag_dksh);
+   d[e].dksh_vertex        = XMB_DKSH_BLOB(v); \
+   d[e].dksh_vertex_size   = sizeof(XMB_DKSH_BLOB(v)); \
+   d[e].dksh_fragment      = XMB_DKSH_BLOB(f); \
+   d[e].dksh_fragment_size = sizeof(XMB_DKSH_BLOB(f))
+   XMB_DKSH(XMB_EFFECT_RIBBON, ribbon_vert, ribbon_frag);
+   XMB_DKSH(XMB_EFFECT_RIBBON_SIMPLE, ribbon_simple_vert, ribbon_simple_frag);
+   XMB_DKSH(XMB_EFFECT_SNOW_SIMPLE, quad_vert, snow_simple_frag);
+   XMB_DKSH(XMB_EFFECT_SNOW, quad_vert, snow_frag);
+   XMB_DKSH(XMB_EFFECT_BOKEH, quad_vert, bokeh_frag);
+   XMB_DKSH(XMB_EFFECT_SNOWFLAKE, quad_vert, snowflake_frag);
 #undef XMB_DKSH
 #endif
 

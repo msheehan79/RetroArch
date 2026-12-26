@@ -1,8 +1,10 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdint.h>
 #include <boolean.h>
+#include <gfx/scaler/pixconv.h>
 
 #define FAILED(hr) ((hr) < 0)
 #define SUCCEEDED(hr) (!FAILED(hr))
@@ -34,6 +36,9 @@ struct shader_pass
 typedef struct
 {
    LPDIRECT3DDEVICE9 dev;
+   LPDIRECT3DSURFACE9 read_dest, read_surface;
+   unsigned read_dims;
+   bool read_recording;
    struct menu { LPDIRECT3DTEXTURE9 tex; float alpha_mod; } *menu;
    struct { unsigned full_dims; } vp;
    struct { unsigned X,Y,Width,Height; } out_vp;
@@ -66,7 +71,16 @@ static void release(LPDIRECT3DTEXTURE9 t) { assert(t->refs); t->refs--; }
 #define IDirect3DSurface9_Release release
 static int acquire(LPDIRECT3DSURFACE9 *out, LPDIRECT3DSURFACE9 t) { t->refs++; *out=t; return 0; }
 #define IDirect3DDevice9_GetBackBuffer(d,a,b,c,out) acquire(out,&back_surface)
-#define IDirect3DDevice9_CreateOffscreenPlainSurface(d,w,h,f,p,out,s) acquire(out,&read_surface)
+static unsigned creates;
+#ifndef INLINE
+#define INLINE
+#endif
+#define IDirect3DDevice9_CreateOffscreenPlainSurface(d,w,h,f,p,out,s) ((void)(f), creates++, acquire(out,&read_surface))
+/* The device's turn (gfx/common/d3d9_hw.h): given back as often as taken */
+static unsigned turns;
+static void d3d9_device_begin(d3d9_video_t *d3d) { (void)d3d; turns++; }
+static void d3d9_device_end(d3d9_video_t *d3d)
+{ (void)d3d; assert(turns); turns--; }
 static bool d3d9_hlsl_device_get_render_target_data(LPDIRECT3DDEVICE9 d, LPDIRECT3DSURFACE9 a, LPDIRECT3DSURFACE9 b)
 { (void)d; (void)a; (void)b; return true; }
 #define IDirect3DSurface9_LockRect(t,r,rect,flags) d3d9_tex_lock(t,0,r,rect,flags)
@@ -82,7 +96,55 @@ static void upload_menu(d3d9_video_t *d3d, unsigned dims, bool rgb32, float alph
 #include "menu.inc"
 }
 #include "texture.inc"
+/* A screenshot asks for its frame again; the frame takes the copy where
+ * @redraw_copies, as d3d9_read_dest_take() does before Present. */
+static d3d9_video_t *redraw_drv;
+static unsigned redraws, redraw_copies, resize;
+static void video_driver_cached_frame(void)
+{
+   redraws++;
+   if (resize)
+      redraw_drv->out_vp.Width++;
+   assert(redraw_drv->read_dest);
+   if (redraw_copies)
+      redraw_drv->read_dest=NULL;
+}
+/* The recording's ring stands aside: its fallback is what is tested */
+static bool d3d9_record_read(d3d9_video_t *d3d, uint8_t *buffer, bool bgrx, bool *ret)
+{ (void)d3d; (void)buffer; (void)bgrx; (void)ret; return false; }
 #include "readback.inc"
+/* D3D8's 16-bit surfaces share the same locked-row converter.
+ * Compare both output formats to bit replication, including SIMD tails. */
+static void check_rgb565(void)
+{
+   uint16_t src[2][36];
+   uint32_t dest[2 * 33 + 1];
+   uint8_t *bytes = (uint8_t*)dest;
+   unsigned base, i, bpp;
+   for (base = 0; base < 65536; base += 66)
+   {
+      for (i = 0; i < 66; i++)
+         src[i / 33][i % 33 + 1] = (uint16_t)(base + i);
+      for (bpp = 3; bpp <= 4; bpp++)
+      {
+         memset(dest, 0xa5, sizeof(dest));
+         assert(d3d_read_locked_pixels(bytes, src, sizeof(src[0]),
+                  34, 2, 1, 0, 33, 2, false, bpp == 4));
+         assert(bytes[66 * bpp] == 0xa5);
+         for (i = 0; i < 66; i++)
+         {
+            unsigned p = (uint16_t)(base + i);
+            unsigned r = p >> 11, g = (p >> 5) & 63, b = p & 31;
+            unsigned row = bpp == 4 ? i / 33 : 1 - i / 33;
+            const uint8_t *px = bytes + (row * 33 + i % 33) * bpp;
+            assert(px[0] == ((b << 3) | (b >> 2)));
+            assert(px[1] == ((g << 2) | (g >> 4)));
+            assert(px[2] == ((r << 3) | (r >> 2)));
+         }
+      }
+   }
+}
+
 int main(void)
 {
    struct shader_pass pass;
@@ -93,8 +155,10 @@ int main(void)
    struct texture_image image={2,2,pixels};
    struct d3d9_texture_info info;
    uintptr_t id=0;
-   uint8_t out[12], saved[sizeof(memory)];
+   bool bottom_up=true;
+   uint8_t out[17], saved[sizeof(memory)];
    unsigned mode;
+   check_rgb565();
    memset(&pass,0,sizeof(pass)); pass.info.tex_dims=VIDEO_SCALE_PACK(4,4);
    memset(&drv,0,sizeof(drv)); drv.dev=&drv; drv.menu=&menu;
    menu.tex=&tex; tex.refs=1;
@@ -124,13 +188,44 @@ int main(void)
    assert(locks==2 && unlocks==1 && id==(uintptr_t)&tex && tex.refs==2);
    release((LPDIRECT3DTEXTURE9)id);
    memset(out,0xa5,sizeof(out)); locks=unlocks=0; fail_lock=1;
+   redraw_drv=&drv;
    assert(!d3d9_hlsl_read_viewport(&drv,out,false));
    for(mode=0;mode<sizeof(out);mode++) assert(out[mode]==0xa5);
    assert(locks==1 && unlocks==0 && back_surface.refs==0 && read_surface.refs==0);
    fail_lock=0; assert(d3d9_hlsl_read_viewport(&drv,out,false));
    assert(locks==2 && unlocks==1 && back_surface.refs==0 && read_surface.refs==0);
    assert(out[0]==0x90 && out[1]==0x80 && out[2]==0x70);
+   /* both redrew, and neither got its copy: the back buffer was read */
+   assert(redraws==2 && !drv.read_dest);
+   redraw_copies=1; assert(d3d9_hlsl_read_viewport(&drv,out,false));
+   assert(redraws==3 && !drv.read_dest && back_surface.refs==0);
+   assert(d3d9_hlsl_read_viewport(&drv,out,true) && redraws==3);
+   drv.read_recording=true; assert(d3d9_hlsl_read_viewport(&drv,out,false));
+   assert(redraws==3 && !drv.read_dest && read_surface.refs==1);
+   mode=creates;
+   assert(d3d9_hlsl_read_viewport(&drv,out,false) && creates==mode);
+   memset(out,0xa5,sizeof(out));
+   assert(d3d9_hlsl_read_viewport_bgrx(&drv,out,false,&bottom_up));
+   assert(!bottom_up && creates==mode && out[16]==0xa5);
+   assert(!memcmp(out,pixels,16));
+   drv.out_vp.X=1;
+   assert(d3d9_hlsl_read_viewport_bgrx(&drv,out,false,&bottom_up));
+   assert(!memcmp(out,pixels+1,4) && !memcmp(out+8,pixels+3,4));
+   for(mode=4;mode<8;mode++) assert(!out[mode] && !out[mode+8]);
+   drv.out_vp.X=0;
+   mode=creates;
+   drv.vp.full_dims=VIDEO_SCALE_PACK(3,2);
+   assert(d3d9_hlsl_read_viewport(&drv,out,false) && creates==mode+1);
+   assert(read_surface.refs==1);
+   d3d9_read_surface_free(&drv);
+   d3d9_read_surface_free(&drv);
+   assert(read_surface.refs==0);
+   drv.read_recording=false;resize=1;
+   mode=locks;
+   assert(!d3d9_hlsl_read_viewport(&drv,out,false));
+   assert(locks==mode && !drv.read_dest && !read_surface.refs);
    release(menu.tex); assert(tex.refs==0);
    puts("D3D9 failed locks: vertex retry, 16/32-bit menu, texture cleanup and readback PASS");
+   assert(!turns);
    return 0;
 }

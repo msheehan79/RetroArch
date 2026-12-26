@@ -1220,6 +1220,7 @@ const char *input_driver_get_ident(void);
 /* Whether the input driver can make the device vibrate on a key
  * press. */
 bool input_driver_has_keypress_vibrate(void);
+void input_driver_keypress_vibrate(void);
 
 /* Which input driver a window gets: input_driver_choice.c. */
 #if defined(_WIN32) || defined(_XBOX) || defined(__WINRT__)
@@ -1371,6 +1372,7 @@ bool input_driver_waiting_input_release(void);
 void input_driver_set_keyboard_press_cb(input_keyboard_press_t cb,
       void *data);
 bool input_driver_libretro_input_blocked(void);
+void input_driver_block_libretro_input(bool block);
 bool input_driver_hotkey_blocked(void);
 bool input_driver_game_focus_core_requested(void);
 bool input_driver_overlay_alive(void);
@@ -1703,6 +1705,10 @@ typedef struct input_pointer_view
    uint16_t flags;              /* enum input_pointer_view_flags */
 } input_pointer_view_t;
 
+#ifdef HAVE_OVERLAY
+input_overlay_t *input_driver_editor_overlay(const char *path);
+#endif
+bool input_driver_additional_touch(unsigned device, uint32_t *pos, bool *has_pos);
 const input_pointer_view_t *input_driver_pointer_view(void);
 
 /* NULL for an unnamed slot. Otherwise writes the folded buttons and hats
@@ -2648,6 +2654,7 @@ bool replay_set_serialized_data(input_driver_state_t *input_st,
  * Input polling callback function.
  **/
 void input_driver_poll(void);
+void input_hold_frame_advance(hold_buttons_t *hold);
 
 /**
  * input_state_wrapper:

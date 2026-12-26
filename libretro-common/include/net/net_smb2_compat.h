@@ -61,7 +61,7 @@ struct smb2_compat_ctx
  * as libsmb2's does. */
 struct smb2fh;
 #define SMB2_FH(fh) ((struct rsmb_file*)(void*)(fh))
-struct smb2_stat_64 { uint32_t smb2_type; uint64_t smb2_size; uint64_t smb2_mtime; };
+struct smb2_stat_64 { uint32_t smb2_type; uint64_t smb2_size; uint64_t smb2_mtime; uint64_t smb2_mtime_nsec; };
 struct smb2dirent { const char *name; struct smb2_stat_64 st; };
 struct smb2dir { struct rsmb_dir *d; struct smb2dirent ent; };
 
@@ -199,6 +199,13 @@ static INLINE int smb2_ftruncate(struct smb2_context *ctx, struct smb2fh *fh, ui
 }
 static INLINE uint32_t smb2_get_max_read_size(struct smb2_context *ctx)  { return rsmb_max_read(SMB2_CTX(ctx)); }
 static INLINE uint32_t smb2_get_max_write_size(struct smb2_context *ctx) { return rsmb_max_write(SMB2_CTX(ctx)); }
+static INLINE void smb2_compat_stat(struct smb2_stat_64 *st, const struct rsmb_stat *rs)
+{
+   st->smb2_type  = rs->is_dir ? SMB2_TYPE_DIRECTORY : SMB2_TYPE_FILE;
+   st->smb2_size  = rs->size;
+   st->smb2_mtime = rs->mtime;
+   st->smb2_mtime_nsec = rs->mtime_nsec;
+}
 static INLINE int smb2_stat(struct smb2_context *ctx, const char *path, struct smb2_stat_64 *st)
 {
    struct rsmb_stat rs;
@@ -206,14 +213,66 @@ static INLINE int smb2_stat(struct smb2_context *ctx, const char *path, struct s
    /* any failure negative, as callers test: no path leaves @st unset */
    if (rc != 0)
       return rc < 0 ? rc : -1;
-   st->smb2_type  = rs.is_dir ? SMB2_TYPE_DIRECTORY : SMB2_TYPE_FILE;
-   st->smb2_size  = rs.size;
-   st->smb2_mtime = rs.mtime;
+   smb2_compat_stat(st, &rs);
    return 0;
+}
+/* Not of libsmb2: rsmb_open_read() and rsmb_close_later() */
+#define SMB2_HAVE_OPEN_READ
+static INLINE struct smb2fh *smb2_open_read(struct smb2_context *ctx, const char *path,
+      struct smb2_stat_64 *st, const uint8_t **data, size_t *len, int *error)
+{
+   struct rsmb_stat  rs;
+   struct rsmb_file *f = rsmb_open_read(SMB2_CTX(ctx), path, &rs, data, len, error);
+   if (f)
+      smb2_compat_stat(st, &rs);
+   return (struct smb2fh*)(void*)f;
+}
+static INLINE void smb2_close_later(struct smb2_context *ctx, struct smb2fh *fh) { rsmb_close_later(SMB2_CTX(ctx), SMB2_FH(fh)); }
+/* Not of libsmb2: rsmb_close_stat(), rsmb_put_begin() and rsmb_put_end() */
+#define SMB2_HAVE_PUT
+static INLINE int smb2_close_stat(struct smb2_context *ctx, struct smb2fh *fh, struct smb2_stat_64 *st)
+{
+   struct rsmb_stat rs;
+   int rc = rsmb_close_stat(SMB2_CTX(ctx), SMB2_FH(fh), &rs);
+   if (rc == 0)
+      smb2_compat_stat(st, &rs);
+   return rc;
+}
+static INLINE uint8_t *smb2_put_begin(struct smb2_context *ctx, const char *path, size_t len) { return rsmb_put_begin(SMB2_CTX(ctx), path, len); }
+static INLINE int smb2_put_end(struct smb2_context *ctx, struct smb2_stat_64 *st)
+{
+   struct rsmb_stat rs;
+   int rc = rsmb_put_end(SMB2_CTX(ctx), &rs);
+   if (rc == 0)
+      smb2_compat_stat(st, &rs);
+   return rc;
 }
 static INLINE int smb2_unlink(struct smb2_context *ctx, const char *path)  { return rsmb_unlink(SMB2_CTX(ctx), path); }
 static INLINE int smb2_mkdir(struct smb2_context *ctx, const char *path)   { return rsmb_mkdir(SMB2_CTX(ctx), path); }
-static INLINE int smb2_rename(struct smb2_context *ctx, const char *a, const char *b) { return rsmb_rename(SMB2_CTX(ctx), a, b); }
+/* An SMB2 delete is of either; this is libsmb2's name for the one */
+static INLINE int smb2_rmdir(struct smb2_context *ctx, const char *path)   { return rsmb_unlink(SMB2_CTX(ctx), path); }
+/* Not of libsmb2: rsmb_write_place() and the others */
+#define SMB2_HAVE_WRITE_PLACE
+static INLINE uint8_t *smb2_write_place(struct smb2_context *ctx, struct smb2fh *fh, size_t *len) { return rsmb_write_place(SMB2_CTX(ctx), SMB2_FH(fh), len); }
+static INLINE int smb2_write_send(struct smb2_context *ctx, struct smb2fh *fh, size_t len) { return rsmb_write_send(SMB2_CTX(ctx), SMB2_FH(fh), len); }
+static INLINE int smb2_write_wait(struct smb2_context *ctx) { return rsmb_write_wait(SMB2_CTX(ctx)); }
+/* Not of libsmb2: rsmb_was_cut() */
+#define SMB2_HAVE_WAS_CUT
+static INLINE int smb2_was_cut(struct smb2_context *ctx) { return rsmb_was_cut(SMB2_CTX(ctx)); }
+/* Not of libsmb2: rsmb_set_previous() */
+#define SMB2_HAVE_PREVIOUS
+static INLINE uint64_t smb2_get_session(struct smb2_context *ctx) { return rsmb_get_session(SMB2_CTX(ctx)); }
+static INLINE void smb2_set_previous(struct smb2_context *ctx, uint64_t session) { rsmb_set_previous(SMB2_CTX(ctx), session); }
+/* Not of libsmb2: rsmb_mkdir_held() */
+#define SMB2_HAVE_MKDIR_HELD
+static INLINE struct smb2fh *smb2_mkdir_held(struct smb2_context *ctx, const char *path, int *error) { return (struct smb2fh*)(void*)rsmb_mkdir_held(SMB2_CTX(ctx), path, error); }
+static INLINE int smb2_rename(struct smb2_context *ctx, const char *a, const char *b) { return rsmb_rename(SMB2_CTX(ctx), a, b, 0); }
+/* Not of libsmb2, whose rename is refused when the name is taken: this
+ * replaces the file there, in one step. Nor is a copy that the server
+ * makes. */
+#define SMB2_HAVE_RENAME_OVER
+static INLINE int smb2_rename_over(struct smb2_context *ctx, const char *a, const char *b) { return rsmb_rename(SMB2_CTX(ctx), a, b, 1); }
+static INLINE int smb2_copy(struct smb2_context *ctx, const char *a, const char *b) { return rsmb_copy(SMB2_CTX(ctx), a, b); }
 
 static INLINE struct smb2dir *smb2_opendir(struct smb2_context *ctx, const char *path)
 {
@@ -236,8 +295,12 @@ static INLINE struct smb2dirent *smb2_readdir(struct smb2_context *ctx, struct s
    d->ent.st.smb2_type  = e->st.is_dir ? SMB2_TYPE_DIRECTORY : SMB2_TYPE_FILE;
    d->ent.st.smb2_size  = e->st.size;
    d->ent.st.smb2_mtime = e->st.mtime;
+   d->ent.st.smb2_mtime_nsec = e->st.mtime_nsec;
    return &d->ent;
 }
+/* Not of libsmb2, whose smb2_opendir() has all of it: rsmb_dir_ended() */
+#define SMB2_HAVE_DIR_ENDED
+static INLINE int smb2_dir_ended(struct smb2dir *d) { return rsmb_dir_ended(d->d); }
 static INLINE void smb2_closedir(struct smb2_context *ctx, struct smb2dir *d)
 {
    if (!d)

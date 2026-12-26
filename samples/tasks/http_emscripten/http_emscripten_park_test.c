@@ -12,7 +12,8 @@
  * retires well inside its one-second watchdog.  A download is written
  * once it settles, but not when a cancel lands between the settle and
  * the handler.  A write that fails sets the task error, muted or not,
- * keeps a file already there and leaves no part-written one.
+ * keeps a file already there and leaves no part-written one.  Request
+ * headers reach the fetch as pairs, whatever their length.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,6 +284,30 @@ static void lane_parks_until_settled(void)
 /* Pushed as a caller's staging file (task_push_http_download_staged_file) */
 static bool staged;
 
+/* What a tap on the staging file was handed */
+static bool               tapped;
+static retro_atomic_int_t tap_starts;
+static retro_atomic_int_t tap_runs;
+static retro_atomic_int_t tap_late;
+static const void        *tap_body;
+static size_t             tap_len;
+
+static void on_tap(void *tap_data, const void *data, size_t len)
+{
+   if (tap_data != (void*)&tapped || retro_atomic_load_acquire_int(&retired))
+      retro_atomic_store_release_int(&tap_late, 1);
+   if (!data)
+   {
+      /* Counts as a start only ahead of the bytes */
+      if (!retro_atomic_load_acquire_int(&tap_runs))
+         retro_atomic_inc_int(&tap_starts);
+      return;
+   }
+   tap_body = data;
+   tap_len  = len;
+   retro_atomic_inc_int(&tap_runs);
+}
+
 static bool run_download_status(bool cancel, bool mute,
       unsigned short status)
 {
@@ -294,9 +319,13 @@ static bool run_download_status(bool cancel, bool mute,
    retro_atomic_store_release_int(&retired, 0);
    retro_atomic_store_release_int(&writes, 0);
    retro_atomic_store_release_int(&atomic_writes, 0);
+   retro_atomic_store_release_int(&tap_starts, 0);
+   retro_atomic_store_release_int(&tap_runs, 0);
+   retro_atomic_store_release_int(&tap_late, 0);
    t = (retro_task_t*)(staged
       ? task_push_http_download_staged_file("http://example.invalid/f",
-            "/x/f.png", mute, NULL, NULL, on_done, NULL)
+            "/x/f.png", mute, NULL, NULL, tapped ? on_tap : NULL,
+            tapped ? (void*)&tapped : NULL, on_done, NULL)
       : task_push_http_download_file("http://example.invalid/f",
             "/x/f.png", mute, NULL, on_done, NULL));
    CHECK(t && in_flight, "the download did not start");
@@ -474,6 +503,139 @@ static void lane_early_exit(bool fail)
          "early exit reported %s", retired_err);
 }
 
+/* The request in flight has exactly these headers, name and value in
+ * turn; then it is settled and retired. */
+static void check_headers(const char *name, void *task,
+      const char * const *want)
+{
+   size_t i;
+   const char * const *got;
+
+   CHECK(task && in_flight, "%s: the fetch did not start", name);
+   if (!task || !in_flight)
+      return;
+   if ((got = in_flight->__attributes.requestHeaders))
+   {
+      for (i = 0; got[i] && want[i]; i++)
+         CHECK(string_is_equal(got[i], want[i]),
+               "%s: string %u is \"%.60s\" (%u), not \"%.60s\" (%u)", name,
+               (unsigned)i, got[i], (unsigned)strlen(got[i]),
+               want[i], (unsigned)strlen(want[i]));
+      CHECK(!got[i] && !want[i], "%s: %s headers than expected", name,
+            got[i] ? "more" : "fewer");
+   }
+   else
+      CHECK(!*want, "%s: no headers", name);
+
+   retro_atomic_store_release_int(&retired, 0);
+   settle(200, "x");
+   for (i = 0; i < 100 && !retro_atomic_load_acquire_int(&retired); i++)
+      task_queue_check();
+   CHECK(retro_atomic_load_acquire_int(&retired), "%s: did not retire", name);
+}
+
+static void lane_request_headers(void)
+{
+#define URL "http://example.invalid/h"
+#define GET(h) task_push_http_transfer_with_headers(URL, true, NULL, h, on_done, NULL)
+#define PUT(type, h) task_push_http_transfer_with_content(URL, "PUT", "b", 1, \
+      type, true, false, h, on_done, NULL)
+   static const char *const none[]     = { NULL };
+   static const char *const pairs[]    = { "A", "1", "B", "http://h/a b", NULL };
+   static const char *const empty[]    = { "X", "", "Y", "1", NULL };
+   static const char *const typed[]    = { "Content-Type", "t/x", "A", "1", NULL };
+   static const char *const type[]     = { "Content-Type", "t/x", NULL };
+   static const char *const dest[]     = { "Overwrite", "F", "Destination", "http://h/d", "A", "1", NULL };
+   const char *longer[]                = { "Content-Type", "t/x", "Authorization", NULL,
+      "X-Last", "end", NULL };
+   const char *far[]                   = { "Overwrite", "F", "Destination", NULL, NULL };
+   unsigned had = failures;
+   static char value[8193];
+   static char blob[8300];
+
+   check_headers("none",            GET(NULL), none);
+   check_headers("an empty blob",   GET(""), none);
+   check_headers("blank lines",     GET("\r\n\r\n"), none);
+   check_headers("no colon",        GET("nothing here"), none);
+   check_headers("CRLF",            GET("A: 1\r\nB: http://h/a b\r\n"), pairs);
+   check_headers("bare LF",         GET("A:1\nB:   http://h/a b\n"), pairs);
+   check_headers("no end of line",  GET("A: 1\r\nB: http://h/a b"), pairs);
+   check_headers("malformed lines", GET("bad\r\nA: 1\r\n:v\r\nB: http://h/a b\r\n"), pairs);
+   check_headers("an empty value",  GET("X:\r\nY: 1\r\n"), empty);
+   check_headers("a type",          PUT("t/x", "A: 1\r\n"), typed);
+   check_headers("a type alone",    PUT("t/x", NULL), type);
+   check_headers("no type",         PUT(NULL, "A: 1\r\nB: http://h/a b\r\n"), pairs);
+   check_headers("no type, no headers", PUT("", ""), none);
+   check_headers("a move", task_push_webdav_move(URL, "http://h/d", true,
+            "A: 1\r\n", on_done, NULL), dest);
+   check_headers("a copy", task_push_webdav_copy(URL, "http://h/d", true,
+            "A: 1\r\n", on_done, NULL), dest);
+
+   /* A bearer token of thousands of characters, and what follows it */
+   memset(value, 't', sizeof(value) - 1);
+   longer[3] = value;
+   far[3]    = value;
+   snprintf(blob, sizeof(blob), "Authorization: %s\r\nX-Last: end\r\n", value);
+   check_headers("a long value",       PUT("t/x", blob), longer);
+   check_headers("a long destination", task_push_webdav_move(URL, value, true,
+            NULL, on_done, NULL), far);
+
+   /* A second GET of a URL in flight is refused, and frees its headers */
+   {
+      void *first = GET("A: 1\r\nB: http://h/a b\r\n");
+      CHECK(!GET("A: 1\r\n"), "a duplicate GET was queued");
+      check_headers("the first of two", first, pairs);
+   }
+   /* So is one past NAME_MAX_LENGTH */
+   {
+      static char url[NAME_MAX_LENGTH * 2];
+      static char again[sizeof(url)];
+      void *first;
+      memset(url, 'u', sizeof(url) - 1);
+      memcpy(url, URL, sizeof(URL) - 1);
+      memcpy(again, url, sizeof(url));
+      first = task_push_http_transfer(url, true, NULL, on_done, NULL);
+      CHECK(!task_push_http_transfer(again, true, NULL, on_done, NULL),
+            "a long duplicate GET was queued");
+      check_headers("the first of two long ones", first, none);
+   }
+   if (failures == had)
+      fprintf(stderr, "[pass] request headers\n");
+#undef URL
+#undef GET
+#undef PUT
+}
+
+/* A tap on a staging file is handed the body the file is written from,
+ * itself and whole, before the callback; an error page is not the file */
+static void lane_download_tapped(void)
+{
+   unsigned had = failures;
+   staged = tapped = true;
+   if (run_download(false, true))
+   {
+      CHECK(retro_atomic_load_acquire_int(&tap_starts) == 1
+            && retro_atomic_load_acquire_int(&tap_runs) == 1
+            && !retro_atomic_load_acquire_int(&tap_late),
+            "the tap was started %d times and handed %d runs, %s the callback",
+            retro_atomic_load_acquire_int(&tap_starts),
+            retro_atomic_load_acquire_int(&tap_runs),
+            retro_atomic_load_acquire_int(&tap_late) ? "after" : "before");
+      CHECK(tap_body == fetched_body && tap_len == 5
+            && retro_atomic_load_acquire_int(&writes) == 1,
+            "the tap was handed %u bytes%s", (unsigned)tap_len,
+            tap_body == fetched_body ? "" : " of a copy");
+   }
+   if (run_download_status(false, true, 404))
+      CHECK(!retro_atomic_load_acquire_int(&tap_starts)
+            && !retro_atomic_load_acquire_int(&tap_runs),
+            "the tap was handed an error page");
+   staged = tapped = false;
+   fake_target(TARGET_NONE, 0, 0);
+   if (failures == had)
+      fprintf(stderr, "[pass] a tap is handed what the staging file is\n");
+}
+
 int main(void)
 {
    task_queue_init(true, NULL);
@@ -486,11 +648,13 @@ int main(void)
    lane_write_fails_no_file(true);
    lane_download_error_body();
    lane_download_staged();
+   lane_download_tapped();
    task_queue_deinit();
    task_queue_unset_threaded();
    task_queue_init(false, NULL);
    lane_early_exit(true);
    lane_early_exit(false);
+   lane_request_headers();
    task_queue_deinit();
 
    if (failures)

@@ -57,6 +57,10 @@ static FORMATETC *win32_drop_format(IDataObject *data)
 #endif
    };
    unsigned i;
+#ifdef HAVE_RQR
+   if (qr_drag_running)
+      return NULL;
+#endif
    if (!data)
       return NULL;
    if (menu_driver_accepts_drop_text())
@@ -200,9 +204,11 @@ static HRESULT STDMETHODCALLTYPE win32_drop_receive(IDropTarget *self,
       IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
 {
    STGMEDIUM medium;
-   POINT client = {pt.x, pt.y};
+   POINT client;
    FORMATETC *format = win32_drop_format(data);
    DWORD allowed = *effect;
+   client.x = pt.x;
+   client.y = pt.y;
    *effect = DROPEFFECT_NONE;
    if (!(allowed & DROPEFFECT_COPY) || !format
          || !ScreenToClient(win32_text_drop_window, &client)

@@ -84,9 +84,6 @@ bool core_set_controller_port_device(retro_ctx_controller_info_t *pad)
 bool retroarch_ctl(enum rarch_ctl_state state, void *data)
 { (void)state; (void)data; return false; }
 /* config_file.c's #include and #reference, which no test reaches */
-void path_linked_list_free(struct path_linked_list *l) { (void)l; }
-void path_linked_list_add_path(struct path_linked_list *l, char *path)
-{ (void)l; (void)path; }
 void fill_pathname_resolve_relative(char *s, const char *ref,
       const char *in, size_t len)
 { (void)ref; strlcpy(s, in, len); }
@@ -147,7 +144,7 @@ const struct input_key_map input_config_key_map[] = {
    { "f", RETROK_f },
    { "", RETROK_UNKNOWN } };
 bool menu_input_dialog_get_display_kb(void) { return false; }
-void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
+void menu_entry_get(struct menu_row_view *entry, size_t stack_idx,
       size_t i, void *userdata, bool use_representation)
 { (void)entry; (void)stack_idx; (void)i; (void)userdata;
   (void)use_representation; }
@@ -6678,8 +6675,6 @@ static void test_headset_above_max_users(void)
          "the headset joining on 6 does not share player 1 from port 4");
 }
 
-extern const char* const input_builtin_autoconfs[];
-
 /* The headset's menu button is button 16 of its built-in profiles, with
  * Menu Toggle on it as a pad's Guide has: it opens the menu from the
  * Combined device sharing player 1, and from either hand's in
@@ -6694,18 +6689,18 @@ static void test_headset_menu_button(void)
    unsigned i, n;
    unsigned found = 0;
 
-   for (i = 0; input_builtin_autoconfs[i]; i++)
+   for (i = 0; input_builtin_autoconfs[i].text; i++)
       for (n = 0; n < sizeof(names) / sizeof(names[0]); n++)
       {
          char dev[64];
          snprintf(dev, sizeof(dev), "input_device = \"%s\"\n", names[n]);
-         if (!strstr(input_builtin_autoconfs[i], dev))
+         if (!strstr(input_builtin_autoconfs[i].text, dev))
             continue;
          found++;
-         CHECK(strstr(input_builtin_autoconfs[i],
+         CHECK(strstr(input_builtin_autoconfs[i].text,
                   "input_menu_toggle_btn = 16\n"
                   "input_menu_toggle_btn_label = \"Menu\"\n")
-               && strstr(input_builtin_autoconfs[i], "input_r3_btn = 15\n"),
+               && strstr(input_builtin_autoconfs[i].text, "input_r3_btn = 15\n"),
                "a headset's built-in profile has no Menu Toggle on button "
                "16 labelled Menu");
       }
@@ -6753,10 +6748,10 @@ static void test_headset_menu_hotkey_enable(void)
    static struct retro_keybind xr[RARCH_BIND_LIST_END];
    unsigned i;
 
-   for (i = 0; input_builtin_autoconfs[i]; i++)
-      if (strstr(input_builtin_autoconfs[i],
+   for (i = 0; input_builtin_autoconfs[i].text; i++)
+      if (strstr(input_builtin_autoconfs[i].text,
                "input_device = \"" INPUT_OPENXR_JOYPAD_COMBINED "\"\n"))
-         CHECK(!strstr(input_builtin_autoconfs[i], "input_enable_hotkey"),
+         CHECK(!strstr(input_builtin_autoconfs[i].text, "input_enable_hotkey"),
                "the headset's built-in profile has a Hotkey Enable");
 
    t_reset();
@@ -6784,6 +6779,65 @@ static void test_headset_menu_hotkey_enable(void)
    CHECK(!t_menu_tap(), "user 1's Hotkey Enable alone opens the menu");
 }
 #endif
+
+static void test_driver_device_lists(void)
+{
+   static const char both[][64] = { "first", "second" };
+   static char long_name[NAME_MAX_LENGTH + 32];
+   const input_mouse_info_t *mouse = input_config_get_mouse_info();
+   const char *name;
+
+   input_config_set_mouse_display_name(0, "  A\tB \200C  ");
+   input_config_set_mouse_display_name(0, " \t\200 ");
+   CHECK(!strcmp(mouse[0].display_name, "AB C"),
+         "an empty mouse name must leave the previous name alone");
+   input_config_set_mouse_device(0, "desk", 1, 2, true);
+   input_config_clear_mouse_info();
+   CHECK(!mouse[0].display_name[0] && !mouse[0].device[0]
+         && !mouse[0].vid && !mouse[0].pid && !mouse[0].hidden,
+         "old mouse information survived a reset");
+   input_config_set_keyboard_display_name(0, " \t\200 ");
+   name = input_config_get_keyboard_display_name(0);
+   CHECK(name && !strcmp(name, "N/A"), "missing keyboard placeholder");
+
+   settings.uints.input_keyboard_index[0] = 2;
+   settings.uints.input_mouse_index[0]    = 1;
+   input_keyboard_pins_set_devices(both, 2);
+   input_mouse_pins_set_devices(both, 2);
+   input_mouse_pin_from_index(0, true);
+   input_keyboard_pins_set_devices(both + 1, 1);
+   input_mouse_pins_set_devices(both + 1, 1);
+   CHECK(input_keyboard_port_choice(0) == 1 && input_mouse_port_index(0) == 0
+         && !input_keyboard_pin_absent(0) && !input_mouse_pin_absent(0),
+         "pins did not follow the second device");
+   input_keyboard_pins_set_devices(both, 1);
+   input_mouse_pins_set_devices(both, 1);
+   CHECK(input_keyboard_pin_absent(0) && input_mouse_pin_absent(0)
+         && input_mouse_port_index(0) == 0,
+         "a fallback index was mistaken for a matching device");
+   settings.uints.input_mouse_index[1] = 0;
+   input_mouse_pin_from_index(1, true);
+   CHECK(input_mouse_port_index(0) == MAX_INPUT_DEVICES,
+         "a missing mouse read another port's mouse");
+   input_keyboard_pins_set_devices(NULL, 0);
+   input_mouse_pins_set_devices(NULL, 0);
+   CHECK(input_keyboard_pin_absent(0) && input_mouse_pin_absent(1),
+         "empty lists retained a device");
+
+   input_keyboard_pins_set_devices(both, 2);
+   input_mouse_pins_set_devices(both, 2);
+   CHECK(input_keyboard_port_choice(0) == 2 && input_mouse_port_index(0) == 1
+         && !input_keyboard_pin_absent(0) && !input_mouse_pin_absent(0),
+         "pins did not recover after reconnect");
+
+   memset(long_name, 'x', sizeof(long_name) - 1);
+   input_config_set_keyboard_display_name(0, long_name);
+   input_config_set_mouse_display_name(0, long_name);
+   name = input_config_get_keyboard_display_name(0);
+   CHECK(name && strlen(name) == NAME_MAX_LENGTH - 1
+         && strlen(mouse[0].display_name) == NAME_MAX_LENGTH - 1,
+         "long device names were not bounded");
+}
 
 int main(void)
 {
@@ -6925,6 +6979,7 @@ int main(void)
    test_hotkey_enable_own_menu_tap();
    test_hotkey_device_merge_shared();
    test_hotkey_enable_own_menu_same_button();
+   test_driver_device_lists();
    if (failures)
    {
       printf("%d failure(s)\n", failures);

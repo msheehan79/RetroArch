@@ -123,6 +123,7 @@ int gt_thumbnail_lookup_test(void)
    }
    {
       extern void *gt_playlist_entry;
+      extern const char *gt_playlist_path;
       struct playlist_entry entry = {0};
       playlist_t *pl = (playlist_t*)&entry;
       entry.path     = "/roms/A&B (USA).nes";
@@ -148,6 +149,17 @@ int gt_thumbnail_lookup_test(void)
       if (!gfx_thumbnail_set_content_playlist(pd, pl, 0)
             || *pd->content_img_full)
          bad = 1;
+      gt_playlist_path = "/lists/Game.v2.lpl";
+      if (!gfx_thumbnail_set_system(pd, "Game.v2", pl)
+            || pd->playlist_right_mode != 1
+            || !gfx_thumbnail_set_system(pd, "Game", pl)
+            || pd->playlist_right_mode != PLAYLIST_THUMBNAIL_MODE_DEFAULT)
+         bad = 1;
+      gt_playlist_path = NULL;
+      if (gfx_thumbnail_set_content_playlist(pd, pl, 1)
+            || gfx_thumbnail_set_content_playlist(pd, NULL, 0))
+         bad = 1;
+      gfx_thumbnail_path_reset(pd);
       gt_playlist_entry = NULL;
    }
    {
@@ -197,6 +209,11 @@ int gt_thumbnail_lookup_test(void)
             || image_texture_get_type("clip.WeBp") != IMAGE_TYPE_WEBP
             || image_texture_get_type("clip.webp2") != IMAGE_TYPE_NONE
             || image_texture_get_type("dir.webp/clip") != IMAGE_TYPE_NONE)
+         bad = 1;
+      if (!gfx_thumbnail_set_content_image_path(pd, "media/clip.part.webp")
+            || strcmp(pd->content_path, "media/clip.part.webp")
+            || strcmp(pd->content_label, "clip.part")
+            || strcmp(pd->content_img, "clip.part.webp"))
          bad = 1;
       if (!gfx_thumbnail_set_content_image(pd, "media", "clip.part.webp")
             || strcmp(pd->content_label, "clip.part")
@@ -337,6 +354,14 @@ int gt_thumbnail_lookup_test(void)
    bad |= lk_case(pd, &cfg, "title falls back to BMP", "Game.v2.bmp");
    lk_file("Game.v2.bmp", false);
    cfg.playlist_allow_non_png = false;
+   lk_entry(pd, "Game.v2", "/roms/Game.v2 (USA).nes");
+   lk_probes = 0;
+   bad |= lk_case(pd, &cfg, "short name repeats the missing label", NULL);
+   if (lk_probes != 2)
+   {
+      printf("[FAIL] lookup: %u checks for two distinct names\n", lk_probes);
+      bad = 1;
+   }
    cfg.playlist_use_filename = false;
 
    lk_entry(pd, "Tetris (USA) (Tengen) (Unl)", "/roms/Tetris (Tengen).nes");

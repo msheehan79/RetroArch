@@ -17,7 +17,7 @@
 #endif
 #endif
 
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 
 RETRO_BEGIN_DECLS
 
@@ -506,6 +506,20 @@ RETRO_BEGIN_DECLS
 
 DXGI_FORMAT* dxgi_get_format_fallback_list(DXGI_FORMAT format);
 
+struct video_viewport;
+bool dxgi_readback_pixels(uint8_t *dst, const void *data, unsigned pitch,
+      DXGI_FORMAT format, unsigned tex_w, unsigned tex_h,
+      const struct video_viewport *vp, bool bgrx, float paper_white);
+
+/* A screenshot's rows as B,G,R,X, of its own back buffer copy @rows in
+ * *@format, @dims large: those rows, R,G,B,A swapped in place there (and
+ * *@format with them), or *@converted, allocated for a format that no PNG
+ * is made from and the caller's to free. *@pitch is theirs. NULL without
+ * memory for it. */
+const uint8_t *dxgi_screenshot_rows(uint8_t *rows, ptrdiff_t *pitch,
+      DXGI_FORMAT *format, unsigned dims, float paper_white,
+      uint8_t **converted);
+
 void dxgi_copy(
       int         width,
       int         height,
@@ -534,6 +548,13 @@ bool dxgi_check_display_hdr_support(DXGIFactory2 factory, HWND hwnd);
 bool dxgi_display_hdr_active(HWND hwnd);
 #else
 bool dxgi_check_display_hdr_support(DXGIFactory1 factory, HWND hwnd);
+
+#ifndef __cplusplus
+/* Before there is a window: a VIDEO_HDR_DISPLAY_* state. HDR where any
+ * display is in HDR mode, SDR where every one says it is not, UNKNOWN
+ * where one cannot say. Touches no state of the driver's. */
+unsigned dxgi_any_display_hdr(void);
+#endif
 #endif
 void dxgi_swapchain_color_space(DXGISwapChain handle, DXGI_COLOR_SPACE_TYPE
 *chain_color_space, DXGI_COLOR_SPACE_TYPE color_space);
@@ -559,26 +580,6 @@ void dxgi_set_hdr_metadata(
       float                         display_peak
 );
 
-/* Convert an HDR swapchain-format pixel buffer into SDR BGR24 bottom-up,
- * suitable for a screenshot.  src_format is the swapchain format:
- *   - DXGI_FORMAT_R10G10B10A2_UNORM : HDR10 (ST.2084 PQ, BT.2020)
- *   - DXGI_FORMAT_R16G16B16A16_FLOAT: scRGB (linear BT.709, 1.0 = 80 nits)
- * paper_white_nits is the user's configured SDR paper-white (typically
- * 200), used to scale the HDR encoding back down so SDR content in the
- * original framebuffer maps back to SDR 1.0.  Source is top-down; the
- * output is laid out bottom-up to match the read_viewport contract.
- * Returns false if the format is not an HDR format we handle. */
-bool dxgi_hdr_readback_to_bgr24(
-      DXGI_FORMAT  src_format,
-      const void*  src_data,
-      unsigned     src_pitch,
-      unsigned     src_x,
-      unsigned     src_y,
-      unsigned     width,
-      unsigned     height,
-      float        paper_white_nits,
-      uint8_t*     dst_bgr24);
-
 struct rpng_hdr_metadata;
 
 /* Native (no tone-map) HDR read-back decode for HDR screenshots:
@@ -602,6 +603,15 @@ bool dxgi_hdr_readback_to_rgb16(
       uint16_t*    dst_rgb48,
       float*       out_max_cll,
       float*       out_max_fall);
+
+/* The same rows of an HDR back buffer as RGB of 16 bits a channel from the
+ * top, and what a PNG says of them */
+void dxgi_screenshot_rows_hdr(uint16_t *rgb, const uint8_t *rows,
+      size_t pitch, DXGI_FORMAT format, unsigned dims, float max_nits,
+      float min_nits, struct rpng_hdr_metadata *meta);
+/* Whether that takes @format. The caller's thread makes what the rows
+ * need, so that a task does not make it beside another. */
+bool dxgi_screenshot_is_hdr(DXGI_FORMAT format);
 
 /* Fills PNG HDR metadata the same way the vulkan driver does: PQ
  * transfer, BT.2100 primaries for HDR10 sources or BT.709 for scRGB,

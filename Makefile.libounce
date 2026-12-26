@@ -99,6 +99,13 @@ HAVE_RSLC = 1
 HAVE_LANGEXTRA = 1
 HAVE_GFX_WIDGETS = 1
 
+# the deko3d driver, on drako3d: deko3d's API for the Switch 2
+HAVE_DEKO3D ?= 1
+HAVE_DRAKO3D_STATIC ?= 1
+ifeq ($(HAVE_DEKO3D)$(HAVE_DRAKO3D_STATIC), 11)
+   DEFINES += -DHAVE_DRAKO3D_STATIC
+endif
+
 ifeq ($(HAVE_NETWORKGAMEPAD), 1)
    DEFINES += -DHAVE_NETWORKGAMEPAD
 endif
@@ -131,9 +138,11 @@ BLACKLIST :=
 
 OBJ := $(filter-out $(BLACKLIST),$(OBJ))
 
-# Switch 2 crash handler
+# Switch 2 crash handler, which also hands a core that is loaded its faults
 ifeq ($(DEBUG),1)
   DEFINES += -DDEBUG
+endif
+ifneq (,$(filter 1,$(DEBUG) $(HAVE_DYNAMIC)))
   OBJ += os/libnx/crash_handler.o
 endif
 
@@ -181,6 +190,8 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,--allow-multiple
 
 ifeq ($(HAVE_DYNAMIC),1)
   LDFLAGS = -specs=$(SWITCH2_SHARED_SPECS) $(ARCH) $(SWITCH2_SHARED_LIBPATHS) -Wl,--allow-multiple-definition -Wl,-Map,$(notdir $*.map)
+  # (os/libnx/crash_handler.c: a core's nro finds it in the program)
+  LDFLAGS += -Wl,--export-dynamic-symbol='libnx_set_fault_handler' -Wl,--gc-keep-exported
 endif
 
 # add things from Makefile.common
@@ -196,6 +207,23 @@ ifeq ($(HAVE_OPENGL), 1)
 endif
 ifeq ($(HAVE_VULKAN), 1)
   LIBS := -lvulkan $(LIBS)
+endif
+
+# ahead of the -lnx its references resolve from
+ifeq ($(HAVE_DEKO3D), 1)
+  ifneq ($(HAVE_DRAKO3D_STATIC), 1)
+    LIBS := -ldrako3d $(LIBS)
+  else
+    DRAKO3D_LIB := $(LIBNX)/lib/libdrako3d$(if $(filter 1,$(DEBUG)),d).a
+    # A core draws with this copy, on the device it is lent: all of the
+    # library is linked, and a core's nro finds it in the program.
+    # deko3d_library_release has what the library leaves for the exit
+    DRAKO3D_LIB := -Wl,--whole-archive $(DRAKO3D_LIB) -Wl,--no-whole-archive -Wl,--wrap=atexit
+    ifeq ($(HAVE_DYNAMIC),1)
+      DRAKO3D_LIB += -Wl,--export-dynamic-symbol='dk*' -Wl,--gc-keep-exported
+    endif
+    LIBS := $(DRAKO3D_LIB) $(LIBS)
+  endif
 endif
 
 #---------------------------------------------------------------------------------
@@ -306,6 +334,10 @@ $(OUTPUT).nro	:	$(OUTPUT).elf
 endif
 
 $(OUTPUT).elf	:	$(OBJ)
+
+# An object is out of date when a header it reads is: enums and structs
+# laid out differently from one object to the next, otherwise
+-include $(DEPENDS)
 clean:
 	rm -f $(DEPENDS) $(OBJ) $(OUTPUT).pfs0 $(OUTPUT).nro $(OUTPUT).elf
 

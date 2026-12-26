@@ -16,6 +16,7 @@
  */
 
 #include <array/array_storage.h>
+#include <memory/mempool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -28,7 +29,7 @@
 #include <file/archive_mount.h>
 #include <file/file_path.h>
 #include <formats/image.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 #include <string/stdstring.h>
 #include <lists/dir_list.h>
 #include <encodings/utf.h>
@@ -305,10 +306,6 @@ enum
    MUI_TEXTURE_UNDO_LOAD_STATE,
    MUI_TEXTURE_UNDO_SAVE_STATE,
    MUI_TEXTURE_STATE_SLOT,
-   MUI_TEXTURE_PLAY_REPLAY,
-   MUI_TEXTURE_RECORD_REPLAY,
-   MUI_TEXTURE_HALT_REPLAY,
-   MUI_TEXTURE_REPLAY_SLOT,
    MUI_TEXTURE_TAKE_SCREENSHOT,
    MUI_TEXTURE_CONFIGURATIONS,
    MUI_TEXTURE_LOAD_CONTENT,
@@ -567,7 +564,7 @@ typedef struct
    float nav_bar_icon_active[16];
    float nav_bar_indicator[16];
    float popup_surface[16];
-   float popup_selected[16];
+   float popup_focus[16];
    float popup_ink[16];
    float row_hover_color[16];
    float nav_hover_color[16];
@@ -591,17 +588,10 @@ typedef struct
    float screen_fade_opacity;
 } materialui_colors_t;
 
-/* This structure holds auxiliary information for
- * each menu entry (physical on-screen size/position,
- * icon data, thumbnail data, etc.) */
+/* Shared by live entries and popup snapshots. Only live entries own
+ * thumbnail resources and participate in asynchronous thumbnail loading. */
 typedef struct
 {
-   /* Thumbnail containers */
-   struct
-   {
-      gfx_thumbnail_t primary;   /* uintptr_t alignment */
-      gfx_thumbnail_t secondary; /* uintptr_t alignment */
-   } thumbnails;
    unsigned icon_texture_index;
    unsigned core_platform;
    float entry_width;
@@ -612,16 +602,107 @@ typedef struct
    enum materialui_node_icon_type icon_type;
    float switch_progress; /* Negative until the first draw. */
    bool choice_list;
+   bool stacked_slider;
    bool reserve_file_icon;
    bool switch_changed[2]; /* Last observed baseline tint for off and on. */
+} materialui_row_layout_t;
+
+typedef struct
+{
+   gfx_thumbnail_t primary;
+   gfx_thumbnail_t secondary;
+} materialui_thumbnails_t;
+
+typedef struct
+{
+   materialui_thumbnails_t *thumbnails;
+   materialui_row_layout_t layout;
 } materialui_node_t;
+
+/* The main thread owns both pools. Lists can outlive the driver, and
+ * thumbnail jobs require stable addresses even when the list grows. */
+static mempool_t materialui_nodes;
+static mempool_t materialui_images;
+static bool materialui_release_pools;
+
+static void materialui_release_idle_pools(void)
+{
+   if (materialui_release_pools && !materialui_nodes.live)
+   {
+      mempool_deinit(&materialui_images);
+      mempool_deinit(&materialui_nodes);
+      materialui_release_pools = false;
+   }
+}
+
+static bool materialui_ensure_thumbnails(materialui_node_t *node)
+{
+   if (!node->thumbnails)
+   {
+      if (!materialui_images.block_size)
+         mempool_init(&materialui_images, sizeof(*node->thumbnails), 16);
+      node->thumbnails = (materialui_thumbnails_t*)mempool_alloc(&materialui_images);
+      if (!node->thumbnails)
+         return false;
+      gfx_thumbnail_init_blank(&node->thumbnails->primary);
+      gfx_thumbnail_init_blank(&node->thumbnails->secondary);
+      /* No request has targeted these slots, even in generation zero. */
+      node->thumbnails->primary.list_id = node->thumbnails->secondary.list_id =
+            gfx_thumb_get_ptr()->list_id - 1;
+   }
+   return true;
+}
+
+static bool materialui_current_targets(const materialui_thumbnails_t *images)
+{
+   uint64_t id = gfx_thumb_get_ptr()->list_id;
+   return images->primary.list_id == id || images->secondary.list_id == id;
+}
+
+static void materialui_release_images(materialui_node_t *node)
+{
+   gfx_thumbnail_reset(&node->thumbnails->primary);
+   gfx_thumbnail_reset(&node->thumbnails->secondary);
+   mempool_free(&materialui_images, node->thumbnails);
+   node->thumbnails = NULL;
+}
+
+/* A fast scroll can retire a row before its delay timer expires.
+ * Recycle these slots without cancelling loads on other rows. Keep
+ * current targets stable even if a pending request was reset earlier. */
+static bool materialui_prepare_stream(materialui_node_t *node, bool visible)
+{
+   if (visible)
+      return materialui_ensure_thumbnails(node);
+   if (!node->thumbnails)
+      return false;
+   if (materialui_current_targets(node->thumbnails))
+      return true;
+   materialui_release_images(node);
+   return false;
+}
+
+static void materialui_free_node(void *data)
+{
+   materialui_node_t *node = (materialui_node_t*)data;
+   if (node->thumbnails)
+   {
+      /* List clear invalidates the batch up front. A single pop may
+       * bypass it, so invalidate outstanding targets before reuse. */
+      if (materialui_current_targets(node->thumbnails))
+         gfx_thumbnail_cancel_pending_requests();
+      materialui_release_images(node);
+   }
+   mempool_free(&materialui_nodes, node);
+   materialui_release_idle_pools();
+}
 
 /* Only the visible parent rows need a snapshot: the generic menu replaces
  * their list when it builds the choices. Choice strings stay in that list. */
 typedef struct
 {
-   menu_entry_t entry;
-   materialui_node_t node;
+   struct menu_row_view entry;
+   materialui_row_layout_t node;
    float group_top, group_height;
 } materialui_popup_row_t;
 
@@ -640,7 +721,7 @@ typedef struct
 
 static void materialui_set_core_platform(void *data, unsigned platform)
 {
-   ((materialui_node_t*)data)->core_platform = platform;
+   ((materialui_node_t*)data)->layout.core_platform = platform;
 }
 
 /* This structure holds all runtime parameters
@@ -805,6 +886,8 @@ enum materialui_browser_icon
    MUI_BROWSER_GRID,
    MUI_BROWSER_LIST,
    MUI_BROWSER_CHEVRON,
+   MUI_CHOICE_DOWN,
+   MUI_CHOICE_UP,
    MUI_MEDIA_CAPTIONS,
    MUI_MEDIA_REWIND,
    MUI_MEDIA_FORWARD,
@@ -815,6 +898,10 @@ enum materialui_browser_icon
 
 typedef struct materialui_handle
 {
+   char row_text[MENU_LABEL_MAX_LENGTH];
+   char row_sublabel[MENU_LABEL_MAX_LENGTH];
+   char row_title[MENU_LABEL_MAX_LENGTH];
+   struct menu_row_text row_fields;
    /* Pointer info */
    menu_input_pointer_t pointer;                      /* int64_t alignment */
    menu_media_controls_t media;
@@ -934,6 +1021,7 @@ typedef struct materialui_handle
    unsigned entry_divider_width;
    unsigned sublabel_gap;
    unsigned sublabel_padding;
+   unsigned settings_hint_width;
    /* Navigation bar parameters
     * Note: layout width and height are convenience
     * variables used when determining usable width/
@@ -2386,7 +2474,7 @@ static void materialui_prepare_colors(
    const materialui_theme_t *current_theme = materialui_get_theme(color_theme);
    size_t i;
 
-   unsigned surface = 0, selected = 0;
+   unsigned surface = 0, focus = 0;
    materialui_theme_t palette = *current_theme;
 
    mui->cutie_highlight = config_get_ptr()->uints.menu_materialui_cutie_highlight;
@@ -2442,7 +2530,7 @@ static void materialui_prepare_colors(
       /* Keep the menu close to the list tone across light and dark palettes. */
       unsigned tone = (93 * bg + 4 * fg + 3 * accent + 50) / 100;
       surface |= tone << i;
-      selected |= ((90 * tone + 10 * accent + 50) / 100) << i;
+      focus |= ((90 * tone + 10 * fg + 50) / 100) << i;
       mui->tile_theme.hover |= ((92 * bg + 8 * fg + 50) / 100) << i;
       mui->tile_theme.button_hover |= ((92 * button + 8 * icon + 50) / 100) << i;
    }
@@ -2457,7 +2545,7 @@ static void materialui_prepare_colors(
    }
 
    hex32_to_rgba_normalized(surface, mui->colors.popup_surface, 1.0f);
-   hex32_to_rgba_normalized(selected, mui->colors.popup_selected, 1.0f);
+   hex32_to_rgba_normalized(focus, mui->colors.popup_focus, 1.0f);
    hex32_to_rgba_normalized(current_theme->list_text, mui->colors.popup_ink, 1.0f);
    hex32_to_rgba_normalized(current_theme->list_text, mui->colors.row_hover_color, 0.08f);
    hex32_to_rgba_normalized(current_theme->nav_bar_icon_passive, mui->colors.nav_hover_color, 0.08f);
@@ -2588,14 +2676,6 @@ static const char *materialui_texture_path(unsigned id)
          return "undo_load_state.png";
       case MUI_TEXTURE_UNDO_SAVE_STATE:
          return "undo_save_state.png";
-      case MUI_TEXTURE_REPLAY_SLOT:
-         return "state_slot.png";
-      case MUI_TEXTURE_PLAY_REPLAY:
-         return "load_state.png";
-      case MUI_TEXTURE_RECORD_REPLAY:
-         return "save_state.png";
-      case MUI_TEXTURE_HALT_REPLAY:
-         return "remove.png";
       case MUI_TEXTURE_DISK:
          return "disk.png";
       case MUI_TEXTURE_EJECT:
@@ -2880,7 +2960,8 @@ static void materialui_submit_playlist_icons(
          memcpy(name, icon->playlist_file, len);
          name[len] = '\0';
          icon->generated = menu_core_art_upload(&icon->image,
-               menu_playlist_icon_id(name), MENU_ART_MATERIAL, &scratch);
+               menu_playlist_icon_id(name), MENU_ART_MATERIAL, &scratch,
+               mui->textures.playlist.size);
          if (icon->generated)
             continue;
       }
@@ -2999,8 +3080,8 @@ static void materialui_set_playlist_icon_by_name(
          lo = mid + 1;
       else
       {
-         node->icon_texture_index = (unsigned)mid;
-         node->icon_type          = MUI_ICON_TYPE_PLAYLIST;
+         node->layout.icon_texture_index = (unsigned)mid;
+         node->layout.icon_type          = MUI_ICON_TYPE_PLAYLIST;
          return;
       }
    }
@@ -3008,7 +3089,7 @@ static void materialui_set_playlist_icon_by_name(
 
 /* Playlist artwork and its fallback can both be awaiting upload.
  * Keep the label and sublabel aligned across texture changes. */
-static bool materialui_reserve_playlist_icon(const materialui_node_t *node)
+static bool materialui_reserve_playlist_icon(const materialui_row_layout_t *node)
 {
    return node->icon_type == MUI_ICON_TYPE_PLAYLIST
          || (node->icon_type == MUI_ICON_TYPE_INTERNAL
@@ -3227,6 +3308,7 @@ static void materialui_texture_file_path(unsigned i, void *ud, char *buf,
 #define MUI_LARGE_MASK_SCALE 4
 #define MUI_BROWSER_ICON_SCALE 8
 #define MUI_BROWSER_ICON_SIZE (24 * MUI_BROWSER_ICON_SCALE)
+#define MUI_BUILTIN_ICON_SIZE 256
 
 /* A pending replacement needs private pixels even when the current
  * video driver uploads synchronously. */
@@ -3313,6 +3395,7 @@ static void materialui_init_browser_icons(materialui_handle_t *mui, uint32_t *sc
     * antialiased edge inside the region passed to the rasterizer. */
    static const uint8_t inset[MUI_BROWSER_ICON_COUNT][2] = {
       {2, 4}, {2, 4}, {2, 2}, {2, 4}, {7, 4}, /* sort, grid, list, chevron */
+      {5, 8}, {5, 8}, /* collapsed and expanded choices */
       {1, 4}, {1, 4}, {1, 4}, {3, 4}, {3, 4}  /* captions, seek, skip */
    };
    unsigned icon, i;
@@ -3391,6 +3474,13 @@ static void materialui_init_browser_icons(materialui_handle_t *mui, uint32_t *sc
                dx = MAX(0.0f, 1.0f + edge);
                dy = 0.0f;
             }
+            else if (icon == MUI_CHOICE_DOWN || icon == MUI_CHOICE_UP)
+            {
+               float v = icon == MUI_CHOICE_DOWN ? py : 24.0f - py;
+               float slope = (fabsf(px - 12.0f) + v - 15.0f) * 0.707107f;
+               dx = MAX(0.0f, 1.0f + MAX(9.0f - v, slope));
+               dy = 0.0f;
+            }
             else if (icon == MUI_BROWSER_CHEVRON)
             {
                /* Mirror the distance to the stroke from (15,12) to (9,6). */
@@ -3423,27 +3513,17 @@ static void materialui_init_browser_icons(materialui_handle_t *mui, uint32_t *sc
             if (mirror)
                img.pixels[(size - 1 - y) * size + x] = img.pixels[y * size + x];
          }
-      materialui_submit_mask(surface, &img, scratch);
+      if (img.pixels == scratch)
+         menu_icon_submit(surface, &img, 0);
+      else
+      {
+         menu_icon_reduce(&img, menu_icon_limit(0));
+         materialui_submit_mask(surface, &img, scratch);
+      }
    }
 }
 
-/* Borrow only within the current viewport. Keep the historical zero
- * matrix for drivers handling transforms or providing no default MVP. */
-static INLINE math_matrix_4x4 *materialui_icon_mvp(
-      gfx_display_t *disp, void *userdata)
-{
-   static math_matrix_4x4 zero = {{0}};
-   gfx_display_ctx_driver_t *ctx = disp->dispctx;
-   if (ctx && !ctx->handles_transform && ctx->get_default_mvp)
-   {
-      math_matrix_4x4 *base = (math_matrix_4x4*)ctx->get_default_mvp(userdata);
-      if (base)
-         return base;
-   }
-   return &zero;
-}
-
-static void materialui_draw_icon(
+static MUI_NOINLINE void materialui_draw_icon(
       void *userdata,
       gfx_display_t *p_disp,
       unsigned video_dims,
@@ -3458,13 +3538,14 @@ static void materialui_draw_icon(
    gfx_display_ctx_draw_t draw;
    struct video_coords coords;
    gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
+   bool own_blend = !p_disp->blend_on;
 
-   /* Skip drawing when the texture hasn't loaded yet
-    * (async loads start at 0 and are written on completion) */
-   if (!texture)
+   /* Async loads start at zero and are written on completion. */
+   if (!texture || !dispctx || !dispctx->draw || !icon_size)
       return;
 
-   gfx_display_blend_begin(dispctx, userdata);
+   if (own_blend)
+      gfx_display_blend_begin(dispctx, userdata);
 
    coords.vertices      = 4;
    coords.vertex        = NULL;
@@ -3483,14 +3564,9 @@ static void materialui_draw_icon(
    draw.pipeline_id     = 0;
    draw.effect          = NULL;
 
-   if (dispctx)
-   {
-      if (dispctx->draw)
-         if (VIDEO_SCALE_H(draw.dims) > 0 && VIDEO_SCALE_W(draw.dims) > 0)
-            gfx_display_draw(dispctx, &draw, userdata,
-                  video_dims);
+   gfx_display_draw(dispctx, &draw, userdata, video_dims);
+   if (own_blend)
       gfx_display_blend_end(dispctx, userdata);
-   }
 }
 
 static void materialui_draw_indicator_internal(materialui_handle_t *mui,
@@ -3530,6 +3606,9 @@ static void materialui_draw_thumbnail(
    unsigned radius = (materialui_is_thumbnail_list(mui)
          || mui->list_view_type == MUI_LIST_VIEW_PLAYLIST_THUMB_DUAL_ICON)
          ? MIN(mui->margin / 2, (unsigned)MIN(bg_width, bg_height) / 4) : 0;
+
+   if (!thumbnail)
+      return;
 
    /* If thumbnail is missing, draw fallback image... */
    switch (thumbnail->status)
@@ -4145,6 +4224,7 @@ static void materialui_render_messagebox(
       const char *ok_key = !text_only && buttons.count > 1
             ? menu_dialog_legend(buttons.icon[1]) : NULL;
       int hover          = -1;
+      bool own_blend     = !p_disp->blend_on;
       unsigned b;
 
       if (stacked)
@@ -4183,14 +4263,15 @@ static void materialui_render_messagebox(
                && VIDEO_POS_Y(mui->pointer.pos) <= row_y + dy + row_h)
             hover = (int)b;
 
+         if (own_blend)
+            gfx_display_blend_begin(dispctx, userdata);
+
          /* Round only the visual state layer, keeping the full hit area. */
          if (lit || (int)b == hover)
             materialui_draw_indicator(mui, p_disp, userdata, video_dims,
                   button_x[b], row_y + dy, button_w[b], row_h,
                   MIN(button_w[b], row_h) * MUI_CORNER / MUI_MASK_SIZE,
                   lit ? mui->colors.list_highlighted_background : frame_color);
-
-         gfx_display_blend_begin(dispctx, userdata);
 
          if (buttons.icon[b] && !text_only
                && !menu_button_draw(NULL, p_disp, userdata, mui->font_data.list.font,
@@ -4233,7 +4314,8 @@ static void materialui_render_messagebox(
                1.0f,
                false);
 
-         gfx_display_blend_end(dispctx, userdata);
+         if (own_blend)
+            gfx_display_blend_end(dispctx, userdata);
       }
 
       gfx_display_set_alpha(mui->colors.list_icon, mui->transition_alpha);
@@ -4387,7 +4469,7 @@ static unsigned materialui_settings_switch_width(const materialui_handle_t *mui)
 /* Reserve the same trailing column during measurement and drawing.
  * On very narrow layouts keep the switch alongside the title only. */
 static bool materialui_has_switch_column(const materialui_handle_t *mui,
-      const menu_entry_t *entry, int width)
+      const struct menu_row_view *entry, int width)
 {
    return mui->list_view_type == MUI_LIST_VIEW_DEFAULT
          && entry->setting_type == ST_BOOL
@@ -4395,11 +4477,9 @@ static bool materialui_has_switch_column(const materialui_handle_t *mui,
          && width >= (int)mui->icon_size * 3;
 }
 
-/* The caller owns a temporary entry and has finished any icon lookup
- * that uses its internal label. Reuse that field for wrapped text.
- * The displayed title lives in rich_label or path. */
-static const char *materialui_sublabel_view(const materialui_handle_t *mui,
-      menu_entry_t *entry, int columns)
+/* Wrapped text is consumed before the next row or ticker. */
+static const char *materialui_sublabel_view(materialui_handle_t *mui,
+      struct menu_row_view *entry, int columns)
 {
    size_t len = strlen(entry->sublabel);
    /* At exactly the column limit a space may still become a break. */
@@ -4432,10 +4512,18 @@ static const char *materialui_sublabel_view(const materialui_handle_t *mui,
       }
    }
 
-   entry->label[0] = '\0';
-   mui->word_wrap(entry->label, sizeof(entry->label), entry->sublabel, len,
+   mui->row_text[0] = '\0';
+   mui->word_wrap(mui->row_text, sizeof(mui->row_text), entry->sublabel, len,
          columns, mui->font_data.hint.wideglyph_width, 0);
-   return entry->label;
+   return mui->row_text;
+}
+
+static int materialui_sublabel_columns(const materialui_handle_t *mui, int width)
+{
+   unsigned advance = mui->font_data.hint.glyph_width;
+   if (mui->settings_page && !mui->settings_results && mui->word_wrap == word_wrap)
+      advance = MAX(advance, mui->settings_hint_width);
+   return MAX(1, width / (int)advance);
 }
 
 /* > Returns number of lines required to display
@@ -4445,7 +4533,7 @@ static uint8_t materialui_count_sublabel_lines(
       menu_rows_t *list, size_t entry_idx, bool has_icon, bool entry_selected)
 {
    const menu_file_list_cbs_t *cbs;
-   menu_entry_t entry;
+   struct menu_row_view entry;
    settings_t *settings     = config_get_ptr();
    bool show_sublabels      = settings->bools.menu_show_sublabels;
    bool current_sel_only    = settings->bools.menu_show_sublabels_current_selection_only;
@@ -4461,7 +4549,7 @@ static uint8_t materialui_count_sublabel_lines(
 
    /* Get entry sublabel */
    MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+   entry.sublabel_buffer = mui->row_sublabel;
 
    menu_entry_get(&entry, 0, entry_idx, list, true);
 
@@ -4477,7 +4565,7 @@ static uint8_t materialui_count_sublabel_lines(
    sublabel_width_max = usable_width - (int)mui->sublabel_padding;
 
    return materialui_count_lines(materialui_sublabel_view(mui, &entry,
-         sublabel_width_max / (int)mui->font_data.hint.glyph_width));
+         materialui_sublabel_columns(mui, sublabel_width_max)));
 }
 
 /* Category actions and their visibility switches share the same artwork.
@@ -4530,6 +4618,10 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_TO_DRAG:
       case MENU_ENUM_LABEL_OVERLAY_MOUSE_SETTINGS:
          return MUI_TEXTURE_MOUSE;
+      case MENU_ENUM_LABEL_OVERLAY_EDITOR:
+         return MUI_TEXTURE_ONSCREEN_OVERLAY;
+      case MENU_ENUM_LABEL_OVERLAY_PARAMETERS:
+         return MUI_TEXTURE_SETTINGS;
       case MENU_ENUM_LABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES:
          return MUI_TEXTURE_IMAGE;
       case MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE:
@@ -4676,7 +4768,7 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_VIDEO_PRESENT_TIMING_FROM_DISPLAY:
          return MUI_TEXTURE_LATENCY;
       case MENU_ENUM_LABEL_VIDEO_THREADED_PRESENT_REPEAT:
-         return MUI_TEXTURE_PLAY_REPLAY;
+         return MUI_TEXTURE_LOAD_STATE;
 #ifdef HAVE_VIDEO_FILTER
       case MENU_ENUM_LABEL_VIDEO_FILTER_THREADS:
          return MUI_TEXTURE_SHADERS;
@@ -4802,10 +4894,17 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
       case MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT:
       case MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS:
          return MUI_TEXTURE_GAME_SCREENS;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SWAP:
+         return MUI_TEXTURE_SWAP;
       case MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_POSITION:
          return MUI_TEXTURE_SCALING;
       case MENU_ENUM_LABEL_VIDEO_SPLIT_GAP:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_RATIO:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_GAP:
          return MUI_TEXTURE_SCALE;
 #ifdef HAVE_VIDEO_WINDOWS
       case MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE:
@@ -4947,6 +5046,7 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_MENU_LINEAR_FILTER:
       case MENU_ENUM_LABEL_MENU_BACKDROP_BLUR:
       case MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING:
+      case MENU_ENUM_LABEL_MENU_ICON_RESOLUTION:
       case MENU_ENUM_LABEL_MATERIALUI_CUSTOM_ICONS:
       case MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_PORTRAIT:
       case MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_LANDSCAPE:
@@ -5170,7 +5270,7 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_UNDO_SAVE_LOAD_STATE:
          return MUI_TEXTURE_UNDO_SAVE_STATE;
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_REPLAY:
-         return MUI_TEXTURE_PLAY_REPLAY;
+         return MUI_TEXTURE_LOAD_STATE;
 #ifdef HAVE_SCREENSHOTS
 #ifdef HAVE_GFX_WIDGETS
       case MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_DURATION:
@@ -5491,7 +5591,7 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_REPLAY_MAX_KEEP:
          return MUI_TEXTURE_HISTORY;
       case MENU_ENUM_LABEL_REPLAY_AUTO_INDEX:
-         return MUI_TEXTURE_PLAY_REPLAY;
+         return MUI_TEXTURE_LOAD_STATE;
       case MENU_ENUM_LABEL_VIDEO_GPU_SCREENSHOT:
          return MUI_TEXTURE_TAKE_SCREENSHOT;
 #ifdef HAVE_COMPRESSION
@@ -5711,6 +5811,9 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
 #ifdef HAVE_PYROWAVE
       case MENU_ENUM_LABEL_PYROWAVE_DISCOVERY_ENABLE:
          return MUI_TEXTURE_SEARCH;
+      case MENU_ENUM_LABEL_PYROWAVE_DEVICES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_PYROWAVE_DEVICES:
+      case MENU_ENUM_LABEL_PYROWAVE_SEND:
       case MENU_ENUM_LABEL_PYROWAVE_FULL_OUTPUT:
          return MUI_TEXTURE_MONITOR;
       case MENU_ENUM_LABEL_PYROWAVE_DEVICE_NAME:
@@ -5852,6 +5955,7 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_NETPLAY_SHARE_ANALOG:
          return MUI_TEXTURE_LEFT_STICK;
       case MENU_ENUM_LABEL_NETPLAY_LOCKSTEP:
+      case MENU_ENUM_LABEL_NETPLAY_LINK:
          return MUI_TEXTURE_GAME_SCREENS;
       case MENU_ENUM_LABEL_NETPLAY_ALLOW_SLAVES:
          return MUI_TEXTURE_NETPLAY;
@@ -6170,34 +6274,13 @@ static unsigned materialui_latency_icon(enum msg_hash_enums id)
    }
 }
 
-static bool materialui_has_linear_slider(enum msg_hash_enums id)
-{
-   switch (id)
-   {
-      case MENU_ENUM_LABEL_MENU_SCALE_FACTOR:
-      case MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY:
-      case MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY:
-      case MENU_ENUM_LABEL_MENU_TICKER_SPEED:
-      case MENU_ENUM_LABEL_MENU_SCREENSAVER_TIMEOUT:
-      case MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION_SPEED:
-      case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
-#ifdef HAVE_OVERLAY
-      case MENU_ENUM_LABEL_OVERLAY_OPACITY:
-      case MENU_ENUM_LABEL_OSK_OVERLAY_OPACITY:
-#endif
-         return true;
-      default:
-         return false;
-   }
-}
-
 static void materialui_draw_setting_meter(materialui_handle_t *mui,
-      gfx_display_t *disp, void *userdata, unsigned dims, const menu_entry_t *entry,
+      gfx_display_t *disp, void *userdata, unsigned dims, const struct menu_row_view *entry,
       int x, int y, unsigned width, uint32_t color, enum menu_meter_style style,
       int row_top, int row_height)
 {
    if (style == MENU_METER_THUMB && width >= 8 && row_height >= 8
-         && materialui_has_linear_slider(entry->enum_idx))
+         && menu_materialui_slider_index(entry->enum_idx) >= 0)
    {
       unsigned thumb = menu_slider_thumb_width(width);
       unsigned height = MIN((unsigned)row_height / 2, MAX(6u, mui->icon_size / 2));
@@ -6206,29 +6289,48 @@ static void materialui_draw_setting_meter(materialui_handle_t *mui,
       int mark, active, rest;
       int radius;
       float ink[16];
+      float *accent = mui->colors.list_icon;
       float alpha = (color & 0xff) / 255.0f;
+      float fraction = menu_setting_meter_fraction(entry);
       /* Keep both the handle and its vertical hit area in the owning row. */
       y = MAX(row_top + (int)height / 2,
             MIN(y, row_top + row_height - 1 - (int)height / 2));
       radius = MIN((int)mui->icon_size / 2,
             MIN(y - row_top, row_top + row_height - 1 - y));
-      mark = menu_slider_track(entry, x, y, width, radius, menu_setting_meter_fraction(entry));
+      radius = MIN(radius, MIN(y - (int)disp->header_height,
+                  (int)VIDEO_SCALE_H(dims) - (int)VIDEO_SCALE_H(mui->nav_bar_layout_dims) - 1 - y));
+      /* Only the anchor owns pointer input while the popup is open. */
+      if (mui->popup.rows && entry != &mui->popup.rows[mui->popup.anchor].entry)
+         mark = fraction >= 0.0f && fraction <= 1.0f
+               ? (int)(fraction * (width - thumb) + 0.5f) : -1;
+      else
+         mark = menu_slider_track(entry, x, y, width, radius, fraction);
       if (mark >= 0)
       {
+         bool own_blend = !disp->blend_on;
+         if (own_blend)
+            gfx_display_blend_begin(disp->dispctx, userdata);
          active = mark - gap;
          rest = mark + (int)thumb + gap;
-         hex32_to_rgba_normalized(color >> 8, ink, alpha);
+         if ((entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+               && mui->changed_setting_color != MENU_CHANGED_SETTING_COLOR_OFF)
+         {
+            hex32_to_rgba_normalized(color >> 8, ink, alpha);
+            accent = ink;
+         }
          if (active > 0)
             materialui_draw_indicator(mui, disp, userdata, dims, x, y - (int)track / 2,
-                  active, track, MIN((unsigned)active, track) / 2, ink);
+                  active, track, MIN((unsigned)active, track) / 2, accent);
          materialui_draw_indicator(mui, disp, userdata, dims, x + mark, y - (int)height / 2,
-               thumb, height, thumb / 2, ink);
+               thumb, height, thumb / 2, accent);
          if (rest < (int)width)
          {
-            gfx_display_set_alpha(ink, alpha * 0.30f);
+            hex32_to_rgba_normalized(color >> 8, ink, alpha * 0.30f);
             materialui_draw_indicator(mui, disp, userdata, dims, x + rest, y - (int)track / 2,
                   width - rest, track, MIN(width - rest, track) / 2, ink);
          }
+         if (own_blend)
+            gfx_display_blend_end(disp->dispctx, userdata);
          return;
       }
    }
@@ -6345,6 +6447,8 @@ static void materialui_compute_entries_box_default(
             || string_is_equal(stack->list[stack->size - 1].label,
                MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST_STR)
             || string_is_equal(stack->list[stack->size - 1].label,
+               MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_NEXT_SETTINGS_LIST_STR)
+            || string_is_equal(stack->list[stack->size - 1].label,
                MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SETTINGS_LIST_STR)
             || string_is_equal(stack->list[stack->size - 1].label,
                MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST_STR)
@@ -6429,16 +6533,16 @@ static void materialui_compute_entries_box_default(
                : materialui_category_icon(item->enum_idx);
          if (icon != MUI_TEXTURE_LAST && GFX_SURFACE_HANDLE(mui->textures.list[icon]))
          {
-            node->icon_type = MUI_ICON_TYPE_INTERNAL;
-            node->icon_texture_index = icon;
+            node->layout.icon_type = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = icon;
          }
       }
 
-      switch (node->icon_type)
+      switch (node->layout.icon_type)
       {
          case MUI_ICON_TYPE_INTERNAL:
-            has_icon = materialui_reserve_playlist_icon(node)
-                  || GFX_SURFACE_HANDLE(mui->textures.list[node->icon_texture_index]) != 0;
+            has_icon = materialui_reserve_playlist_icon(&node->layout)
+                  || GFX_SURFACE_HANDLE(mui->textures.list[node->layout.icon_texture_index]) != 0;
             break;
          case MUI_ICON_TYPE_PLAYLIST:
          case MUI_ICON_TYPE_MENU_EXPLORE:
@@ -6455,31 +6559,37 @@ static void materialui_compute_entries_box_default(
 
       /* Draw with the same column measured from the real filename.
        * The rendered entry may only contain a display label. */
-      node->reserve_file_icon = has_icon && (mui->flags & MUI_FLAG_IS_FILE_LIST);
+      node->layout.reserve_file_icon = has_icon && (mui->flags & MUI_FLAG_IS_FILE_LIST);
 
-      node->choice_list = false;
+      node->layout.stacked_slider = false;
+      node->layout.choice_list = false;
       if (mui->settings_page && !mui->settings_results)
       {
          const menu_file_list_cbs_t *item = (const menu_file_list_cbs_t*)list->list[i].actiondata;
-         node->choice_list = item && menu_setting_opens_choice_list(item->setting);
+         node->layout.choice_list = item && menu_setting_opens_choice_list(item->setting);
+         node->layout.stacked_slider = item && menu_materialui_slider_index(item->enum_idx) >= 0
+               && (usable_width < (int)mui->font_data.list.glyph_width * 44
+                  || usable_width < (int)mui->icon_size * 8);
       }
 
       num_sublabel_lines = materialui_count_sublabel_lines(
             mui, usable_width, list, i, has_icon, i == menu_st->selection_ptr);
 
-      node->text_height  = mui->font_data.list.line_height +
+      node->layout.text_height  = mui->font_data.list.line_height +
             (num_sublabel_lines * mui->font_data.hint.line_height);
 
-      node->entry_height = node->text_height +
+      node->layout.entry_height = node->layout.text_height +
             mui->dip_base_unit_size / 10;
 
-      node->entry_height      += mui->dip_base_unit_size / 13;
-      node->y                  = sum;
+      if (node->layout.stacked_slider)
+         node->layout.entry_height += mui->icon_size;
+      node->layout.entry_height      += mui->dip_base_unit_size / 13;
+      node->layout.y                  = sum;
 
-      node->entry_width        = node_entry_width;
-      node->x                  = node_x;
+      node->layout.entry_width        = node_entry_width;
+      node->layout.x                  = node_x;
 
-      sum                     += node->entry_height;
+      sum                     += node->layout.entry_height;
    }
 
    mui->content_height = sum;
@@ -6541,26 +6651,26 @@ static void materialui_compute_entries_box_playlist_list(
       num_sublabel_lines = materialui_count_sublabel_lines(
             mui, usable_width, list, i, false, i == menu_st->selection_ptr);
 
-      node->text_height  = mui->font_data.list.line_height +
+      node->layout.text_height  = mui->font_data.list.line_height +
             (num_sublabel_lines * mui->font_data.hint.line_height);
 
-      node->entry_height = node->text_height +
+      node->layout.entry_height = node->layout.text_height +
             mui->dip_base_unit_size / 10;
 
       /* If thumbnails are enabled, must ensure
        * that line_height is greater than maximum
        * thumbnail height */
       if (mui->list_view_type != MUI_LIST_VIEW_PLAYLIST)
-         node->entry_height = (node->entry_height < mui->thumbnail_height_max) ?
-               mui->thumbnail_height_max : node->entry_height;
+         node->layout.entry_height = (node->layout.entry_height < mui->thumbnail_height_max) ?
+               mui->thumbnail_height_max : node->layout.entry_height;
 
-      node->entry_height      += mui->dip_base_unit_size / 10;
-      node->y                  = sum;
+      node->layout.entry_height      += mui->dip_base_unit_size / 10;
+      node->layout.y                  = sum;
 
-      node->entry_width        = node_entry_width;
-      node->x                  = node_x;
+      node->layout.entry_width        = node_entry_width;
+      node->layout.x                  = node_x;
 
-      sum                     += node->entry_height;
+      sum                     += node->layout.entry_height;
    }
 
    mui->content_height = sum;
@@ -6603,11 +6713,11 @@ static void materialui_compute_entries_box_playlist_dual_icon(
       if (!node)
          continue;
 
-      node->text_height  = node_text_height;
-      node->entry_width  = node_entry_width;
-      node->entry_height = node_entry_height;
-      node->x            = node_x;
-      node->y            = sum;
+      node->layout.text_height  = node_text_height;
+      node->layout.entry_width  = node_entry_width;
+      node->layout.entry_height = node_entry_height;
+      node->layout.x            = node_x;
+      node->layout.y            = sum;
       sum               += node_entry_height;
    }
 
@@ -6671,11 +6781,11 @@ static void materialui_compute_entries_box_playlist_desktop(
       if (!node)
          continue;
 
-      node->text_height  = node_text_height;
-      node->entry_width  = node_entry_width;
-      node->entry_height = node_entry_height;
-      node->x            = node_x;
-      node->y            = sum;
+      node->layout.text_height  = node_text_height;
+      node->layout.entry_width  = node_entry_width;
+      node->layout.entry_height = node_entry_height;
+      node->layout.x            = node_x;
+      node->layout.y            = sum;
       sum               += node_entry_height;
    }
 
@@ -6727,16 +6837,16 @@ static void materialui_compute_entries_box_savestate_list(
       num_sublabel_lines  = materialui_count_sublabel_lines(
             mui, usable_width, list, i, true, i == menu_st->selection_ptr);
 
-      node->text_height   = mui->font_data.list.line_height +
+      node->layout.text_height   = mui->font_data.list.line_height +
             (num_sublabel_lines * mui->font_data.hint.line_height);
-      node->entry_height  = node->text_height + mui->dip_base_unit_size / 10;
+      node->layout.entry_height  = node->layout.text_height + mui->dip_base_unit_size / 10;
 
-      node->entry_height += mui->dip_base_unit_size / 10;
-      node->entry_width   = node_entry_width;
+      node->layout.entry_height += mui->dip_base_unit_size / 10;
+      node->layout.entry_width   = node_entry_width;
 
-      node->x             = node_x;
-      node->y             = sum;
-      sum                += node->entry_height;
+      node->layout.x             = node_x;
+      node->layout.y             = sum;
+      sum                += node->layout.entry_height;
    }
 
    mui->content_height = sum;
@@ -6768,7 +6878,7 @@ static float materialui_get_entry_top(const menu_rows_t *list, size_t index,
    {
       const materialui_node_t *node = (const materialui_node_t*)list->list[index].userdata;
       if (node)
-         return node->y;
+         return node->layout.y;
    }
 
    if (index > list->size)
@@ -6778,7 +6888,7 @@ static float materialui_get_entry_top(const menu_rows_t *list, size_t index,
    {
       const materialui_node_t *node = (const materialui_node_t*)list->list[i].userdata;
       if (node)
-         top += node->entry_height;
+         top += node->layout.entry_height;
    }
 
    return top;
@@ -6817,7 +6927,7 @@ static float materialui_get_scroll(materialui_handle_t *mui,
    selection_centre = materialui_get_entry_top(list, selection, layout_valid);
    node = (materialui_node_t*)list->list[selection].userdata;
    if (node)
-      selection_centre += node->entry_height / 2.0f;
+      selection_centre += node->layout.entry_height / 2.0f;
 
    /* If selected entry is near the beginning of the list
     * (such that it fits within the first half of the
@@ -7141,13 +7251,16 @@ static bool materialui_render_process_entry_playlist_thumb_list(
    gfx_animation_t *p_anim = anim_get_ptr();
    bool on_screen          = first_entry_found && !last_entry_found;
 
+   if (!materialui_prepare_stream(node, on_screen))
+      return true;
+
    /* Advance animated thumbnails for on-screen entries (no-op for
     * still images) */
    if (on_screen)
    {
-      materialui_animate_row(&node->thumbnails.primary,
+      materialui_animate_row(&node->thumbnails->primary,
             (mui->flags & MUI_FLAG_SECONDARY_THUMBNAIL_ENABLED)
-               ? &node->thumbnails.secondary : NULL,
+               ? &node->thumbnails->secondary : NULL,
             entry_idx == mui->first_onscreen_entry, menu_st->current_time_us);
    }
 
@@ -7158,8 +7271,8 @@ static bool materialui_render_process_entry_playlist_thumb_list(
             menu_st->thumbnail_path_data,
             p_anim,
             mui->playlist, playlist_idx,
-            &node->thumbnails.primary,
-            &node->thumbnails.secondary,
+            &node->thumbnails->primary,
+            &node->thumbnails->secondary,
             on_screen,
             thumbnail_upscale_threshold,
             network_on_demand_thumbnails);
@@ -7169,7 +7282,7 @@ static bool materialui_render_process_entry_playlist_thumb_list(
             p_anim,
             GFX_THUMBNAIL_RIGHT,
             mui->playlist, playlist_idx,
-            &node->thumbnails.primary,
+            &node->thumbnails->primary,
             on_screen,
             thumbnail_upscale_threshold,
             network_on_demand_thumbnails);
@@ -7193,12 +7306,15 @@ static bool materialui_render_process_entry_playlist_dual_icon(
    gfx_animation_t *p_anim = anim_get_ptr();
    bool on_screen          = first_entry_found && !last_entry_found;
 
+   if (!materialui_prepare_stream(node, on_screen))
+      return true;
+
    /* Advance animated thumbnails for on-screen entries (no-op for
     * still images) */
    if (on_screen)
    {
-      materialui_animate_row(&node->thumbnails.primary,
-            &node->thumbnails.secondary,
+      materialui_animate_row(&node->thumbnails->primary,
+            &node->thumbnails->secondary,
             entry_idx == mui->first_onscreen_entry, menu_st->current_time_us);
    }
 
@@ -7210,8 +7326,8 @@ static bool materialui_render_process_entry_playlist_dual_icon(
          menu_st->thumbnail_path_data,
          p_anim,
          mui->playlist, playlist_idx,
-         &node->thumbnails.primary,
-         &node->thumbnails.secondary,
+         &node->thumbnails->primary,
+         &node->thumbnails->secondary,
          on_screen,
          thumbnail_upscale_threshold,
          network_on_demand_thumbnails);
@@ -7257,12 +7373,15 @@ static bool materialui_render_process_entry_playlist_desktop(
          || (entry_idx > 0 && entry_idx - 1 == selection)
          || entry_idx == mui->desktop_thumbnail_last_selection;
 
+   if (!materialui_prepare_stream(node, is_on_screen))
+      return true;
+
    /* Advance animated thumbnails for on-screen entries (no-op for
     * still images) */
    if (is_on_screen)
    {
-      gfx_thumbnail_animate_group(&node->thumbnails.primary,
-            &node->thumbnails.secondary, NULL, menu_driver_get_current_time());
+      gfx_thumbnail_animate_group(&node->thumbnails->primary,
+            &node->thumbnails->secondary, NULL, menu_driver_get_current_time());
    }
 
    /* Load thumbnails for selected (and last
@@ -7274,8 +7393,8 @@ static bool materialui_render_process_entry_playlist_desktop(
          menu_st->thumbnail_path_data,
          p_anim,
          mui->playlist, playlist_idx,
-         &node->thumbnails.primary,
-         &node->thumbnails.secondary,
+         &node->thumbnails->primary,
+         &node->thumbnails->secondary,
          is_on_screen,
          thumbnail_upscale_threshold,
          network_on_demand_thumbnails);
@@ -7289,8 +7408,8 @@ static bool materialui_render_process_entry_playlist_desktop(
     * selected entry, then it has valid content
     * to display in the sidebar -> cache this as
     * the 'last selected' entry */
-   if (     (node->thumbnails.primary.status   != GFX_THUMBNAIL_STATUS_UNKNOWN)
-         && (node->thumbnails.secondary.status != GFX_THUMBNAIL_STATUS_UNKNOWN))
+   if (     (node->thumbnails->primary.status   != GFX_THUMBNAIL_STATUS_UNKNOWN)
+         && (node->thumbnails->secondary.status != GFX_THUMBNAIL_STATUS_UNKNOWN))
       mui->desktop_thumbnail_last_selection = selection;
 
    /* Fetch metadata for selected entry */
@@ -7872,8 +7991,8 @@ static size_t materialui_playlist_row_bound(const menu_rows_t *list,
       int y;
       if (!node)
          return (size_t)-1;
-      y = (int)(origin + node->y);
-      if (use_bottom ? y + (int)node->entry_height <= edge : y < edge)
+      y = (int)(origin + node->layout.y);
+      if (use_bottom ? y + (int)node->layout.entry_height <= edge : y < edge)
          lo = mid + 1;
       else
          hi = mid;
@@ -7889,10 +8008,14 @@ static size_t materialui_playlist_row_bound(const menu_rows_t *list,
 static MUI_NOINLINE void materialui_popup_cancel(materialui_handle_t *mui,
       menu_rows_t *list, size_t selection)
 {
-   menu_entry_t choice;
+   struct menu_row_view choice;
+   char choice_path[NAME_MAX_LENGTH];
+   char action_label[MENU_LABEL_MAX_LENGTH];
    MENU_ENTRY_INITIALIZE(choice);
+   choice.path_buffer = choice_path;
    choice.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
    menu_entry_get(&choice, 0, selection, list, false);
+   menu_entry_keep_label(&choice, action_label);
    generic_menu_entry_action(mui, &choice, selection, MENU_ACTION_CANCEL);
 }
 
@@ -7903,7 +8026,7 @@ static void materialui_popup_close(materialui_handle_t *mui)
 }
 
 /* Only the captured anchor can lend its slider to the choice list. */
-rarch_setting_t *materialui_popup_slider(void *data, enum msg_hash_enums id,
+bool materialui_popup_slider_matches(void *data, enum msg_hash_enums id,
       const menu_rows_t *choices)
 {
    materialui_handle_t *mui = (materialui_handle_t*)data;
@@ -7911,13 +8034,11 @@ rarch_setting_t *materialui_popup_slider(void *data, enum msg_hash_enums id,
    if (!mui || !mui->popup.rows || !choices || !choices->size
          || mui->popup.rows[mui->popup.anchor].entry.enum_idx != id
          || !choices->list[0].label || (unsigned)atoi(choices->list[0].label) != (unsigned)id)
-      return NULL;
+      return false;
    type = choices->list[0].type;
-   if (type != MENU_SETTING_DROPDOWN_SETTING_FLOAT_ITEM
-         && type != MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM
-         && type != MENU_SETTING_DROPDOWN_SETTING_INT_ITEM)
-      return NULL;
-   return menu_setting_find_enum(id);
+   return type == MENU_SETTING_DROPDOWN_SETTING_FLOAT_ITEM
+         || type == MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM
+         || type == MENU_SETTING_DROPDOWN_SETTING_INT_ITEM;
 }
 
 void materialui_popup_slider_changed(struct menu_state *menu_st, rarch_setting_t *setting)
@@ -7927,12 +8048,15 @@ void materialui_popup_slider_changed(struct menu_state *menu_st, rarch_setting_t
    size_t i;
    int index;
    float value;
-   menu_entry_t *entry;
+   struct menu_row_view *entry;
    if (!mui || !mui->popup.rows || !menu_st->entries.list)
       return;
    list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
-   if (!materialui_popup_slider(mui, setting->enum_idx, list))
+   if (!materialui_popup_slider_matches(mui, setting->enum_idx, list)
+         || !setting->short_description || !*setting->short_description)
       return;
+   if (setting->actions->read)
+      setting->actions->read(setting);
    if (setting->type == ST_UINT)
    {
       unsigned current = setting_uint_get(setting);
@@ -7944,7 +8068,7 @@ void materialui_popup_slider_changed(struct menu_state *menu_st, rarch_setting_t
    {
       value = setting->type == ST_FLOAT ? *setting->value.target.fraction : (float)setting_int_get(setting);
       index = (int)floorf((value - ((setting->flags & SD_FLAG_ENFORCE_MINRANGE)
-               ? setting->min : 0.0f)) / setting->step + 0.5f);
+               ? setting->aux.range.min : 0.0f)) / setting->data.number.step + 0.5f);
       if (index < 0)
          return;
       i = (size_t)index;
@@ -7952,7 +8076,7 @@ void materialui_popup_slider_changed(struct menu_state *menu_st, rarch_setting_t
    if (i >= list->size || !list->list[i].path)
       return;
    entry = &mui->popup.rows[mui->popup.anchor].entry;
-   strlcpy(entry->value, list->list[i].path, sizeof(entry->value));
+   strlcpy(entry->value_buffer, list->list[i].path, NAME_MAX_LENGTH);
    mui->popup.slider_choice = i + 1;
    menu_st->selection_ptr = i;
    if (i < mui->popup.first || i >= mui->popup.first + mui->popup.slots)
@@ -7975,6 +8099,21 @@ static int materialui_popup_hit(const materialui_popup_t *popup, int x, int y)
          || y >= popup->y + (int)(popup->row_height * popup->slots))
       return -1;
    return (int)popup->first + (y - popup->y) / (int)popup->row_height;
+}
+
+static float materialui_display_scale(gfx_display_t *disp,
+      settings_t *settings, unsigned dims)
+{
+   float scale = gfx_display_get_dpi_scale(disp, settings, dims, false, false);
+#if defined(HAVE_COCOATOUCH) && !TARGET_OS_TV
+   /* Fit 23 label ems across the short edge before applying the user's scale. */
+   unsigned edge = MIN(VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+   float limit = edge * (9.0f / (23.0f * MUI_DIP_BASE_UNIT_SIZE))
+         * settings->floats.menu_scale_factor;
+   if (limit > 0.0f && scale > limit)
+      scale = limit;
+#endif
+   return scale;
 }
 
 static void materialui_render(void *data,
@@ -8075,8 +8214,7 @@ static void materialui_render(void *data,
 
    /* Check whether screen dimensions, menu scale
     * factor or layout optimisation settings have changed */
-   scale_factor = gfx_display_get_dpi_scale(p_disp, settings,
-         dims, false, false);
+   scale_factor = materialui_display_scale(p_disp, settings, dims);
 
    if (   (scale_factor != mui->last_scale_factor)
        || (dims != mui->last_dims)
@@ -8505,13 +8643,13 @@ static void materialui_render(void *data,
          break;
 
       /* Get current entry x/y position */
-      entry_x = (int)node->x;
-      entry_y = (int)((float)header_height - mui->scroll_y + node->y);
+      entry_x = (int)node->layout.x;
+      entry_y = (int)((float)header_height - mui->scroll_y + node->layout.y);
 
       /* Check whether this is the first on screen entry */
       if (!first_entry_found)
       {
-         if ((entry_y + (int)node->entry_height) > (int)header_height)
+         if ((entry_y + (int)node->layout.entry_height) > (int)header_height)
          {
             mui->first_onscreen_entry = i;
             first_entry_found = true;
@@ -8554,9 +8692,9 @@ static void materialui_render(void *data,
             /* Check if pointer is within the bounds of the
              * current entry */
             if ((pointer_x >= entry_x) &&
-                (pointer_x < (entry_x + node->entry_width)) &&
+                (pointer_x < (entry_x + node->layout.entry_width)) &&
                 (pointer_y >= entry_y) &&
-                (pointer_y < (entry_y + node->entry_height)))
+                (pointer_y < (entry_y + node->layout.entry_height)))
             {
                /* Pointer selection is always updated */
                menu_input->ptr = (unsigned)i;
@@ -8826,7 +8964,7 @@ static float materialui_switch_ink(const materialui_handle_t *mui, const float *
 static void materialui_draw_switch(materialui_handle_t *mui, gfx_display_t *p_disp,
       void *userdata, unsigned video_dims, int x, float y, unsigned w,
       bool on, float position, float *switch_color, float *bg_color,
-      bool other_changed, bool pressed, bool manage_blend, math_matrix_4x4 *mat)
+      bool other_changed, bool pressed, math_matrix_4x4 *mat)
 {
    unsigned h = w * 32 / 52;
    unsigned min_width = w * 16 / 52;
@@ -8845,6 +8983,7 @@ static void materialui_draw_switch(materialui_handle_t *mui, gfx_display_t *p_di
    float *handle = on ? contrast : switch_color;
    unsigned i;
    float ink = materialui_switch_ink(mui, switch_color);
+   bool own_blend = !p_disp->blend_on;
 
    if (position != (on ? 1.0f : 0.0f))
    {
@@ -8881,13 +9020,16 @@ static void materialui_draw_switch(materialui_handle_t *mui, gfx_display_t *p_di
          contrast[i + 3] = switch_color[i + 3];
       }
 
+   /* The track and thumb share one group, including during animation. */
+   if (own_blend)
+      gfx_display_blend_begin(p_disp->dispctx, userdata);
    materialui_draw_indicator_internal(mui, p_disp, userdata, video_dims,
-         x, top, w, h, h * MUI_CORNER / MUI_MASK_SIZE, track, manage_blend, mat);
+         x, top, w, h, h * MUI_CORNER / MUI_MASK_SIZE, track, false, mat);
    if (position < 1.0f)
       materialui_draw_indicator_internal(mui, p_disp, userdata, video_dims,
             x + stroke, top + stroke, w - 2 * stroke, h - 2 * stroke,
             (h - 2 * stroke) * MUI_CORNER / MUI_MASK_SIZE,
-            inner, manage_blend, mat);
+            inner, false, mat);
    if (rim_strength > 0.0f && thumb > 2U * stroke)
    {
       float rim[16];
@@ -8895,7 +9037,7 @@ static void materialui_draw_switch(materialui_handle_t *mui, gfx_display_t *p_di
          rim[i] = (i & 3) == 3 ? handle[i]
                : handle[i] + rim_strength * (rim_ink - handle[i]);
       materialui_draw_indicator_internal(mui, p_disp, userdata, video_dims,
-            thumb_x, thumb_y, thumb, thumb, thumb * MUI_CORNER / MUI_MASK_SIZE, rim, manage_blend, mat);
+            thumb_x, thumb_y, thumb, thumb, thumb * MUI_CORNER / MUI_MASK_SIZE, rim, false, mat);
       thumb_x += stroke;
       thumb_y += stroke;
       thumb -= 2 * stroke;
@@ -8903,7 +9045,9 @@ static void materialui_draw_switch(materialui_handle_t *mui, gfx_display_t *p_di
    materialui_draw_indicator_internal(mui, p_disp, userdata, video_dims,
          thumb_x, thumb_y,
          thumb, thumb, thumb * MUI_CORNER / MUI_MASK_SIZE,
-         handle, manage_blend, mat);
+         handle, false, mat);
+   if (own_blend)
+      gfx_display_blend_end(p_disp->dispctx, userdata);
 }
 
 static void materialui_sort_switch(void *data, video_frame_info_t *info,
@@ -8915,12 +9059,12 @@ static void materialui_sort_switch(void *data, video_frame_info_t *info,
          x, y, size, on, materialui_control_position(progress, on, 160.0f),
          on ? mui->colors.list_switch_on : mui->colors.list_switch_off,
          on ? mui->colors.list_switch_on_background : mui->colors.list_switch_off_background,
-         false, false, false, materialui_icon_mvp(disp, info->userdata));
+         false, false, gfx_display_icon_mvp(disp, info->userdata));
 }
 
 static void materialui_render_switch_icon(
       materialui_handle_t *mui,
-      materialui_node_t *node,
+      materialui_row_layout_t *node,
       gfx_display_t *p_disp,
       void *userdata,
       unsigned video_dims,
@@ -8953,7 +9097,7 @@ static void materialui_render_switch_icon(
       node->switch_changed[on] = changed;
       materialui_draw_switch(mui, p_disp, userdata, video_dims, x, y,
             width, on, materialui_control_position(&node->switch_progress, on, 160.0f),
-            switch_color, bg_color, node->switch_changed[!on], pressed, true, mymat);
+            switch_color, bg_color, node->switch_changed[!on], pressed, mymat);
       return;
    }
 
@@ -8987,27 +9131,26 @@ static void materialui_render_switch_icon(
 }
 
 /* Icon lookup and sublabel drawing are complete. Each value or
- * title is drawn before the next ticker reuses the temporary label.
+ * title is drawn before the next ticker reuses the row buffer.
  * Preserve the original NAME_MAX_LENGTH truncation limit. */
-static INLINE bool materialui_entry_ticker(gfx_animation_ctx_ticker_t *ticker,
-      menu_entry_t *entry, const char **text)
+static INLINE bool materialui_entry_ticker(materialui_handle_t *mui,
+      gfx_animation_ctx_ticker_t *ticker,
+      struct menu_row_view *entry, const char **text)
 {
-   ticker->s     = entry->label;
-   ticker->s_len = MIN(sizeof(entry->label), NAME_MAX_LENGTH);
-   if (menu_entry_is_filename(entry->type) && ticker->str != entry->value
-         && ticker->str != entry->password_value)
+   ticker->s     = mui->row_text;
+   ticker->s_len = MIN(sizeof(mui->row_text), NAME_MAX_LENGTH);
+   if (menu_entry_is_filename(entry->type) && ticker->str != entry->value)
       return gfx_animation_ticker_filename(ticker, text);
    return gfx_animation_ticker_view(ticker, text);
 }
 
-static INLINE bool materialui_entry_ticker_smooth(
-      gfx_animation_ctx_ticker_smooth_t *ticker, menu_entry_t *entry,
+static INLINE bool materialui_entry_ticker_smooth(materialui_handle_t *mui,
+      gfx_animation_ctx_ticker_smooth_t *ticker, struct menu_row_view *entry,
       const char **text)
 {
-   ticker->dst_str     = entry->label;
-   ticker->dst_str_len = MIN(sizeof(entry->label), NAME_MAX_LENGTH);
-   if (menu_entry_is_filename(entry->type) && ticker->src_str != entry->value
-         && ticker->src_str != entry->password_value)
+   ticker->dst_str     = mui->row_text;
+   ticker->dst_str_len = MIN(sizeof(mui->row_text), NAME_MAX_LENGTH);
+   if (menu_entry_is_filename(entry->type) && ticker->src_str != entry->value)
       return gfx_animation_ticker_smooth_filename(ticker, text);
    return gfx_animation_ticker_smooth_view(ticker, text);
 }
@@ -9015,7 +9158,7 @@ static INLINE bool materialui_entry_ticker_smooth(
 /* The default renderer omits values only for browser badges.
  * Preserve the two fallback icons without formatting a badge. */
 static enum msg_file_type materialui_default_file_type(
-      const menu_entry_t *entry, const char *value)
+      const struct menu_row_view *entry, const char *value)
 {
    if (!(entry->flags & MENU_ENTRY_FLAG_VALUE_ENABLED))
    {
@@ -9039,17 +9182,17 @@ static enum msg_file_type materialui_default_file_type(
 
 /* Used for standard, non-playlist entries
  * > MUI_LIST_VIEW_DEFAULT */
-static void materialui_render_menu_entry_default(
+static void materialui_render_default_layout(
       materialui_handle_t *mui,
       void *userdata,
       unsigned video_dims,
-      materialui_node_t *node,
-      menu_entry_t *entry,
+      materialui_row_layout_t *node,
+      struct menu_row_view *entry,
       const char *entry_label,
       bool entry_selected,
       bool touch_feedback_active,
       unsigned header_height,
-      int x_offset)
+      int x_offset, rarch_setting_t **dropdown_setting)
 {
    math_matrix_4x4 *mymat;
    const char *entry_value                           = NULL;
@@ -9077,7 +9220,7 @@ static void materialui_render_menu_entry_default(
       1.0f, 1.0f, 1.0f, 1.0f,
    };
 
-   mymat = materialui_icon_mvp(p_disp, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Initial ticker configuration
     * > Note: ticker is only used for labels/values,
@@ -9090,10 +9233,7 @@ static void materialui_render_menu_entry_default(
    else
       mui->ticker.selected = entry_selected;
 
-   if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-      entry_value          = entry->password_value;
-   else
-      entry_value          = entry->value;
+   entry_value = entry->value;
    entry_type              = entry->type;
 
    entry_file_type         = materialui_default_file_type(entry, entry_value);
@@ -9315,7 +9455,7 @@ static void materialui_render_menu_entry_default(
        * of the entry gives the illusion of misalignment
        * > Have to offset the label downwards by half a pixel
        *   (rounded up) */
-      int vertical_margin = ((node->entry_height - node->text_height) / 2.0f) - (float)mui->sublabel_gap + 1.0f;
+      int vertical_margin = ((node->entry_height - (node->stacked_slider ? mui->icon_size : 0) - node->text_height) / 2.0f) - (float)mui->sublabel_gap + 1.0f;
       int sublabel_width = usable_width - (int)mui->sublabel_padding;
       int sublabel_y;
       const char *sublabel;
@@ -9340,7 +9480,7 @@ static void materialui_render_menu_entry_default(
       }
 
       sublabel = materialui_sublabel_view(mui, entry,
-            sublabel_width / (int)mui->font_data.hint.glyph_width);
+            materialui_sublabel_columns(mui, sublabel_width));
 
       /* Draw sublabel string
        * > Note: We must allow text to be drawn off-screen
@@ -9398,7 +9538,7 @@ static void materialui_render_menu_entry_default(
    {
       /* If we don't have a sublabel, entry label is drawn
        * at the vertical centre of the current node */
-      label_y      = entry_y + (node->entry_height / 2.0f) + mui->font_data.list.line_centre_offset;
+      label_y      = entry_y + ((node->entry_height - (node->stacked_slider ? mui->icon_size : 0)) / 2.0f) + mui->font_data.list.line_centre_offset;
       value_icon_y = entry_y + (node->entry_height / 2.0f) - (mui->icon_size / 2.0f);
    }
 
@@ -9428,7 +9568,7 @@ static void materialui_render_menu_entry_default(
                   - (int)mui->landscape_optimization.entry_margin;
 
             unsigned arrow = !key_width && (node->choice_list || menu_shader_slider(entry)) && usable_width > (int)mui->icon_size * 3
-                  ? mui->font_data.list.glyph_width * 2 : 0;
+                  ? MAX(mui->font_data.list.glyph_width * 2, mui->icon_size / 3) : 0;
             entry_value_width_max -= MIN(entry_value_width_max, reserve);
 
             /* Apply ticker */
@@ -9437,7 +9577,7 @@ static void materialui_render_menu_entry_default(
                mui->ticker_smooth.field_width = entry_value_width_max;
                mui->ticker_smooth.src_str     = entry_value;
 
-               if (materialui_entry_ticker_smooth(&mui->ticker_smooth, entry, &draw_value))
+               if (materialui_entry_ticker_smooth(mui, &mui->ticker_smooth, entry, &draw_value))
                {
                   /* If ticker is active, then value text is effectively
                    * entry_value_width_max pixels wide... */
@@ -9470,7 +9610,7 @@ static void materialui_render_menu_entry_default(
                mui->ticker.len         = entry_value_len;
                mui->ticker.str         = entry_value;
 
-               materialui_entry_ticker(&mui->ticker, entry, &draw_value);
+               materialui_entry_ticker(mui, &mui->ticker, entry, &draw_value);
 
                /* Get effective width of value string
                 * > Approximate value - only the smooth ticker
@@ -9502,15 +9642,18 @@ static void materialui_render_menu_entry_default(
             entry_value_width += arrow;
             if (arrow)
             {
-               float right = entry_x + node->entry_width - mui->margin
-                     - mui->landscape_optimization.entry_margin;
-               gfx_display_draw_text(mui->font_data.list.font,
-                     mui->popup.rows && entry_selected ? "\xe2\x96\xb4" : "\xe2\x96\xbe",
-                     right, label_y, video_dims, entry_value_color, TEXT_ALIGN_RIGHT,
-                     1.0f, false, 0.0f, draw_text_outside);
+               unsigned icon = mui->popup.rows && entry_selected ? MUI_CHOICE_UP : MUI_CHOICE_DOWN;
+               materialui_draw_icon(userdata, p_disp, video_dims, arrow,
+                     GFX_SURFACE_HANDLE(mui->textures.browser_icons[icon]),
+                     value_right - (int)arrow,
+                     label_y - mui->font_data.list.line_centre_offset - arrow * 0.5f,
+                     0, 1, mui->colors.list_icon, mymat);
             }
 
-            if ((entry_selected || menu_shader_slider(entry)) && menu_setting_has_diagram(entry) && usable_width > 0)
+            if ((entry_selected || menu_shader_slider(entry)
+                     || ((mui->settings_page || mui->popup.rows)
+                         && menu_materialui_slider_index(entry->enum_idx) >= 0))
+                  && menu_setting_has_diagram(entry) && usable_width > 0)
             {
                unsigned columns = menu_shader_slider(entry) ? 16 : menu_setting_has_fixed_diagram(entry) ? 6 : 9;
                unsigned w = MIN((unsigned)usable_width / 5, mui->font_data.list.glyph_width * columns);
@@ -9531,7 +9674,15 @@ static void materialui_render_menu_entry_default(
                   entry_value_width = MAX(entry_value_width, 7 * mui->font_data.list.glyph_width);
                else if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN)
                   entry_value_width = MAX(entry_value_width, 5 * mui->font_data.list.glyph_width);
-               if (w >= menu_setting_meter_min_width(entry) && entry_value_width + mui->margin + w
+               if (node->stacked_slider)
+               {
+                  int top = entry_y + (int)node->entry_height - (int)mui->icon_size;
+                  meter_drawn = true;
+                  materialui_draw_setting_meter(mui, p_disp, userdata, video_dims, entry,
+                        entry_x + entry_margin, top + mui->icon_size / 2, usable_width,
+                        entry_value_color, MENU_METER_THUMB, top, mui->icon_size);
+               }
+               else if (w >= menu_setting_meter_min_width(entry) && entry_value_width + mui->margin + w
                      < (unsigned)(usable_width - usable_width / 3))
                {
                   meter_drawn = true;
@@ -9654,9 +9805,10 @@ static void materialui_render_menu_entry_default(
                   materialui_highlight_color(theme, t, mui->cutie_highlight), t->list_text);
          }
          else
-            menu_dropdown_gpu(p_disp, userdata, video_dims, entry, left, mid, w,
+            menu_dropdown_gpu_row(p_disp, userdata, video_dims, entry, left, mid, w,
                   entry_selected || touch_feedback_active
-                     ? mui->colors.list_text_highlighted : mui->colors.list_text);
+                     ? mui->colors.list_text_highlighted : mui->colors.list_text,
+                  dropdown_setting);
       }
    }
 
@@ -9681,7 +9833,7 @@ static void materialui_render_menu_entry_default(
             mui->ticker_smooth.field_width = (unsigned)label_width;
             mui->ticker_smooth.src_str     = entry_label;
 
-            materialui_entry_ticker_smooth(&mui->ticker_smooth, entry, &draw_text);
+            materialui_entry_ticker_smooth(mui, &mui->ticker_smooth, entry, &draw_text);
          }
          else
          {
@@ -9689,7 +9841,7 @@ static void materialui_render_menu_entry_default(
             mui->ticker.len      = (size_t)(label_width / mui->font_data.list.glyph_width);
             mui->ticker.str      = entry_label;
 
-            materialui_entry_ticker(&mui->ticker, entry, &draw_text);
+            materialui_entry_ticker(mui, &mui->ticker, entry, &draw_text);
          }
 
          /* Draw label string */
@@ -9715,6 +9867,23 @@ static void materialui_draw_playlist_divider(materialui_handle_t *mui,
          VIDEO_SCALE_PACK(width, mui->entry_divider_width), dims, divider, NULL);
 }
 
+static void materialui_render_menu_entry_default(
+      materialui_handle_t *mui,
+      void *userdata,
+      unsigned video_dims,
+      materialui_node_t *node,
+      struct menu_row_view *entry,
+      const char *entry_label,
+      bool entry_selected,
+      bool touch_feedback_active,
+      unsigned header_height,
+      int x_offset, rarch_setting_t **dropdown_setting)
+{
+   materialui_render_default_layout(mui, userdata, video_dims, &node->layout,
+         entry, entry_label, entry_selected, touch_feedback_active,
+         header_height, x_offset, dropdown_setting);
+}
+
 /* Used for playlist 'list view' (with and without
  *   thumbnails) entries
  * > MUI_LIST_VIEW_PLAYLIST
@@ -9726,28 +9895,28 @@ static void materialui_render_menu_entry_playlist_list(
       void *userdata,
       unsigned video_dims,
       materialui_node_t *node,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       const char *entry_label,
       bool entry_selected,
       bool touch_feedback_active,
       unsigned header_height,
-      int x_offset)
+      int x_offset, rarch_setting_t **dropdown_setting)
 {
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    bool draw_divider;
    math_matrix_4x4 *mymat;
-   int entry_x                = x_offset + node->x;
-   int entry_y                = header_height - mui->scroll_y + node->y;
-   int divider_y              = entry_y + (int)node->entry_height;
+   int entry_x                = x_offset + node->layout.x;
+   int entry_y                = header_height - mui->scroll_y + node->layout.y;
+   int divider_y              = entry_y + (int)node->layout.entry_height;
    int entry_margin           = (int)mui->margin;
-   int usable_width           = (int)node->entry_width - (int)(mui->margin * 2);
+   int usable_width           = (int)node->layout.entry_width - (int)(mui->margin * 2);
    int label_y                = 0;
    bool draw_text_outside     = (x_offset != 0);
    bool draw_thumbnails       = (mui->list_view_type != MUI_LIST_VIEW_PLAYLIST);
    settings_t *settings       = config_get_ptr();
    gfx_display_t *p_disp      = disp_get_ptr();
 
-   mymat = materialui_icon_mvp(p_disp, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Initial ticker configuration
     * > Note: ticker is only used for labels,
@@ -9785,12 +9954,12 @@ static void materialui_render_menu_entry_playlist_list(
    {
       int thumbnail_margin = (int)mui->margin;
       float thumbnail_y    = entry_y +
-            (node->entry_height - (float)mui->thumbnail_height_max) / 2.0f;
+            (node->layout.entry_height - (float)mui->thumbnail_height_max) / 2.0f;
 
       /* Draw primary thumbnail */
       materialui_draw_thumbnail(
             mui,
-            &node->thumbnails.primary,
+            node->thumbnails ? &node->thumbnails->primary : NULL,
             settings,
             p_disp,
             userdata,
@@ -9808,12 +9977,12 @@ static void materialui_render_menu_entry_playlist_list(
       {
          materialui_draw_thumbnail(
                mui,
-               &node->thumbnails.secondary,
+               node->thumbnails ? &node->thumbnails->secondary : NULL,
                settings,
                p_disp,
                userdata,
                video_dims,
-               (float)(entry_x + node->entry_width - thumbnail_margin - (int)mui->thumbnail_width_max),
+               (float)(entry_x + node->layout.entry_width - thumbnail_margin - (int)mui->thumbnail_width_max),
                thumbnail_y,
                1.0f,
                mymat);
@@ -9828,7 +9997,7 @@ static void materialui_render_menu_entry_playlist_list(
    if (*entry->sublabel)
    {
       /* Centre the title and metadata together, including their gap. */
-      int vertical_margin = (node->entry_height - node->text_height
+      int vertical_margin = (node->layout.entry_height - node->layout.text_height
             - (float)mui->sublabel_gap) / 2.0f;
       int sublabel_y;
       const char *sublabel;
@@ -9860,7 +10029,7 @@ static void materialui_render_menu_entry_playlist_list(
    /* If we don't have a sublabel, entry label is drawn
     * at the vertical centre of the current node */
    else
-      label_y = entry_y + (node->entry_height / 2.0f) + mui->font_data.list.line_centre_offset;
+      label_y = entry_y + (node->layout.entry_height / 2.0f) + mui->font_data.list.line_centre_offset;
 
    /* Draw entry label */
    if (entry_label && *entry_label)
@@ -9876,7 +10045,7 @@ static void materialui_render_menu_entry_playlist_list(
             mui->ticker_smooth.field_width = (unsigned)usable_width;
             mui->ticker_smooth.src_str     = entry_label;
 
-            materialui_entry_ticker_smooth(&mui->ticker_smooth, entry, &draw_text);
+            materialui_entry_ticker_smooth(mui, &mui->ticker_smooth, entry, &draw_text);
          }
          else
          {
@@ -9884,7 +10053,7 @@ static void materialui_render_menu_entry_playlist_list(
             mui->ticker.len      = (size_t)(usable_width / mui->font_data.list.glyph_width);
             mui->ticker.str      = entry_label;
 
-            materialui_entry_ticker(&mui->ticker, entry, &draw_text);
+            materialui_entry_ticker(mui, &mui->ticker, entry, &draw_text);
          }
 
          /* Draw label string */
@@ -9918,20 +10087,20 @@ static void materialui_render_menu_entry_playlist_dual_icon(
       void *userdata,
       unsigned video_dims,
       materialui_node_t *node,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       const char *entry_label,
       bool entry_selected,
       bool touch_feedback_active,
       unsigned header_height,
-      int x_offset)
+      int x_offset, rarch_setting_t **dropdown_setting)
 {
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    math_matrix_4x4 *mymat;
-   float entry_x           = (float)x_offset + node->x;
-   float entry_y           = (float)header_height - mui->scroll_y + node->y;
+   float entry_x           = (float)x_offset + node->layout.x;
+   float entry_y           = (float)header_height - mui->scroll_y + node->layout.y;
    float entry_center      = (!(mui->flags & MUI_FLAG_SECONDARY_THUMBNAIL_ENABLED))
          ? (float)mui->thumbnail_width_max / 2 : 0.0f;
-   int usable_width        = (int)node->entry_width - (int)(mui->margin * 2);
+   int usable_width        = (int)node->layout.entry_width - (int)(mui->margin * 2);
    float thumbnail_y       = entry_y + ((float)mui->dip_base_unit_size / 10.0f);
    float divider_y         = thumbnail_y + (float)mui->thumbnail_height_max +
          ((float)mui->dip_base_unit_size / 10.0f) +
@@ -9947,7 +10116,7 @@ static void materialui_render_menu_entry_playlist_dual_icon(
    gfx_display_t *p_disp   = disp_get_ptr();
    settings_t *settings    = config_get_ptr();
 
-   mymat = materialui_icon_mvp(p_disp, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Initial ticker configuration
     * > Note: ticker is only used for labels */
@@ -9966,7 +10135,7 @@ static void materialui_render_menu_entry_playlist_dual_icon(
    /* > Primary thumbnail */
    materialui_draw_thumbnail(
          mui,
-         &node->thumbnails.primary,
+         node->thumbnails ? &node->thumbnails->primary : NULL,
          settings,
          p_disp,
          userdata,
@@ -9980,12 +10149,12 @@ static void materialui_render_menu_entry_playlist_dual_icon(
    if (mui->flags & MUI_FLAG_SECONDARY_THUMBNAIL_ENABLED)
       materialui_draw_thumbnail(
          mui,
-         &node->thumbnails.secondary,
+         node->thumbnails ? &node->thumbnails->secondary : NULL,
          settings,
          p_disp,
          userdata,
          video_dims,
-         entry_x + node->entry_width
+         entry_x + node->layout.entry_width
          - (float)mui->margin - (float)mui->thumbnail_width_max,
          thumbnail_y,
          1.0f,
@@ -10016,7 +10185,7 @@ static void materialui_render_menu_entry_playlist_dual_icon(
             mui->ticker_smooth.src_str     = entry_label;
 
             /* If ticker is inactive, centre the text */
-            if (!materialui_entry_ticker_smooth(&mui->ticker_smooth, entry, &draw_text))
+            if (!materialui_entry_ticker_smooth(mui, &mui->ticker_smooth, entry, &draw_text))
                label_x = (float)(usable_width - mui->ticker_str_width) / 2.0f;
          }
          else
@@ -10026,7 +10195,7 @@ static void materialui_render_menu_entry_playlist_dual_icon(
             mui->ticker.str = entry_label;
 
             /* If ticker is inactive, centre the text */
-            if (!materialui_entry_ticker(&mui->ticker, entry, &draw_text))
+            if (!materialui_entry_ticker(mui, &mui->ticker, entry, &draw_text))
             {
                int str_width = (int)(utf8len(draw_text) *
                   mui->font_data.list.glyph_width);
@@ -10062,20 +10231,20 @@ static void materialui_render_menu_entry_playlist_desktop(
       void *userdata,
       unsigned video_dims,
       materialui_node_t *node,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       const char *entry_label,
       bool entry_selected,
       bool touch_feedback_active,
       unsigned header_height,
-      int x_offset)
+      int x_offset, rarch_setting_t **dropdown_setting)
 {
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    gfx_display_t *p_disp   = disp_get_ptr();
-   int entry_x             = x_offset + node->x;
-   int entry_y             = header_height - mui->scroll_y + node->y;
-   int divider_y           = entry_y + (int)node->entry_height;
+   int entry_x             = x_offset + node->layout.x;
+   int entry_y             = header_height - mui->scroll_y + node->layout.y;
+   int divider_y           = entry_y + (int)node->layout.entry_height;
    int entry_margin        = (int)mui->margin;
-   int usable_width        = node->entry_width - (int)(mui->margin * 2);
+   int usable_width        = node->layout.entry_width - (int)(mui->margin * 2);
    bool draw_text_outside  = (x_offset != 0);
    /* To prevent any ugly alignment issues, we
     * only draw a divider if its bottom edge is
@@ -10095,7 +10264,7 @@ static void materialui_render_menu_entry_playlist_desktop(
          const char *draw_text;
          /* Entry label is drawn at the vertical centre
           * of the current node */
-         label_y = entry_y + (node->entry_height / 2.0f) +
+         label_y = entry_y + (node->layout.entry_height / 2.0f) +
             mui->font_data.list.line_centre_offset;
 
          /* Apply ticker */
@@ -10106,7 +10275,7 @@ static void materialui_render_menu_entry_playlist_desktop(
             mui->ticker_smooth.field_width = (unsigned)usable_width;
             mui->ticker_smooth.src_str     = entry_label;
 
-            materialui_entry_ticker_smooth(&mui->ticker_smooth, entry, &draw_text);
+            materialui_entry_ticker_smooth(mui, &mui->ticker_smooth, entry, &draw_text);
          }
          else
          {
@@ -10114,7 +10283,7 @@ static void materialui_render_menu_entry_playlist_desktop(
             mui->ticker.len      = (size_t)(usable_width / mui->font_data.list.glyph_width);
             mui->ticker.str      = entry_label;
 
-            materialui_entry_ticker(&mui->ticker, entry, &draw_text);
+            materialui_entry_ticker(mui, &mui->ticker, entry, &draw_text);
          }
 
          /* Draw text */
@@ -10137,7 +10306,7 @@ static void materialui_render_menu_entry_playlist_desktop(
             video_dims,
             (float)entry_x,
             (float)divider_y,
-            VIDEO_SCALE_PACK((unsigned)node->entry_width,
+            VIDEO_SCALE_PACK((unsigned)node->layout.entry_width,
                   mui->entry_divider_width),
             video_dims,
             mui->colors.entry_divider,
@@ -10151,12 +10320,12 @@ static void materialui_render_menu_entry_savestate_list(
       void *userdata,
       unsigned video_dims,
       materialui_node_t *node,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       const char *entry_label,
       bool entry_selected,
       bool touch_feedback_active,
       unsigned header_height,
-      int x_offset)
+      int x_offset, rarch_setting_t **dropdown_setting)
 {
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    math_matrix_4x4 *mymat;
@@ -10168,11 +10337,11 @@ static void materialui_render_menu_entry_savestate_list(
    enum materialui_entry_value_type entry_value_type
                             = MUI_ENTRY_VALUE_NONE;
    gfx_display_t *p_disp    = disp_get_ptr();
-   int entry_x              = x_offset + node->x;
-   int entry_y              = header_height - mui->scroll_y + node->y;
-   int divider_y            = entry_y + (int)node->entry_height;
+   int entry_x              = x_offset + node->layout.x;
+   int entry_y              = header_height - mui->scroll_y + node->layout.y;
+   int divider_y            = entry_y + (int)node->layout.entry_height;
    int entry_margin         = (int)mui->margin + (int)mui->landscape_optimization.entry_margin;
-   int usable_width         = (int)node->entry_width -
+   int usable_width         = (int)node->layout.entry_width -
          (int)(mui->margin * 2) - (int)(mui->landscape_optimization.entry_margin * 2);
    /* Entry label is drawn at the vertical centre
     * of the current node */
@@ -10189,7 +10358,7 @@ static void materialui_render_menu_entry_savestate_list(
          && ((divider_y + (mui->entry_divider_width * 2)) <
                (video_height - VIDEO_SCALE_H(mui->nav_bar_layout_dims) - mui->status_bar.height));
 
-   mymat = materialui_icon_mvp(p_disp, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    entry_value             = entry->value;
    entry_type              = entry->type;
@@ -10201,10 +10370,10 @@ static void materialui_render_menu_entry_savestate_list(
    /* Draw entry icon
     * > Has to be done first, since it affects the left
     *   hand margin size for label + sublabel text */
-   switch (node->icon_type)
+   switch (node->layout.icon_type)
    {
       case MUI_ICON_TYPE_INTERNAL:
-         icon_texture = GFX_SURFACE_HANDLE(mui->textures.list[node->icon_texture_index]);
+         icon_texture = GFX_SURFACE_HANDLE(mui->textures.list[node->layout.icon_texture_index]);
          break;
       default:
          break;
@@ -10218,7 +10387,7 @@ static void materialui_render_menu_entry_savestate_list(
             mui->icon_size,
             (uintptr_t)icon_texture,
             entry_x + (int)mui->landscape_optimization.entry_margin,
-            entry_y + (node->entry_height / 2.0f) - (mui->icon_size / 2.0f),
+            entry_y + (node->layout.entry_height / 2.0f) - (mui->icon_size / 2.0f),
             0,
             1,
             mui->colors.list_icon,
@@ -10240,7 +10409,7 @@ static void materialui_render_menu_entry_savestate_list(
        * of the entry gives the illusion of misalignment
        * > Have to offset the label downwards by half a pixel
        *   (rounded up) */
-      int vertical_margin = ((node->entry_height - node->text_height) / 2.0f) - (float)mui->sublabel_gap + 1.0f;
+      int vertical_margin = ((node->layout.entry_height - node->layout.text_height) / 2.0f) - (float)mui->sublabel_gap + 1.0f;
       int sublabel_y;
       const char *sublabel;
 
@@ -10278,8 +10447,8 @@ static void materialui_render_menu_entry_savestate_list(
    {
       /* If we don't have a sublabel, entry label is drawn
        * at the vertical centre of the current node */
-      label_y      = entry_y + (node->entry_height / 2.0f) + mui->font_data.list.line_centre_offset;
-      value_icon_y = entry_y + (node->entry_height / 2.0f) - (mui->icon_size / 2.0f);
+      label_y      = entry_y + (node->layout.entry_height / 2.0f) + mui->font_data.list.line_centre_offset;
+      value_icon_y = entry_y + (node->layout.entry_height / 2.0f) - (mui->icon_size / 2.0f);
    }
 
    /* Draw entry value */
@@ -10308,7 +10477,7 @@ static void materialui_render_menu_entry_savestate_list(
             mui->ticker.len         = entry_value_len;
             mui->ticker.str         = entry_value;
 
-            materialui_entry_ticker(&mui->ticker, entry, &draw_value);
+            materialui_entry_ticker(mui, &mui->ticker, entry, &draw_value);
 
             /* Get effective width of value string
              * > Approximate value - only the smooth ticker
@@ -10338,7 +10507,7 @@ static void materialui_render_menu_entry_savestate_list(
 
             /* Draw value string */
             gfx_display_draw_text(mui->font_data.list.font, draw_value,
-                  entry_x + node->entry_width - (int)mui->margin
+                  entry_x + node->layout.entry_width - (int)mui->margin
                         - (int)mui->landscape_optimization.entry_margin,
                   label_y,
                   video_dims,
@@ -10355,7 +10524,7 @@ static void materialui_render_menu_entry_savestate_list(
                      video_dims,
                      mui->icon_size,
                      GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_CHECKMARK]),
-                     entry_x + node->entry_width - (int)mui->margin - (int)mui->landscape_optimization.entry_margin - (int)mui->icon_size,
+                     entry_x + node->layout.entry_width - (int)mui->margin - (int)mui->landscape_optimization.entry_margin - (int)mui->icon_size,
                      value_icon_y,
                      0,
                      1,
@@ -10389,7 +10558,7 @@ static void materialui_render_menu_entry_savestate_list(
             mui->ticker_smooth.field_width = (unsigned)label_width;
             mui->ticker_smooth.src_str     = entry_label;
 
-            materialui_entry_ticker_smooth(&mui->ticker_smooth, entry, &draw_text);
+            materialui_entry_ticker_smooth(mui, &mui->ticker_smooth, entry, &draw_text);
          }
          else
          {
@@ -10397,7 +10566,7 @@ static void materialui_render_menu_entry_savestate_list(
             mui->ticker.len      = (size_t)(usable_width / mui->font_data.list.glyph_width);
             mui->ticker.str      = entry_label;
 
-            materialui_entry_ticker(&mui->ticker, entry, &draw_text);
+            materialui_entry_ticker(mui, &mui->ticker, entry, &draw_text);
          }
 
          /* Draw text */
@@ -10420,7 +10589,7 @@ static void materialui_render_menu_entry_savestate_list(
             video_dims,
             (float)entry_x,
             (float)divider_y,
-            VIDEO_SCALE_PACK((unsigned)node->entry_width,
+            VIDEO_SCALE_PACK((unsigned)node->layout.entry_width,
                   mui->entry_divider_width),
             video_dims,
             mui->colors.entry_divider,
@@ -10432,12 +10601,12 @@ static void (*materialui_render_menu_entry)(
       void *userdata,
       unsigned video_dims,
       materialui_node_t *node,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       const char *entry_label,
       bool entry_selected,
       bool touch_feedback_active,
       unsigned header_height,
-      int x_offset) = materialui_render_menu_entry_default;
+      int x_offset, rarch_setting_t **dropdown_setting) = materialui_render_menu_entry_default;
 
 /* ==============================
  * materialui_render_menu_entry() END
@@ -10486,7 +10655,7 @@ static void materialui_render_selected_entry_aux_playlist_desktop(
        || (background_height <= 0))
       return;
 
-   mymat = materialui_icon_mvp(p_disp, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Draw sidebar background
     * > Surface */
@@ -10530,10 +10699,10 @@ static void materialui_render_selected_entry_aux_playlist_desktop(
             NULL);
 
    /* Draw thumbnails */
-   if (node)
+   if (node && node->thumbnails)
    {
-      gfx_thumbnail_t *primary_thumbnail   = &node->thumbnails.primary;
-      gfx_thumbnail_t *secondary_thumbnail = &node->thumbnails.secondary;
+      gfx_thumbnail_t *primary_thumbnail   = &node->thumbnails->primary;
+      gfx_thumbnail_t *secondary_thumbnail = &node->thumbnails->secondary;
 
       /* If we have not yet requested thumbnails
        * for the currently selected entry, keep
@@ -10547,10 +10716,10 @@ static void materialui_render_selected_entry_aux_playlist_desktop(
       {
          materialui_node_t *last_node = (materialui_node_t*)list->list[mui->desktop_thumbnail_last_selection].userdata;
 
-         if (last_node)
+         if (last_node && last_node->thumbnails)
          {
-            primary_thumbnail   = &last_node->thumbnails.primary;
-            secondary_thumbnail = &last_node->thumbnails.secondary;
+            primary_thumbnail   = &last_node->thumbnails->primary;
+            secondary_thumbnail = &last_node->thumbnails->secondary;
          }
       }
 
@@ -10724,7 +10893,7 @@ static void materialui_render_selected_entry_aux_savestate_list(
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    math_matrix_4x4 *mymat;
    materialui_node_t *node = (materialui_node_t*)list->list[selection].userdata;
-   float background_x      = (float)(x_offset + (int)mui->landscape_optimization.border_width) + node->entry_width;
+   float background_x      = (float)(x_offset + (int)mui->landscape_optimization.border_width) + node->layout.entry_width;
    float background_y      = (float)header_height;
    /* Note: If landscape optimisations are enabled,
     * need to allow space for a second divider at
@@ -10759,7 +10928,7 @@ static void materialui_render_selected_entry_aux_savestate_list(
        || (background_height <= 0))
       return;
 
-   mymat = materialui_icon_mvp(p_disp, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Draw sidebar background
     * > Surface */
@@ -10881,11 +11050,11 @@ static void materialui_render_browser_pane(materialui_handle_t *mui,
    else
    {
       materialui_node_t *node = (materialui_node_t*)item->userdata;
-      if (node && node->icon_type == MUI_ICON_TYPE_INTERNAL)
+      if (node && node->layout.icon_type == MUI_ICON_TYPE_INTERNAL)
       {
-         math_matrix_4x4 *mat = materialui_icon_mvp(disp, userdata);
+         math_matrix_4x4 *mat = gfx_display_icon_mvp(disp, userdata);
          materialui_draw_icon(userdata, disp, dims, mui->icon_size,
-               GFX_SURFACE_HANDLE(mui->textures.list[node->icon_texture_index]),
+               GFX_SURFACE_HANDLE(mui->textures.list[node->layout.icon_texture_index]),
                x + (int)(width - mui->icon_size) / 2,
                header + pad + (int)(height - mui->icon_size) / 2,
                0, 1, mui->colors.list_icon, mat);
@@ -10969,7 +11138,7 @@ static void materialui_render_empty_message(materialui_handle_t *mui,
    if (bottom - top >= icon + gap + line)
    {
       int icon_y = top + (bottom - top - icon - gap - line) / 2;
-      math_matrix_4x4 *mat = materialui_icon_mvp(p_disp, userdata);
+      math_matrix_4x4 *mat = gfx_display_icon_mvp(p_disp, userdata);
       materialui_draw_icon(userdata, p_disp, video_dims, icon,
             GFX_SURFACE_HANDLE(mui->textures.list[texture]),
             center - icon / 2, icon_y, 0, 1, mui->colors.list_icon, mat);
@@ -10986,7 +11155,8 @@ MUI_NOINLINE static void materialui_render_menu_list(
       unsigned video_dims, uint32_t menu_flags,
       int x_offset)
 {
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   rarch_setting_t *dropdown_setting = NULL;
    size_t i;
    struct menu_state *menu_st  = menu_state_get_ptr();
    menu_list_t *menu_list      = menu_st->entries.list;
@@ -11036,16 +11206,18 @@ MUI_NOINLINE static void materialui_render_menu_list(
       MENU_ENTRY_INITIALIZE(entry);
 
       /* Titles use the rich label or path. Only contentless core
-       * icons need a copy of the internal ID. */
-      entry.flags |= MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
-      if (node->icon_type == MUI_ICON_TYPE_MENU_CONTENTLESS_CORE)
+       * icons need the internal ID. */
+      entry.rich_label = mui->row_title;
+      entry.path_buffer = mui->row_fields.path;
+      entry.value_buffer = mui->row_fields.value;
+      if (node->layout.icon_type == MUI_ICON_TYPE_MENU_CONTENTLESS_CORE)
          entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
       if (entry_value_enabled
             && !(browser_list && menu_entry_has_browser_badge(list, i)))
          entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED
                       | MENU_ENTRY_FLAG_BASELINE_ENABLED;
       if (entry_sublabel_enabled && (!selected_only || entry_selected))
-         entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+         entry.sublabel_buffer = mui->row_sublabel;
 
       entry_path = menu_entry_get_draw(&entry, i, list);
 
@@ -11060,20 +11232,20 @@ MUI_NOINLINE static void materialui_render_menu_list(
             entry_selected,
             touch_feedback_active,
             header_height,
-            x_offset);
+            x_offset, &dropdown_setting);
    }
 
-   /* Both panes can reuse the label once all rows have been drawn. */
+   /* Both panes can reuse the ticker buffer once all rows have been drawn. */
    if (mui->browser_pane_width && selection < list->size
          && !(mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS))
       materialui_render_browser_pane(mui, userdata, video_dims,
-            header_height, x_offset, &list->list[selection], entry.label);
+            header_height, x_offset, &list->list[selection], mui->row_text);
    else if (materialui_render_selected_entry_aux && selection < list->size)
       materialui_render_selected_entry_aux(
             mui, userdata,
             video_dims,
             header_height, x_offset,
-            list, selection, entry.label);
+            list, selection, mui->row_text);
 
    /* Draw scrollbar */
    if (mui->flags & MUI_FLAG_SCROLLBAR_ACTIVE)
@@ -11262,7 +11434,8 @@ static void materialui_draw_indicator_internal(materialui_handle_t *mui,
       return;
    }
    if (!mat)
-      mat = materialui_icon_mvp(disp, userdata);
+      mat = gfx_display_icon_mvp(disp, userdata);
+   manage_blend = manage_blend && !disp->blend_on;
    if (manage_blend)
       gfx_display_blend_begin(disp->dispctx, userdata);
    gfx_display_draw_texture_slice(disp, userdata, dims, x, y + (int)radius,
@@ -11332,12 +11505,12 @@ static void materialui_settings_surfaces(materialui_handle_t *mui,
       i = span.end;
       if (!first || !last)
          continue;
-      width  = (int)first->entry_width - 2 * inset;
-      height = (int)(last->y + last->entry_height - first->y) - 2 * inset;
+      width  = (int)first->layout.entry_width - 2 * inset;
+      height = (int)(last->layout.y + last->layout.entry_height - first->layout.y) - 2 * inset;
       if (width > 0 && height > 0)
          materialui_draw_indicator(mui, disp, userdata, dims,
-               x_offset + (int)first->x + inset,
-               (int)(disp->header_height - mui->scroll_y + first->y) + inset,
+               x_offset + (int)first->layout.x + inset,
+               (int)(disp->header_height - mui->scroll_y + first->layout.y) + inset,
                width, height, mui->margin, tint);
    }
 }
@@ -11373,10 +11546,10 @@ static void materialui_render_selection_highlight(
        *   the height in order to avoid obvious 'seams'
        *   when entries have dividers (rounding errors
        *   would otherwise cause 1px vertical gaps) */
-      highlight_x      = (int)(x_offset + node->x);
-      highlight_width  = (int)(node->entry_width + 0.5f);
-      highlight_y      = (int)((float)header_height - mui->scroll_y + node->y);
-      highlight_height = (int)(node->entry_height + 1.5f);
+      highlight_x      = (int)(x_offset + node->layout.x);
+      highlight_width  = (int)(node->layout.entry_width + 0.5f);
+      highlight_y      = (int)((float)header_height - mui->scroll_y + node->layout.y);
+      highlight_height = (int)(node->layout.entry_height + 1.5f);
 
       /* Inset the paint only. The whole row remains a touch target. */
       if ((grouped || !(mui->flags & MUI_FLAG_SHOW_SELECTION_MARKER_SHADOW))
@@ -12249,12 +12422,12 @@ static bool materialui_get_selected_thumbnails(
       return false;
 
    node = (materialui_node_t*)list->list[selection].userdata;
-   if (!node)
+   if (!node || !materialui_ensure_thumbnails(node))
       return false;
 
    /* Assign thumbnails */
-   *primary_thumbnail   = &node->thumbnails.primary;
-   *secondary_thumbnail = &node->thumbnails.secondary;
+   *primary_thumbnail   = &node->thumbnails->primary;
+   *secondary_thumbnail = &node->thumbnails->secondary;
 
    if (mui->flags & MUI_FLAG_IS_SAVESTATE_LIST)
       *primary_thumbnail = &mui->thumbnails.savestate;
@@ -13341,14 +13514,14 @@ static bool materialui_draw_media_button(void *driver, gfx_display_t *disp,
       if (!texture)
          return false;
       materialui_draw_icon(userdata,disp,dims,size,texture,cx-size/2,cy-size/2,
-            0,1,ink,materialui_icon_mvp(disp,userdata));
+            0,1,ink,gfx_display_icon_mvp(disp,userdata));
       return true;
    }
    hex32_to_rgba_normalized(0x003735, ink, 1.0f);
    if (paused)
       materialui_draw_icon(userdata, disp, dims, size,
             GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_RESUME]),
-            cx - size / 2, cy - size / 2, 0, 1, ink, materialui_icon_mvp(disp, userdata));
+            cx - size / 2, cy - size / 2, 0, 1, ink, gfx_display_icon_mvp(disp, userdata));
    else
    {
       int bar = MAX(1, size / 7);
@@ -13377,6 +13550,14 @@ static void materialui_popup_draw(materialui_handle_t *mui, gfx_display_t *disp,
    int check_x = right - mui->margin - icon;
    int label_end = palette ? check_x - (int)(popup->row_height + pad) : check_x;
    float shadow[16];
+   int pressed = -1;
+   if (popup->pressed_row && !(mui->pointer.flags & MENU_INP_PTR_FLG_DRAGGED))
+   {
+      int hit = materialui_popup_hit(popup, VIDEO_POS_X(mui->pointer.pos),
+            VIDEO_POS_Y(mui->pointer.pos));
+      if (hit >= 0 && (size_t)hit + 1 == popup->pressed_row)
+         pressed = hit;
+   }
    hex32_to_rgba_normalized(0, shadow, 0.30f);
    materialui_draw_indicator(mui, disp, userdata, dims, popup->x - 1,
          popup->y - pad + 2, popup->width + 2, height + 2 * pad + 2,
@@ -13399,19 +13580,29 @@ static void materialui_popup_draw(materialui_handle_t *mui, gfx_display_t *disp,
       bool checked = popup->slider_choice ? idx + 1 == popup->slider_choice : cbs && cbs->checked;
       int top = popup->y + i * popup->row_height;
       int mid = top + popup->row_height / 2;
-      if (checked)
+      if (pressed >= 0 && idx == (size_t)pressed)
+      {
+         unsigned edge = MAX(1U, pad / 3);
+         materialui_draw_indicator(mui, disp, userdata, dims, popup->x + pad, top,
+               popup->width - 2 * pad, popup->row_height, pad, mui->colors.popup_ink);
+         materialui_draw_indicator(mui, disp, userdata, dims, popup->x + pad + edge,
+               top + edge, popup->width - 2 * (pad + edge), popup->row_height - 2 * edge,
+               pad - edge, mui->colors.popup_focus);
+      }
+      else if (!popup->pressed_row && idx == focus)
+      {
          materialui_draw_indicator(mui, disp, userdata, dims, popup->x + pad, top,
                popup->width - 2 * pad, popup->row_height, pad,
-               mui->colors.popup_selected);
-      if (idx == focus)
+               mui->colors.popup_focus);
          materialui_draw_indicator(mui, disp, userdata, dims, popup->x + pad,
                top + pad, MAX(2U, pad / 2), popup->row_height - 2 * pad,
                pad / 4, mui->colors.popup_ink);
+      }
       if (checked)
          materialui_draw_icon(userdata, disp, dims, icon,
                GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_CHECKMARK]),
                check_x, mid - icon / 2, 0, 1, mui->colors.popup_ink,
-               materialui_icon_mvp(disp, userdata));
+               gfx_display_icon_mvp(disp, userdata));
       if (palette)
       {
          unsigned w = popup->row_height;
@@ -13468,7 +13659,7 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
 {
    int list_x_offset;
    bool grouped;
-   math_matrix_4x4 mymat    = {{ 0.0f }};
+   math_matrix_4x4 *mymat;
    materialui_handle_t *mui       = (materialui_handle_t*)data;
    gfx_display_t *p_disp          = disp_get_ptr();
    video_driver_state_t *video_st = video_state_get_ptr();
@@ -13549,13 +13740,6 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    {
       uint32_t ctx_gen = mui->context_generation;
 
-   if (p_disp->dispctx && !p_disp->dispctx->handles_transform)
-   {
-      float cosine     = 1.0f; /* cos(rad)  = cos(0)  = 1.0f */
-      float sine       = 0.0f; /* sine(rad) = sine(0) = 0.0f */
-      gfx_display_rotate_z(p_disp, &mymat, cosine, sine, userdata);
-   }
-
    if (video_st->current_video && video_st->current_video->set_viewport)
       video_st->current_video->set_viewport(
             video_st->data, video_info->dims, true, false);
@@ -13565,6 +13749,8 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    /* Guard: bail if context was destroyed after we started */
    if (ctx_gen != mui->context_generation)
       return;
+
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Use one layout snapshot for both texture selection and drawing.
     * Media controls can change bar visibility at the start of a frame. */
@@ -13665,6 +13851,7 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    {
       size_t j;
       float tint[16];
+      rarch_setting_t *dropdown_setting = NULL;
       float scroll = mui->scroll_y;
       int inset = (int)mui->margin / 4;
       hex32_to_rgba_normalized(mui->colors.list_text >> 8, tint, 0.085f);
@@ -13682,10 +13869,10 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
                   (int)row->node.x + 2 * inset, (int)(header_height + row->node.y) + 2 * inset,
                   (int)row->node.entry_width - 4 * inset, (int)row->node.entry_height - 4 * inset,
                   mui->margin * 3 / 4, mui->colors.list_highlighted_background);
-         materialui_render_menu_entry_default(mui, userdata, video_info->dims,
-               &row->node, &row->entry, *row->entry.rich_label
+         materialui_render_default_layout(mui, userdata, video_info->dims,
+               &row->node, &row->entry, !string_is_empty(row->entry.rich_label)
                   ? row->entry.rich_label : row->entry.path,
-               j == mui->popup.anchor, false, header_height, 0);
+               j == mui->popup.anchor, false, header_height, 0, &dropdown_setting);
       }
       mui->scroll_y = scroll;
       goto flush_list;
@@ -13837,12 +14024,12 @@ draw_viewer:
    {
       materialui_render_header(mui, tex_list, menu_st, menu_list,
             video_info, p_disp, userdata,
-            nav_dims, &mymat);
+            nav_dims, mymat);
 
       /* Draw navigation bar */
       if (nav_dims)
          materialui_render_nav_bar(mui, tex_list, p_disp, userdata,
-               video_info->dims, &mymat);
+               video_info->dims, mymat);
    }
 
    /* Flush second layer of text
@@ -13897,7 +14084,7 @@ draw_viewer:
             p_disp,
             userdata, video_info->dims,
             video_height / 4, text, true, true,
-            &mymat);
+            mymat);
 
       materialui_draw_keyboard(mui, p_disp, userdata, video_info->dims,
             menu_st->osk_grid, input_driver_keyboard_textbox_focus()
@@ -13930,7 +14117,7 @@ draw_viewer:
             p_disp,
             userdata, video_info->dims,
             video_height / 2, video_info->menu.msgbox, false, false,
-            &mymat);
+            mymat);
 
       /* Flush message box text
        * > Message box only uses list font */
@@ -14792,6 +14979,16 @@ MUI_NOINLINE static void materialui_init_fonts(materialui_handle_t *mui,
          video_is_threaded, "a", &paths, face, wideglyph);
    materialui_init_font(p_disp, &mui->font_data.hint, hint_size,
          video_is_threaded, "t", &paths, face, wideglyph);
+   /* A single narrow 't' underestimates prose in proportional fonts. */
+   mui->settings_hint_width = 0;
+   if (mui->font_data.hint.font)
+   {
+      static const char sample[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+      int pixels = font_driver_get_message_width(mui->font_data.hint.font,
+            sample, sizeof(sample) - 1, 1.0f);
+      if (pixels > 0)
+         mui->settings_hint_width = (pixels + (sizeof(sample) - 1) / 2) / (sizeof(sample) - 1);
+   }
 }
 
 /* Compute the positions of the widgets */
@@ -14824,6 +15021,7 @@ static void materialui_layout(materialui_handle_t *mui,
 
    mui->margin               = VIDEO_PX(mui->dip_base_unit_size / 9);
    mui->icon_size            = VIDEO_PX(mui->dip_base_unit_size / 3);
+   menu_icon_layout(mui->icon_size);
 
    mui->sys_bar_margin       = VIDEO_PX(mui->dip_base_unit_size / 12);
    mui->sys_bar_icon_size    = VIDEO_PX(mui->dip_base_unit_size / 7);
@@ -14938,8 +15136,7 @@ static void materialui_menu_animation_update_time(float *s,
     *   a small correction factor to achieve a
     *   default scroll speed equal to that of the
     *   non-smooth ticker */
-   *(s) *= gfx_display_get_dpi_scale(p_disp, settings,
-         video_dims, false, false) * 0.8f;
+   *(s) *= materialui_display_scale(p_disp, settings, video_dims) * 0.8f;
 }
 
 static void *materialui_init(void **userdata, bool video_is_threaded)
@@ -14974,9 +15171,7 @@ static void *materialui_init(void **userdata, bool video_is_threaded)
    out_dims = video_driver_get_output_dims();
 
    mui->last_dims                         = out_dims;
-   mui->last_scale_factor                 = gfx_display_get_dpi_scale(
-         p_disp, settings, out_dims,
-         false, false);
+   mui->last_scale_factor                 = materialui_display_scale(p_disp, settings, out_dims);
    mui->dip_base_unit_size                = mui->last_scale_factor
       * MUI_DIP_BASE_UNIT_SIZE;
    mui->flags                             = 0;
@@ -15134,6 +15329,8 @@ static void materialui_free(void *data)
    p_anim->updatetime_cb = NULL;
 
    menu_screensaver_free(mui->screensaver);
+   materialui_release_pools = true;
+   materialui_release_idle_pools();
 }
 
 
@@ -15152,11 +15349,11 @@ static void materialui_reset_thumbnails(materialui_handle_t *mui)
    {
       materialui_node_t *node = (materialui_node_t*)list->list[i].userdata;
 
-      if (!node)
+      if (!node || !node->thumbnails)
          continue;
 
-      gfx_thumbnail_reset(&node->thumbnails.primary);
-      gfx_thumbnail_reset(&node->thumbnails.secondary);
+      gfx_thumbnail_reset(&node->thumbnails->primary);
+      gfx_thumbnail_reset(&node->thumbnails->secondary);
    }
 
    gfx_thumbnail_reset(&mui->thumbnails.savestate);
@@ -16009,6 +16206,7 @@ static void materialui_populate_entries(void *data, const char *path,
 struct materialui_reset_work
 {
    materialui_handle_t *mui;
+   uint32_t *icon_scratch;
    bool is_threaded;
 };
 
@@ -16017,21 +16215,22 @@ static void materialui_reset_layout_and_masks(void *data)
    struct materialui_reset_work *work = (struct materialui_reset_work*)data;
    materialui_handle_t *mui           = work->mui;
 
-   uint32_t *scratch = NULL;
+   uint32_t *scratch = work->icon_scratch;
 
    materialui_layout(mui, menu_state_get_ptr(), disp_get_ptr(),
          config_get_ptr(), work->is_threaded);
    mui->restore_reset_scroll = mui->reset_setting != MSG_UNKNOWN;
    materialui_context_bg_destroy(mui);
    /* The browser icons are the largest masks in this reset. */
-   if (!video_driver_thread_wrapper_active())
+   if (!scratch && !video_driver_thread_wrapper_active())
       scratch = (uint32_t*)malloc(MUI_BROWSER_ICON_SIZE * MUI_BROWSER_ICON_SIZE * sizeof(*scratch));
    materialui_init_round_mask(&mui->textures.tile_disc, 128, 64, scratch);
    materialui_init_selection_mask(&mui->textures.selection, 1, scratch);
    materialui_init_selection_mask(&mui->textures.selection_medium, MUI_MEDIUM_MASK_SCALE, scratch);
    materialui_init_selection_mask(&mui->textures.selection_large, MUI_LARGE_MASK_SCALE, scratch);
    materialui_init_browser_icons(mui, scratch);
-   free(scratch);
+   if (scratch != work->icon_scratch)
+      free(scratch);
 }
 
 #include "materialui_builtin.h"
@@ -16051,6 +16250,7 @@ static void materialui_context_reset(void *data, bool is_threaded)
    menu_button_textures_init();
    work.mui         = mui;
    work.is_threaded = is_threaded;
+   work.icon_scratch = NULL;
 
    filter = gfx_display_texture_filter();
    rgba   = gfx_surface_wants_rgba();
@@ -16063,9 +16263,16 @@ static void materialui_context_reset(void *data, bool is_threaded)
             materialui_reset_layout_and_masks, &work);
    }
    else
+   {
+      /* The built-in keyboard caps need more room than browser masks.
+       * Custom packs may supply every icon, so keep their fallback lazy. */
+      if (!is_threaded && !video_driver_thread_wrapper_active())
+         work.icon_scratch = (uint32_t*)malloc(MUI_BUILTIN_ICON_SIZE
+               * MUI_BUILTIN_ICON_SIZE * sizeof(*work.icon_scratch));
       materialui_reset_layout_and_masks(&work);
+   }
 
-   materialui_builtin_icons(mui, filter, rgba, is_threaded);
+   materialui_builtin_icons(mui, filter, rgba, is_threaded, work.icon_scratch);
 
    if (path_is_valid(path_menu_wallpaper))
       task_push_image_load(path_menu_wallpaper,
@@ -16114,17 +16321,17 @@ static int materialui_drop_playlist_image(materialui_handle_t *mui,
       materialui_node_t *node = (materialui_node_t*)list->list[row].userdata;
       float x, y;
       unsigned slot;
-      if (!node)
+      if (!node || !node->thumbnails)
          continue;
       if (desktop)
       {
-         if (node->thumbnails.primary.status == GFX_THUMBNAIL_STATUS_UNKNOWN
-               && node->thumbnails.secondary.status == GFX_THUMBNAIL_STATUS_UNKNOWN
+         if (node->thumbnails->primary.status == GFX_THUMBNAIL_STATUS_UNKNOWN
+               && node->thumbnails->secondary.status == GFX_THUMBNAIL_STATUS_UNKNOWN
                && mui->desktop_thumbnail_last_selection < list->size)
          {
             row = mui->desktop_thumbnail_last_selection;
             node = (materialui_node_t*)list->list[row].userdata;
-            if (!node)
+            if (!node || !node->thumbnails)
                continue;
          }
          x = mui->landscape_optimization.border_width + mui->margin
@@ -16133,8 +16340,8 @@ static int materialui_drop_playlist_image(materialui_handle_t *mui,
       }
       else
       {
-         x = node->x + mui->margin;
-         y = header - mui->scroll_y + node->y;
+         x = node->layout.x + mui->margin;
+         y = header - mui->scroll_y + node->layout.y;
          if (dual)
          {
             if (!secondary)
@@ -16142,27 +16349,28 @@ static int materialui_drop_playlist_image(materialui_handle_t *mui,
             y += mui->dip_base_unit_size / 10.0f;
          }
          else
-            y += (node->entry_height - h) * 0.5f;
+            y += (node->layout.entry_height - h) * 0.5f;
       }
       for (slot = 0; slot < (secondary ? 2u : 1u); slot++)
       {
-         gfx_thumbnail_path_data_t *path;
+         gfx_thumbnail_path_data_t *path = menu->thumbnail_path_data;
          enum gfx_thumbnail_id id = slot ? GFX_THUMBNAIL_LEFT : GFX_THUMBNAIL_RIGHT;
          if (slot && desktop)
             y += h + mui->margin;
          else if (slot)
-            x = node->x + node->entry_width - mui->margin - w;
-         if (!menu_drop_hits_thumbnail(drop, slot ? &node->thumbnails.secondary
-                  : &node->thumbnails.primary, x, y, VIDEO_SCALE_PACK(w, h),
+            x = node->layout.x + node->layout.entry_width - mui->margin - w;
+         if (!menu_drop_hits_thumbnail(drop, slot ? &node->thumbnails->secondary
+                  : &node->thumbnails->primary, x, y, VIDEO_SCALE_PACK(w, h),
                   GFX_THUMBNAIL_ALIGN_CENTRE))
             continue;
-         path = gfx_thumbnail_path_init();
-         if (path && gfx_thumbnail_set_system(path, menu->thumbnail_path_data->system, mui->playlist)
-               && gfx_thumbnail_set_content_playlist(path, mui->playlist, list->list[row].entry_idx)
+         /* Use the same per-row scratch as the thumbnail streams.
+          * The system is already set and the drop consumes the path
+          * synchronously or copies it for the HTTP task. */
+         if (path->system[0] && gfx_thumbnail_set_content_playlist(
+                  path, mui->playlist, list->list[row].entry_idx)
                && gfx_thumbnail_update_path(path, id)
                && menu_thumbnail_replace(drop, slot ? path->left_path : path->right_path, path))
-            gfx_thumbnail_reset(slot ? &node->thumbnails.secondary : &node->thumbnails.primary);
-         free(path);
+            gfx_thumbnail_reset(slot ? &node->thumbnails->secondary : &node->thumbnails->primary);
          return 0;
       }
    }
@@ -16188,11 +16396,11 @@ static int materialui_environ(enum menu_environ_cb type, void *data,
             if (!node || mui->transition_x_offset
                   || mui->flags & (MUI_FLAG_SHOW_SCREENSAVER | MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS))
                return -1;
-            y = header - mui->scroll_y + node->y;
-            return row->x >= node->x && row->x < node->x + node->entry_width
+            y = header - mui->scroll_y + node->layout.y;
+            return row->x >= node->layout.x && row->x < node->layout.x + node->layout.entry_width
                   && row->y >= (int)header && row->y < (int)VIDEO_SCALE_H(mui->last_dims)
                      - (int)VIDEO_SCALE_H(mui->nav_bar_layout_dims) - (int)mui->status_bar.height
-                  && row->y >= y && row->y < y + node->entry_height ? 0 : -1;
+                  && row->y >= y && row->y < y + node->layout.entry_height ? 0 : -1;
          }
       case MENU_ENVIRON_DROP_THUMBNAIL:
          return materialui_drop_playlist_image(mui, (const struct menu_file_drop*)data);
@@ -17001,13 +17209,13 @@ static enum menu_action materialui_parse_menu_entry_action(
  * > Performs required Material UI menu
  *   input handling/pre-processing */
 static int materialui_menu_entry_action(
-      void *userdata, menu_entry_t *entry,
+      void *userdata, struct menu_row_view *entry,
       size_t i, enum menu_action action)
 {
    size_t new_selection;
    struct menu_state *menu_st  = menu_state_get_ptr();
    materialui_handle_t *mui    = (materialui_handle_t*)userdata;
-   menu_entry_t *entry_ptr     = entry;
+   struct menu_row_view *entry_ptr     = entry;
    size_t selection            = i;
    enum menu_action new_action;
    if (mui->popup.rows)
@@ -17050,7 +17258,7 @@ static int materialui_menu_entry_action(
 
    if (new_selection != selection) /* Changed? */
    {
-      static menu_entry_t new_entry;
+      static struct menu_row_view new_entry;
 
       /* Selection has changed - must update entry
        * pointer (we could probably get away without
@@ -17058,9 +17266,7 @@ static int materialui_menu_entry_action(
       MENU_ENTRY_INITIALIZE(new_entry);
       new_entry.flags &= ~(MENU_ENTRY_FLAG_PATH_ENABLED
                          | MENU_ENTRY_FLAG_LABEL_ENABLED
-                         | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                         | MENU_ENTRY_FLAG_VALUE_ENABLED
-                         | MENU_ENTRY_FLAG_SUBLABEL_ENABLED);
+                         | MENU_ENTRY_FLAG_VALUE_ENABLED);
       menu_entry_get(&new_entry, 0, new_selection, NULL, true);
       entry_ptr                    = &new_entry;
    }
@@ -17076,7 +17282,10 @@ static int materialui_list_push(void *data, void *userdata,
 {
    materialui_handle_t *mui = (materialui_handle_t*)userdata;
    menu_rows_t *list = info->list;
-   size_t i, begin, end, anchor;
+   size_t i, begin, end, anchor, count, bytes;
+   const settings_t *settings;
+   char *text;
+   bool show_help, selected_only;
    enum msg_hash_enums setting_id;
    int top, bottom, above, below, left, right, gap;
    unsigned row;
@@ -17108,19 +17317,35 @@ static int materialui_list_push(void *data, void *userdata,
       gap = (int)mui->margin / 2;
       top = disp_get_ptr()->header_height + gap;
       bottom = VIDEO_SCALE_H(mui->last_dims) - VIDEO_SCALE_H(mui->nav_bar_layout_dims) - gap;
-      above = (int)(disp_get_ptr()->header_height + node->y - mui->scroll_y) - top - gap;
-      below = bottom - (top + above + gap + (int)node->entry_height) - gap;
-      left = (int)node->x + mui->landscape_optimization.entry_margin + gap;
-      right = (int)(node->x + node->entry_width) - mui->landscape_optimization.entry_margin - gap;
+      above = (int)(disp_get_ptr()->header_height + node->layout.y - mui->scroll_y) - top - gap;
+      below = bottom - (top + above + gap + (int)node->layout.entry_height) - gap;
+      left = (int)node->layout.x + mui->landscape_optimization.entry_margin + gap;
+      right = (int)(node->layout.x + node->layout.entry_width) - mui->landscape_optimization.entry_margin - gap;
    }
    row = MAX(1U, mui->icon_size * 4 / 5);
    if (MAX(above, below) < (int)row || right - left < (int)(mui->margin * 5 + row * 2))
       return -1;
    popup = &mui->popup;
-   popup->rows = (materialui_popup_row_t*)calloc(end - begin, sizeof(*popup->rows));
+   settings = config_get_ptr();
+   show_help = settings->bools.menu_show_sublabels;
+   selected_only = settings->bools.menu_show_sublabels_current_selection_only;
+   count = end - begin;
+   if (count > SIZE_MAX / sizeof(*popup->rows))
+      return -1;
+   bytes = count * sizeof(*popup->rows);
+   for (i = begin; i < end; i++)
+   {
+      size_t extra = menu_entry_snapshot_text(&list->list[i],
+            show_help && (!selected_only || i == anchor), i == anchor, NULL, NULL);
+      if (!list->list[i].userdata || extra > SIZE_MAX - bytes)
+         return -1;
+      bytes += extra;
+   }
+   popup->rows = (materialui_popup_row_t*)calloc(1, bytes);
    if (!popup->rows)
       return -1;
-   popup->count = end - begin;
+   text = (char*)(popup->rows + count);
+   popup->count = count;
    popup->anchor = anchor - begin;
    popup->dims = mui->last_dims;
    popup->parent_scroll = mui->scroll_y;
@@ -17135,33 +17360,30 @@ static int materialui_list_push(void *data, void *userdata,
    for (i = begin; i < end; i++)
    {
       materialui_popup_row_t *r = &popup->rows[i - begin];
-      if (!list->list[i].userdata)
-      {
-         materialui_popup_close(mui);
-         break;
-      }
-      /* Only borrow resolved icon IDs and row geometry. Thumbnail resources
-       * and their asynchronous state belong to the outgoing list. */
+      /* Freeze the visible geometry and icon IDs. Start fresh switch
+       * animations for the popup. */
       {
          const materialui_node_t *node = (const materialui_node_t*)list->list[i].userdata;
-         r->node.x = node->x;
-         r->node.y = node->y - mui->scroll_y;
-         r->node.entry_width = node->entry_width;
-         r->node.entry_height = node->entry_height;
-         r->node.text_height = node->text_height;
-         r->node.icon_type = node->icon_type;
-         r->node.icon_texture_index = node->icon_texture_index;
-         r->node.choice_list = node->choice_list;
+         r->node.x = node->layout.x;
+         r->node.y = node->layout.y - mui->scroll_y;
+         r->node.entry_width = node->layout.entry_width;
+         r->node.entry_height = node->layout.entry_height;
+         r->node.text_height = node->layout.text_height;
+         r->node.icon_type = node->layout.icon_type;
+         r->node.icon_texture_index = node->layout.icon_texture_index;
+         r->node.choice_list = node->layout.choice_list;
+         r->node.stacked_slider = node->layout.stacked_slider;
          r->node.switch_progress = -1.0f;
       }
       MENU_ENTRY_INITIALIZE(r->entry);
-      r->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
+      r->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED
             | MENU_ENTRY_FLAG_VALUE_ENABLED | MENU_ENTRY_FLAG_BASELINE_ENABLED;
-      if (config_get_ptr()->bools.menu_show_sublabels &&
-            (!config_get_ptr()->bools.menu_show_sublabels_current_selection_only || i == anchor))
-         r->entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
-      menu_entry_get(&r->entry, 0, i, list, true);
+      text += menu_entry_snapshot_text(&list->list[i],
+            show_help && (!selected_only || i == anchor), i == anchor, &r->entry, text);
    }
+   /* Bind the entire tail before running callbacks on the source list. */
+   for (i = begin; i < end; i++)
+      menu_entry_get(&popup->rows[i - begin].entry, 0, i, list, true);
    if (popup->rows)
    {
       menu_settings_span_t span = {0};
@@ -17173,8 +17395,8 @@ static int materialui_list_push(void *data, void *userdata,
          last = (const materialui_node_t*)list->list[span.end - 1 + span.below].userdata;
          if (first && last)
          {
-            popup->rows[i - begin].group_top = first->y - mui->scroll_y;
-            popup->rows[i - begin].group_height = last->y + last->entry_height - first->y;
+            popup->rows[i - begin].group_top = first->layout.y - mui->scroll_y;
+            popup->rows[i - begin].group_height = last->layout.y + last->layout.entry_height - first->layout.y;
          }
       }
    }
@@ -17302,7 +17524,7 @@ static bool materialui_in_preview_pane(const materialui_handle_t *mui,
 static int materialui_pointer_down(void *userdata,
       unsigned x, unsigned y,
       unsigned ptr, menu_file_list_cbs_t *cbs,
-      menu_entry_t *entry, unsigned action)
+      struct menu_row_view *entry, unsigned action)
 {
    materialui_handle_t *mui    = (materialui_handle_t*)userdata;
    struct menu_state *menu_st  = menu_state_get_ptr();
@@ -17419,6 +17641,10 @@ static int materialui_pointer_down(void *userdata,
                drag_margin_horz += (int)((2 * mui->margin) - mui->landscape_optimization.entry_margin);
          }
 
+         /* Leave the trailing Settings control outside the thumb's hit box. */
+         if (mui->settings_page)
+            drag_margin_horz = MAX(0, (int)mui->margin - (int)mui->scrollbar.width);
+
          /* Determine vertical height of scrollbar
           * 'grab box' */
          drag_margin_vert = 2 * (int)mui->margin;
@@ -17462,7 +17688,7 @@ static int materialui_pointer_down(void *userdata,
 }
 
 static int materialui_pointer_up_swipe_horz_plain_list(
-      materialui_handle_t *mui, menu_entry_t *entry,
+      materialui_handle_t *mui, struct menu_row_view *entry,
       unsigned height, unsigned header_height,
       size_t selection, bool scroll_up)
 {
@@ -17494,7 +17720,7 @@ static int materialui_pointer_up_swipe_horz_plain_list(
 }
 
 static int materialui_pointer_up_swipe_horz_default(
-      materialui_handle_t *mui, menu_entry_t *entry,
+      materialui_handle_t *mui, struct menu_row_view *entry,
       unsigned ptr, size_t selection, size_t entries_end,
       enum menu_action action)
 {
@@ -17516,7 +17742,8 @@ static int materialui_pointer_up_swipe_horz_default(
        * will always have a blank value component */
       if (selection == menu_st->selection_ptr)
       {
-         menu_entry_t last_entry;
+         struct menu_row_view last_entry;
+         char last_value[NAME_MAX_LENGTH];
          const char *entry_value                           = NULL;
          unsigned entry_type                               = 0;
          enum msg_file_type entry_file_type                = FILE_TYPE_NONE;
@@ -17524,15 +17751,13 @@ static int materialui_pointer_up_swipe_horz_default(
 
          /* Get entry */
          MENU_ENTRY_INITIALIZE(last_entry);
+         last_entry.value_buffer = last_value;
          last_entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
 
          menu_entry_get(&last_entry, 0, selection, NULL, true);
 
          /* Parse entry */
-         if (last_entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-            entry_value          = last_entry.password_value;
-         else
-            entry_value          = last_entry.value;
+         entry_value = last_entry.value;
          entry_type                     = last_entry.type;
          entry_file_type                = msg_hash_to_file_type(entry_value);
          entry_value_type               = materialui_get_entry_value_type(
@@ -17557,7 +17782,7 @@ static int materialui_pointer_up_swipe_horz_default(
 
 static int materialui_pointer_up_nav_bar(
       materialui_handle_t *mui,
-      unsigned tab_index, size_t selection, menu_entry_t *entry)
+      unsigned tab_index, size_t selection, struct menu_row_view *entry)
 {
    size_t num_tabs = mui->nav_bar.num_menu_tabs + MUI_NAV_BAR_NUM_ACTION_TABS;
 
@@ -17607,10 +17832,10 @@ static bool materialui_pointer_on_row(float scroll_y,
       return false;
 
    node = (const materialui_node_t*)list->list[ptr].userdata;
-   left = (int)node->x;
-   top  = (int)((float)header_height - scroll_y + node->y);
-   return (int)x >= left && (int)x < left + node->entry_width
-       && (int)y >= top  && (int)y < top + node->entry_height;
+   left = (int)node->layout.x;
+   top  = (int)((float)header_height - scroll_y + node->layout.y);
+   return (int)x >= left && (int)x < left + node->layout.entry_width
+       && (int)y >= top  && (int)y < top + node->layout.entry_height;
 }
 
 /* The hover index at release may belong to a different row. Use the
@@ -17631,11 +17856,32 @@ static bool materialui_press_on_row(const materialui_handle_t *mui,
          header_height);
 }
 
+static int materialui_pointer_setting_action(materialui_handle_t *mui,
+      struct menu_row_view *entry, size_t selection,
+      const menu_file_list_cbs_t *item, enum menu_action action)
+{
+   bool toggle = item && item->setting && item->setting->type == ST_BOOL;
+   bool reinit = toggle && item->setting->cmd_trigger_idx == CMD_EVENT_REINIT;
+   int ret;
+
+   mui->reset_setting = MSG_UNKNOWN;
+   if (toggle)
+   {
+      mui->reset_setting = item->enum_idx;
+      mui->reset_scroll_y = mui->scroll_y;
+   }
+   materialui_update_selected_entry(mui);
+   ret = materialui_menu_entry_action(mui, entry, selection, action);
+   if (toggle && !reinit && !MENU_ENTRIES_NEEDS_REFRESH(menu_state_get_ptr()))
+      mui->reset_setting = MSG_UNKNOWN;
+   return ret;
+}
+
 static int materialui_pointer_up(void *userdata,
       unsigned x, unsigned y, unsigned ptr,
       enum menu_input_pointer_gesture gesture,
       menu_file_list_cbs_t *cbs,
-      menu_entry_t *entry, unsigned action)
+      struct menu_row_view *entry, unsigned action)
 {
    unsigned width;
    unsigned height;
@@ -17672,11 +17918,16 @@ static int materialui_pointer_up(void *userdata,
          return generic_menu_entry_action(mui, entry, selection, MENU_ACTION_CANCEL);
       if (press && hit >= 0 && (size_t)hit + 1 == origin && (size_t)hit < entries_end)
       {
-         MENU_ENTRY_INITIALIZE((*entry));
-         entry->flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
-         menu_entry_get(entry, 0, hit, rows, false);
+         struct menu_row_view choice;
+         char action_label[MENU_LABEL_MAX_LENGTH];
+         char action_path[NAME_MAX_LENGTH];
+         MENU_ENTRY_INITIALIZE(choice);
+         choice.path_buffer = action_path;
+         choice.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
+         menu_entry_get(&choice, 0, hit, rows, false);
+         menu_entry_keep_label(&choice, action_label);
          menu_st->selection_ptr = hit;
-         return generic_menu_entry_action(mui, entry, hit, MENU_ACTION_OK);
+         return generic_menu_entry_action(mui, &choice, hit, MENU_ACTION_OK);
       }
       return 0;
    }
@@ -17886,21 +18137,10 @@ static int materialui_pointer_up(void *userdata,
                {
                   const menu_file_list_cbs_t *item = (const menu_file_list_cbs_t*)
                         rows->list[ptr].actiondata;
-                  mui->reset_setting = MSG_UNKNOWN;
-                  if (item && item->setting && item->setting->type == ST_BOOL
-                        && item->setting->cmd_trigger_idx == CMD_EVENT_REINIT)
-                  {
-                     mui->reset_setting = item->enum_idx;
-                     mui->reset_scroll_y = mui->scroll_y;
-                  }
-
                   /* If current 'pointer' item is not active,
                    * activate it immediately */
                   if (ptr != selection)
                      menu_st->selection_ptr = ptr;
-
-                  /* Keep the tapped row under the pointer for repeat activation. */
-                  materialui_update_selected_entry(mui);
 
                   /* Perform a MENU_ACTION_SELECT on currently
                    * active item
@@ -17910,7 +18150,7 @@ static int materialui_pointer_up(void *userdata,
                    *   registers any change due to the above automatic
                    *   'pointer item' activation, and thus operates
                    *   on the correct target entry */
-                  return materialui_menu_entry_action(mui, entry, selection, MENU_ACTION_SELECT);
+                  return materialui_pointer_setting_action(mui, entry, selection, item, MENU_ACTION_SELECT);
                }
 
                /* A 'short' press is used only to activate (highlight)
@@ -17936,7 +18176,9 @@ static int materialui_pointer_up(void *userdata,
                   - mui->browser_pane_width - mui->landscape_optimization.border_width
              && materialui_press_on_row(mui, rows, ptr, x, y, header_height, had_press))
          {
-            /* Also set navigation */
+            if (mui->settings_page)
+               return materialui_pointer_setting_action(mui, entry, selection,
+                     (const menu_file_list_cbs_t*)rows->list[ptr].actiondata, MENU_ACTION_START);
             materialui_navigation_set(mui, false);
 
             /* If this is the core updater list, show info
@@ -18087,37 +18329,26 @@ static void materialui_list_insert(void *userdata,
 
    if (!node)
    {
-      node = (materialui_node_t*)malloc(sizeof(materialui_node_t));
-
+      if (!materialui_nodes.block_size)
+         mempool_init(&materialui_nodes, sizeof(*node), 64);
+      node = (materialui_node_t*)mempool_alloc(&materialui_nodes);
       if (!node)
          return;
-
-      /* Fresh thumbnails own no resources. Initialise their atomic
-       * status and playback state before the first use. */
-      gfx_thumbnail_init_blank(&node->thumbnails.primary);
-      gfx_thumbnail_init_blank(&node->thumbnails.secondary);
+      materialui_release_pools = false;
+      list->userdata_free = materialui_free_node;
+      node->thumbnails = NULL;
    }
-   else
+   else if (node->thumbnails)
    {
-      /* If node already exists, must free any
-       * existing thumbnail */
-      gfx_thumbnail_reset(&node->thumbnails.primary);
-      gfx_thumbnail_reset(&node->thumbnails.secondary);
+      gfx_thumbnail_reset(&node->thumbnails->primary);
+      gfx_thumbnail_reset(&node->thumbnails->secondary);
    }
 
-   node->core_platform      = 0;
+   memset(&node->layout, 0, sizeof(node->layout));
    if (menu_core_art_row(type))
       mui->core_art.pending = true;
-   node->icon_type          = MUI_ICON_TYPE_NONE;
-   node->icon_texture_index = 0;
-   node->choice_list        = false;
-   node->switch_progress    = -1.0f;
-   node->reserve_file_icon  = false;
-   node->entry_width        = 0.0f;
-   node->entry_height       = 0.0f;
-   node->text_height        = 0.0f;
-   node->x                  = 0.0f;
-   node->y                  = 0.0f;
+   node->layout.icon_type       = MUI_ICON_TYPE_NONE;
+   node->layout.switch_progress = -1.0f;
 
    /* Never show icons in certain lists */
    if (string_is_equal(fullpath, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_HOTKEY_BINDS)))
@@ -18125,8 +18356,8 @@ static void materialui_list_insert(void *userdata,
 
    if (menu_materialui_icons_enable && menu_directory_settings_active())
    {
-      node->icon_texture_index = MUI_TEXTURE_FOLDER;
-      node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+      node->layout.icon_texture_index = MUI_TEXTURE_FOLDER;
+      node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
    }
 #ifdef HAVE_AUDIOMIXER
    else if (menu_materialui_icons_enable &&
@@ -18134,21 +18365,21 @@ static void materialui_list_insert(void *userdata,
          type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_VOLUME_END)
    {
       /* Each action occupies a contiguous range, one type per slot. */
-      node->icon_type = MUI_ICON_TYPE_INTERNAL;
+      node->layout.icon_type = MUI_ICON_TYPE_INTERNAL;
       if (type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_END)
-         node->icon_texture_index = MUI_TEXTURE_MIXER;
+         node->layout.icon_texture_index = MUI_TEXTURE_MIXER;
       else if (type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_STOP_END)
-         node->icon_texture_index = MUI_TEXTURE_STOP;
+         node->layout.icon_texture_index = MUI_TEXTURE_STOP;
       else if (type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_REMOVE_END)
-         node->icon_texture_index = MUI_TEXTURE_REMOVE;
+         node->layout.icon_texture_index = MUI_TEXTURE_REMOVE;
       else if (type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_PLAY_END)
-         node->icon_texture_index = MUI_TEXTURE_RESUME;
+         node->layout.icon_texture_index = MUI_TEXTURE_RESUME;
       else if (type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_PLAY_LOOPED_END)
-         node->icon_texture_index = MUI_TEXTURE_RESTART;
+         node->layout.icon_texture_index = MUI_TEXTURE_RESTART;
       else if (type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_PLAY_SEQUENTIAL_END)
-         node->icon_texture_index = MUI_TEXTURE_PLAY_NEXT;
+         node->layout.icon_texture_index = MUI_TEXTURE_PLAY_NEXT;
       else
-         node->icon_texture_index = MUI_TEXTURE_SPEAKER;
+         node->layout.icon_texture_index = MUI_TEXTURE_SPEAKER;
    }
 #endif
    else if (menu_materialui_icons_enable)
@@ -18161,8 +18392,8 @@ static void materialui_list_insert(void *userdata,
          case MENU_SET_EJECT_DISC:
 #endif
          case MENU_SET_LOAD_CDROM_LIST:
-            node->icon_texture_index = MUI_TEXTURE_DISK;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_DISK;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_DOWNLOAD_CORE:
          case FILE_TYPE_CORE:
@@ -18172,102 +18403,102 @@ static void materialui_list_insert(void *userdata,
          case MENU_SETTING_ACTION_CORE_SIGNATURE_CHECK:
          case MENU_SETTING_ACTION_CORE_TRUST:
          case MENU_CONTENTLESS_CORES_TAB:
-            node->icon_texture_index = MUI_TEXTURE_CORES;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_CORES;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_OPTIONS:
-            node->icon_texture_index = MUI_TEXTURE_CORE_OPTIONS;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_CORE_OPTIONS;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_OPTION_OVERRIDE_LIST:
          case MENU_SETTING_ACTION_REMAP_FILE_MANAGER_LIST:
-            node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_DOWNLOAD_PL_THUMBNAIL_CONTENT:
-            node->icon_texture_index = MUI_TEXTURE_IMAGE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_IMAGE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_PARENT_DIRECTORY:
-            node->icon_texture_index = MUI_TEXTURE_PARENT_DIRECTORY;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_PARENT_DIRECTORY;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_USE_DIRECTORY:
          case FILE_TYPE_VULKAN_DRIVER_SYSTEM:
-            node->icon_texture_index = MUI_TEXTURE_CHECKMARK;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_CHECKMARK;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_PLAYLIST_COLLECTION:
             /* Set defaults */
-            node->icon_texture_index = MUI_TEXTURE_PLAYLIST;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_PLAYLIST;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             if (mui->textures.playlist.size && path && *path)
                materialui_set_playlist_icon_by_name(mui, node,
                      path_basename_nocompression(path));
             break;
          case FILE_TYPE_RDB:
-            node->icon_texture_index = MUI_TEXTURE_DATABASE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_DATABASE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_EXPLORE_TAB:
             if (!string_is_equal(label, MENU_ENUM_LABEL_GOTO_EXPLORE_STR))
-               node->icon_texture_index = MUI_TEXTURE_FOLDER;
+               node->layout.icon_texture_index = MUI_TEXTURE_FOLDER;
             else
-               node->icon_texture_index = MUI_TEXTURE_DATABASE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_DATABASE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_RDB_ENTRY:
             if (string_is_equal(fullpath, MENU_ENUM_LABEL_INFORMATION_STR))
-               node->icon_texture_index = MUI_TEXTURE_DATABASE;
+               node->layout.icon_texture_index = MUI_TEXTURE_DATABASE;
             else
-               node->icon_texture_index = MUI_TEXTURE_FILE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_FILE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_SHADER:
          case FILE_TYPE_SHADER_PRESET:
-            node->icon_texture_index = MUI_TEXTURE_SHADERS;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_SHADERS;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_IN_CARCHIVE:
          case FILE_TYPE_DOWNLOAD_CORE_CONTENT:
          case FILE_TYPE_DOWNLOAD_CORE_SYSTEM_FILES:
-            node->icon_texture_index = MUI_TEXTURE_FILE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_FILE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_PLAIN:
             if (string_is_equal(label, MENU_ENUM_LABEL_EXPLORE_ITEM_STR))
             {
                if (string_is_equal(path, msg_hash_to_str(MENU_ENUM_LABEL_EXPLORE_SAVE_VIEW)))
-                  node->icon_texture_index = MUI_TEXTURE_SAVE_STATE;
+                  node->layout.icon_texture_index = MUI_TEXTURE_SAVE_STATE;
                else if (string_is_equal(path, msg_hash_to_str(MENU_ENUM_LABEL_EXPLORE_DELETE_VIEW)))
-                  node->icon_texture_index = MUI_TEXTURE_CLOSE;
+                  node->layout.icon_texture_index = MUI_TEXTURE_CLOSE;
             }
             else
             {
                enum image_type_enum media = image_texture_get_type(path);
-               node->icon_texture_index = (image_type_is_movie(media))
+               node->layout.icon_texture_index = (image_type_is_movie(media))
                   ? MUI_TEXTURE_VIDEO : MUI_TEXTURE_FILE;
             }
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_MUSIC:
-            node->icon_texture_index = MUI_TEXTURE_MUSIC;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_MUSIC;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_MOVIE:
-            node->icon_texture_index = MUI_TEXTURE_VIDEO;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_VIDEO;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case FILE_TYPE_DIRECTORY:
          case FILE_TYPE_DOWNLOAD_URL:
-            node->icon_texture_index = MUI_TEXTURE_FOLDER;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_FOLDER;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_ROOM_LAN:
          case MENU_ROOM_RELAY:
          case MENU_ROOM:
-            node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_DELETE:
          case MENU_SETTING_ACTION_CORE_DELETE_BACKUP:
@@ -18278,8 +18509,8 @@ static void materialui_list_insert(void *userdata,
          case MENU_SETTING_ACTION_REMAP_FILE_REMOVE_CORE:
          case MENU_SETTING_ACTION_REMAP_FILE_REMOVE_CONTENT_DIR:
          case MENU_SETTING_ACTION_REMAP_FILE_REMOVE_GAME:
-            node->icon_texture_index = MUI_TEXTURE_REMOVE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_REMOVE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_CREATE_BACKUP:
          case MENU_SETTING_ACTION_GAME_SPECIFIC_CORE_OPTIONS_CREATE:
@@ -18288,45 +18519,45 @@ static void materialui_list_insert(void *userdata,
          case MENU_SETTING_ACTION_REMAP_FILE_SAVE_CORE:
          case MENU_SETTING_ACTION_REMAP_FILE_SAVE_CONTENT_DIR:
          case MENU_SETTING_ACTION_REMAP_FILE_SAVE_GAME:
-            node->icon_texture_index = MUI_TEXTURE_SAVE_STATE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_SAVE_STATE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_RESTORE_BACKUP:
          case MENU_SETTING_ACTION_REMAP_FILE_LOAD:
-            node->icon_texture_index = MUI_TEXTURE_LOAD_STATE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_LOAD_STATE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_OPTIONS_RESET:
          case MENU_SETTING_ACTION_REMAP_FILE_RESET:
-            node->icon_texture_index = MUI_TEXTURE_UNDO_SAVE_STATE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_UNDO_SAVE_STATE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CORE_OPTIONS_FLUSH:
          case MENU_SETTING_ACTION_REMAP_FILE_FLUSH:
-            node->icon_texture_index = MUI_TEXTURE_FILE;
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_texture_index = MUI_TEXTURE_FILE;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
          case MENU_SETTING_ACTION_CONTENTLESS_CORE_RUN:
-            node->icon_type          = MUI_ICON_TYPE_MENU_CONTENTLESS_CORE;
+            node->layout.icon_type          = MUI_ICON_TYPE_MENU_CONTENTLESS_CORE;
             break;
          case MENU_SETTING_DROPDOWN_SETTING_STRING_OPTIONS_ITEM:
             if (atoi(fullpath) == MENU_ENUM_LABEL_APPICON_SETTINGS)
             {
-               node->icon_type       = MUI_ICON_TYPE_APPICON;
+               node->layout.icon_type       = MUI_ICON_TYPE_APPICON;
             }
             /* for other types we don't have an icon */
             break;
          case MENU_SETTINGS_CORE_INFO_NONE:
-            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             if (strstr(path, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MISSING_REQUIRED)))
-               node->icon_texture_index = MUI_TEXTURE_CLOSE;
+               node->layout.icon_texture_index = MUI_TEXTURE_CLOSE;
             else if (strstr(path, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MISSING_OPTIONAL)))
-               node->icon_texture_index = MUI_TEXTURE_INFO;
+               node->layout.icon_texture_index = MUI_TEXTURE_INFO;
             else if (strstr(path, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PRESENT_REQUIRED))
                   || strstr(path, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PRESENT_OPTIONAL)))
-               node->icon_texture_index = MUI_TEXTURE_CHECKMARK;
+               node->layout.icon_texture_index = MUI_TEXTURE_CHECKMARK;
             else
-               node->icon_type          = MUI_ICON_TYPE_NONE;
+               node->layout.icon_type          = MUI_ICON_TYPE_NONE;
             break;
          case FILE_TYPE_RPL_ENTRY:
          case MENU_SETTING_DROPDOWN_ITEM:
@@ -18372,8 +18603,8 @@ static void materialui_list_insert(void *userdata,
             if (type >= MENU_SETTINGS_CHEEVOS_START &&
                type < MENU_SETTINGS_NETPLAY_ROOMS_START)
             {
-               node->icon_texture_index = type - MENU_SETTINGS_CHEEVOS_START;
-               node->icon_type          = MUI_ICON_TYPE_ACHIEVEMENT;
+               node->layout.icon_texture_index = type - MENU_SETTINGS_CHEEVOS_START;
+               node->layout.icon_type          = MUI_ICON_TYPE_ACHIEVEMENT;
             }
             else
 #endif
@@ -18389,21 +18620,21 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_NO_NETPLAY_CLIENTS_FOUND_STR)
                )
             {
-               node->icon_texture_index = MUI_TEXTURE_INFO;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_INFO;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_DATABASE_MANAGER_LIST_STR)
                   || string_is_equal(label, "cursor_manager_list")
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_DATABASE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_DATABASE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_MENU_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_APPEARANCE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_APPEARANCE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_GOTO_IMAGES_STR)
@@ -18412,17 +18643,24 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_PL_THUMBNAILS_UPDATER_LIST_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_IMAGE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_IMAGE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_GOTO_MUSIC_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_AUDIO_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_MENU_SOUNDS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_MIDI_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_MUSIC;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_MUSIC;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
+#ifdef HAVE_PYROWAVE
+            else if (string_is_equal(label, MENU_ENUM_LABEL_PYROWAVE_DEVICES_STR))
+            {
+               node->layout.icon_texture_index = MUI_TEXTURE_MONITOR;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
+            }
+#endif
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_GOTO_VIDEO_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_START_VIDEO_PROCESSOR_STR)
@@ -18431,46 +18669,46 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_VIDEO;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_VIDEO;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_SCAN_THIS_DIRECTORY_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_SCAN;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SCAN;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_LATENCY_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_LATENCY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_LATENCY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_LOAD_CONTENT_HISTORY_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_HISTORY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_HISTORY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_RESTART_CONTENT_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_RESTART;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_RESTART;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_RESUME_CONTENT_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_RESUME;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_RESUME;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_CLOSE_CONTENT_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_QUICK_MENU_STOP_RECORDING_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_QUICK_MENU_STOP_STREAMING_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_CLOSE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_CLOSE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_CORE_CHEAT_OPTIONS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_CORE_CHEAT_OPTIONS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_CORE_CHEAT_OPTIONS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_SETTINGS_STR)
@@ -18481,13 +18719,13 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_CONTROLLERS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PLAYS_AS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_CONTROLS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_CONTROLS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_SHADER_OPTIONS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_SHADERS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SHADERS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (   string_is_equal(label, MENU_ENUM_LABEL_CORE_LIST_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_CORE_SETTINGS_STR)
@@ -18495,16 +18733,16 @@ static void materialui_list_insert(void *userdata,
                      || string_is_equal(label, MENU_ENUM_LABEL_CONTENT_INFO_CORE_NAME_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_SESSION_CORE_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_CORES;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_CORES;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_RUN_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_CHEAT_START_OR_CONT_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_RUN;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_RUN;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_ADD_TO_FAVORITES_STR)
@@ -18512,14 +18750,14 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_GOTO_FAVORITES_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_ADD_TO_FAVORITES;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_ADD_TO_FAVORITES;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_MENU_VIEWS_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_ONSCREEN_NOTIFICATIONS_VIEWS_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_VISIBILITY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_VISIBILITY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_ADD_TO_PLAYLIST_STR)
@@ -18528,8 +18766,8 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_ADD_TO_PLAYLIST_QUICKMENU_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_PLAYLIST;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_PLAYLIST;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (   string_is_equal(label, MENU_ENUM_LABEL_RENAME_ENTRY_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_RESET_CORE_ASSOCIATION_STR)
@@ -18539,8 +18777,8 @@ static void materialui_list_insert(void *userdata,
                      || string_is_equal(label, MENU_ENUM_LABEL_CHEAT_APPLY_CHANGES_STR)
                      )
             {
-               node->icon_texture_index = MUI_TEXTURE_RENAME;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_RENAME;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_ADD_TO_MIXER_STR)
@@ -18549,8 +18787,8 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_ADD_TO_MIXER_AND_COLLECTION_AND_PLAY_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_ADD_TO_MIXER;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_ADD_TO_MIXER;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_START_CORE_STR)
@@ -18560,32 +18798,32 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_SESSION_START_WITH_CONTENT_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_START_CORE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_START_CORE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_PLAY_REPLAY_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_PLAY_REPLAY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_LOAD_STATE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_RECORD_REPLAY_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_RECORDING_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_RECORD_REPLAY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SAVE_STATE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_HALT_REPLAY_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_HALT_REPLAY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_REMOVE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_DISK_TRAY_EJECT_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_DISK_TRAY_INSERT_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_CORE_LIST_UNLOAD_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_EJECT;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_EJECT;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_LOAD_DISC_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_DUMP_DISC_STR)
@@ -18597,8 +18835,8 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_DISK_INDEX_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_DISK;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_DISK;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (   string_is_equal(label, MENU_ENUM_LABEL_LOAD_STATE_STR)
                      || (string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR) && type != MENU_SETTING_ACTION_STATE_SLOT_RUN)
@@ -18608,8 +18846,8 @@ static void materialui_list_insert(void *userdata,
                      || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_SWITCH_INSTALLED_CORES_PFD_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_LOAD_STATE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_LOAD_STATE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_SAVESTATE_LIST_STR)
@@ -18634,15 +18872,15 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_SAVING_SETTINGS_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_SAVE_STATE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SAVE_STATE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_UNDO_LOAD_STATE_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_XMB_MAIN_MENU_ENABLE_SETTINGS_STR)
             )
             {
-               node->icon_texture_index = MUI_TEXTURE_UNDO_LOAD_STATE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_UNDO_LOAD_STATE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_UNDO_SAVE_STATE_STR)
@@ -18653,24 +18891,24 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_SESSION_CLEAR_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_UNDO_SAVE_STATE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_UNDO_SAVE_STATE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_STATE_SLOT;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_STATE_SLOT;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_REPLAY_SLOT_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_REPLAY_SLOT;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_STATE_SLOT;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_TAKE_SCREENSHOT_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_CAMERA_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_TAKE_SCREENSHOT;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_TAKE_SCREENSHOT;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_CONFIGURATIONS_STR)
@@ -18678,8 +18916,8 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_CONFIGURATIONS_LIST_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_CONFIGURATIONS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_CONFIGURATIONS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR)
@@ -18689,8 +18927,8 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_SESSION_ADD_ROM_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_LOAD_CONTENT;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_LOAD_CONTENT;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_DELETE_ENTRY_STR)
@@ -18706,14 +18944,15 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_CHEAT_DELETE_ALL_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_REMOVE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_REMOVE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
 #ifdef HAVE_NETWORKING
-            else if (string_is_equal(label, MENU_ENUM_LABEL_NETWORK_SETTINGS_STR))
+            else if (string_is_equal(label, MENU_ENUM_LABEL_NETWORK_SETTINGS_STR)
+                  || string_is_equal(label, MENU_ENUM_LABEL_CONNECT_NETPLAY_ROOM_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_NETWORK;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_NETWORK;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
 #endif
             else if (
@@ -18722,14 +18961,14 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_NETWORK_INFORMATION_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_NETPLAY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_NETPLAY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_CONTENT_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_QUICK_MENU_VIEWS_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_QUICKMENU;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_QUICKMENU;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_ONLINE_UPDATER_STR)
@@ -18747,8 +18986,8 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_PLAYLIST_MANAGER_REFRESH_ALL_PLAYLISTS_STR)
                   )
                   {
-                     node->icon_texture_index = MUI_TEXTURE_UPDATER;
-                     node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+                     node->layout.icon_texture_index = MUI_TEXTURE_UPDATER;
+                     node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
                   }
             else if (   string_is_equal(label, MENU_ENUM_LABEL_SCAN_DIRECTORY_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_SCAN_FILE_STR)
@@ -18767,49 +19006,50 @@ static void materialui_list_insert(void *userdata,
                      || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_ADD;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_ADD;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (   string_is_equal(label, MENU_ENUM_LABEL_QUIT_RETROARCH_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_RESTART_RETROARCH_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_NOW_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_QUIT;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_QUIT;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PARAMETERS_STR)
                   && type < MENU_SETTINGS_SHADER_PARAMETER_0)
             {
-               node->icon_texture_index = MUI_TEXTURE_SHADERS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SHADERS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             /* TODO/FIXME - all this should go away and be refactored so that we don't have to do
              * all this manually inside this menu driver */
             else if (string_is_equal(label, MENU_ENUM_LABEL_USER_INTERFACE_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_USER_INTERFACE;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_USER_INTERFACE;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_ONSCREEN_DISPLAY_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_ONSCREEN_DISPLAY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_ONSCREEN_DISPLAY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_ONSCREEN_NOTIFICATIONS_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_ONSCREEN_NOTIFICATIONS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_ONSCREEN_NOTIFICATIONS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
-            else if (string_is_equal(label, MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS_STR))
+            else if (string_is_equal(label, MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS_STR)
+                  || string_is_equal(label, MENU_ENUM_LABEL_OVERLAY_EDITOR_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_ONSCREEN_OVERLAY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_ONSCREEN_OVERLAY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_DRIVER_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_DRIVERS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_DRIVERS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_VIDEO_OUTPUT_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_THREADING_SETTINGS_STR)
@@ -18820,6 +19060,7 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_STEREO_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS_STR)
+                  || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_HEADSET_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_DLSS_NR_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS_STR)
@@ -18860,6 +19101,7 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_LAKKA_SERVICES_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_USER_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_PRIVACY_SETTINGS_STR)
+                  || string_is_equal(label, MENU_ENUM_LABEL_OVERLAY_PARAMETERS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_OSK_OVERLAY_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_OVERLAY_LIGHTGUN_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_OVERLAY_MOUSE_SETTINGS_STR)
@@ -18890,42 +19132,42 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_SHOW_WIMP_STR)
                   )
                   {
-                     node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-                     node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+                     node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+                     node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
                   }
             else if (type >= MENU_SETTINGS_REMAPPING_PORT_BEGIN
                   && type <= MENU_SETTINGS_REMAPPING_PORT_END)
             {
-               node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_DIRECTORY_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_DIRECTORY;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_DIRECTORY;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_MENU_FILE_BROWSER_SETTINGS_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_FILE_BROWSER_SETTINGS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_FILE_BROWSER_SETTINGS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (
                      string_is_equal(label, MENU_ENUM_LABEL_FAVORITES_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_DOWNLOADED_FILE_DETECT_CORE_LIST_STR)
                   )
             {
-               node->icon_texture_index = MUI_TEXTURE_FOLDER;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_FOLDER;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_PLAYLISTS_TAB_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_PLAYLIST;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_PLAYLIST;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_EXPLORE_ITEM_STR))
             {
-               node->icon_texture_index = MUI_TEXTURE_DATABASE;
-               node->icon_type          = MUI_ICON_TYPE_MENU_EXPLORE;
+               node->layout.icon_texture_index = MUI_TEXTURE_DATABASE;
+               node->layout.icon_type          = MUI_ICON_TYPE_MENU_EXPLORE;
             }
             else if (string_ends_with_size(label, "_input_binds_list",
                      strlen(label), STRLEN_CONST("_input_binds_list")))
@@ -18943,8 +19185,8 @@ static void materialui_list_insert(void *userdata,
 
                   if (string_is_equal(label, val))
                   {
-                     node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-                     node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+                     node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+                     node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
                   }
                }
             }
@@ -18954,8 +19196,8 @@ static void materialui_list_insert(void *userdata,
                   && menu_setting_video_screen_page(label)
                   < RETRO_VIDEO_VIEWS_MAX)
             {
-               node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
 #endif
 #ifdef HAVE_VIDEO_WINDOWS
@@ -18964,8 +19206,8 @@ static void materialui_list_insert(void *userdata,
                   && string_ends_with_size(label, "_settings",
                      strlen(label), STRLEN_CONST("_settings")))
             {
-               node->icon_texture_index = MUI_TEXTURE_SETTINGS;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_SETTINGS;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
 #endif
             /* Playlist manager icons */
@@ -18973,8 +19215,8 @@ static void materialui_list_insert(void *userdata,
             {
                const char *name = path && *path ? path_basename_nocompression(path) : NULL;
                /* Set defaults */
-               node->icon_texture_index = MUI_TEXTURE_PLAYLIST;
-               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+               node->layout.icon_texture_index = MUI_TEXTURE_PLAYLIST;
+               node->layout.icon_type          = MUI_ICON_TYPE_INTERNAL;
                /* Built-in icons do not depend on custom playlist artwork. */
                if (name && *name)
                {
@@ -18985,18 +19227,18 @@ static void materialui_list_insert(void *userdata,
                      /* Match the media suffix used by Playlist Manager. */
                      if (string_ends_with_size(name, "_image_history.lpl",
                            len, STRLEN_CONST("_image_history.lpl")))
-                        node->icon_texture_index = MUI_TEXTURE_IMAGE;
+                        node->layout.icon_texture_index = MUI_TEXTURE_IMAGE;
                      else if (string_ends_with_size(name, "_music_history.lpl",
                            len, STRLEN_CONST("_music_history.lpl")))
-                        node->icon_texture_index = MUI_TEXTURE_MUSIC;
+                        node->layout.icon_texture_index = MUI_TEXTURE_MUSIC;
                      else if (string_ends_with_size(name, "_video_history.lpl",
                            len, STRLEN_CONST("_video_history.lpl")))
-                        node->icon_texture_index = MUI_TEXTURE_VIDEO;
+                        node->layout.icon_texture_index = MUI_TEXTURE_VIDEO;
                      else
-                        node->icon_texture_index = MUI_TEXTURE_HISTORY;
+                        node->layout.icon_texture_index = MUI_TEXTURE_HISTORY;
                   }
                   else if (string_is_equal(name, FILE_PATH_CONTENT_FAVORITES))
-                     node->icon_texture_index = MUI_TEXTURE_ADD_TO_FAVORITES;
+                     node->layout.icon_texture_index = MUI_TEXTURE_ADD_TO_FAVORITES;
                   else if (mui->textures.playlist.size)
                      materialui_set_playlist_icon_by_name(mui, node, name);
                }
@@ -19019,16 +19261,7 @@ static void materialui_list_clear(menu_rows_t *list)
    gfx_thumbnail_cancel_pending_requests();
 
    for (i = 0; i < _len; i++)
-   {
-      materialui_node_t *node = (materialui_node_t*)list->list[i].userdata;
-
-      if (!node)
-         continue;
-
-      gfx_thumbnail_reset(&node->thumbnails.primary);
-      gfx_thumbnail_reset(&node->thumbnails.secondary);
       menu_rows_free_userdata(list, i);
-   }
 }
 
 static void materialui_refresh_thumbnail_image(void *userdata, size_t i,
@@ -19088,19 +19321,20 @@ static void materialui_refresh_thumbnail_image(void *userdata, size_t i,
          if (!(node = (materialui_node_t*)list->list[(size_t)j].userdata))
             continue;
 
-         /* Reset existing thumbnails */
-         gfx_thumbnail_reset(&node->thumbnails.primary);
-         gfx_thumbnail_reset(&node->thumbnails.secondary);
+         if (!node->thumbnails)
+            continue;
+         gfx_thumbnail_reset(&node->thumbnails->primary);
+         gfx_thumbnail_reset(&node->thumbnails->secondary);
       }
 
-      if (node)
+      if (node && materialui_ensure_thumbnails(node))
       {
          /* No need to actually request thumbnails here
           * > Just set delay timer to the current maximum
           *   value, and thumbnails will be processed via
           *   regular means on the next frame */
-         node->thumbnails.primary.delay_timer   = stream_delay;
-         node->thumbnails.secondary.delay_timer = stream_delay;
+         node->thumbnails->primary.delay_timer   = stream_delay;
+         node->thumbnails->secondary.delay_timer = stream_delay;
       }
    }
 }

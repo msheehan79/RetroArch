@@ -74,6 +74,7 @@
 
 #include <audio/conversion/simd.h>
 #include "../../../audio/audio_driver.c"
+#include "../../../audio/common/mic_blocks.h"
 
 #define DEV_RATE      48000
 #define CORE_RATE     48000
@@ -517,6 +518,70 @@ static void teardown_case(void)
 
    mdev_blocking = false;
    printf("mic teardown: the worker leaves the device read and joins\n");
+}
+
+/* ASIO and WebAudio share this queue. A sub-sample request must
+ * leave the reader position unchanged. */
+static void float_block_loan_case(void)
+{
+   static mic_blocks_t q;
+   size_t len = sizeof(float) - 1;
+   const float *pcm;
+   retro_atomic_int_init(&q.take, 1);
+   retro_atomic_int_init(&q.head, 1);
+   retro_atomic_int_init(&q.tail, 0);
+   q.block[0].take = 1;
+   q.block[0].frames = 2;
+   q.block[0].data[0] = 0.25f;
+   q.block[0].data[1] = -0.5f;
+   if (mic_blocks_borrow(&q, &len) || len)
+      goto fail;
+   len = sizeof(float) + 1;
+   pcm = (const float*)mic_blocks_borrow(&q, &len);
+   if (!pcm || len != sizeof(float) || *pcm != 0.25f)
+      goto fail;
+   mic_blocks_release(&q, len);
+   len = sizeof(float);
+   pcm = (const float*)mic_blocks_borrow(&q, &len);
+   if (pcm && len == sizeof(float) && *pcm == -0.5f)
+   {
+      mic_blocks_release(&q, len);
+      return;
+   }
+fail:
+   printf("FAIL partial float sample loan\n");
+   failures++;
+}
+
+/* Inject one core notification inside a probe that returns empty. The
+ * worker must retry once without requiring another core notification. */
+static size_t empty_probe(void *d, void *m, size_t len)
+{
+   if (!retro_atomic_fetch_add_size(&cnt_waits, 1))
+      retro_eventcount_notify(&mic_driver_st.microphone.capture_park);
+   return 0;
+}
+
+static void empty_probe_case(void)
+{
+   unsigned i;
+   clocked_mic.wait_readable = empty_probe;
+   clocked_mic.bounded_device_read = true;
+   if (mic_up(32))
+   {
+      for (i = 0; i < 1000 && retro_atomic_load_acquire_size(&cnt_waits) < 2; i++)
+         usleep(1000);
+      if (retro_atomic_load_acquire_size(&cnt_waits) != 2)
+      {
+         printf("FAIL mic demand during an empty probe\n");
+         failures++;
+      }
+      mic_down();
+   }
+   else
+      failures++;
+   clocked_mic.wait_readable = mdev_wait_readable;
+   clocked_mic.bounded_device_read = false;
 }
 
 /* A menu round trip - microphone_driver_stop(), then _start() - must
@@ -1052,6 +1117,13 @@ static const void *capture_borrow(void *ctx, size_t len)
    return len <= loan->bytes ? loan->data : NULL;
 }
 
+static const void *capture_borrow_some(void *ctx, size_t *len)
+{
+   struct capture_loan *loan = (struct capture_loan*)ctx;
+   *len = MIN(*len, loan->bytes);
+   return *len ? loan->data : NULL;
+}
+
 static void capture_release(void *ctx, size_t len)
 {
    struct capture_loan *loan = (struct capture_loan*)ctx;
@@ -1097,6 +1169,13 @@ static void capture_loan_case(void)
          || last_read_buf != scratch || loan.bytes != sizeof(float))
       failures++;
    mdev_float = false;
+   last_read_buf = NULL;
+   driver.borrow_read_some = capture_borrow_some;
+   samples[0] = 0.25f;
+   if (microphone_driver_flush(&st, &mic, 16, got) != 1
+         || last_read_buf || loan.bytes || got[0] != 8192)
+      failures++;
+   driver.borrow_read_some = NULL;
 
    mic.worker_sample_size = sizeof(int16_t);
    mic.actual_params.rate = 24000;
@@ -1510,6 +1589,8 @@ int main(int argc, char **argv)
 
    free(lat_us);
    teardown_case();
+   empty_probe_case();
+   float_block_loan_case();
    resume_case();
    away_case();
    resampler_choice_case();

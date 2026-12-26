@@ -1,8 +1,29 @@
 # Procedural input overlays
 
-Open **Settings → User Interface → On-Screen Overlay → Edit Overlay** to edit a layout. Neo-Retropad is built into the frontend and includes its digital, analog, portrait, landscape and hidden pages. A saved preset is an ordinary overlay configuration file. Use **Restore Built-in Default** to select the shipped preset again. Saved copies remain available in the overlay preset browser.
+Open **Settings → User Interface → On-Screen Overlay → Edit Overlay** to open the visual layout directly. Press **Back** to return to **On-Screen Overlay**. Choose **Overlay Parameters** just below **Edit Overlay** for detailed settings. If you open **Edit Control Layout** from the parameter list, Back returns to that list. Neo-Retropad is built into the frontend and includes its digital, analog, portrait, landscape and hidden pages. A saved preset is an ordinary overlay configuration file. Use **Restore Built-in Default** to select the shipped preset again. Saved copies remain available in the overlay preset browser.
 
-In the layout canvas, select a control and drag it to move it. Drag the corner grip to resize its artwork around the center. This keeps the thumb of an analog stick centered on its travel area. To move several controls together, hold the left mouse button on empty canvas space and drag a rectangle across them. Release, then drag any highlighted control to move the selection, or press **Delete** to remove all highlighted entries. To duplicate the highlighted controls, press **Ctrl+C**, move the pointer to the destination and press **Ctrl+V**. The copies keep their spacing and are selected together. One **Undo** reverses the entire move, deletion or paste. Use the property list for precise gamepad adjustments, touch-area dimensions, shape, color, bindings and animation. **Test Press** previews the selected control's pressed transition. Use **Save Copy** to keep a separately named preset.
+In the layout canvas, select a control and drag it to move it. Drag the corner grip to resize its artwork around the center. This keeps the thumb of an analog stick centered on its travel area. Open the **…** menu by tapping the toolbar, pressing RetroPad **X** (Search), right-clicking or holding a finger still for half a second. On a control, choose **Copy** or **Remove Button** for the selection. Hold or right-click empty space and choose **Paste** or **Add Button** to place a control there. The toolbar and gamepad use the center of the layout for placement. Right-click opens the menu beside the pointer. Touch and gamepad open it at the bottom in portrait or under **…** in landscape. Tap a row or use Up/Down and OK. Tap outside or press Back to dismiss it.
+
+Choose **… → Save Overlay Copy** to keep your changes in a new .cfg file without leaving the canvas. RetroArch switches to the copy after saving. The original stays unchanged.
+
+After you make an edit, the menu offers **Undo Edit** and **Discard All Edits**. To start over without leaving the canvas, open **… → Discard All Edits** and confirm **Discard All Edits**. This restores all pages to their last saved or loaded state and clears Undo and Redo. Choose **Cancel** to keep your changes.
+
+**Add Button** opens **Shape** immediately. For an existing procedural button,
+right-click it, hold it for half a second, or select it and press RetroPad
+**X** (Search). Choose **Shape** just below **Copy**. Tap the shape name
+or press OK to open the gallery. Tap a tile or use the D-pad and OK.
+Back cancels without editing. Left and Right on the shape row still cycle
+through shapes. Adjust width and height independently with Left and Right
+or tap either half of the corresponding row. To change the outline on a
+generic shape, use **Edit Button → Appearance → Stroke Width**. The panel opens opposite the button. Changes affect
+the artwork and preserve the binding and touch area. The cyan outline
+shows the artwork and the yellow outline shows the touch bounds.
+For active buttons, adjust **Touch Area Width** and **Touch Area Height**
+independently or choose **Match Touch Area to Button** to center the touch
+area and match both dimensions in one undoable step. This keeps the
+existing radial or rectangular input shape. Press Back to close.
+
+To move several controls together, drag a rectangle from empty canvas space with a finger or the left mouse button. Release, then drag any highlighted control to move the selection, or press **Delete** to remove all highlighted entries. To duplicate the highlighted controls, press **Ctrl+C**, move the pointer to the destination and press **Ctrl+V**. The copies keep their spacing and are selected together. Use the gamepad D-pad or keyboard arrows to nudge the highlighted controls together. One **Undo Edit** reverses the entire move, deletion or paste. Open **…** again and choose **Redo Edit** in the same spot to reapply it before making another edit. In the parameter list, press Left or Right to adjust a value. With a mouse or touch, use the left half of the screen on that row to step backward and the right half to step forward. Use the property list to select a page or control, adjust position and size, change a binding, or add and remove buttons. To edit touch areas, display routing or animation, edit the saved .cfg or enable **Settings → User Interface → Show Advanced Settings**. For controls with a visible press animation, **… → Test Press** (Start) previews the selected control's press animation without sending game input. Toggle it again to preview release. Use **Save Copy** to keep a separately named preset.
 
 ## File format
 
@@ -29,9 +50,13 @@ With normalized coordinates, the descriptor fields are action, center X, center 
 
 ### Appearance
 
-Generic shapes include `circle`, `ring`, `square`, `rounded-rect` and `thumb`. The built-in preset also uses named artwork such as `button_a` and `dpad_up`.
+Choose **Edit Button → Appearance** and open **Fill Color** or **Stroke Color** with OK or a tap. Select a swatch or use Back to cancel. The checkerboard means transparent. Choose **Custom...** to edit red, green, blue and alpha. Tap **RGB / HSV** or move up from the first slider and press OK to switch between RGB and hue, saturation and value. Hue wraps at 360 degrees. Saturation and value use percentages. Alpha stays on the 0–255 scale in both modes. Drag the sliders or use Up and Down to select a channel and Left and Right to adjust it. The preview shows the color on dark and light backgrounds. Choose **Apply** to commit one edit or **Cancel** to return to the swatches. Left and Right on the color row still cycle through presets.
 
-A styled reference takes the form `@shape/kind/fill/stroke/width`. Fill and stroke each use eight hexadecimal digits in red, green, blue, alpha order. For generic shapes the width is an integer percentage of the shorter side. Named artwork retains its authored outlines and symbols. For example, `@shape/rounded-rect/282828ff/c0c0c0ff/4` draws a dark rounded rectangle with a silver border.
+**Edge Gradient** blends the stroke inward toward the fill without changing transparency. Append `/gradient` after the width or corner radius in a styled reference. **Pulse** fades the whole button to 45% of its opacity and back. It is available when press depth and other animations are inactive.
+
+Generic shapes include `capsule`, `circle`, `ring`, `square`, `rounded-rect`, `paddle-left`, `paddle-right`, `diamond`, `hexagon`, `octagon` and `thumb`. The built-in preset also uses named artwork such as `button_a` and `dpad_up`.
+
+A styled reference takes the form `@shape/kind/fill/stroke/width`. Fill and stroke each use eight hexadecimal digits in red, green, blue, alpha order. For generic shapes the width is an integer percentage of the shorter side. Named artwork retains its authored outlines and symbols. For example, `@shape/rounded-rect/282828ff/c0c0c0ff/4` draws a dark rounded rectangle with a silver border. For rounded rectangles, append an optional corner radius from 0 (square corners) to 100 (fully rounded), e.g. @shape/rounded-rect/282828ff/c0c0c0ff/4/60. Omitting it preserves the original 27% rounding. The canvas exposes Corner Radius in Shape and Appearance.
 
 | Descriptor suffix | Meaning |
 | --- | --- |
@@ -44,12 +69,81 @@ A styled reference takes the form `@shape/kind/fill/stroke/width`. Fill and stro
 
 | Descriptor suffix | Meaning |
 | --- | --- |
-| `_anim_trigger` | `press` animates toward the endpoint while held and reverses on release. `loop` repeatedly travels to the endpoint and back. Omission or `off` leaves the element static. |
+| `_anim_trigger` | `press` animates toward the endpoint while held and reverses on release. `loop` repeatedly travels to the endpoint and back. `pulse` fades over 900 ms each way at fixed size. Omission or `off` leaves the element static. |
 | `_anim_ms` | Duration of one leg in milliseconds, from 1 to 60000. The runtime default is 120 ms. |
 | `_anim_scale` | Target visual scale relative to the resting size, greater than 0 and at most 16. The default is 1. |
 | `_anim_opacity` | Target opacity multiplier from 0 to 1. The default is 1. |
 
 Motion belongs to each descriptor. Two buttons can share a texture and animate independently. The frontend updates draw geometry and opacity using elapsed time. The texture and input hitbox stay in place in memory. The overlay animation preference also controls procedural motion.
+
+### Button feel
+
+Select a control on the canvas and open **Edit Button → Button Feel**.
+Use **Press Depth** alone for an immediate digital press with a simulated
+depression. A depth of 10 shrinks the artwork to 90% of its resting size
+over 40 ms. The hitbox stays the same. A nonzero depth takes precedence
+over the animation settings above. Turning depth off restores them.
+
+To activate a digital button at half travel, use **Slide Up to Press**.
+The bottom of the hitbox is 0% and the top is 100%. Touching above the
+activation point presses immediately. Sliding below 40% releases a button
+set to 50%. Lifting always releases it. Travel measures position, not force.
+
+~~~ini
+overlay0_desc0_press_depth = 10
+overlay0_desc0_travel_threshold = 50
+~~~
+
+On an `analog_l2` or `analog_r2` pedal the same threshold sets **Haptic Tick**.
+The core still receives the full analog range. A tick requires keypress
+vibration to be enabled and supported by the device. Move back at least
+ten percentage points below the threshold or lift before triggering again.
+
+For a two-stage trigger, set **Haptic Tick** to 50% and **Digital Press**
+to 90%. The halfway tick gives tactile feedback. At 90% the pedal also
+presses the matching digital L2 or R2 button, releasing it below 80%.
+Analog pressure stays continuous. The optional `_digital_threshold`
+accepts 20–100 percent and defaults to off. The blue marker in the
+preview shows the digital threshold.
+
+Drag across **Test Travel** to preview a partial press. The marker shows
+the threshold. Release to reset. With a gamepad, use Left and Right for
+five-percent steps and Confirm to switch between full and released.
+Movable pedals follow their configured axis during the preview.
+Testing leaves the preset and game inputs unchanged.
+
+Depth accepts 0–30 percent. Slide Up to Press and Haptic Tick accept
+20–90 percent. Omit a setting or set it to zero to disable that effect.
+Turning off overlay animations leaves input thresholds active.
+
+### Leverless Arcade Controls
+
+Use separate Left, Down and Right buttons with a larger Up button below
+for thumb jumps. Hold two directions together for diagonals. The action
+rows are Y, X, R1, L1 above B, A, R2, L2. Each button can be moved,
+resized and rebound independently. The red direction buttons and black
+action buttons form one bank. Select, Menu and Start sit above it.
+
+**Leverless Extended** adds round L3 and R3 buttons on either side of Up.
+**Leverless Pro** uses wider, curved paddles for those same two inputs.
+**Leverless Compact** uses larger buttons for narrow screens. Its six
+actions are Y, X, R above B, A, L. The original layout remains available
+as **Leverless Arcade Controls**. All four include portrait and landscape
+pages.
+
+### Arcade Racing
+
+All four racing presets use horizontal left-stick steering, L2 for braking
+and R2 for acceleration. **Arcade Racing - Manual** adds two gear buttons
+above the pedals. They send RetroPad L for downshift and R for upshift.
+**Arcade Racing - Rally** keeps both gear buttons and adds a handbrake
+below the pedals on RetroPad X. Change these bindings to match the game. The original
+**Arcade Racing** keeps the space above the pedals clear.
+
+**Arcade Racing - Motorcycle** uses the Manual bindings. Drag horizontally
+to steer. The handlebars turn up to 35 degrees each way and reach full
+steering input with about 19% less thumb travel. Slide up on THROTTLE
+to accelerate and on BRAKE to slow down.
 
 ### Displays
 

@@ -43,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <retro_inline.h>
+#include <retro_endianness.h>
 #include <formats/image.h>
 #include <formats/image_cms.h>
 #include <formats/rwebp.h>
@@ -3140,6 +3141,7 @@ struct rwebp
    /* The ICCP profile to sRGB, for each row as it is finished */
    image_cms_t *cms;
    bool      rgba;
+   bool      raw_colour; /* rwebp_set_raw_colour */
 };
 
 static rwebp_t *rwebp_local_decoder(const uint8_t *data, size_t len,
@@ -3222,18 +3224,18 @@ static void rwebp_row_out(void *user, unsigned y, uint32_t *row)
 static void rwebp_lrow_out(rwebp_t *rwebp, unsigned y, uint32_t *row,
       unsigned w)
 {
+#ifdef MSB_FIRST
+   unsigned x;
+#endif
    if (rwebp->cms)
       image_cms_row(rwebp->cms, row, w, rwebp->rgba);
 #ifdef MSB_FIRST
-   unsigned x;
    for (x = 0; x < w; x++)
    {
       uint32_t v = row[x];
       row[x] = (v >> 24) | ((v >> 8) & 0xFF00u)
              | ((v << 8) & 0xFF0000u) | (v << 24);
    }
-#else
-   (void)w;
 #endif
    if (rwebp->rows->done)
       rwebp->rows->done(rwebp->rows->user, y, (const uint8_t*)row);
@@ -3310,7 +3312,8 @@ int rwebp_process_image(rwebp_t *rwebp, void **buf_data,
          else
             parsed = rw_parse(rwebp->buff_data, len, &c);
          image_cms_free(rwebp->cms);
-         rwebp->cms  = parsed ? rw_cms_new(c.iccp, c.iccps) : NULL;
+         rwebp->cms  = parsed && !rwebp->raw_colour
+            ? rw_cms_new(c.iccp, c.iccps) : NULL;
          rwebp->rgba = supports_rgba;
          if (     parsed
                && c.vp8 && c.vp8s > 0
@@ -3697,4 +3700,11 @@ bool rwebp_set_rows(rwebp_t *rwebp, const struct rwebp_rows *rows)
    rwebp->rows = rows;
    return true;
 }
+
+void rwebp_set_raw_colour(rwebp_t *rwebp, bool raw)
+{
+   if (rwebp && rwebp->phase == RWEBP_PHASE_IDLE)
+      rwebp->raw_colour = raw;
+}
+
 rwebp_t *rwebp_alloc(void) { return (rwebp_t*)calloc(1, sizeof(rwebp_t)); }

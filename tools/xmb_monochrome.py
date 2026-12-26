@@ -9,6 +9,11 @@ from collections import Counter
 from pathlib import Path
 from PIL import Image, ImageOps
 
+if __package__:
+    from .controller_geometry import ellipse, rotate_pad, rounded_box
+else:
+    from controller_geometry import ellipse, rotate_pad, rounded_box
+
 root = Path(__file__).resolve().parents[1] / "menu/drivers"
 assets = Path(sys.argv[1]) / "xmb/monochrome/png"
 
@@ -761,12 +766,6 @@ def settings_paths(name):
             yield box(120, 156, 16, 16)
 
 
-def rotate_pad(path, turns):
-    for _ in range(turns):
-        path = [(256-y, x) for x, y in path]
-    return path
-
-
 def stick_arrow():
     return (arc(118, 114, 2, 1, 2) + [(116, 96)]
             + arc(106, 94, 2, 1, 2.43) + arc(128, 66, 2, 2.43, 3.57)
@@ -778,21 +777,21 @@ def direction_paths(control):
     # Draw Up once. Rotating the whole mask also rotates its cutouts.
     if control == "DPAD":
         arm = arc(110, 62, 10, 2, 3) + arc(146, 62, 10, 3, 4) + [(156, 100)]
-        yield [point for i in range(4) for point in rotate_pad(arm, i)]
+        yield [point for i in range(4) for point in rotate_pad(arm, i, 256)]
         yield (arc(194, 110, 2, 3, 4) + arc(194, 146, 2, 0, 1)
                + [(148, 148)] + arc(146, 194, 2, 0, 1)
                + arc(110, 194, 2, 1, 2) + [(108, 148)]
                + arc(62, 146, 2, 1, 2) + arc(62, 110, 2, 2, 3))
     elif control == "BTN":
         for x, y in ((128, 72), (72, 128), (184, 128), (128, 184)):
-            yield arc(x, y, 32, 0, 4, 96)[:-1]
+            yield ellipse(x, y, 32, 32)
             if y != 72:
-                yield arc(x, y, 24, 0, 4, 80)[:-1]
+                yield ellipse(x, y, 24, 24, 80)
     else:
         from math import sqrt
         d = 36/sqrt(2)
         yield stick_arrow()
-        yield arc(128, 144, 24, 0, 4, 80)[:-1]
+        yield ellipse(128, 144, 24, 24, 80)
         yield (arc(128, 152, 40, -0.5, 2.5, 80)
                + arc(128-d, 152-d, 4, 2.5, 4.5, 16)
                + arc(128, 152, 32, 2.5, -0.5, 80)
@@ -827,14 +826,15 @@ def input_paths(key):
     elif key.startswith(("DPAD-", "STCK-", "BTN-")):
         control, direction = key.split("-")
         for path in direction_paths(control):
-            yield rotate_pad(path, "URDL".index(direction))
+            yield rotate_pad(path, "URDL".index(direction), 256)
     elif key in ("LB", "RB", "LT", "RT"):
         for path in shoulder_paths(key[1] == "T"):
             yield mirrored(path) if key[0] == "R" else path
     elif key in ("SELECT", "START"):
         for x in (64, 136):
-            yield box(x, 112, 56, 32, 16)
-        yield box(144 if key == "SELECT" else 72, 120, 40, 16, 8)
+            yield rounded_box(x, 112, x + 56, 144, 16)
+        x = 144 if key == "SELECT" else 72
+        yield rounded_box(x, 120, x + 40, 136, 8)
     elif key == "MOUSE":
         button = (curve((92, 112), (91, 85), (90, 73), (126, 72))
                   + arc(128, 88, 8, 2.84, 2) + arc(128, 96, 8, 2, 1.16)
@@ -5301,20 +5301,127 @@ def shared_ranges(drawings):
     return kept, [(name, offsets[start], count) for name, start, count in index]
 
 
+def compact_edge(dx, dy):
+    """Return a single word, or None for a two-word displacement."""
+    if -128 <= dx < 128 and -64 <= dy < 64:
+        return (dx + 128) | ((dy + 64) << 8)
+    # Words above 0x9000 and below the 0xc000 contour marker
+    # encode horizontal and vertical displacements.
+    if dy == 0 and -3584 < dx < 3584:
+        return 0x9e00 + dx
+    if dx == 0 and -2560 <= dy < 2560:
+        return 0xb600 + dy
+    return None
+
+
+def close_long_edge(contour):
+    """Leave a two-word edge to the rasterizer's implicit close."""
+    x, y, _ = contour[-1]
+    for i, (u, v, _) in enumerate(contour):
+        if compact_edge(u - x, v - y) is None:
+            return contour[i:] + contour[:i]
+        x, y = u, v
+    return contour
+
+
+def write_edges(words, pos, edges, runs):
+    """Borrow repeated fragments from earlier literal spans only."""
+    # Index pairs of complete edges, keeping two-word deltas indivisible.
+    # Publish spans only once their end is known, so a fragment can
+    # never contain another fragment or cross a contour boundary.
+    def publish(begin, end, offset):
+        for j in range(begin, end - 1):
+            key = edges[j:j + 2]
+            runs.setdefault(key, []).append((offset, edges, j, end))
+            offset += len(edges[j])
+
+    i = begin = 0
+    offset = pos + len(words)
+    while i < len(edges):
+        here = pos + len(words)
+        best = 2  # A reference itself costs two words.
+        for source, other, j, end in runs.get(edges[i:i + 2], ()):
+            if here - source >= 1 << 18:
+                continue
+            size = k = 0
+            while j + k < end and i + k < len(edges):
+                edge = edges[i + k]
+                if edge != other[j + k] or size + len(edge) > 514:
+                    break
+                size += len(edge)
+                k += 1
+            if size > best:
+                best, distance, advance = size, here - source, k
+        if best == 2:
+            words.extend(edges[i])
+            i += 1
+            continue
+        publish(begin, i, offset)
+        words.extend((0x8800 | ((best - 3) << 2) | (distance >> 16),
+                      distance & 0xffff))
+        i += advance
+        begin, offset = i, here + 2
+    publish(begin, i, offset)
+
+
+def encode_contours(drawings, rows):
+    """Keep offsets in words and counts in vertices for shared ranges."""
+    offsets, encoded, shapes, runs = {}, [], {}, {}
+    pos = vertex = 0
+    for name, points in drawings:
+        words = []
+        for contour in split_contours(points, 0, len(points)):
+            contour = close_long_edge(contour)
+            start = offsets[vertex] = pos + len(words)
+            x, y, _ = contour[0]
+            tail = []
+            for u, v, _ in contour[1:]:
+                edge = compact_edge(u - x, v - y)
+                if edge is None:
+                    # Subtract packed 13:13 coordinates so even long
+                    # edges can be shared across translated contours.
+                    delta = 0x84000000 + ((v - y) << 13) + u - x
+                    assert 0x8000 <= delta >> 16 < 0x8800
+                    tail.append((delta >> 16, delta & 0xffff))
+                else:
+                    tail.append((edge,))
+                x, y = u, v
+            # All edges after the start are relative. Only reference
+            # original contours, never translated copies.
+            x, y, _ = contour[0]
+            if len(tail) > 1 or (tail and len(tail[0]) > 1):
+                key = tuple(tail)
+                owner = shapes.get(key)
+                if owner is not None and start - owner < (1 << 19):
+                    distance = start - owner
+                    # The 13-bit y coordinate leaves three bits for distance.
+                    assert y < (1 << 13)
+                    words.extend((0xe000 | x, y | ((distance >> 16) << 13),
+                                  distance & 0xffff))
+                    vertex += len(contour)
+                    continue
+                shapes[key] = start
+            words.extend((0xc000 | x, y))
+            write_edges(words, pos, tuple(tail), runs)
+            vertex += len(contour)
+        encoded.append((name, words))
+        pos += len(words)
+    return encoded, [(name, offsets[start], count) for name, start, count in rows]
+
+
 def write_table(filename, prefix, drawings):
     drawings, rows = shared_ranges(drawings)
+    encoded, rows = encode_contours(drawings, rows)
     with filename.open("w", encoding="utf-8", newline="\n") as out:
         print("""/* Generated by tools/xmb_monochrome.py. Contours adapted from
  * https://github.com/libretro/retroarch-assets/tree/master/xmb/monochrome
  * by RetroArch assets contributors. CC BY 4.0
  * https://creativecommons.org/licenses/by/4.0/ */
-static const uint32_t PREFIX_points[] = {""".replace("PREFIX", prefix), file=out)
-        for name, points in drawings:
+static const uint16_t PREFIX_points[] = {""".replace("PREFIX", prefix), file=out)
+        for name, words in encoded:
             print("   /* %s */" % name, file=out)
-            words = [x | y << 13 | int(first) << 26
-                     for x, y, first in points]
-            for i in range(0, len(words), 6):
-                print("   " + ", ".join("0x%07xu" % v for v in words[i:i+6]) + ",", file=out)
+            for i in range(0, len(words), 8):
+                print("   " + ", ".join("0x%04x" % v for v in words[i:i+8]) + ",", file=out)
         print("};\n", file=out)
         write_index(out, prefix, rows)
     print(len(index), "icons,", sum(len(points) for _, points in drawings), "vertices")

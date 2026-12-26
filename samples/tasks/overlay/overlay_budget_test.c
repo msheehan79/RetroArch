@@ -42,6 +42,7 @@
 #include "../../../input/overlay_v2_art.h"
 #include "../../../input/overlay_v2_builtin.h"
 #include <stdio.h>
+#include <streams/image_texture_file.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -57,6 +58,7 @@
 #include <vfs/vfs_implementation.h>
 
 #include "../../../input/input_overlay.h"
+#include "../../../gfx/overlay_rotation.h"
 #include "../../../tasks/tasks_internal.h"
 
 static unsigned failures = 0;
@@ -208,10 +210,28 @@ bool image_texture_load_request(struct texture_image *img,
          ud, NULL);
 }
 
-/* Deliberately a no-op on pixels: see above. */
+void image_png_batch_release(struct image_png_batch *batch)
+{
+   (void)batch;
+}
+
+bool image_texture_load_request_sink_batch(struct image_png_batch *batch,
+      struct texture_image *img, const char *path, const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud, int *probe,
+      unsigned cap, const struct image_row_sink *sink)
+{
+   (void)batch; (void)probe; (void)cap; (void)sink;
+   return image_texture_load_request(img, path, req, should_abort, ud);
+}
+
+/* The editor lane uses owned pixels, unlike the loader's shared stubs. */
+static bool editor_lane;
+
 void image_texture_free(struct texture_image *img)
 {
-   if (check_partial_batch && img && img->pixels)
+   if (editor_lane && img)
+      free(img->pixels);
+   else if (check_partial_batch && img && img->pixels)
    {
       unsigned i;
       for (i = 0; i < tracked_count; i++)
@@ -243,6 +263,12 @@ unsigned input_config_translate_str_to_bind_id(const char *str)
       return RETRO_DEVICE_ID_JOYPAD_A;
    if (!strcmp(str, "b"))
       return RETRO_DEVICE_ID_JOYPAD_B;
+   if (!strcmp(str, "l")) return RETRO_DEVICE_ID_JOYPAD_L;
+   if (!strcmp(str, "r")) return RETRO_DEVICE_ID_JOYPAD_R;
+   if (!strcmp(str, "l2")) return RETRO_DEVICE_ID_JOYPAD_L2;
+   if (!strcmp(str, "r2")) return RETRO_DEVICE_ID_JOYPAD_R2;
+   if (!strcmp(str, "l3")) return RETRO_DEVICE_ID_JOYPAD_L3;
+   if (!strcmp(str, "r3")) return RETRO_DEVICE_ID_JOYPAD_R3;
    return RARCH_BIND_LIST_END;
 }
 
@@ -299,6 +325,7 @@ void RARCH_DBG(const char *fmt, ...) { }
 
 static char fixture_dir[256];
 
+static bool check_capsule;
 static bool check_secondary;
 static bool disable_motion;
 static bool check_eightway;
@@ -316,11 +343,20 @@ static bool write_fixture(const char *path, unsigned overlays,
    if (!f)
       return false;
 
+   if (check_targets)
+      fputs("overlay_format_version = 2\noverlay0_rotation_target = portrait\n"
+            "overlay1_rotation_target = missing\noverlay2_rotation_target = landscape\n", f);
+   if (check_capsule)
+      fputs("overlay_format_version = 2\noverlay0_aspect_ratio = 1\n"
+            "overlay0_desc0_visual_scale_x = 3\noverlay0_desc1_visual_scale_y = 3\n"
+            "overlay0_desc2_visual_scale_x = 3\noverlay0_desc0_anim_trigger = pulse\n", f);
    if (check_secondary)
       fputs("overlay_format_version = 2\noverlay0_display = secondary\n"
             "overlay0_desc0_visual_scale_x = 1.5\n"
             "overlay0_desc0_visual_scale_y = 0.5\n"
             "overlay0_desc0_anim_trigger = press\n"
+            "overlay0_desc1_press_depth = 15\n"
+            "overlay0_desc1_travel_threshold = 50\n"
             "overlay0_desc0_anim_ms = 80\n"
             "overlay0_desc0_anim_scale = 1.5\n"
             "overlay0_desc0_anim_opacity = 0.5\n", f);
@@ -337,7 +373,7 @@ static bool write_fixture(const char *path, unsigned overlays,
          fprintf(f, "overlay%u_rect = \"0.125,0.25,0.5,0.75\"\n", o);
       else
          fprintf(f, "overlay%u_rect = \"0.0,0.0,1.0,1.0\"\n", o);
-      if (check_bindings)
+      if (check_bindings || !descs)
          fprintf(f, "overlay%u_normalized = true\n", o);
       else
          fprintf(f, "overlay%u_overlay = img.png\n", o);
@@ -371,6 +407,7 @@ static bool write_fixture(const char *path, unsigned overlays,
             fprintf(f, "overlay%u_desc%u = \"a,0.5,0.5,rect,0.1,0.1\"\n",
                   o, d);
          fprintf(f, "overlay%u_desc%u_overlay = %s\n", o, d,
+               check_capsule ? "@shape/capsule/282828ff/40bafaff/4/gradient" :
                check_secondary ? "@shape/ring" : "img.png");
       }
    }
@@ -419,10 +456,130 @@ static void overlay_cb(retro_task_t *task, void *task_data,
    if (!data)
       return;
 
-   if (strcmp(data->overlay_path, OVERLAY_V2_BUILTIN_PATH) == 0)
+   if (overlay_builtin_find(data->overlay_path))
    {
-      CHECK(data->size == 12 && data->image_count == 31,
+      bool neo = !strcmp(data->overlay_path, OVERLAY_V2_BUILTIN_PATH);
+      unsigned sticks = overlay_builtin_find(data->overlay_path)->sticks;
+      bool c_stick = !strcmp(data->overlay_path, "builtin:gamecube") ||
+            !strcmp(data->overlay_path, "builtin:3ds");
+      bool leverless = !strncmp(data->overlay_path, "builtin:leverless", 17);
+      bool pro = !strcmp(data->overlay_path, "builtin:leverless-pro");
+      bool compact = !strcmp(data->overlay_path, "builtin:leverless-compact");
+      bool ws = !strcmp(data->overlay_path, "builtin:wswan");
+      bool second = ws || !strcmp(data->overlay_path, "builtin:virtual-boy");
+      CHECK(neo ? data->size == 12 && data->image_count == 31 :
+            data->size == 2 && data->image_count == (leverless ? (pro ? 7 : 5) :
+               data->overlays[0].size - (sticks == 2 ? (c_stick ? 2 : 3) : second ? 2 : 1)),
             "built-in pages or shared shape textures missing");
+      CHECK(data->size && (data->overlays[0].flags & OVERLAY_HAS_SHAPES)
+            && (data->overlays[0].flags & OVERLAY_TAKES_INPUT),
+            "procedural D-pad page missing control flags");
+      if (!neo)
+         for (i = 0; i < data->size; i++)
+         {
+            unsigned j;
+            struct overlay *ol = data->overlays + i;
+            if (leverless)
+            {
+               const struct overlay_desc *d = ol->descs;
+               CHECK(ol->size >= 13 && d[0].y < d[8].y && d[3].y == d[4].y &&
+                     d[5].y > d[4].y && d[6].x > d[5].x && d[6].x < d[compact ? 10 : 11].x &&
+                     d[6].y > d[compact ? 10 : 11].y && d[6].range_x > d[5].range_x &&
+                     d[7].x - d[5].x < 2.5f * d[5].range_x, "leverless key bank");
+            }
+            for (j = 0; j < ol->size; j++)
+            {
+               const struct overlay_desc *d = ol->descs + j;
+               if (leverless && j >= 3)
+               {
+                  unsigned k;
+                  CHECK(d->type == OVERLAY_TYPE_BUTTONS && d->hitbox == OVERLAY_HITBOX_RADIAL
+                        && d->reach_right > 0, "leverless button must take direct input");
+                  for (k = 0; k < j; k++)
+                  {
+                     const struct overlay_desc *other = ol->descs + k;
+                     CHECK(fabsf(d->x - other->x) >= d->range_x + other->range_x ||
+                           fabsf(d->y - other->y) >= d->range_y + other->range_y,
+                           "overlapping leverless controls");
+                  }
+               }
+               CHECK(d->x >= d->range_x && d->x + d->range_x <= 1.0f &&
+                     d->y >= d->range_y && d->y + d->range_y <= 1.0f,
+                     "control outside gamepad bounds");
+            }
+         }
+      if (second)
+         for (i = 0; i < data->size; i++)
+         {
+            struct overlay *ol = data->overlays + i;
+            unsigned n = ws ? 7 : 8;
+            overlay_eightway_config_t *e = ol->size > n ? ol->descs[n].eightway_config : NULL;
+            CHECK(e && BIT256_GET(e->up_left, ws ? RETRO_DEVICE_ID_JOYPAD_R2 : RETRO_DEVICE_ID_JOYPAD_L2)
+                  && BIT256_GET(e->up_left, ws ? RETRO_DEVICE_ID_JOYPAD_L : RETRO_DEVICE_ID_JOYPAD_R2)
+                  && BIT256_GET(e->down_right, ws ? RETRO_DEVICE_ID_JOYPAD_L2 : RETRO_DEVICE_ID_JOYPAD_L3)
+                  && BIT256_GET(e->down_right, ws ? RETRO_DEVICE_ID_JOYPAD_R : RETRO_DEVICE_ID_JOYPAD_R3)
+                  && !BIT256_GET(e->up_left, RETRO_DEVICE_ID_JOYPAD_UP), "secondary pad directions");
+         }
+      if (!strcmp(data->overlay_path, "builtin:arcade-racing") ||
+            !strcmp(data->overlay_path, "builtin:arcade-racing-manual") ||
+            !strcmp(data->overlay_path, "builtin:arcade-racing-rally") ||
+            !strcmp(data->overlay_path, "builtin:arcade-racing-bike"))
+         for (i = 0; i < data->size; i++)
+         {
+            struct overlay_desc *d = data->overlays[i].descs;
+            struct overlay_desc *wheel = d + 10;
+            unsigned k;
+            float v[8];
+            float h = i ? -0.5f : 0.5f;
+            /* A clockwise quarter turn sends top-left to top-right.
+             * Exercise both viewport Y directions with unequal scales. */
+            overlay_rotate_quad(0.25f, 0.5f, 0.25f, h, 1.57079633f,
+                  v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7);
+            CHECK(fabsf(v[0] - 0.5f) < 0.00001f && fabsf(v[1] - 0.5f) < 0.00001f &&
+                  fabsf(v[2] - 0.5f) < 0.00001f && fabsf(v[3] - 0.5f - h) < 0.00001f &&
+                  fabsf(v[4] - 0.25f) < 0.00001f && fabsf(v[5] - 0.5f) < 0.00001f &&
+                  fabsf(v[6] - 0.25f) < 0.00001f && fabsf(v[7] - 0.5f - h) < 0.00001f,
+                  "wheel rotation changed centre or aspect");
+            CHECK(wheel->rotation_range == (!strcmp(data->overlay_path, "builtin:arcade-racing-bike") ? 35 : 125) && !d[11].reach_right &&
+                  wheel->type == OVERLAY_TYPE_ANALOG_LEFT &&
+                  (wheel->flags & OVERLAY_DESC_HORIZONTAL) &&
+                  (wheel->flags & OVERLAY_DESC_RANGE_MOD_EXCLUSIVE) &&
+                  !input_overlay_steer(wheel, 0.34f, true) &&
+                  input_overlay_steer(wheel, 0.99f, false) == 32767 &&
+                  input_overlay_steer(wheel, 0.01f, false) == -32767 &&
+                  !input_overlay_steer(wheel, 0.18f, true), "steering capture");
+            for (k = 12; k <= 13; k++)
+            {
+               struct overlay_desc *p = d + k;
+               CHECK(p->type == (k == 12 ? OVERLAY_TYPE_ANALOG_L2 : OVERLAY_TYPE_ANALOG_R2)
+                     && p->hitbox == OVERLAY_HITBOX_RECT &&
+                     input_overlay_pedal(p, 0, p->range_y) == 0 &&
+                     input_overlay_pedal(p, 0.3f, 0) == 16383 &&
+                     input_overlay_pedal(p, 0, -2 * p->range_y) == 32767,
+                     "independent inverted racing pedal");
+            }
+         }
+      if (sticks == 1)
+         for (i = 0; i < data->size; i++)
+         {
+            struct overlay *ol = data->overlays + i;
+            CHECK(ol->size >= 2 && ol->descs[ol->size - 1].type == OVERLAY_TYPE_ANALOG_LEFT
+                  && (ol->descs[ol->size - 1].flags & OVERLAY_DESC_MOVABLE)
+                  && ol->descs[ol->size - 1].reach_right == 1.75f,
+                  "missing movable left thumb");
+         }
+      if (sticks == 2)
+         for (i = 0; i < data->size; i++)
+         {
+            struct overlay *ol = data->overlays + i;
+            unsigned n = ol->size;
+            CHECK(n >= 4 && ol->descs[n-3].type == OVERLAY_TYPE_ANALOG_LEFT
+                  && ol->descs[n-1].type == OVERLAY_TYPE_ANALOG_RIGHT
+                  && (ol->descs[n-3].flags & OVERLAY_DESC_MOVABLE)
+                  && (ol->descs[n-1].flags & OVERLAY_DESC_MOVABLE)
+                  && ol->descs[n-3].reach_right == 1.75f
+                  && ol->descs[n-1].reach_up == 1.75f, "invalid stick layout");
+         }
       for (i = 0; i < data->image_count; i++)
       {
          struct texture_image *img = (struct texture_image*)
@@ -431,14 +588,35 @@ static void overlay_cb(retro_task_t *task, void *task_data,
          free(img->pixels);
       }
    }
+   if (check_capsule && data->size == 1)
+   {
+      struct overlay *ol = data->overlays;
+      CHECK(ol->motions && ol->motions[0].loop && ol->motions[0].duration_ms == 900 &&
+            ol->motions[0].opacity == 0.45f, "pulse preset");
+      CHECK(ol->load_images_size == 4, "missing capsule controls");
+      if (ol->load_images_size == 4)
+      {
+         struct texture_image *wide = &ol->load_images[1], *tall = &ol->load_images[2];
+         CHECK(wide->width > wide->height && tall->width < tall->height &&
+               wide->pixels == ol->load_images[3].pixels && wide->pixels != tall->pixels,
+               "capsules must share only matching aspect ratios");
+         if (wide->pixels != tall->pixels)
+            free(tall->pixels);
+         free(wide->pixels);
+      }
+   }
    if (check_secondary && data->size == 1)
    {
       struct overlay *ol = data->overlays;
       CHECK(ol->flags & OVERLAY_SECONDARY_DISPLAY, "missing secondary target");
-      CHECK(disable_motion ? !ol->motions :
-            ol->motions && ol->motions[0].duration_ms == 80
-            && ol->motions[0].scale == 1.5f && ol->motions[0].opacity == 0.5f
-            && !ol->motions[1].duration_ms, "per-instance animation parsing");
+      CHECK(ol->motions && (ol->flags & OVERLAY_HAS_TRAVEL) &&
+            ol->motions[1].threshold == 50, "travel must survive disabled animations");
+      CHECK(ol->motions && (disable_motion ?
+            (!ol->motions[0].duration_ms && !ol->motions[1].duration_ms) :
+            (ol->motions[0].duration_ms == 80 &&
+             ol->motions[0].scale == 1.5f && ol->motions[0].opacity == 0.5f &&
+             ol->motions[1].depth == 15 && ol->motions[1].duration_ms == 40)),
+            "per-instance animation parsing");
       CHECK(ol->load_images_size == 3, "missing generated controls");
       CHECK(ol->size == 2 && ol->descs[0].range_x == ol->descs[1].range_x
             && ol->descs[0].range_y == ol->descs[1].range_y
@@ -459,8 +637,22 @@ static void overlay_cb(retro_task_t *task, void *task_data,
    }
    if (check_targets && data->size == 3)
    {
+      unsigned target = 99;
+      struct overlay page = data->overlays[0];
       unsigned flags = OVERLAY_DESC_TARGET_PORTRAIT | OVERLAY_DESC_TARGET_LANDSCAPE;
       CHECK(data->active == data->overlays, "wrong initial page");
+      CHECK(data->overlays[0].rotation_target == 3 && !data->overlays[1].rotation_target &&
+            data->overlays[2].rotation_target == 1, "wrong explicit rotation target");
+      CHECK(!input_overlay_rotation_destination(&page, OVERLAY_ORIENTATION_LANDSCAPE, &target)
+            && target == 99, "rotation should stay on a matching page");
+      CHECK(input_overlay_rotation_destination(&data->overlays[2], OVERLAY_ORIENTATION_LANDSCAPE,
+            &target) && target == 0, "rotation to first page failed");
+      page.rotation_target = 2;
+      CHECK(input_overlay_rotation_destination(&page, OVERLAY_ORIENTATION_PORTRAIT, &target)
+            && target == 1, "explicit rotation must win over the button");
+      page.rotation_target = 0;
+      CHECK(input_overlay_rotation_destination(&page, OVERLAY_ORIENTATION_PORTRAIT, &target)
+            && target == 2, "default rotation should use the original button");
       CHECK(data->image_count == 1
             && data->image_list[0].image == data->overlays[0].load_images,
             "shared background must use the first page slot");
@@ -967,6 +1159,77 @@ static void lane_motion_time(void)
 {
    struct overlay_v2_motion m;
    memset(&m, 0, sizeof(m));
+   {
+      input_overlay_state_t state, old;
+      struct overlay page;
+      uint32_t released = 1u << RETRO_DEVICE_ID_JOYPAD_R2;
+      memset(&page, 0, sizeof(page));
+      page.flags = OVERLAY_HAS_TRAVEL;
+      page.size = 1;
+      page.motions = &m;
+      memset(&state, 0, sizeof(state));
+      m.digital_threshold = 90;
+      m.travel = state.triggers[1] = 16383;
+      input_overlay_trigger_click(&state, &m, OVERLAY_TYPE_ANALOG_R2);
+      CHECK(!BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_R2) &&
+            state.triggers[1] == 16383, "half travel must stay analog");
+      m.travel = state.triggers[1] = 30000;
+      input_overlay_trigger_click(&state, &m, OVERLAY_TYPE_ANALOG_R2);
+      CHECK(BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_R2) &&
+            !BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_L2) &&
+            state.triggers[1] == 30000, "digital click changed pressure");
+      BIT256_CLEAR_ALL(state.buttons);
+      m.travel = 27000;
+      CHECK(!input_overlay_trigger_click(&state, &m, OVERLAY_TYPE_ANALOG_R2),
+            "held trigger repeated click");
+      CHECK(BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_R2), "trigger chatter");
+      old = state;
+      BIT256_CLEAR_ALL(state.buttons);
+      m.travel = 25000;
+      input_overlay_trigger_click(&state, &m, OVERLAY_TYPE_ANALOG_R2);
+      CHECK(!BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_R2), "trigger release");
+      CHECK(!input_overlay_feedback_changed(&state, &old, released),
+            "trigger release vibrated");
+      BIT256_SET(state.buttons, RETRO_DEVICE_ID_JOYPAD_X);
+      CHECK(input_overlay_feedback_changed(&state, &old, released),
+            "handbrake click lost on trigger release");
+      BIT256_CLEAR_ALL(state.buttons);
+      BIT256_SET(state.buttons, 33);
+      CHECK(input_overlay_feedback_changed(&state, &old, released),
+            "command lost on trigger release");
+      BIT256_CLEAR_ALL(state.buttons);
+      m.digital_threshold = 100;
+      m.travel = 32767;
+      input_overlay_trigger_click(&state, &m, OVERLAY_TYPE_ANALOG_L2);
+      CHECK(BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_L2), "left trigger full lock");
+      m.latched = true;
+      m.depth = 15;
+      m.visual_scale = 0.85f;
+      input_overlay_reset_travel(&page);
+      CHECK(!m.latched && !m.digital_pressed && !m.travel &&
+            m.visual_scale == 1.0f && m.digital_threshold == 100,
+            "cached page retained a pressed trigger");
+      m.travel = 31000;
+      BIT256_CLEAR_ALL(state.buttons);
+      input_overlay_trigger_click(&state, &m, OVERLAY_TYPE_ANALOG_L2);
+      CHECK(!BIT256_GET(state.buttons, RETRO_DEVICE_ID_JOYPAD_L2),
+            "new touch inherited the previous trigger latch");
+   }
+   m.threshold = 50;
+   m.travel = 15000;
+   CHECK(!overlay_v2_detent(&m) && !m.latched, "early threshold");
+   m.travel = 16383;
+   CHECK(overlay_v2_detent(&m) && m.latched, "half travel");
+   m.travel = 15000;
+   CHECK(!overlay_v2_detent(&m) && m.latched, "threshold chatter");
+   m.travel = 32767;
+   CHECK(!overlay_v2_detent(&m) && m.latched, "duplicate tick");
+   m.travel = 12000;
+   CHECK(!overlay_v2_detent(&m) && !m.latched, "release threshold");
+   m.travel = 32767;
+   CHECK(overlay_v2_detent(&m), "detent must re-arm");
+   m.travel = 0;
+   CHECK(!overlay_v2_detent(&m) && !m.latched, "lift");
    m.duration_ms = 80;
    m.scale = 1.5f;
    m.opacity = 0.5f;
@@ -988,6 +1251,70 @@ static void lane_motion_time(void)
    CHECK(m.visual_scale == 1.0f, "loop long pause");
 }
 
+static void lane_preferred_gamepad(void)
+{
+   static const char sega[] = "Sega - Master System - Mark III|Sega - Mega Drive - Genesis";
+   static const char gb[] = "Nintendo - Game Boy|Nintendo - Game Boy Color";
+   static const char snes[] = "Nintendo - Super Nintendo Entertainment System|Nintendo - Sufami Turbo|Nintendo - Satellaview";
+   static const char *const cases[][4] = {
+      { "Nintendo - Game Boy Color.lpl", sega, "md", "builtin:game-boy" },
+      { "Sony - PlayStation", NULL, "bin", "builtin:playstation" },
+      { NULL, "Sony - PlayStation 2", "bin", OVERLAY_V2_BUILTIN_PATH },
+      { NULL, gb, "zip", "builtin:game-boy" },
+      { NULL, snes, NULL, "builtin:snes" },
+      { "Custom.lpl", sega, "MD", "builtin:genesis" },
+      { NULL, sega, "sms", "builtin:sms" },
+      { NULL, sega, "bin", OVERLAY_V2_BUILTIN_PATH },
+      { NULL, sega, "gbc", OVERLAY_V2_BUILTIN_PATH },
+      { NULL, "Unknown|Nintendo - Game Boy", "zip", OVERLAY_V2_BUILTIN_PATH },
+      { NULL, "Nintendo - Game Boy|Nintendo - Game Boy Advance", "gba", "builtin:gba" },
+      { "Nintendo - Family Computer Disk System.lpl", NULL, "fds", "builtin:nes" },
+      { NULL, "Nintendo - Nintendo Entertainment System", "zip", "builtin:nes" },
+      { NULL, "Sega - Game Gear", "gg", "builtin:sms" },
+      { NULL, "NEC - PC Engine SuperGrafx|NEC - PC Engine - TurboGrafx 16|NEC - PC Engine CD - TurboGrafx-CD", "chd", "builtin:pce" },
+      { NULL, "SNK - Neo Geo Pocket|SNK - Neo Geo Pocket Color", "zip", "builtin:ngp" },
+      { "Atari - Lynx.lpl", NULL, "lnx", "builtin:lynx" },
+      { "FBNeo - Arcade Games.lpl", NULL, "zip", "builtin:arcade-6" },
+      { NULL, "MAME 2003-Plus", "zip", "builtin:arcade-6" },
+      { NULL, "MAME - Software List", "zip", OVERLAY_V2_BUILTIN_PATH },
+      { NULL, "Nintendo - Nintendo 64|Nintendo - Nintendo 64DD", "zip", "builtin:n64" },
+      { NULL, "Sega - Dreamcast|Sega - Naomi", "gdi", "builtin:dreamcast" },
+      { NULL, "Sega - Dreamcast|Sega - Naomi", "chd", OVERLAY_V2_BUILTIN_PATH },
+      { "Sega - Dreamcast.lpl", "Sega - Dreamcast|Sega - Naomi", "chd", "builtin:dreamcast" },
+      { NULL, "Sega - Saturn", "chd", "builtin:saturn" },
+      { NULL, "Sony - PlayStation Portable", "iso", "builtin:psp" },
+      { NULL, "Nintendo - GameCube|Nintendo - Wii", "gcm", "builtin:gamecube" },
+      { NULL, "Nintendo - GameCube|Nintendo - Wii", "iso", OVERLAY_V2_BUILTIN_PATH },
+      { "Nintendo - GameCube.lpl", "Nintendo - GameCube|Nintendo - Wii", "rvz", "builtin:gamecube" },
+      { NULL, "Nintendo - Nintendo DS|Nintendo - Nintendo DS (Download Play)|Nintendo - Nintendo DSi|Nintendo - Nintendo DSi Decrypted|Nintendo - Nintendo DSi (Digital)", "zip", "builtin:ds" },
+      { NULL, "Nintendo - Nintendo 3DS", "3ds", "builtin:3ds" },
+      { "Atari - 2600.lpl", NULL, "bin", "builtin:2600" },
+      { NULL, "Atari - 7800", "a78", "builtin:7800" },
+      { NULL, "GCE - Vectrex", "vec", "builtin:vectrex" },
+      { NULL, "Bandai - WonderSwan|Bandai - WonderSwan Color", "zip", "builtin:wswan" },
+      { NULL, "Nintendo - Virtual Boy", "vb", "builtin:virtual-boy" },
+      { "Nintendo - Pokemon Mini.lpl", NULL, "min", "builtin:pokemini" },
+      { "SNK - Neo Geo.lpl", "FBNeo - Arcade Games", "zip", "builtin:neogeo" },
+      { NULL, "SNK - Neo Geo CD", "chd", "builtin:neogeo" },
+      { NULL, "NEC - PC-FX", "cue", "builtin:pcfx" },
+      { NULL, "The 3DO Company - 3DO", "iso", "builtin:3do" },
+      { NULL, "GamePark - GP32", "fxe", "builtin:gp32" },
+      { NULL, NULL, NULL, OVERLAY_V2_BUILTIN_PATH }
+   };
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(cases); i++)
+   {
+      const char *path = overlay_builtin_preferred(OVERLAY_V2_BUILTIN_PATH,
+            cases[i][0], cases[i][1], cases[i][2]);
+      CHECK(path && overlay_builtin_find(path) && !strcmp(path, cases[i][3]),
+            "incorrect automatic gamepad");
+   }
+   CHECK(!overlay_builtin_preferred("custom.cfg", NULL, gb, "gb"),
+         "file preset lost named overlay lookup");
+   CHECK(!strcmp(overlay_builtin_preferred("builtin:dual-analog", NULL, gb, "gb"),
+            "builtin:dual-analog"), "explicit built-in gamepad was replaced");
+}
+
 static void lane_shape_style(void)
 {
    const char *ref = "@shape/rounded-rect/e12f5780/192736ff/6";
@@ -999,7 +1326,36 @@ static void lane_shape_style(void)
    CHECK(input_overlay_v2_style_parse(ref, &style)
          && input_overlay_v2_style_format(&style, round_trip, sizeof(round_trip))
          && !strcmp(ref, round_trip), "style round trip failed");
-   CHECK(!input_overlay_v2_style_parse("@shape/square/1234", &style)
+   CHECK(style.radius == 27 && !style.gradient, "legacy radius changed");
+   {
+      struct texture_image a = {0}, b = {0};
+      CHECK(input_overlay_v2_render_art_sized(&a, "capsule/161c32ff/ff7182ff/3", 160, 64)
+            && input_overlay_v2_render_art_sized(&b, "capsule/161c32ff/ff7182ff/3/gradient", 160, 64),
+            "capsule rendering failed");
+      if (a.pixels && b.pixels)
+      {
+         CHECK(!a.pixels[0] && a.pixels[3 * 160 + 32] && a.pixels[32 * 160 + 3]
+               && !a.pixels[8 * 160 + 8], "capsule end contour");
+         CHECK(a.pixels[32 * 160 + 80] == b.pixels[32 * 160 + 80] &&
+               a.pixels[8 * 160 + 80] != b.pixels[8 * 160 + 80], "gradient coverage");
+         for (i = 0; i < 160 * 64; i++)
+            CHECK((a.pixels[i] >> 24) == (b.pixels[i] >> 24), "gradient changed alpha");
+      }
+      free(a.pixels);
+      free(b.pixels);
+      memset(&a, 0, sizeof(a));
+      CHECK(input_overlay_v2_render_art_sized(&a, "capsule", 3100, 3100)
+            && !a.pixels[0] && a.pixels[1550 * 3100 + 1550], "large capsule coverage");
+      free(a.pixels);
+   }
+   style.radius = 75;
+   CHECK(input_overlay_v2_style_format(&style, round_trip, sizeof(round_trip))
+         && input_overlay_v2_style_parse(round_trip, &style) && style.radius == 75,
+         "radius round trip failed");
+   CHECK(!input_overlay_v2_style_parse("rounded-rect/ffffffff/00ff00ff/4/101", &style)
+         && !input_overlay_v2_style_parse("rounded-rect/ffffffff/00ff00ff/4/", &style)
+         && !input_overlay_v2_style_parse("circle/ffffffff/00ff00ff/4/50", &style)
+         && !input_overlay_v2_style_parse("@shape/square/1234", &style)
          && !input_overlay_v2_style_parse("circle/ffffffff/00ff00ff/101", &style),
          "malformed styles accepted");
    for (i = 0; i < 2; i++)
@@ -1039,8 +1395,12 @@ int main(void)
       return 1;
    }
 
+   lane_preferred_gamepad();
    lane_shape_style();
    lane_motion_time();
+   run_load(2, 0, 0);
+   CHECK(loaded_overlays == 2 && !loaded_descs && !images_loaded,
+         "blank pages must load without controls or artwork");
    check_bindings = true;
    run_load(1, 2, 0);
    CHECK(loaded_descs == 2, "binding descriptors missing");
@@ -1070,6 +1430,9 @@ int main(void)
    missing_target = false;
    check_targets = false;
 
+   check_capsule = true;
+   run_load(1, 3, 0);
+   check_capsule = false;
    check_secondary = true;
    run_load(1, 2, 0);
    CHECK(loaded_descs == 2, "secondary page missing");
@@ -1087,7 +1450,25 @@ int main(void)
    task_queue_deinit();
    CHECK(loaded_overlays == 12 && loaded_descs == 304 && !images_loaded,
          "built-in controls incomplete or required external images");
+   {
+      static const unsigned expected[] = {304, 20, 28, 28, 28, 28, 20, 44, 44, 24, 20, 18, 20, 18, 20, 36, 32, 30, 32, 40, 30, 40, 34, 22, 20, 28, 34, 22, 24, 28, 26, 24, 28, 32, 34, 32, 30, 34, 34, 26};
+      unsigned pad;
+      for (pad = 1; pad < ARRAY_SIZE(overlay_builtin_pads); pad++)
+      {
+         loaded_overlays = loaded_descs = images_loaded = 0;
+         task_queue_init(false, NULL);
+         CHECK(task_push_overlay_load_default(overlay_cb, overlay_builtin_pads[pad].path,
+                  0, NULL), "built-in gamepad unavailable");
+         while (queue_busy())
+            task_queue_check();
+         task_queue_deinit();
+         CHECK(loaded_overlays == 2 && loaded_descs == expected[pad]
+               && !images_loaded, "gamepad pages incomplete or required external images");
+      }
+   }
+   editor_lane = true;
    CHECK(overlay_editor_test(fixture_dir), "editor round trip");
+   editor_lane = false;
    snprintf(cmd, sizeof(cmd), "rm -rf %s", fixture_dir);
    if (system(cmd) != 0) { }
 

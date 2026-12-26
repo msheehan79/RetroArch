@@ -39,15 +39,30 @@ run() {
 
 src='\.(c|h|m|mm|cpp|cc|cxx|hpp|inl)$'
 
+if has '\.(h|hpp|inl)$|^tools/qt_keyword_check\.sh$' && command -v "${CXX:-g++}" >/dev/null 2>&1; then
+   run "Qt companion header keywords" sh tools/qt_keyword_check.sh
+fi
+
 if has "$src"; then
    run "Windows SDK macro names" $PY tools/win_macro_names_check.py
    run "overlapping copies" tools/check.sh tools/overlap_copy_check.c
    run "extern C prototypes" tools/check.sh tools/extern_c_prototype_check.c
 fi
 
-if has '^(menu/menu_driver\.c|libretro-common/file/file_watch\.c|tools/msvc2005_types_check\.py)$' \
-      && [ "$(uname -s)" = Linux ] && command -v clang >/dev/null 2>&1; then
-   run "VC8 conversion checks" $PY tools/msvc2005_types_check.py
+if has "$src|\.inc$|^Makefile\.griffin$|^tools/msvc2005_types_check\.py$"; then
+   if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null 2>&1 &&
+         command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+      run "VC8 Griffin conversion checks" $PY tools/msvc2005_types_check.py --griffin
+   else
+      echo "precommit: VC8 Griffin scan skipped (needs Linux, Clang and i686 MinGW)"
+      if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null 2>&1; then
+         run "VC8 conversion checks" $PY tools/msvc2005_types_check.py
+      fi
+   fi
+fi
+
+if has '^(gfx/(common|drivers)/.*\.(h|hlsl|inc|dxbc|dxil|cso|json)$|gfx/drivers_shader/video_hdr\.inc|tools/d3d_shader_)'; then
+   run "D3D shaders compiled of these sources" $PY tools/d3d_shader_embed.py --check --output gfx/common/d3d_builtin_data.h
 fi
 
 if has '^(gfx|libretro-common/vulkan)/'; then

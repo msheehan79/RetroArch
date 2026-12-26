@@ -38,6 +38,7 @@
 #include <string/stdstring.h>
 
 #include "../../../runloop.h"
+#include "../../../nfc/nfc_reader.h"
 #include "../../../record/record_driver.h"
 #ifdef HAVE_MICROPHONE
 #include "../../../audio/microphone_driver.h"
@@ -49,7 +50,9 @@
 #include "../../../configuration.h"
 #include "../../../file_path_special.h"
 #include "../../../input/overlay_v2_builtin.h"
+#include "../../../paths.h"
 #include "../../../retroarch.h"
+#include "../../../list_special.h"
 #include "../../../setting_list.h"
 #include "../../../menu/menu_defines.h"
 #include "../../../menu/menu_setting.h"
@@ -94,6 +97,29 @@ static void *harness_init(const video_info_t *video)
    return ret;
 }
 
+static void lane_icon_resolution(void)
+{
+   unsigned i;
+   rarch_setting_t *s = menu_setting_find_enum(MENU_ENUM_LABEL_MENU_ICON_RESOLUTION);
+   CHECK(s && s->type == ST_UINT && s->cmd_trigger_idx == CMD_EVENT_REINIT,
+         "icon resolution must rebuild menu textures");
+   if (!s)
+      return;
+   CHECK(setting_uint_get(s) == 0, "icon resolution defaults to Auto");
+   for (i = 1; i <= 3; i++)
+   {
+      char label[32], expected[32];
+      unsigned before = inits;
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      s->actions->repr(s, label, sizeof(label));
+      snprintf(expected, sizeof(expected), "%u px", 32u << i);
+      CHECK(setting_uint_get(s) == i && !strcmp(label, expected)
+            && inits == before + 1, "icon resolution %u applied once", i);
+   }
+   menu_action_handle_setting(s, 0, MENU_ACTION_START, false);
+   CHECK(setting_uint_get(s) == 0, "Start restores automatic icon sizing");
+}
+
 /* Presses a row with OK, right, left and Start; each press has to
  * move the setting and bring the video driver up once. */
 static void lane(enum msg_hash_enums idx, const char *name, bool apply_auto)
@@ -114,7 +140,7 @@ static void lane(enum msg_hash_enums idx, const char *name, bool apply_auto)
          "fixture: %s %s its command by itself", name,
          apply_auto ? "no longer applies" : "now applies");
    /* Three flips leave it off its default, for Start to reset. */
-   CHECK(*s->value.target.boolean == s->default_value.boolean,
+   CHECK(*s->value.target.boolean == s->data.number.initial.boolean,
          "fixture: %s does not start at its default", name);
 
    for (i = 0; i < 4; i++)
@@ -146,12 +172,12 @@ static void lane_start_picks(enum msg_hash_enums idx, const char *name)
    if (!s)
       return;
    CHECK(s->type == ST_UINT, "fixture: %s is not an unsigned setting", name);
-   *s->value.target.unsigned_integer = s->default_value.unsigned_integer + 1;
+   *s->value.target.unsigned_integer = s->data.number.initial.unsigned_integer + 1;
    before                            = inits;
 
    menu_action_handle_setting(s, 0, MENU_ACTION_START, false);
 
-   CHECK(*s->value.target.unsigned_integer == s->default_value.unsigned_integer,
+   CHECK(*s->value.target.unsigned_integer == s->data.number.initial.unsigned_integer,
          "%s, Start: the setting was not reset", name);
    CHECK(inits - before == 1,
          "%s, Start: the video driver was initialised %u times, want 1",
@@ -159,44 +185,33 @@ static void lane_start_picks(enum msg_hash_enums idx, const char *name)
 }
 
 #ifdef HAVE_OVERLAY
-/* The bundled presets a mobile build resets to; file_path_special.h
- * names them on mobile only */
+#define OVERLAY_DEFAULT OVERLAY_V2_BUILTIN_PATH
 #ifdef RARCH_MOBILE
-#define OVERLAY_DEFAULT     OVERLAY_V2_BUILTIN_PATH
 #define OSK_OVERLAY_DEFAULT FILE_PATH_DEFAULT_OSK_OVERLAY
 #else
-#define OVERLAY_DEFAULT     NULL
 #define OSK_OVERLAY_DEFAULT NULL
 #endif
 
-/* Start on an overlay preset row restores what a fresh configuration
- * has: on mobile, where touch devices have no other controls, the
- * bundled preset under the overlay directory; elsewhere none. The
- * row's default string is the directory its file browser opens in,
- * which is no preset. A tree built with CFLAGS=-DRARCH_MOBILE runs
- * the mobile half. */
 static void lane_overlay_preset_start(enum msg_hash_enums idx,
-      const char *name, const char *mobile_default)
+      const char *name, const char *preset_default)
 {
    char want[PATH_MAX_LENGTH];
    rarch_setting_t *s = menu_setting_find_enum(idx);
 
    want[0] = '\0';
-#ifdef RARCH_MOBILE
    if (idx == MENU_ENUM_LABEL_OVERLAY_PRESET)
-      strlcpy(want, mobile_default, sizeof(want));
+      strlcpy(want, preset_default, sizeof(want));
+#ifdef RARCH_MOBILE
    else
       fill_pathname_join_special(want,
-            config_get_ptr()->paths.directory_overlay, mobile_default,
+            config_get_ptr()->paths.directory_overlay, preset_default,
             sizeof(want));
-#else
-   (void)mobile_default;
 #endif
 
    CHECK(s != NULL, "fixture: %s is not a setting", name);
    if (!s)
       return;
-   CHECK(s->default_value.string && *s->default_value.string,
+   CHECK(s->data.string && *s->data.string,
          "fixture: %s has no browser directory", name);
    strlcpy(s->value.target.string, "/nowhere/preset.cfg", s->size);
 
@@ -217,13 +232,13 @@ static void lane_overlay_opacity_start(void)
          "fixture: osk_overlay_opacity is not a float setting");
    if (!s || s->type != ST_FLOAT)
       return;
-   *s->value.target.fraction = s->default_value.fraction / 2.0f;
+   *s->value.target.fraction = s->data.number.initial.fraction / 2.0f;
 
    menu_action_handle_setting(s, 0, MENU_ACTION_START, false);
 
-   CHECK(*s->value.target.fraction == s->default_value.fraction,
+   CHECK(*s->value.target.fraction == s->data.number.initial.fraction,
          "input_osk_overlay_opacity, Start: %f, want the default %f",
-         *s->value.target.fraction, s->default_value.fraction);
+         *s->value.target.fraction, s->data.number.initial.fraction);
 }
 #endif
 
@@ -401,8 +416,8 @@ static void lane_window_scale(void)
    CHECK(modes == 2 && settings->uints.video_scale == 3
          && requested_dims == VIDEO_SCALE_PACK(960, 720) && inits == before,
          "menu scale must apply its current value once in place");
-   expected_dims = VIDEO_SCALE_PACK(320 * s->default_value.unsigned_integer,
-         240 * s->default_value.unsigned_integer);
+   expected_dims = VIDEO_SCALE_PACK(320 * s->data.number.initial.unsigned_integer,
+         240 * s->data.number.initial.unsigned_integer);
    menu_action_handle_setting(s, 0, MENU_ACTION_START, false);
    CHECK(modes == 3 && requested_dims == expected_dims && inits == before,
          "Start must apply the default window scale once");
@@ -1364,12 +1379,14 @@ static size_t hdr_list_find(const menu_rows_t *list,
 static void hdr_list_shows(menu_rows_t *list, enum msg_hash_enums idx,
       const char *what, const char *want)
 {
-   menu_entry_t entry;
+   char entry_value_text[NAME_MAX_LENGTH];
+   struct menu_row_view entry;
    size_t i = hdr_list_find(list, idx);
    CHECK(i < list->size, "%s: no row", what);
    if (i >= list->size)
       return;
    MENU_ENTRY_INITIALIZE(entry);
+   entry.value_buffer = entry_value_text;
    entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
    menu_entry_get(&entry, 0, i, list, true);
    CHECK(string_is_equal(entry.value, want),
@@ -1911,12 +1928,14 @@ static bool disc_row_value_is_bounded(void)
    for (i = 0; i < buf->size; i++)
       if (string_is_equal(buf->list[i].label, "core_disk_index"))
       {
-         static menu_entry_t entry;
+         static char entry_value_text[NAME_MAX_LENGTH];
+         static struct menu_row_view entry;
          MENU_ENTRY_INITIALIZE(entry);
+         entry.value_buffer = entry_value_text;
          entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
          menu_entry_get(&entry, 0, i, NULL, true);
          return strncmp(entry.value, "2: LLL", 6) == 0
-             && strlen(entry.value) < sizeof(entry.value);
+             && strlen(entry.value) < NAME_MAX_LENGTH;
       }
    return false;
 }
@@ -1994,8 +2013,10 @@ static void lane_disc_insert(const char *dir)
             preferences++;
          if (string_is_equal(buf->list[i].label, "core_disk_index"))
          {
-            static menu_entry_t entry;
+            static char entry_value_text[NAME_MAX_LENGTH];
+            static struct menu_row_view entry;
             MENU_ENTRY_INITIALIZE(entry);
+            entry.value_buffer = entry_value_text;
             entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
             menu_entry_get(&entry, 0, i, NULL, true);
             labelled = string_is_equal(entry.value, "3: VR-Disc");
@@ -2013,8 +2034,10 @@ static void lane_disc_insert(const char *dir)
       for (i = 0; i < buf->size; i++)
          if (disc_preference(buf->list[i].label))
          {
-            static menu_entry_t entry;
+            static char entry_value_text[NAME_MAX_LENGTH];
+            static struct menu_row_view entry;
             MENU_ENTRY_INITIALIZE(entry);
+            entry.value_buffer = entry_value_text;
             entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
             menu_entry_get(&entry, 0, i, NULL, true);
             CHECK(*entry.value, "disc preferences must display their values");
@@ -2158,6 +2181,36 @@ static void lane_disc_insert(const char *dir)
     * value and the notification, each cut to its own buffer */
    CHECK(disc_dropdown_is("1", "2", "3: VR-Disc"),
          "the disc list must label only the discs the core names");
+   {
+      struct menu_state *menu = menu_state_get_ptr();
+      menu_rows_t *rows = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+      struct menu_row_view row;
+      char storage[MENU_LABEL_MAX_LENGTH];
+      size_t previous = menu->selection_ptr;
+      size_t found = 0;
+      char title[64] = {0};
+      if (rows && rows->size > 2)
+      {
+         char *saved = rows->list[2].label;
+         char id[] = "disc-test";
+         rows->list[2].label = id;
+         MENU_ENTRY_INITIALIZE(row);
+         row.flags = MENU_ENTRY_FLAG_LABEL_ENABLED;
+         menu_entry_get(&row, 0, 2, rows, false);
+         CHECK(row.label == id, "row borrows the internal label");
+         menu_entry_keep_label(&row, storage);
+         rows->list[2].label = saved;
+         id[0] = 0;
+         CHECK(row.label == storage && string_is_equal(row.label, "disc-test"),
+               "action label survives replacement of the source row");
+      }
+      CHECK(menu_entries_list_search("vr-disc", &found) && found == 2,
+            "search finds the displayed disc name");
+      menu->selection_ptr = 2;
+      menu_update_fullscreen_thumbnail_label(title, sizeof(title), false, NULL);
+      CHECK(string_is_equal(title, "3: VR-Disc"), "disc thumbnail uses the displayed title");
+      menu->selection_ptr = previous;
+   }
    disc_long_label = true;
    CHECK(disc_row_value_is_bounded(),
          "a long label must be cut to the Disc Index row value");
@@ -2211,6 +2264,195 @@ static void lane_disc_insert(const char *dir)
 }
 
 /* The frontend keeps more than the config beside it. */
+static bool nfc_quick_menu_has_row(void)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   enum rarch_core_type kept   = runloop_st->current_core_type;
+   bool built;
+   menu_rows_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_displaylist_info_t info;
+   size_t i;
+   menu_entries_clear(buf);
+   menu_displaylist_info_init(&info);
+   info.list = buf;
+   /* The Quick Menu has its rows only with a core that is not the
+    * dummy one */
+   runloop_st->current_core_type = CORE_TYPE_PLAIN;
+   built = menu_displaylist_ctl(DISPLAYLIST_CONTENT_SETTINGS, &info,
+         config_get_ptr());
+   runloop_st->current_core_type = kept;
+   if (!built)
+      return false;
+   for (i = 0; i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, MENU_ENUM_LABEL_NFC_TAG_STR))
+         return true;
+   return false;
+}
+
+/* What the file browser does with the file picked for a path row */
+static void nfc_pick(rarch_setting_t *s, const char *path)
+{
+   strlcpy(s->value.target.string, path, s->size);
+   menu_setting_generic(s, 0, false);
+}
+
+/* The Quick Menu's NFC Tag row: there once the core has the reader, a
+ * picked tag file is on the reader, Start takes it off, and a file that
+ * is no tag leaves the reader and the row empty */
+static void lane_nfc_tag(const char *dir)
+{
+   static uint8_t bytes[541];
+   char tag_path[640];
+   char bad_path[640];
+   struct retro_nfc_interface nfc;
+   struct retro_nfc_tag tag;
+   menu_file_list_cbs_t cbs;
+   config_file_t *conf     = NULL;
+   settings_t *settings    = config_get_ptr();
+   menu_rows_t *menu_stack = MENU_LIST_GET(
+         menu_state_get_ptr()->entries.list, 0);
+   rarch_setting_t *s      = menu_setting_find_enum(MENU_ENUM_LABEL_NFC_TAG);
+
+   CHECK(s && s->type == ST_PATH, "nfc tag: no path row");
+   CHECK(menu_setting_find_enum(MENU_ENUM_LABEL_NFC_TAG_DIRECTORY) != NULL,
+         "nfc tag: no directory row");
+   if (!s)
+      return;
+
+   snprintf(tag_path, sizeof(tag_path), "%s/tag.bin", dir);
+   snprintf(bad_path, sizeof(bad_path), "%s/bad.bin", dir);
+   memset(bytes, 0x5a, sizeof(bytes));
+   if (     !filestream_write_file(tag_path, bytes, 540)
+         || !filestream_write_file(bad_path, bytes, 541))
+   {
+      CHECK(0, "nfc tag: cannot write %s", dir);
+      return;
+   }
+
+   CHECK(!nfc_quick_menu_has_row(), "nfc tag: row without a request");
+
+   /* The core asks as cores do, through the environment callback */
+   memset(&nfc, 0, sizeof(nfc));
+   CHECK(!runloop_environment_cb(RETRO_ENVIRONMENT_GET_NFC_INTERFACE, NULL)
+         && !runloop_environment_cb(RETRO_ENVIRONMENT_GET_NFC_INTERFACE, &nfc)
+         && !nfc.get_tag && !nfc_quick_menu_has_row(),
+         "nfc tag: an invalid request answered");
+   nfc.interface_version = RETRO_NFC_INTERFACE_VERSION + 1;
+   CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_GET_NFC_INTERFACE, &nfc)
+         && nfc.interface_version == RETRO_NFC_INTERFACE_VERSION
+         && nfc.get_tag && nfc.commit, "nfc tag: refused");
+   if (!nfc.get_tag)
+      return;
+   CHECK(nfc_quick_menu_has_row(), "nfc tag: no row after the request");
+
+   nfc_pick(s, tag_path);
+   memset(&tag, 0, sizeof(tag));
+   CHECK(nfc.get_tag(&tag) && tag.size == 540, "nfc tag: not on the reader");
+   CHECK(string_is_equal(settings->paths.path_nfc_tag, tag_path),
+         "nfc tag: row shows \"%s\"", settings->paths.path_nfc_tag);
+
+   menu_action_handle_setting(s, 0, MENU_ACTION_START, false);
+   CHECK(!nfc.get_tag(&tag), "nfc tag: on the reader after Start");
+   CHECK(!*settings->paths.path_nfc_tag, "nfc tag: row shows \"%s\" after Start",
+         settings->paths.path_nfc_tag);
+
+   /* A file picked in the row's browser, opened from the Quick Menu:
+    * on the reader, and the Quick Menu is back on top */
+   if (menu_stack)
+   {
+      size_t depth = menu_stack->size;
+      memset(&cbs, 0, sizeof(cbs));
+      menu_entries_append(menu_stack, "", MENU_ENUM_LABEL_CONTENT_SETTINGS_STR,
+            MSG_UNKNOWN, MENU_SETTING_ACTION, 0, 0, NULL);
+      menu_entries_append(menu_stack, dir, MENU_ENUM_LABEL_NFC_TAG_STR,
+            MSG_UNKNOWN, FILE_TYPE_DIRECTORY, 0, 0, NULL);
+      menu_cbs_init_bind_ok(&cbs, "tag.bin", "", FILE_TYPE_PLAIN, 0,
+            MENU_ENUM_LABEL_NFC_TAG_STR, STRLEN_CONST("nfc_tag"));
+      CHECK(cbs.action_ok
+            && cbs.action_ok("tag.bin", "", FILE_TYPE_PLAIN, 0, 0) == 0,
+            "nfc tag: the browser's file refused");
+      CHECK(nfc.get_tag(&tag)
+            && string_is_equal(settings->paths.path_nfc_tag, tag_path),
+            "nfc tag: browser put \"%s\" on the reader",
+            settings->paths.path_nfc_tag);
+      CHECK(menu_stack->size == depth + 1 && string_is_equal(
+               menu_stack->list[menu_stack->size - 1].label,
+               MENU_ENUM_LABEL_CONTENT_SETTINGS_STR),
+            "nfc tag: %u rows on the stack, \"%s\" on top",
+            (unsigned)(menu_stack->size - depth),
+            menu_stack->list[menu_stack->size - 1].label);
+      while (menu_stack->size > depth)
+         menu_entries_pop_stack(NULL, 0, false);
+   }
+
+   /* The directory is kept in the configuration, the tag is not */
+   strlcpy(settings->paths.directory_nfc_tag, dir,
+         sizeof(settings->paths.directory_nfc_tag));
+   snprintf(bad_path, sizeof(bad_path), "%s/nfc.cfg", dir);
+   CHECK(config_save_file(bad_path), "nfc tag: configuration not saved");
+   if ((conf = config_file_new(bad_path)))
+   {
+      CHECK(config_get_entry(conf, "nfc_tag_directory") != NULL,
+            "nfc tag: directory not saved");
+      CHECK(!config_get_entry(conf, "nfc_tag"), "nfc tag: tag file saved");
+      config_file_free(conf);
+   }
+   filestream_delete(bad_path);
+   *settings->paths.directory_nfc_tag = '\0';
+   snprintf(bad_path, sizeof(bad_path), "%s/bad.bin", dir);
+
+   nfc_pick(s, bad_path);
+   CHECK(!nfc.get_tag(&tag), "nfc tag: a file that is no tag on the reader");
+   CHECK(!*settings->paths.path_nfc_tag, "nfc tag: row shows \"%s\" for no tag",
+         settings->paths.path_nfc_tag);
+
+#ifdef HAVE_NFC_LINUX
+   /* The physical reader is used only once its row says so */
+   {
+      rarch_setting_t *hw = menu_setting_find_enum(
+            MENU_ENUM_LABEL_NFC_HARDWARE_READER);
+      CHECK(hw && !settings->bools.nfc_hardware_reader
+            && !(nfc_reader_flags() & NFC_READER_FLAG_HARDWARE),
+            "nfc tag: physical reader in use unasked");
+      if (hw)
+      {
+         menu_action_handle_setting(hw, 0, MENU_ACTION_RIGHT, false);
+         CHECK(settings->bools.nfc_hardware_reader
+               && (nfc_reader_flags() & NFC_READER_FLAG_HARDWARE),
+               "nfc tag: physical reader not started by its row");
+         menu_action_handle_setting(hw, 0, MENU_ACTION_START, false);
+         CHECK(!settings->bools.nfc_hardware_reader
+               && !(nfc_reader_flags() & NFC_READER_FLAG_HARDWARE),
+               "nfc tag: physical reader not stopped by its row");
+
+         /* Set before the core asks: started by the request, and let go
+          * with the core */
+         nfc_reader_deinit();
+         settings->bools.nfc_hardware_reader = true;
+         CHECK(!(nfc_reader_flags() & NFC_READER_FLAG_HARDWARE),
+               "nfc tag: physical reader in use with no core asking");
+         nfc.interface_version = RETRO_NFC_INTERFACE_VERSION;
+         CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_GET_NFC_INTERFACE,
+                  &nfc)
+               && (nfc_reader_flags() & NFC_READER_FLAG_HARDWARE),
+               "nfc tag: physical reader not started by the request");
+         nfc_reader_deinit();
+         CHECK(!(nfc_reader_flags() & NFC_READER_FLAG_HARDWARE),
+               "nfc tag: physical reader kept past the core");
+         settings->bools.nfc_hardware_reader = false;
+         nfc.interface_version = RETRO_NFC_INTERFACE_VERSION;
+         runloop_environment_cb(RETRO_ENVIRONMENT_GET_NFC_INTERFACE, &nfc);
+      }
+   }
+#endif
+
+   nfc_reader_deinit();
+   CHECK(!nfc_quick_menu_has_row(), "nfc tag: row after the core left");
+   filestream_delete(tag_path);
+   filestream_delete(bad_path);
+}
+
 static void scratch_remove(const char *dir)
 {
    size_t i;
@@ -2508,9 +2750,256 @@ static void lane_core_option_dropdown(void)
    menu_rows_deinitialize(&list);
 }
 
+static bool core_option_highlighted(menu_rows_t *list)
+{
+   struct menu_row_view entry;
+   MENU_ENTRY_INITIALIZE(entry);
+   entry.flags |= MENU_ENTRY_FLAG_BASELINE_ENABLED;
+   menu_entry_get_draw(&entry, 0, list);
+   return (entry.flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS) != 0;
+}
+
+static void lane_core_option_highlight(void)
+{
+   settings_t *settings = config_get_ptr();
+   runloop_state_t *runloop = runloop_state_get_ptr();
+   core_option_manager_t *saved = runloop->core_options;
+   int source = settings->ints.menu_changed_setting_source;
+   unsigned color = settings->uints.menu_changed_setting_color;
+   core_option_manager_t manager = {0};
+   struct core_option option = {0};
+   struct retro_core_option_value elems[2] = {{"disabled", NULL}, {"enabled", NULL}};
+   menu_rows_t list = {0};
+
+   option.vals = elems;
+   option.num_values = ARRAY_SIZE(elems);
+   option.default_index = 1;
+   option.index = 1;
+   manager.opts = &option;
+   manager.size = 1;
+   runloop->core_options = &manager;
+   settings->ints.menu_changed_setting_source = MENU_CHANGED_SETTING_SOURCE_DEFAULT;
+   settings->uints.menu_changed_setting_color = MENU_CHANGED_SETTING_COLOR_AUTO;
+   menu_entries_append(&list, "Option", "", MENU_ENUM_LABEL_CORE_OPTION_ENTRY,
+         MENU_SETTINGS_CORE_OPTION_START, 0, 0, NULL);
+
+   CHECK(!core_option_highlighted(&list), "core option at its default is not highlighted");
+   option.index = 0;
+   CHECK(core_option_highlighted(&list), "core option off its default is highlighted");
+   settings->uints.menu_changed_setting_color = MENU_CHANGED_SETTING_COLOR_OFF;
+   CHECK(!core_option_highlighted(&list), "highlight color off");
+   settings->uints.menu_changed_setting_color = MENU_CHANGED_SETTING_COLOR_AUTO;
+   settings->ints.menu_changed_setting_source = MENU_CHANGED_SETTING_SOURCE_CONFIG;
+   CHECK(!core_option_highlighted(&list), "core option as saved is not highlighted");
+   option.index = 1;
+   CHECK(core_option_highlighted(&list), "core option off its saved value is highlighted");
+
+   settings->ints.menu_changed_setting_source = source;
+   settings->uints.menu_changed_setting_color = color;
+   runloop->core_options = saved;
+   menu_rows_deinitialize(&list);
+}
+
+/* The saved value follows the options file in use through saves and
+ * overrides. */
+static void lane_core_option_saved(const char *dir)
+{
+   static struct retro_core_option_v2_definition defs[] = {
+      {"alpha", "Alpha", NULL, NULL, NULL, NULL,
+         {{"a", NULL}, {"b", NULL}, {"c", NULL}, {NULL, NULL}}, "a"},
+      {"beta", "Beta", NULL, NULL, NULL, NULL,
+         {{"a", NULL}, {"b", NULL}, {NULL, NULL}}, "a"},
+      {NULL, NULL, NULL, NULL, NULL, NULL, {{NULL, NULL}}, NULL}
+   };
+   static char conf[PATH_MAX_LENGTH], saved_dir[PATH_MAX_LENGTH];
+   struct retro_core_options_v2 options = {NULL, NULL};
+   settings_t *settings = config_get_ptr();
+   runloop_state_t *runloop = runloop_state_get_ptr();
+   core_option_manager_t *saved = runloop->core_options, *opt;
+   const char *saved_name = runloop->system.info.library_name;
+   const char *base = path_get(RARCH_PATH_BASENAME);
+   char *saved_base = strdup(base ? base : "");
+   uint32_t flags = runloop->flags;
+   int source = settings->ints.menu_changed_setting_source;
+   unsigned color = settings->uints.menu_changed_setting_color;
+   bool global = settings->bools.global_core_options;
+   menu_rows_t list = {0};
+
+   options.definitions = defs;
+   strlcpy(saved_dir, settings->paths.directory_menu_config, sizeof(saved_dir));
+   strlcpy(settings->paths.directory_menu_config, dir,
+         sizeof(settings->paths.directory_menu_config));
+   settings->bools.global_core_options = false;
+   settings->ints.menu_changed_setting_source = MENU_CHANGED_SETTING_SOURCE_CONFIG;
+   settings->uints.menu_changed_setting_color = MENU_CHANGED_SETTING_COLOR_AUTO;
+   runloop->system.info.library_name = "saved_core";
+   runloop->flags &= ~(RUNLOOP_FLAG_GAME_OPTIONS_ACTIVE | RUNLOOP_FLAG_FOLDER_OPTIONS_ACTIVE);
+   path_set(RARCH_PATH_BASENAME, "/games/title");
+   path_clear(RARCH_PATH_CORE_OPTIONS);
+   fill_pathname_join_special(conf, dir, "saved_core", sizeof(conf));
+   path_mkdir(conf);
+   fill_pathname_join_special(conf, conf, "saved_core.opt", sizeof(conf));
+   filestream_write_file(conf, "alpha = \"b\"\n", 12);
+
+   opt = core_option_manager_new(conf, NULL, &options, false);
+   CHECK(opt != NULL, "saved options manager");
+   if (opt)
+   {
+      runloop->core_options = opt;
+      menu_entries_append(&list, "Alpha", "", MENU_ENUM_LABEL_CORE_OPTION_ENTRY,
+            MENU_SETTINGS_CORE_OPTION_START, 0, 0, NULL);
+      CHECK(!core_option_highlighted(&list), "a loaded value is the saved one");
+      core_option_manager_set_val(opt, 0, 2, false);
+      CHECK(core_option_highlighted(&list), "an unsaved change is highlighted");
+
+      core_options_flush();
+      CHECK(!core_option_highlighted(&list), "saving to disk ends the highlight");
+
+      core_option_manager_set_val(opt, 0, 0, false);
+      core_option_manager_set_val(opt, 1, 1, false);
+      CHECK(core_options_create_override(true), "game override created");
+      CHECK(!core_option_highlighted(&list), "a new override holds the current value");
+
+      /* The core's file has no beta once rewritten here */
+      filestream_write_file(conf, "alpha = \"b\"\n", 12);
+      core_option_manager_set_val(opt, 0, 2, false);
+      CHECK(core_options_remove_override(true), "game override removed");
+      CHECK(opt->opts[0].index == 1 && !core_option_highlighted(&list),
+            "removing an override returns to the parent file");
+      CHECK(opt->opts[1].index == 1 && opt->opts[1].saved_index == 0,
+            "an option the parent file lacks is saved as its default");
+
+      filestream_delete(conf);
+      CHECK(core_options_create_override(true) && core_options_remove_override(true),
+            "override over no parent file");
+      CHECK(core_option_highlighted(&list), "without a file the defaults are saved");
+      menu_rows_deinitialize(&list);
+      core_option_manager_free(opt);
+   }
+
+   runloop->core_options = saved;
+   runloop->system.info.library_name = saved_name;
+   runloop->flags = flags;
+   path_set(RARCH_PATH_BASENAME, saved_base ? saved_base : "");
+   free(saved_base);
+   path_clear(RARCH_PATH_CORE_OPTIONS);
+   strlcpy(settings->paths.directory_menu_config, saved_dir,
+         sizeof(settings->paths.directory_menu_config));
+   settings->bools.global_core_options = global;
+   settings->ints.menu_changed_setting_source = source;
+   settings->uints.menu_changed_setting_color = color;
+}
+
+/* A row outliving a shorter option set names no option. The slot past
+ * the end is one the row would show as a changed switch. */
+static void lane_core_option_stale(void)
+{
+   struct menu_row_view entry;
+   settings_t *settings = config_get_ptr();
+   runloop_state_t *runloop = runloop_state_get_ptr();
+   core_option_manager_t *saved = runloop->core_options;
+   int source = settings->ints.menu_changed_setting_source;
+   unsigned color = settings->uints.menu_changed_setting_color;
+   core_option_manager_t manager = {0};
+   struct core_option options[2] = {{0}};
+   struct retro_core_option_value elems[2] = {{"disabled", "OFF"}, {"enabled", "ON"}};
+   menu_rows_t list = {0};
+
+   options[1].vals = elems;
+   options[1].num_values = ARRAY_SIZE(elems);
+   options[1].index = 1;
+   manager.opts = options;
+   manager.size = 1;
+   runloop->core_options = &manager;
+   settings->ints.menu_changed_setting_source = MENU_CHANGED_SETTING_SOURCE_DEFAULT;
+   settings->uints.menu_changed_setting_color = MENU_CHANGED_SETTING_COLOR_AUTO;
+   menu_entries_append(&list, "Option", "", MENU_ENUM_LABEL_CORE_OPTION_ENTRY,
+         MENU_SETTINGS_CORE_OPTION_START + 1, 0, 0, NULL);
+
+   MENU_ENTRY_INITIALIZE(entry);
+   entry.flags |= MENU_ENTRY_FLAG_BASELINE_ENABLED;
+   menu_entry_get_draw(&entry, 0, &list);
+   CHECK(entry.setting_type != ST_BOOL
+         && !(entry.flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS),
+         "a row past the option set reads no option");
+
+   settings->ints.menu_changed_setting_source = source;
+   settings->uints.menu_changed_setting_color = color;
+   runloop->core_options = saved;
+   menu_rows_deinitialize(&list);
+}
+
+/* Draws borrow the option's own strings and match the copies that the
+ * layout measures. Text a copy would truncate is not lent. */
+static void lane_core_option_borrow(void)
+{
+   static char draw_help[MENU_LABEL_MAX_LENGTH], copy_help[MENU_LABEL_MAX_LENGTH];
+   static char long_help[MENU_LABEL_MAX_LENGTH + 64];
+   static char long_text[NAME_MAX_LENGTH + 64];
+   char draw_value[NAME_MAX_LENGTH], copy_value[NAME_MAX_LENGTH];
+   char draw_path[NAME_MAX_LENGTH], copy_path[NAME_MAX_LENGTH];
+   char info[] = "Help", categorized[] = "Category help";
+   struct menu_row_view draw, copy;
+   runloop_state_t *runloop = runloop_state_get_ptr();
+   core_option_manager_t *saved = runloop->core_options;
+   core_option_manager_t manager = {0};
+   struct core_option option = {0};
+   struct retro_core_option_value elems[2] = {{"disabled", "OFF"}, {"enabled", "ON"}};
+   unsigned i;
+
+   memset(long_help, 'h', sizeof(long_help) - 1);
+   memset(long_text, 't', sizeof(long_text) - 1);
+   option.vals = elems;
+   option.num_values = ARRAY_SIZE(elems);
+   option.index = 1;
+   manager.opts = &option;
+   manager.size = 1;
+   runloop->core_options = &manager;
+
+   /* 0: legacy help, 1: category help, 2: long help, 3: long value,
+    * 4: long name */
+   for (i = 0; i < 5; i++)
+   {
+      const char *path;
+      menu_rows_t list = {0};
+      option.info = i == 2 ? long_help : info;
+      option.info_categorized = i == 1 ? categorized : NULL;
+      elems[1].label = i == 3 ? long_text : "ON";
+      menu_entries_append(&list, i == 4 ? long_text : "Option", "",
+            MENU_ENUM_LABEL_CORE_OPTION_ENTRY,
+            MENU_SETTINGS_CORE_OPTION_START, 0, 0, NULL);
+
+      MENU_ENTRY_INITIALIZE(draw);
+      draw.path_buffer = draw_path;
+      draw.value_buffer = draw_value;
+      draw.sublabel_buffer = draw_help;
+      draw.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED;
+      copy = draw;
+      copy.path_buffer = copy_path;
+      copy.value_buffer = copy_value;
+      copy.sublabel_buffer = copy_help;
+      path = menu_entry_get_draw(&draw, 0, &list);
+      menu_entry_get(&copy, 0, 0, &list, true);
+
+      CHECK(string_is_equal(path, copy.path)
+            && string_is_equal(draw.value, copy.value)
+            && string_is_equal(draw.sublabel, copy.sublabel)
+            && draw.spacing == copy.spacing && draw.setting_type == copy.setting_type,
+            "core option draw and copy agree");
+      CHECK(copy.path == copy_path && copy.value == copy_value
+            && copy.sublabel == copy_help, "core option snapshots own their text");
+      CHECK((path == list.list[0].path) == (i < 3), "core option name lend");
+      CHECK((draw.value == elems[1].label) == (i < 3), "core option value lend");
+      CHECK((draw.sublabel == (i == 1 ? categorized : option.info)) == (i != 2),
+            "core option help lend");
+      menu_rows_deinitialize(&list);
+   }
+   runloop->core_options = saved;
+}
+
 static void lane_setting_meter(void)
 {
-   menu_entry_t entry = {0};
+   struct menu_row_view entry = {0};
    rarch_setting_t *s = menu_setting_find_enum(MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE);
    CHECK(s && s->type == ST_FLOAT && s->value.target.fraction, "deadzone fixture");
    if (s && s->type == ST_FLOAT && s->value.target.fraction)
@@ -2569,6 +3058,8 @@ static void lane_settings_search(void)
    settings->uints.input_max_users = 2;
    menu_search_set_term(&terms, 0, "hotkeys");
    menu_settings_search_build(&list, settings, &terms);
+   CHECK(list.size > 1 && list.strings,
+         "multiple search results share string storage");
    CHECK(hdr_list_find(&list, MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY) < list.size,
          "hotkey controls are searchable");
    for (i = 0; i < list.size; i++)
@@ -2582,13 +3073,15 @@ static void lane_settings_search(void)
    if (i < list.size)
    {
       const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)list.list[i].actiondata;
-      unsigned id = cbs->setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+      unsigned id = cbs->setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
       struct retro_keybind *bind = input_config_bind_edit(cbs->setting->index_offset, id);
       struct retro_keybind saved = *bind;
-      menu_entry_t entry;
+      char entry_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view entry;
       bind->joykey = 16;
       RETRO_KEYBIND_SET_KEY(bind, RETROK_F1);
       MENU_ENTRY_INITIALIZE(entry);
+      entry.value_buffer = entry_value_text;
       entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
       menu_entry_get_draw(&entry, i, &list);
       CHECK(entry.bind_key == MENU_SYMBOL_KEY_F1 && strstr(entry.value, "16")
@@ -2642,12 +3135,14 @@ static void lane_settings_search(void)
    if (i < list.size)
    {
       const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)list.list[i].actiondata;
-      unsigned id = cbs->setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+      unsigned id = cbs->setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
       struct retro_keybind *bind = input_config_bind_edit(0, id);
       struct retro_keybind saved = *bind;
-      menu_entry_t entry;
+      char entry_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view entry;
       RETRO_KEYBIND_SET_KEY(bind, RETROK_h);
       MENU_ENTRY_INITIALIZE(entry);
+      entry.value_buffer = entry_value_text;
       entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
       menu_entry_get_draw(&entry, i, &list);
       CHECK(entry.bind_key == MENU_SYMBOL_KEY_A + 7, "player one bind draws a keyboard H");
@@ -2722,10 +3217,34 @@ static void lane_settings_search(void)
       struct menu_state *menu = menu_state_get_ptr();
       menu_rows_t *stack = MENU_LIST_GET(menu->entries.list, 0);
       CHECK(cbs->setting == s && cbs->action_select, "search keeps setting callbacks");
+      {
+         char row_path_text[NAME_MAX_LENGTH];
+         char row_value_text[NAME_MAX_LENGTH];
+         struct menu_row_view row;
+         char help[MENU_LABEL_MAX_LENGTH];
+         const char *name;
+         MENU_ENTRY_INITIALIZE(row);
+         row.path_buffer = row_path_text;
+         row.value_buffer = row_value_text;
+         row.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED;
+         row.sublabel_buffer = help;
+         name = menu_entry_get_draw(&row, i, &list);
+         CHECK(name == msg_hash_to_str(s->enum_value_idx) && !row.path[0],
+               "draw borrows the translated setting name");
+         CHECK(row.sublabel == msg_hash_to_str(MENU_ENUM_SUBLABEL_VIDEO_SMOOTH)
+               && !help[0], "draw borrows static help without filling scratch");
+         menu_entry_get(&row, 0, i, &list, true);
+         CHECK(row.sublabel == help && string_is_equal(help,
+               msg_hash_to_str(MENU_ENUM_SUBLABEL_VIDEO_SMOOTH)),
+               "snapshot writes static help to caller storage");
+         CHECK(string_is_equal(row.path, name),
+               "snapshot owns the same translated setting name");
+      }
       if (menu_entries_append(stack, "Settings", "settings", MSG_UNKNOWN,
                MENU_SETTING_ACTION, 0, 0, NULL))
       {
-         menu_entry_t entry = {0};
+         struct menu_row_view entry = {0};
+         char sublabel_text[MENU_LABEL_MAX_LENGTH];
          menu_file_list_cbs_t *frame = (menu_file_list_cbs_t*)
                stack->list[stack->size - 1].actiondata;
          terms.settings_scope = true;
@@ -2747,10 +3266,11 @@ static void lane_settings_search(void)
             menu_displaylist_info_free(&info);
             menu_rows_deinitialize(&results);
          }
-         menu_entries_get_title(entry.label, sizeof(entry.label));
-         CHECK(strstr(entry.label, "Settings > video_smooth"),
+         menu_entries_get_title(sublabel_text, sizeof(sublabel_text));
+         CHECK(strstr(sublabel_text, "Settings > video_smooth"),
                "results title shows the active global query");
-         entry.flags = MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+         entry.flags = 0;
+         entry.sublabel_buffer = sublabel_text;
          menu_entry_get(&entry, 0, i, &list, true);
          CHECK(strstr(entry.sublabel, "Video / Scaling") &&
                strstr(entry.sublabel, "pixel edges"), "breadcrumb preserves help");
@@ -2775,6 +3295,343 @@ static void lane_settings_search(void)
    menu_rows_deinitialize(&list);
    settings->bools.settings_show_video = show_video;
    settings->bools.settings_show_audio = show_audio;
+}
+
+/* The caller-owned driver list must match the allocating API, including
+ * its NULL / empty distinction, with no writes beyond the supplied span. */
+static void lane_driver_options_buffer(void)
+{
+   static const enum driver_option_type types[] = {
+      STRING_LIST_MENU_DRIVERS, STRING_LIST_CAMERA_DRIVERS,
+      STRING_LIST_LOCATION_DRIVERS, STRING_LIST_AUDIO_DRIVERS,
+#ifdef HAVE_BLUETOOTH
+      STRING_LIST_BLUETOOTH_DRIVERS,
+#endif
+#ifdef HAVE_WIFI
+      STRING_LIST_WIFI_DRIVERS,
+#endif
+#ifdef HAVE_COMPANION_WIMP
+      STRING_LIST_UI_COMPANION_DRIVERS,
+#endif
+#ifdef HAVE_MICROPHONE
+      STRING_LIST_MICROPHONE_DRIVERS,
+#endif
+      STRING_LIST_AUDIO_RESAMPLER_DRIVERS, STRING_LIST_VIDEO_DRIVERS,
+      STRING_LIST_INPUT_DRIVERS, STRING_LIST_INPUT_JOYPAD_DRIVERS,
+      STRING_LIST_INPUT_HID_DRIVERS, STRING_LIST_RECORD_DRIVERS,
+      STRING_LIST_CLOUD_SYNC_DRIVERS, STRING_LIST_MIDI_DRIVERS
+   };
+   size_t i;
+   for (i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+   {
+      char buffer[2048];
+      const char *expected = char_list_new_special(types[i], NULL);
+      const char *actual;
+      size_t n = expected ? strlen(expected) + 1 : 0;
+      size_t written = 0;
+      memset(buffer, 0x5a, sizeof(buffer));
+      actual = char_list_special_into(types[i], buffer, sizeof(buffer) - 1, &written);
+      if (n >= sizeof(buffer))
+      {
+         CHECK(!actual, "oversized driver options are rejected");
+         CHECK(buffer[sizeof(buffer) - 1] == 0x5a,
+               "oversized options stay in bounds");
+         free((void*)expected);
+         continue;
+      }
+      CHECK((!expected && !actual) || (expected && actual &&
+               !strcmp(expected, actual)), "driver option buffer matches");
+      CHECK(!actual || written == n, "driver option length matches");
+      CHECK(buffer[sizeof(buffer) - 1] == 0x5a,
+            "driver option buffer stays in bounds");
+      if (n)
+      {
+         memset(buffer, 0x5a, sizeof(buffer));
+         written = 0;
+         actual = char_list_special_into(types[i], buffer, n, &written);
+         CHECK(actual && written == n && !strcmp(actual, expected),
+               "exact driver option buffer fits");
+         CHECK(buffer[n] == 0x5a, "exact buffer stays in bounds");
+      }
+      if (n > 1)
+      {
+         memset(buffer, 0x5a, sizeof(buffer));
+         actual = char_list_special_into(types[i], buffer, n - 1, NULL);
+         CHECK(!actual, "short driver option buffer is rejected");
+         CHECK(buffer[n - 1] == 0x5a, "short buffer stays in bounds");
+      }
+      free((void*)expected);
+   }
+}
+
+
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORK_CMD)
+/* The network list is indexed with one user, then built with all users.
+ * Its rows and inline labels must still fit after the setting changes. */
+static void lane_network_growth(void)
+{
+   settings_t *settings = config_get_ptr();
+   rarch_setting_t *token, *row;
+   unsigned users = 0;
+   settings->uints.input_max_users = 1;
+#ifdef HAVE_SMBCLIENT
+   settings->bools.settings_show_smb_client = false;
+#endif
+   token = menu_setting_new();
+   CHECK(token != NULL, "network growth index built");
+   if (!token)
+      return;
+   settings->uints.input_max_users = MAX_USERS;
+#ifdef HAVE_SMBCLIENT
+   settings->bools.settings_show_smb_client = true;
+#endif
+   row = menu_setting_find_enum(MENU_ENUM_LABEL_NETWORK_CMD_PORT);
+   CHECK(row != NULL, "network growth list built");
+   if (row)
+   {
+      for (; row->type != ST_NONE; row++)
+         if (row->enum_idx >= MENU_ENUM_LABEL_NETWORK_REMOTE_USER_1_ENABLE
+               && row->enum_idx < MENU_ENUM_LABEL_NETWORK_REMOTE_USER_1_ENABLE + MAX_USERS)
+         {
+            CHECK(row->name && row->short_description,
+                  "network user labels are present");
+            users++;
+         }
+      CHECK(users == MAX_USERS, "all network users are present");
+   }
+   menu_setting_free(token);
+   free(token);
+}
+#endif
+
+/* One port does not need a string pool. Several port labels must stay
+ * valid while the list owns and later releases their storage. */
+static void lane_input_port_rows(void)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned saved = settings->uints.input_max_users;
+   unsigned pass;
+   for (pass = 0; pass < 3; pass++)
+   {
+      menu_rows_t list = {0};
+      unsigned users = pass == 0 ? 0 : pass == 1 ? 1 :
+            (MAX_USERS < 3 ? MAX_USERS : 3);
+      unsigned count;
+      size_t i;
+      list.userdata_free = free;
+      settings->uints.input_max_users = users;
+      count = menu_displaylist_build_list(&list, settings,
+            DISPLAYLIST_INPUT_RETROPAD_BINDS_LIST, false);
+      CHECK(count == users && list.size == users, "input port row count");
+      CHECK(users > 1 ? list.strings != NULL : list.strings == NULL,
+            "input port string pool follows list size");
+      for (i = 0; i < list.size; i++)
+         CHECK(list.list[i].path && *list.list[i].path &&
+               list.list[i].label && *list.list[i].label,
+               "input port strings remain valid");
+      menu_rows_deinitialize(&list);
+   }
+   settings->uints.input_max_users = saved;
+}
+
+/* Hotkeys and numbered network rows keep labels in their destination
+ * list when there is more than one, including with a driver destructor. */
+static void lane_generated_settings_rows(void)
+{
+   settings_t *settings = config_get_ptr();
+   bool advanced = settings->bools.menu_show_advanced_settings;
+   unsigned saved = settings->uints.input_max_users;
+   rarch_setting_t *token;
+   menu_rows_t hotkeys = {0};
+   settings->uints.input_max_users = MAX_USERS;
+   token = menu_setting_new();
+   CHECK(token != NULL, "generated settings index built");
+   if (token)
+   {
+      hotkeys.userdata_free = free;
+      menu_displaylist_build_list(&hotkeys, settings,
+            DISPLAYLIST_INPUT_HOTKEY_BINDS_LIST, false);
+      CHECK(hotkeys.size > 1 && hotkeys.strings, "hotkey labels share storage");
+      menu_rows_deinitialize(&hotkeys);
+      menu_setting_free(token);
+      free(token);
+   }
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORK_CMD)
+   {
+      unsigned pass;
+      settings->bools.menu_show_advanced_settings = true;
+      for (pass = 0; pass < 3; pass++)
+      {
+         menu_rows_t list = {0};
+         unsigned users = pass == 0 ? 0 : pass == 1 ? 1 :
+               (MAX_USERS < 3 ? MAX_USERS : 3);
+         unsigned count;
+         settings->uints.input_max_users = users;
+         token = menu_setting_new();
+         CHECK(token != NULL, "network settings index built");
+         if (!token)
+            continue;
+         list.userdata_free = free;
+         count = menu_displaylist_build_list(&list, settings,
+               DISPLAYLIST_NETWORK_REMOTE_USERS_LIST, false);
+         CHECK(count == users && list.size == users, "network user row count");
+         CHECK(users > 1 ? list.strings != NULL : list.strings == NULL,
+               "network user string pool follows list size");
+         menu_rows_deinitialize(&list);
+         menu_setting_free(token);
+         free(token);
+      }
+   }
+#endif
+#ifdef HAVE_NETWORKING
+   {
+      menu_rows_t list = {0};
+      unsigned count;
+      settings->uints.input_max_users = MAX_USERS;
+      settings->bools.menu_show_advanced_settings = true;
+      token = menu_setting_new();
+      CHECK(token != NULL, "netplay settings index built");
+      if (token)
+      {
+         list.userdata_free = free;
+         count = menu_displaylist_build_list(&list, settings,
+               DISPLAYLIST_NETPLAY_REQUEST_DEVICES_LIST, false);
+         CHECK(count == MAX_USERS && list.size == MAX_USERS, "netplay request row count");
+         CHECK(MAX_USERS > 1 ? list.strings != NULL : list.strings == NULL,
+               "netplay request strings share storage");
+         menu_rows_deinitialize(&list);
+         menu_setting_free(token);
+         free(token);
+      }
+   }
+#endif
+   settings->uints.input_max_users = saved;
+   settings->bools.menu_show_advanced_settings = advanced;
+}
+
+/* Only Ozone and MaterialUI expose the extra sublabel selection row.
+ * Keep that conditional row while reserving the surrounding list. */
+static void lane_menu_views_sublabel(void)
+{
+   static const char *names[] = { "ozone", "glui", "rgui" };
+   struct menu_state *menu = menu_state_get_ptr();
+   const menu_ctx_driver_t *saved = menu->driver_ctx;
+   settings_t *settings = config_get_ptr();
+   bool show = settings->bools.menu_show_sublabels;
+   bool advanced = settings->bools.menu_show_advanced_settings;
+   menu_ctx_driver_t fake;
+   unsigned i;
+   if (!saved)
+      return;
+   fake = *saved;
+   menu->driver_ctx = &fake;
+   settings->bools.menu_show_sublabels = true;
+   settings->bools.menu_show_advanced_settings = true;
+   for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+   {
+      menu_rows_t list = {0};
+      size_t row;
+      fake.ident = names[i];
+      menu_displaylist_build_list(&list, settings,
+            DISPLAYLIST_MENU_VIEWS_SETTINGS_LIST, false);
+      row = hdr_list_find(&list, MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS_CURRENT_SELECTION_ONLY);
+      CHECK((row < list.size) == (i < 2), "driver-specific sublabel row");
+      menu_rows_deinitialize(&list);
+   }
+   settings->bools.menu_show_sublabels = show;
+   settings->bools.menu_show_advanced_settings = advanced;
+   menu->driver_ctx = saved;
+}
+
+/* Conditional rows still follow the live settings after capacity is
+ * reserved, and global search can see disabled rewind options. */
+static void lane_conditional_settings_rows(void)
+{
+   settings_t *settings = config_get_ptr();
+   bool saved_vsync = settings->bools.video_vsync;
+   bool saved_rewind = settings->bools.rewind_enable;
+   bool saved_advanced = settings->bools.menu_show_advanced_settings;
+   unsigned pass;
+   settings->bools.menu_show_advanced_settings = true;
+   for (pass = 0; pass < 2; pass++)
+   {
+      menu_rows_t list = {0};
+      size_t row;
+      settings->bools.video_vsync = pass != 0;
+      menu_displaylist_build_list(&list, settings,
+            DISPLAYLIST_VIDEO_SYNCHRONIZATION_SETTINGS_LIST, false);
+      row = hdr_list_find(&list, MENU_ENUM_LABEL_VIDEO_SWAP_INTERVAL);
+      CHECK((row < list.size) == (pass != 0),
+            "swap interval follows vsync");
+      menu_rows_deinitialize(&list);
+   }
+   if (menu_setting_find_enum(MENU_ENUM_LABEL_REWIND_BUFFER_SIZE))
+   {
+      for (pass = 0; pass < 3; pass++)
+      {
+         menu_rows_t list = {0};
+         size_t row;
+         settings->bools.rewind_enable = pass == 2;
+         menu_displaylist_build_list(&list, settings,
+               DISPLAYLIST_REWIND_SETTINGS_LIST, pass == 1);
+         row = hdr_list_find(&list, MENU_ENUM_LABEL_REWIND_BUFFER_SIZE);
+         CHECK((row < list.size) == (pass != 0),
+               "rewind options follow enable and search mode");
+         menu_rows_deinitialize(&list);
+      }
+   }
+   settings->bools.video_vsync = saved_vsync;
+   settings->bools.rewind_enable = saved_rewind;
+   settings->bools.menu_show_advanced_settings = saved_advanced;
+}
+
+/* The reserved playlist table still follows its three live toggles,
+ * while global search can see rows hidden by those toggles. */
+static void lane_playlist_and_sensor_rows(void)
+{
+   settings_t *settings = config_get_ptr();
+   bool saved_advanced = settings->bools.menu_show_advanced_settings;
+   bool saved_history = settings->bools.history_list_enable;
+   bool saved_sublabels = settings->bools.playlist_show_sublabels;
+   bool saved_truncate = settings->bools.ozone_truncate_playlist_name;
+   unsigned pass;
+   settings->bools.menu_show_advanced_settings = true;
+   for (pass = 0; pass < 3; pass++)
+   {
+      menu_rows_t list = {0};
+      bool show = pass == 2;
+      bool search = pass == 1;
+      settings->bools.history_list_enable = show;
+      settings->bools.playlist_show_sublabels = show;
+      settings->bools.ozone_truncate_playlist_name = show;
+      menu_displaylist_build_list(&list, settings,
+            DISPLAYLIST_PLAYLIST_SETTINGS_LIST, search);
+      CHECK((hdr_list_find(&list, MENU_ENUM_LABEL_CONTENT_HISTORY_SIZE) < list.size)
+               == (show || search), "history size follows playlist settings");
+      CHECK((hdr_list_find(&list, MENU_ENUM_LABEL_PLAYLIST_SUBLABEL_RUNTIME_TYPE) < list.size)
+               == (show || search), "runtime sublabel follows playlist settings");
+      if (menu_setting_find_enum(MENU_ENUM_LABEL_OZONE_SORT_AFTER_TRUNCATE_PLAYLIST_NAME))
+         CHECK((hdr_list_find(&list, MENU_ENUM_LABEL_OZONE_SORT_AFTER_TRUNCATE_PLAYLIST_NAME) < list.size)
+                  == (show || search), "truncated sorting follows playlist settings");
+      menu_rows_deinitialize(&list);
+   }
+   if (menu_setting_find_enum(MENU_ENUM_LABEL_INPUT_SENSORS_ENABLE))
+   {
+      menu_rows_t list = {0};
+      size_t enable, accel, gyro;
+      menu_displaylist_build_list(&list, settings,
+            DISPLAYLIST_INPUT_SENSOR_SETTINGS_LIST, false);
+      enable = hdr_list_find(&list, MENU_ENUM_LABEL_INPUT_SENSORS_ENABLE);
+      accel = hdr_list_find(&list, MENU_ENUM_LABEL_INPUT_SENSOR_ACCELEROMETER_SENSITIVITY);
+      gyro = hdr_list_find(&list, MENU_ENUM_LABEL_INPUT_SENSOR_GYROSCOPE_SENSITIVITY);
+      CHECK(enable < accel && accel < gyro && gyro < list.size,
+            "sensor settings retain their order");
+      menu_rows_deinitialize(&list);
+   }
+   settings->bools.menu_show_advanced_settings = saved_advanced;
+   settings->bools.history_list_enable = saved_history;
+   settings->bools.playlist_show_sublabels = saved_sublabels;
+   settings->bools.ozone_truncate_playlist_name = saved_truncate;
 }
 
 int main(int argc, char *argv[])
@@ -2842,17 +3699,42 @@ int main(int argc, char *argv[])
    retroarch_menu_running();
    CHECK(inits > 0, "fixture: the counting init never ran");
 
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORK_CMD)
+   if (argc > 1 && !strcmp(argv[1], "--network-growth"))
+   {
+      lane_network_growth();
+      scratch_remove(dir);
+      return failures ? 1 : 0;
+   }
+#endif
+
+   if (argc > 1 && !strcmp(argv[1], "--generated-rows"))
+   {
+      lane_generated_settings_rows();
+      scratch_remove(dir);
+      return failures ? 1 : 0;
+   }
+
+   lane_input_port_rows();
+   lane_menu_views_sublabel();
+   lane_conditional_settings_rows();
+   lane_playlist_and_sensor_rows();
    lane_numeric_dropdown();
    lane_string_dropdown();
 #ifdef HAVE_LIBRETRODB
    lane_manual_scan_names(dir);
 #endif
    lane_core_option_dropdown();
+   lane_core_option_highlight();
+   lane_core_option_saved(dir);
+   lane_core_option_stale();
+   lane_core_option_borrow();
    lane_setting_meter();
    lane_settings_search();
    if (argc > 1 && !strcmp(argv[1], "--settings-search"))
       return failures ? 1 : 0;
    lane(MENU_ENUM_LABEL_VIDEO_SMOOTH, "video_smooth", false);
+   lane_icon_resolution();
    lane(MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING,
          "menu_texture_mipmapping", true);
 #ifndef RARCH_MOBILE
@@ -2867,6 +3749,7 @@ int main(int argc, char *argv[])
    lane_overlay_opacity_start();
 #endif
 
+   lane_driver_options_buffer();
    lane_fullscreen();
 #ifndef RARCH_MOBILE
    lane_window_scale();
@@ -2896,6 +3779,7 @@ int main(int argc, char *argv[])
    lane_font_fallback();
    lane_minimum_audio_latency();
    lane_disc_insert(dir);
+   lane_nfc_tag(dir);
    /* Last: each starts the core again, which changes the core metadata
     * other lanes compare */
    lane_hdr_hold_core_init();

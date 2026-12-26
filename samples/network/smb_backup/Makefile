@@ -21,6 +21,7 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c \
 	$(LIBRETRO_COMM_DIR)/string/stdstring.c \
+	$(LIBRETRO_COMM_DIR)/utils/md5.c \
 	$(LIBRETRO_COMM_DIR)/string/rstrtod.c \
 	$(LIBRETRO_COMM_DIR)/compat/compat_strl.c \
 	$(LIBRETRO_COMM_DIR)/compat/compat_strldup.c \
@@ -46,6 +47,11 @@ OBJS := $(call sample_objs,$(SOURCES_C:.c=.o))
 # in its own SMB backend with the define, and settings_t only has the
 # SMB fields with it.
 smb_backup_test.o: CFLAGS += -DHAVE_SMBCLIENT
+# The driver as it is over libsmb2, which has none of what
+# net_smb2_compat.h adds: make check PLAIN=1
+ifneq ($(PLAIN),)
+smb_backup_test.o: CFLAGS += -DSMB_TEST_PLAIN
+endif
 
 all: $(TARGET)
 

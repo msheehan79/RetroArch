@@ -743,6 +743,21 @@ static bool gfx_display_batch_add(gfx_display_t *p_disp,
    return true;
 }
 
+/* Leave a caller's blend group active for subsequent draws. */
+static void gfx_display_draw_blended(gfx_display_t *p_disp,
+      gfx_display_ctx_draw_t *draw, void *data, unsigned video_dims)
+{
+   gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
+   bool own_blend = !p_disp->blend_on;
+
+   if (own_blend && dispctx->blend_begin)
+      dispctx->blend_begin(data);
+   if (dispctx->draw)
+      dispctx->draw(draw, data, video_dims);
+   if (own_blend && dispctx->blend_end)
+      dispctx->blend_end(data);
+}
+
 /* Sends the quads that are waiting, as one strip, and empties the
  * batch. Called before anything else draws, so that what was gathered
  * lands under what comes after it, and at the end of a frame so that
@@ -789,18 +804,8 @@ static void gfx_display_flush_impl(gfx_display_t *p_disp)
    draw.rotation           = 0.0f;
    p_disp->batch_quads     = 0;
    if (dispctx)
-   {
-      /* Inside a caller's group blending is already on and stays on:
-       * turning it off here would end the group early. */
-      bool own_blend = !p_disp->blend_on;
-      if (own_blend && dispctx->blend_begin)
-         dispctx->blend_begin(p_disp->batch_userdata);
-      if (dispctx->draw)
-         dispctx->draw(&draw, p_disp->batch_userdata,
-               p_disp->batch_video_dims);
-      if (own_blend && dispctx->blend_end)
-         dispctx->blend_end(p_disp->batch_userdata);
-   }
+      gfx_display_draw_blended(p_disp, &draw, p_disp->batch_userdata,
+            p_disp->batch_video_dims);
 }
 
 /* The quad over the whole screen, in clip space, as a strip */
@@ -1068,7 +1073,16 @@ static void gfx_display_ribbon_draw_dust(gfx_display_t *p_disp,
       {
          /* Keep the narrow bright core sampled at 720p/1080p. The shader's
           * dim outer halo stays small, even at the 2x viewport scale cap. */
-         dust->data[1 + i][2] = (2.0f + 1.2f * dust->particles[i].depth) * scale;
+         const menu_ribbon_particle_t *particle = &dust->particles[i];
+         float radius = (2.0f + 1.2f * particle->depth) * scale;
+         /* Retain soft near lights and breathing glints among the fine dust. */
+         if (i % 8 == 3 || !(i % 4))
+            radius = MAX(radius, dust->data[1 + i][2]);
+         /* A two-pixel radius keeps the narrow core sampled even when
+          * its centre falls between four pixels on a small output. */
+         dust->data[1 + i][2] = MAX(2.0f, radius);
+         if (particle->depth < 0.35f)
+            dust->data[1 + i][1] += (particle->phase * 0.15915494f - 0.35f) * 1.1f;
          dust->data[1 + i][3] *= 0.5f + 0.3f * dust->particles[i].depth;
       }
       p_disp->ribbon = dust;
@@ -1717,12 +1731,7 @@ void gfx_display_draw_quad(
    draw.rotation        = 0.0f;
 
    gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
-   if (dispctx->blend_begin)
-      dispctx->blend_begin(data);
-   if (dispctx->draw)
-      dispctx->draw(&draw, data, video_dims);
-   if (dispctx->blend_end)
-      dispctx->blend_end(data);
+   gfx_display_draw_blended(p_disp, &draw, data, video_dims);
 }
 
 /* Draw the texture split into 9 sections, without scaling the corners.
@@ -2014,13 +2023,7 @@ void gfx_display_draw_cursor(
    draw.scale_factor    = 1.0f;
    draw.rotation        = 0.0f;
 
-   if (dispctx->blend_begin)
-      dispctx->blend_begin(userdata);
-   if (dispctx->draw)
-      dispctx->draw(&draw, userdata,
-            video_dims);
-   if (dispctx->blend_end)
-      dispctx->blend_end(userdata);
+   gfx_display_draw_blended(p_disp, &draw, userdata, video_dims);
 }
 
 void gfx_display_osk_key_rect(unsigned dims, unsigned index,

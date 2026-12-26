@@ -310,6 +310,8 @@ CRYPTO
 #include "../gfx/video_driver.c"
 #include "../gfx/common/video_mode_select.c"
 #include "../gfx/video_views.c"
+#include "../gfx/common/hdr_readback.c"
+#include "../gfx/video_session_hw.c"
 #include "../gfx/video_screen_prefs.c"
 #if defined(HAVE_VIDEO_WINDOWS)
 #include "../gfx/video_windows.c"
@@ -344,8 +346,6 @@ VIDEO CONTEXT
 
 #if !defined(__WINRT__)
 #include "../gfx/display_servers/dispserv_win32.c"
-#else
-#include "../gfx/display_servers/dispserv_uwp.c"
 #endif
 
 #endif
@@ -353,11 +353,8 @@ VIDEO CONTEXT
 #if defined(ANDROID)
 #include "../gfx/common/android_windows.c"
 #include "../gfx/drivers_context/android_ctx.c"
-#if defined(HAVE_OPENXR)
-#if defined(HAVE_OPENGLES3)
+#if defined(HAVE_OPENXR) && defined(HAVE_OPENGLES3)
 #include "../gfx/drivers_context/gl_android_openxr_ctx.c"
-#endif
-#include "../deps/openxr/src/xr_generated_dispatch_table_core.c"
 #endif
 #if defined(HAVE_VULKAN)
 #include "../gfx/drivers_context/android_vk_ctx.c"
@@ -431,6 +428,7 @@ VIDEO CONTEXT
 #include "../record/record_android_capture_device.c"
 #endif
 #include "../gfx/common/vulkan_common.c"
+#include "../gfx/video_session_vulkan.c"
 #include "../gfx/common/vulkan_encode_device.c"
 #include "../libretro-common/vulkan/vulkan_symbol_wrapper.c"
 #if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
@@ -454,6 +452,7 @@ VIDEO CONTEXT
 #include "../gfx/video_xr.c"
 #include "../gfx/common/openxr.c"
 #include "../input/common/input_openxr.c"
+#include "../deps/openxr/src/openxr_loader.c"
 #if defined(ANDROID) && defined(HAVE_OPENGLES3)
 #include "../gfx/common/openxr_binding_gles.c"
 #endif
@@ -831,7 +830,8 @@ VIDEO DRIVER
 #include "../gfx/drivers/d3d10.c"
 #endif
 
-#if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12)
+#if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12) \
+ || (defined(HAVE_D3D9) && defined(HAVE_HLSL))
 #include "../gfx/common/d3d_builtin.c"
 #endif
 #if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12) \
@@ -1073,7 +1073,6 @@ INPUT
 #include "../input/drivers_joypad/dos_joypad.c"
 #elif defined(__WINRT__)
 #include "../input/drivers/xdk_xinput_input.c"
-#include "../input/drivers/uwp_input.c"
 #elif defined(DINGUX) && defined(HAVE_SDL_DINGUX)
 #include "../input/drivers/sdl_dingux_input.c"
 #include "../input/drivers_joypad/sdl_dingux_joypad.c"
@@ -1646,10 +1645,6 @@ FRONTEND
 #endif
 #endif
 
-#if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
-#include "../frontend/drivers/platform_uwp.c"
-#endif
-
 #ifdef _XBOX
 #include "../frontend/drivers/platform_xdk.c"
 #endif
@@ -1751,6 +1746,10 @@ RETROARCH
 #include "../core_session_bus.c"
 #endif
 #include "../calendar_time.c"
+#include "../nfc/nfc_reader.c"
+#ifdef HAVE_NFC_LINUX
+#include "../nfc/drivers/nfc_linux.c"
+#endif
 #ifdef HAVE_RUNAHEAD
 #include "../runahead.c"
 #endif
@@ -1930,6 +1929,8 @@ NETPLAY
 #include "../network/natt_desc.c"
 #include "../network/natt.c"
 #include "../network/netplay/netplay_frontend.c"
+#include "../network/netplay/netplay_link.c"
+#include "../libretro-common/link/link_net.c"
 #include "../network/netplay/netplay_room_parse.c"
 #include "../libretro-common/net/net_compat.c"
 #include "../libretro-common/net/net_socket.c"

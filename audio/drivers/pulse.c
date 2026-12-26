@@ -15,6 +15,7 @@
  */
 
 #include <stdint.h>
+#include <time.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -53,7 +54,7 @@ typedef struct
    /* Cleared from the server's thread when the stream or the context
     * ends; read by the writer without the mainloop lock. */
    retro_atomic_int_t ready;
-   /* Set by the timeout event pulse_wait_ms() arms. */
+   /* Set by the timeout event pulse_wait_until() arms. */
    bool timed_out;
    /* Frames handed to the server since the stream opened, for the sink
     * rate estimate; the device's own count is this less whatever is
@@ -140,17 +141,20 @@ static void pulse_timeout_cb(pa_mainloop_api *a, pa_time_event *e,
  * as pa_threaded_mainloop_wait() does - callers re-check what they
  * were waiting for - or on the deadline, which returns false. Caller
  * holds the mainloop lock. */
-static bool pulse_wait_ms(pa_t *pa, unsigned ms)
+static bool pulse_wait_until(pa_t *pa, pa_usec_t deadline)
 {
    pa_time_event *ev;
 
+   if (pa_rtclock_now() >= deadline)
+      return false;
+
    pa->timed_out = false;
-   ev = pa_context_rttime_new(pa->context,
-         pa_rtclock_now() + (pa_usec_t)ms * PA_USEC_PER_MSEC,
+   ev = pa_context_rttime_new(pa->context, deadline,
          pulse_timeout_cb, pa);
+   if (!ev)
+      return false;
    pa_threaded_mainloop_wait(pa->mainloop);
-   if (ev)
-      pa_threaded_mainloop_get_api(pa->mainloop)->time_free(ev);
+   pa_threaded_mainloop_get_api(pa->mainloop)->time_free(ev);
    return !pa->timed_out;
 }
 
@@ -243,12 +247,7 @@ static void pa_sinklist_cb(pa_context *c, const pa_sink_info *l, int eol, void *
 {
    pa_t *pa = (pa_t*)data;
 
-   if (!pa || !pa->devicelist)
-      return;
-
-   /* If EOL is set to a positive number,
-    * you're at the end of the list */
-   if (eol > 0)
+   if (!pa || !pa->devicelist || eol || !l || !l->name)
       return;
 
    RARCH_DBG("[PulseAudio] Sink detected: %s.\n", l->name);
@@ -276,6 +275,12 @@ static void pulse_stream_state_cb(pa_stream *s, void *data)
    }
 }
 
+static size_t pulse_stream_writable(pa_stream *stream)
+{
+   size_t bytes = pa_stream_writable_size(stream);
+   return bytes == (size_t)-1 ? 0 : bytes;
+}
+
 /* On the server's thread, the mainloop lock held: moves whole frames
  * from the ring into the stream while both have them, then publishes
  * what the stream can still take and wakes a parked writer. */
@@ -288,7 +293,7 @@ static void pulse_drain(pa_t *pa)
 
    for (;;)
    {
-      size_t writable = pa_stream_writable_size(pa->stream);
+      size_t writable = pulse_stream_writable(pa->stream);
       size_t queued   = retro_spsc_read_avail(&pa->ring);
       size_t want     = MIN(writable, queued);
       size_t n;
@@ -309,14 +314,16 @@ static void pulse_drain(pa_t *pa)
             pa_stream_cancel_write(pa->stream);
             break;
          }
-         /* Room the writer sees is the writable size less the ring's
-          * fill: lowering the first before the second keeps it short. */
-         retro_atomic_store_release_size(&pa->writable_cached,
-               writable - n);
-         retro_spsc_read(&pa->ring, dst, n);
+         retro_spsc_peek(&pa->ring, dst, n);
          if (pa_stream_write(pa->stream, dst, n, NULL, 0,
                   PA_SEEK_RELATIVE) < 0)
+         {
+            retro_atomic_store_release_size(&pa->writable_cached, 0);
             break;
+         }
+         /* Publish the reduced server room before freeing the ring space. */
+         retro_atomic_store_release_size(&pa->writable_cached, writable - n);
+         retro_spsc_skip(&pa->ring, n);
          pa->frames_written += n / fb;
          continue;
       }
@@ -484,6 +491,8 @@ static void *pulse_init(const char *device, unsigned rate,
       unsigned *new_rate)
 {
    pa_sample_spec spec;
+   pa_operation *op;
+   pa_usec_t deadline;
    pa_channel_map map;
    pa_buffer_attr        buffer_attr = {0};
    const pa_buffer_attr *server_attr = NULL;
@@ -520,16 +529,17 @@ static void *pulse_init(const char *device, unsigned rate,
 
    pa_threaded_mainloop_lock(pa->mainloop);
    if (pa_threaded_mainloop_start(pa->mainloop) < 0)
-      goto error;
+      goto unlock_error;
 
    /* The state callback signals on ready or failure; a server that
     * accepts the connection and then says nothing is given up on. */
+   deadline = pa_rtclock_now() + PULSE_CONNECT_WAIT_MS * PA_USEC_PER_MSEC;
    while (pa_context_get_state(pa->context) != PA_CONTEXT_READY)
    {
       pa_context_state_t st = pa_context_get_state(pa->context);
       if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED)
          goto unlock_error;
-      if (!pulse_wait_ms(pa, PULSE_CONNECT_WAIT_MS))
+      if (!pulse_wait_until(pa, deadline))
       {
          RARCH_ERR("[PulseAudio] Server did not become ready within %u ms.\n",
                PULSE_CONNECT_WAIT_MS);
@@ -537,10 +547,16 @@ static void *pulse_init(const char *device, unsigned rate,
       }
    }
 
-   pa_context_get_sink_info_list(pa->context, pa_sinklist_cb, pa);
+   op = pa_context_get_sink_info_list(pa->context, pa_sinklist_cb, pa);
+   if (op)
+      pa_operation_unref(op);
    /* Checking device against sink list would be tricky due to callback, so it is just set. */
    if (device)
-     pa_context_set_default_sink(pa->context, device, NULL, NULL);
+   {
+      op = pa_context_set_default_sink(pa->context, device, NULL, NULL);
+      if (op)
+         pa_operation_unref(op);
+   }
 
    /* The layout the frontend asked for, as a channel map of its
     * positions in the mask's order: the server routes each to the
@@ -597,12 +613,13 @@ static void *pulse_init(const char *device, unsigned rate,
             &buffer_attr, PA_STREAM_ADJUST_LATENCY, NULL, NULL) < 0)
       goto unlock_error;
 
+   deadline = pa_rtclock_now() + PULSE_CONNECT_WAIT_MS * PA_USEC_PER_MSEC;
    while (pa_stream_get_state(pa->stream) != PA_STREAM_READY)
    {
       pa_stream_state_t st = pa_stream_get_state(pa->stream);
       if (st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED)
          goto unlock_error;
-      if (!pulse_wait_ms(pa, PULSE_CONNECT_WAIT_MS))
+      if (!pulse_wait_until(pa, deadline))
       {
          RARCH_ERR("[PulseAudio] Stream did not become ready within %u ms.\n",
                PULSE_CONNECT_WAIT_MS);
@@ -627,7 +644,7 @@ static void *pulse_init(const char *device, unsigned rate,
 
    /* Seeded here, under the lock; every drain keeps it. */
    retro_atomic_store_release_size(&pa->writable_cached,
-         pa_stream_writable_size(pa->stream));
+         pulse_stream_writable(pa->stream));
    retro_atomic_store_release_size(&pa->sink_frames_cached, 0);
    retro_atomic_store_release_int(&pa->ready, 1);
    pa_threaded_mainloop_unlock(pa->mainloop);
@@ -652,16 +669,17 @@ static bool pulse_start(void *data, bool is_shutdown)
    if (!pa->is_paused)
       return true;
 
-   pa->success = true; /* In case of spurious wakeup. Not critical. */
    pa_threaded_mainloop_lock(pa->mainloop);
+   pa->success = false;
    /* The operation object is ours to release once the callback has
     * reported; it was never being released, one per start or stop. */
    if ((op = pa_stream_cork(pa->stream, false, pulse_stream_success_cb, pa)))
    {
       /* Wake on the operation's callback, or on the bound: a corked
        * stream raises no write callbacks, so nothing else would. */
+      pa_usec_t deadline = pa_rtclock_now() + PULSE_OP_WAIT_MS * PA_USEC_PER_MSEC;
       while (pa_operation_get_state(op) == PA_OPERATION_RUNNING)
-         if (!pulse_wait_ms(pa, PULSE_OP_WAIT_MS))
+         if (!pulse_wait_until(pa, deadline))
          {
             pa_operation_cancel(op);
             pa->success = false;
@@ -671,7 +689,8 @@ static bool pulse_start(void *data, bool is_shutdown)
    }
    ret = pa->success;
    pa_threaded_mainloop_unlock(pa->mainloop);
-   pa->is_paused = false;
+   if (ret)
+      pa->is_paused = false;
    return ret;
 }
 
@@ -695,16 +714,31 @@ static size_t pulse_room(pa_t *pa)
 /* Parks until the room reaches want or the stream ends, bounded: a
  * server that has stopped consuming drains nothing, and the bound
  * hands the call back rather than holding the thread on it. */
-static bool pulse_park(pa_t *pa, size_t want, unsigned ms)
+static bool pulse_park(pa_t *pa, size_t want, int64_t *deadline)
 {
+   struct timespec ts;
+   int64_t now;
    int key = retro_eventcount_prepare_wait(&pa->room);
    if (pulse_room(pa) >= want || !PULSE_READY(pa))
    {
       retro_eventcount_cancel_wait(&pa->room);
       return true;
    }
-   return retro_eventcount_commit_wait_timeout(&pa->room, key,
-         (int64_t)ms * 1000);
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+   {
+      retro_eventcount_cancel_wait(&pa->room);
+      return false;
+   }
+   now = (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+   if (!*deadline)
+      *deadline = now + PULSE_WRITE_WAIT_MS * 1000;
+   if (now >= *deadline)
+   {
+      retro_eventcount_cancel_wait(&pa->room);
+      return false;
+   }
+   return retro_eventcount_commit_wait_until(&pa->room, key, *deadline,
+         *deadline - now);
 }
 
 /* The server's thread drained the ring dry and is waiting on no
@@ -726,6 +760,7 @@ static void pulse_push(pa_t *pa, const void *s, size_t len)
 
 static ssize_t pulse_write(void *data, const void *s, size_t len)
 {
+   int64_t deadline = 0;
    size_t _len = 0;
    pa_t           *pa = (pa_t*)data;
    const uint8_t *buf = (const uint8_t*)s;
@@ -749,9 +784,9 @@ static ssize_t pulse_write(void *data, const void *s, size_t len)
          buf  += n;
          len  -= n;
          _len += n;
+         deadline = 0; /* Start a fresh stall budget after progress. */
       }
-      else if (pa->nonblock || !pulse_park(pa, pa->frame_bytes,
-               PULSE_WRITE_WAIT_MS))
+      else if (pa->nonblock || !pulse_park(pa, pa->frame_bytes, &deadline))
          break;
    }
 
@@ -806,14 +841,15 @@ static bool pulse_stop(void *data)
    if (pa->is_paused)
       return true;
 
-   pa->success = true; /* In case of spurious wakeup. Not critical. */
    pa_threaded_mainloop_lock(pa->mainloop);
+   pa->success = false;
    /* The operation object is ours to release once the callback has
     * reported; it was never being released, one per start or stop. */
    if ((op = pa_stream_cork(pa->stream, true, pulse_stream_success_cb, pa)))
    {
+      pa_usec_t deadline = pa_rtclock_now() + PULSE_OP_WAIT_MS * PA_USEC_PER_MSEC;
       while (pa_operation_get_state(op) == PA_OPERATION_RUNNING)
-         if (!pulse_wait_ms(pa, PULSE_OP_WAIT_MS))
+         if (!pulse_wait_until(pa, deadline))
          {
             pa_operation_cancel(op);
             pa->success = false;
@@ -823,7 +859,8 @@ static bool pulse_stop(void *data)
    }
    ret = pa->success;
    pa_threaded_mainloop_unlock(pa->mainloop);
-   pa->is_paused = true;
+   if (ret)
+      pa->is_paused = true;
    return ret;
 }
 
@@ -922,6 +959,7 @@ static size_t pulse_frames_consumed(void *data)
  * stopped. */
 static size_t pulse_wait_writable(void *data, size_t len)
 {
+   int64_t deadline = 0;
    size_t _len   = 0;
    pa_t *pa      = (pa_t*)data;
    size_t minreq = retro_atomic_load_acquire_size(&pa->minreq);
@@ -945,7 +983,7 @@ static size_t pulse_wait_writable(void *data, size_t len)
          break;
       /* The bound hands the pass back as no space coming from this
        * call. */
-      if (!pulse_park(pa, len, PULSE_WRITE_WAIT_MS))
+      if (!pulse_park(pa, len, &deadline))
       {
          _len = 0;
          break;
@@ -991,7 +1029,20 @@ static void pulse_enum_sinklist_cb(pa_context *c,
       audio_device_list_append(st->sl, l->name, 0);
 }
 
-static struct audio_device_list *pulse_enumerate_sinks(void)
+static void pulse_enum_source_cb(pa_context *c, const pa_source_info *info,
+      int eol, void *data)
+{
+   struct pulse_enum_state *st = (struct pulse_enum_state*)data;
+   if (eol)
+   {
+      st->done = 1;
+      st->failed = eol < 0;
+   }
+   else if (info && info->name)
+      audio_device_list_append(st->sl, info->name, 0);
+}
+
+static struct audio_device_list *pulse_enumerate_devices(bool capture)
 {
    struct pulse_enum_state st;
    pa_mainloop *ml   = NULL;
@@ -1024,12 +1075,14 @@ static struct audio_device_list *pulse_enumerate_sinks(void)
          goto error;
    }
 
-   if (!(op = pa_context_get_sink_info_list(ctx, pulse_enum_sinklist_cb, &st)))
+   op = capture ? pa_context_get_source_info_list(ctx, pulse_enum_source_cb, &st)
+                : pa_context_get_sink_info_list(ctx, pulse_enum_sinklist_cb, &st);
+   if (!op)
       goto error;
    while (!st.done)
    {
       if (pa_mainloop_iterate(ml, 1, &ret) < 0)
-         break;
+         goto error;
    }
    pa_operation_unref(op);
    op = NULL;
@@ -1061,9 +1114,15 @@ static void *pulse_device_list_new(void *data)
 
    /* A live driver already holds the list it built at connect time. */
    if (pa && pa->devicelist)
-      return audio_device_list_snapshot(pa->devicelist);
+   {
+      struct audio_device_list *copy;
+      pa_threaded_mainloop_lock(pa->mainloop);
+      copy = audio_device_list_snapshot(pa->devicelist);
+      pa_threaded_mainloop_unlock(pa->mainloop);
+      return copy;
+   }
 
-   return pulse_enumerate_sinks();
+   return pulse_enumerate_devices(false);
 }
 
 static void pulse_device_list_free(void *data, void *array_list_data)
@@ -1123,3 +1182,210 @@ audio_driver_t audio_pulse = {
    NULL, /* set_pass_bytes */
    true  /* lend_complete */
 };
+
+#ifdef HAVE_MICROPHONE
+#include "../microphone_driver.h"
+
+/* Pulse owns the queued fragments. Keep only the current read offset so a
+ * short frontend read does not require an intermediate capture buffer. */
+typedef struct
+{
+   pa_t pa;
+   size_t offset;
+} pulse_mic_t;
+
+static void *pulse_mic_init(void)
+{
+   return &microphone_pulse;
+}
+
+static void pulse_mic_free(void *driver_context) { }
+
+static void pulse_mic_read_cb(pa_stream *s, size_t bytes, void *data)
+{
+   pulse_mic_t *mic = (pulse_mic_t*)data;
+   pa_threaded_mainloop_signal(mic->pa.mainloop, 0);
+}
+
+static void *pulse_mic_open(void *driver_context, const char *device,
+      unsigned rate, unsigned latency, unsigned *new_rate)
+{
+   pa_sample_spec spec = { PA_SAMPLE_S16NE, rate, 1 };
+   pa_buffer_attr attr = { (uint32_t)-1, (uint32_t)-1, (uint32_t)-1,
+         (uint32_t)-1, (uint32_t)-1 };
+   pulse_mic_t *mic;
+   pa_t *pa;
+   pa_usec_t deadline;
+   if (!driver_context || !new_rate || !pa_sample_spec_valid(&spec))
+      return NULL;
+   mic = (pulse_mic_t*)calloc(1, sizeof(*mic));
+   if (!mic)
+      return NULL;
+   pa = &mic->pa;
+   pa->kick_fd[0] = pa->kick_fd[1] = -1;
+   retro_atomic_int_init(&pa->ready, 0);
+   pa->is_paused = true;
+   if (!(pa->mainloop = pa_threaded_mainloop_new()))
+      goto error;
+   if (!(pa->context = pa_context_new(pa_threaded_mainloop_get_api(pa->mainloop), "RetroArch microphone")))
+      goto error;
+   pa_context_set_state_callback(pa->context, pulse_context_state_cb, pa);
+   if (pa_context_connect(pa->context, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
+      goto error;
+   pa_threaded_mainloop_lock(pa->mainloop);
+   if (pa_threaded_mainloop_start(pa->mainloop) < 0)
+      goto unlock_error;
+   deadline = pa_rtclock_now() + PULSE_CONNECT_WAIT_MS * PA_USEC_PER_MSEC;
+   while (pa_context_get_state(pa->context) != PA_CONTEXT_READY)
+      if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(pa->context)) || !pulse_wait_until(pa, deadline))
+         goto unlock_error;
+   pa->stream = pa_stream_new(pa->context, "Microphone", &spec, NULL);
+   if (!pa->stream)
+      goto unlock_error;
+   pa_stream_set_state_callback(pa->stream, pulse_stream_state_cb, pa);
+   pa_stream_set_read_callback(pa->stream, pulse_mic_read_cb, mic);
+   if (latency)
+      attr.fragsize = (uint32_t)MIN((uint64_t)UINT32_MAX - 1,
+            MAX((uint64_t)1, (uint64_t)rate * latency / 1000) * 2);
+   if (pa_stream_connect_record(pa->stream, device && *device ? device : NULL,
+            &attr, PA_STREAM_START_CORKED | PA_STREAM_ADJUST_LATENCY) < 0)
+      goto unlock_error;
+   deadline = pa_rtclock_now() + PULSE_CONNECT_WAIT_MS * PA_USEC_PER_MSEC;
+   while (pa_stream_get_state(pa->stream) != PA_STREAM_READY)
+      if (!PA_STREAM_IS_GOOD(pa_stream_get_state(pa->stream)) || !pulse_wait_until(pa, deadline))
+         goto unlock_error;
+   pa_threaded_mainloop_unlock(pa->mainloop);
+   *new_rate = rate;
+   return mic;
+unlock_error:
+   pa_threaded_mainloop_unlock(pa->mainloop);
+error:
+   pulse_free(pa);
+   return NULL;
+}
+
+static void pulse_mic_close(void *driver_context, void *context)
+{
+   pulse_free(context);
+}
+
+static bool pulse_mic_alive(const void *driver_context, const void *context)
+{
+   pulse_mic_t *mic = (pulse_mic_t*)context;
+   bool active;
+   if (!mic)
+      return false;
+   pa_threaded_mainloop_lock(mic->pa.mainloop);
+   active = PULSE_READY(&mic->pa) && pa_stream_is_corked(mic->pa.stream) == 0;
+   pa_threaded_mainloop_unlock(mic->pa.mainloop);
+   return active;
+}
+
+static bool pulse_mic_start(void *driver_context, void *context)
+{
+   return context && pulse_start(context, false);
+}
+
+static bool pulse_mic_stop(void *driver_context, void *context)
+{
+   pulse_mic_t *mic = (pulse_mic_t*)context;
+   if (!mic || !pulse_stop(&mic->pa))
+      return false;
+   pa_threaded_mainloop_lock(mic->pa.mainloop);
+   /* Discard pre-pause fragments before the next capture session. */
+   while (pa_stream_readable_size(mic->pa.stream) > 0)
+   {
+      const void *fragment;
+      size_t bytes;
+      if (pa_stream_peek(mic->pa.stream, &fragment, &bytes) < 0 || !bytes
+            || pa_stream_drop(mic->pa.stream) < 0)
+         break;
+      mic->offset = 0;
+   }
+   pa_threaded_mainloop_unlock(mic->pa.mainloop);
+   return true;
+}
+
+/* Called with the mainloop locked. Sample holes count as silent frames. */
+static size_t pulse_mic_available(pulse_mic_t *mic, size_t want)
+{
+   pa_usec_t deadline = 0;
+   size_t avail = 0;
+   while (PULSE_READY(&mic->pa) && pa_stream_is_corked(mic->pa.stream) == 0)
+   {
+      size_t queued = pa_stream_readable_size(mic->pa.stream);
+      if (queued == (size_t)-1 || queued < mic->offset)
+         return 0;
+      avail = queued - mic->offset;
+      if (avail >= want)
+         return avail;
+      if (!deadline)
+         deadline = pa_rtclock_now() + 50 * PA_USEC_PER_MSEC;
+      if (!pulse_wait_until(&mic->pa, deadline))
+         return avail;
+   }
+   return 0;
+}
+
+static size_t pulse_mic_wait(void *driver_context, void *context, size_t len)
+{
+   pulse_mic_t *mic = (pulse_mic_t*)context;
+   size_t avail;
+   if (!mic)
+      return 0;
+   pa_threaded_mainloop_lock(mic->pa.mainloop);
+   avail = pulse_mic_available(mic, len);
+   pa_threaded_mainloop_unlock(mic->pa.mainloop);
+   return avail;
+}
+
+static int pulse_mic_read(void *driver_context, void *context, void *dst, size_t len)
+{
+   pulse_mic_t *mic = (pulse_mic_t*)context;
+   size_t done = 0, avail;
+   if (!mic || !dst)
+      return -1;
+   len = MIN(len, (size_t)INT_MAX) & ~(size_t)1;
+   pa_threaded_mainloop_lock(mic->pa.mainloop);
+   avail = pulse_mic_available(mic, len);
+   len = MIN(len, avail);
+   while (done < len)
+   {
+      const void *fragment;
+      size_t bytes, take;
+      if (pa_stream_peek(mic->pa.stream, &fragment, &bytes) < 0 || bytes <= mic->offset)
+         break;
+      take = MIN(len - done, bytes - mic->offset);
+      if (fragment)
+         memcpy((uint8_t*)dst + done, (const uint8_t*)fragment + mic->offset, take);
+      else
+         memset((uint8_t*)dst + done, 0, take);
+      done += take;
+      mic->offset += take;
+      if (mic->offset == bytes)
+      {
+         if (pa_stream_drop(mic->pa.stream) < 0)
+            break;
+         mic->offset = 0;
+      }
+   }
+   pa_threaded_mainloop_unlock(mic->pa.mainloop);
+   return (int)done;
+}
+
+static struct audio_device_list *pulse_mic_devices(const void *driver_context)
+{
+   return pulse_enumerate_devices(true);
+}
+
+static void pulse_mic_devices_free(const void *driver_context, struct audio_device_list *devices)
+{
+   audio_device_list_free(devices);
+}
+
+microphone_driver_t microphone_pulse = {
+   pulse_mic_init, pulse_mic_free, pulse_mic_read, "pulse",
+   pulse_mic_devices, pulse_mic_devices_free, pulse_mic_open, pulse_mic_close,
+   pulse_mic_alive, pulse_mic_start, pulse_mic_stop, NULL, pulse_mic_wait
+};
+#endif

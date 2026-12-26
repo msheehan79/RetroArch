@@ -15,9 +15,28 @@ struct overlay_v2_motion
    float sent_scale;
    unsigned duration_ms;
    unsigned phase_us;
+   uint8_t digital_threshold;
+   bool digital_pressed;
    int64_t last_us;
    bool loop, pressed, started;
+   bool latched;
+   uint8_t depth, threshold;
+   int16_t travel;
 };
+
+/* Require a ten percentage point retreat before another click. */
+static INLINE bool overlay_v2_crossed(unsigned threshold, int16_t travel, bool *latched)
+{
+   bool was = *latched;
+   int point = (int)threshold - (was ? 10 : 0);
+   *latched = threshold && travel > 0 && travel >= (point * 32767) / 100;
+   return *latched && !was;
+}
+
+static INLINE bool overlay_v2_detent(struct overlay_v2_motion *m)
+{
+   return overlay_v2_crossed(m->threshold, m->travel, &m->latched);
+}
 
 static INLINE void overlay_v2_motion_sample(struct overlay_v2_motion *m,
       int64_t now_usec, bool pressed)

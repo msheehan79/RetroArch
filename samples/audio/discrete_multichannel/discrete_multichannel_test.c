@@ -295,9 +295,9 @@ static audio_driver_t scripted = {
  * The fold staging and the recorder remap staging are arena regions
  * too, carved at init to their fixed sizes - the batch callback no
  * longer grows them - so the stand-up carves them as init does.  The
- * buffers the frontend really does free - upmix_buf, upmix_i16 -
- * are not here, and must not be: deinit frees them and this would
- * double it. */
+ * buffer the frontend really does free - upmix_buf, whose block
+ * upmix_i16 points into - is not here, and must not be: deinit frees
+ * it and this would double it. */
 static void *owned[7];
 
 /* The staging sizes init uses, from audio_driver.c */
@@ -617,7 +617,7 @@ static bool rec_push_audio(void *d, const struct record_audio_data *a)
    rec_frames += a->frames;
    return true;
 }
-static record_driver_t rec_driver = { NULL, NULL, NULL, rec_push_audio, NULL, "capture", NULL };
+static record_driver_t rec_driver = { NULL, NULL, NULL, rec_push_audio, NULL, "capture", NULL, NULL };
 
 /* A 5.1 core recorded: the recorder opened in the core's layout gets
  * its six channels as they are; a stereo batch meanwhile lands in the

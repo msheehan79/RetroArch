@@ -43,6 +43,7 @@
 
 #include "../bitmapfont.h"
 #include "../video_views.h"
+#include "../video_frame_held.h"
 #include "../display_servers/dispserv_gx.h"
 #include "../../configuration.h"
 #include "../../driver.h"
@@ -152,6 +153,8 @@ typedef struct gx_video
    bool overlay_borrowed;
    bool overlay_full_screen;
 #endif
+   /* The frame g_tex holds, for its redraws */
+   video_frame_held_t frame_held;
    uint8_t font_rows[BITMAPFONT_ROWS];
 } gx_video_t;
 
@@ -648,6 +651,7 @@ static void init_vtx(gx_video_t *gx, const video_info_t *video,
    DCFlushRange(g_tex.data, g_tex.width * g_tex.height *
             (video->rgb32 ? 4 : 2));
 
+   gx->frame_held.held_src = NULL;
    gx->rgb32 = video->rgb32;
    gx->scale = video->input_scale;
    gx->should_resize = true;
@@ -857,8 +861,7 @@ static void gx_resize(gx_video_t *gx,
       bool video_soft_filter)
 {
    int gamma;
-   unsigned degrees;
-   Mtx44 m1, m2;
+   Mtx44 m1;
    float top = 1, bottom = -1, left = -1, right = 1;
    int x = 0, y = 0;
    unsigned width                   = VIDEO_SCALE_W(gx->vp.full_dims);
@@ -958,24 +961,21 @@ static void gx_resize(gx_video_t *gx,
    guOrtho(m1, top, bottom, left, right, 0, 1);
    GX_LoadPosMtxImm(m1, GX_PNMTX1);
 
-   switch(gx->orientation)
+   /* Post-multiply the diagonal XY scales by the screen turn.
+    * Translation and depth are unchanged. */
+   switch (gx->orientation)
    {
       case ORIENTATION_VERTICAL:
-         degrees = 90;
+      case ORIENTATION_FLIPPED_ROTATED:
+         m1[0][1] = gx->orientation == ORIENTATION_VERTICAL ? -m1[0][0] : m1[0][0];
+         m1[1][0] = gx->orientation == ORIENTATION_VERTICAL ? m1[1][1] : -m1[1][1];
+         m1[0][0] = m1[1][1] = 0;
          break;
       case ORIENTATION_FLIPPED:
-         degrees = 180;
-         break;
-      case ORIENTATION_FLIPPED_ROTATED:
-         degrees = 270;
-         break;
-      default:
-         degrees = 0;
+         m1[0][0] = -m1[0][0];
+         m1[1][1] = -m1[1][1];
          break;
    }
-   guMtxIdentity(m2);
-   guMtxRotDeg(m2, 'Z', degrees);
-   c_guMtxConcat(m1, m2, m1);
    GX_LoadPosMtxImm(m1, GX_PNMTX0);
 
    init_texture(gx, 4, 4,
@@ -1104,6 +1104,8 @@ static void gx_set_texture_enable(void *data, bool enable, bool full_screen)
       return;
 
    gx->menu_texture_enable = enable;
+   /* A 16-bit frame is tiled in another format under the menu */
+   gx->frame_held.held_src = NULL;
    /* Need to make sure the game texture is the right pixel
     * format for menu overlay. */
    gx->should_resize       = true;
@@ -1748,7 +1750,8 @@ static bool gx_frame(void *data, const void *frame,
    g_draw_done           = false;
    gx->current_framebuf ^= 1;
 
-   if (frame)
+   if (frame && !video_frame_held_is(&gx->frame_held, frame, dims, pitch,
+            video_info))
    {
       if (gx->rgb32)
          convert_texture32(frame, g_tex.data, width, height, pitch);
@@ -1757,6 +1760,7 @@ static bool gx_frame(void *data, const void *frame,
       else
          convert_texture16(frame, g_tex.data, width, height, pitch);
       DCFlushRange(g_tex.data, height * (width << (gx->rgb32 ? 2 : 1)));
+      video_frame_held_set(&gx->frame_held, frame, dims, pitch, video_info);
    }
 
    if (gx->menu_texture_enable && gx->menu_data)

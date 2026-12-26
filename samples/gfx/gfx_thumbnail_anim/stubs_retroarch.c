@@ -231,13 +231,15 @@ const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
 /* Animation queue stubs live with the fade lifecycle test. */
 float gfx_display_rotate_z(void *a, void *b) { (void)a; (void)b; return 0.0f; }
 unsigned gfx_display_texture_filter(void) { return 0; }
+void gfx_display_flush_batch(void *p_disp) { (void)p_disp; }
 enum rarch_content_type path_is_media_type_ext(const char *path, const char *ext)
 {
    return path && image_texture_get_type_ext(ext) == IMAGE_TYPE_WEBP
          ? RARCH_CONTENT_IMAGE : RARCH_CONTENT_NONE;
 }
 void *playlist_get_cached(void) { return NULL; }
-const char *playlist_get_conf_path(void *p) { (void)p; return NULL; }
+const char *gt_playlist_path;
+const char *playlist_get_conf_path(void *p) { (void)p; return gt_playlist_path; }
 const char *playlist_get_db_name(void *p, size_t i)
 { (void)p; (void)i; return NULL; }
 void *gt_playlist_entry;
@@ -245,7 +247,7 @@ void playlist_get_index(void *p, size_t i, void **e)
 { *e = i == 0 && p == gt_playlist_entry ? p : NULL; }
 size_t playlist_get_size(void *p) { return p && p == gt_playlist_entry ? 1 : 0; }
 unsigned playlist_get_thumbnail_mode(void *p, unsigned t)
-{ (void)p; (void)t; return 0; }
+{ (void)p; (void)t; return gt_playlist_path ? 1 : 0; }
 bool task_image_detach_video_stream(void *t, void **s, int *ty,
       void **x, void **b, size_t *l)
 { (void)t; (void)s; (void)ty; (void)x; (void)b; (void)l; return false; }
@@ -278,6 +280,7 @@ retro_task_callback_t gt_still_cb;
 void *gt_still_ud;
 const char *gt_still_path;
 int   gt_still_capture;
+unsigned gt_still_flags;
 bool task_push_image_load_ex(const char *a, unsigned b, unsigned c,
       unsigned d, retro_task_callback_t e, void *f)
 {
@@ -285,6 +288,7 @@ bool task_push_image_load_ex(const char *a, unsigned b, unsigned c,
    if (!gt_still_capture)
       return false;
    gt_still_path = a;
+   gt_still_flags = b;
    gt_still_cb = e;
    gt_still_ud = f;
    return true;
@@ -506,3 +510,35 @@ bool video_thread_lend_get(int idx, void **mem, size_t *pitch)
 
 bool playlist_thumbnail_match_with_filename(void *playlist)
 { (void)playlist; return false; }
+
+/* Only the poster fixture opens a document. The task queue and the
+ * surface own the real lifetimes of the path and rendered pixels. */
+#include <formats/rpdf.h>
+struct rpdf { unsigned pages; };
+rpdf_t *rpdf_open(const char *path)
+{
+   static rpdf_t doc = { 1 };
+   return !strcmp(path, "poster.pdf") ? &doc : NULL;
+}
+void rpdf_close(rpdf_t *pdf) { (void)pdf; }
+uint64_t rpdf_file_size(const rpdf_t *pdf) { (void)pdf; return 1234; }
+unsigned rpdf_pages(const rpdf_t *pdf) { return pdf->pages; }
+unsigned rpdf_chapter_step(const rpdf_t *pdf, unsigned page, int next)
+{
+   (void)pdf;
+   (void)next;
+   return page;
+}
+uint32_t *rpdf_render(const rpdf_t *pdf, unsigned page, int *w, int *h)
+{
+   (void)pdf;
+   (void)page;
+   *w = *h = 8;
+   return (uint32_t*)calloc(64, sizeof(uint32_t));
+}
+uint32_t *rpdf_render_view(const rpdf_t *pdf, unsigned page, unsigned zoom,
+      int *w, int *h)
+{
+   (void)zoom;
+   return rpdf_render(pdf, page, w, h);
+}

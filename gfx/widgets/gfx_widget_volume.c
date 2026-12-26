@@ -16,6 +16,8 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
+#include <retro_atomic.h>
 
 #include <retro_miscellaneous.h>
 #include <file/file_path.h>
@@ -30,28 +32,10 @@
 /* Constants */
 #define VOLUME_DURATION 3000
 
-enum gfx_widget_volume_icon
-{
-   ICON_MED = 0,
-   ICON_MAX,
-   ICON_MIN,
-   ICON_MUTE,
-
-   ICON_LAST
-};
-
-static const char* const ICONS_NAMES[ICON_LAST] = {
-   "menu_volume_med.png",
-   "menu_volume_max.png",
-   "menu_volume_min.png",
-   "menu_volume_mute.png",
-};
-
 /* Widget state */
 struct gfx_widget_volume_state
 {
    uintptr_t tag;
-   gfx_surface_t *textures[ICON_LAST];
 
    unsigned widget_width;
    unsigned widget_height;
@@ -73,6 +57,11 @@ struct gfx_widget_volume_state
 typedef struct gfx_widget_volume_state gfx_widget_volume_state_t;
 
 /* A change from any thread, applied by the widgets' owner in iterate() */
+#ifdef RETRO_ATOMIC_HAS_64
+/* Absolute snapshots supersede one another. Keep the float bits and
+ * mute flag together, with a nonzero tag even for unmuted unity gain. */
+static retro_atomic_64_t volume_pending;
+#else
 struct volume_cmd
 {
    mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
@@ -81,10 +70,10 @@ struct volume_cmd
 };
 
 static mpsc_stack_t volume_pending;
+#endif
 
 static gfx_widget_volume_state_t p_w_volume_st = {
    (uintptr_t) &p_w_volume_st,
-   {0},
    0,
    0,
    COLOR_HEX_TO_FLOAT(BG_COLOR_DEFAULT, 1.0f),
@@ -120,12 +109,13 @@ static void gfx_widget_volume_frame(void* data, void *user_data)
       unsigned video_width                 = VIDEO_SCALE_W(video_info->dims);
       unsigned video_height                = VIDEO_SCALE_H(video_info->dims);
 
+      gfx_surface_t *const *icons          = p_dispwidget->gfx_widgets_icons_textures;
       unsigned padding                     = p_dispwidget->simple_widget_padding;
 
       float* backdrop_orig                 = p_dispwidget->backdrop_orig;
 
       uintptr_t volume_icon                = 0;
-      unsigned icon_size                   = GFX_SURFACE_HANDLE(state->textures[ICON_MED]) ? state->widget_height : padding;
+      unsigned icon_size                   = GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MED]) ? state->widget_height : padding;
       unsigned text_color                  = COLOR_TEXT_ALPHA(TEXT_COLOR_INFO, (unsigned)(state->text_alpha*255.0f));
       unsigned text_color_db               = COLOR_TEXT_ALPHA(TEXT_COLOR_FAINT, (unsigned)(state->text_alpha*255.0f));
 
@@ -149,13 +139,13 @@ static void gfx_widget_volume_frame(void* data, void *user_data)
          + font_regular->line_descender;
 
       if (state->mute)
-         volume_icon                       = GFX_SURFACE_HANDLE(state->textures[ICON_MUTE]);
+         volume_icon                       = GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MUTE]);
       else if (state->percent <= 1.0f)
       {
          if (state->percent <= 0.5f)
-            volume_icon                    = GFX_SURFACE_HANDLE(state->textures[ICON_MIN]);
+            volume_icon                    = GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MIN]);
          else
-            volume_icon                    = GFX_SURFACE_HANDLE(state->textures[ICON_MED]);
+            volume_icon                    = GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MED]);
 
          bar_background                    = state->bar_background;
          bar_foreground                    = state->bar_normal;
@@ -163,7 +153,7 @@ static void gfx_widget_volume_frame(void* data, void *user_data)
       }
       else if (state->percent > 1.0f && state->percent <= 2.0f)
       {
-         volume_icon                       = GFX_SURFACE_HANDLE(state->textures[ICON_MAX]);
+         volume_icon                       = GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MAX]);
 
          bar_background                    = state->bar_normal;
          bar_foreground                    = state->bar_loud;
@@ -171,7 +161,7 @@ static void gfx_widget_volume_frame(void* data, void *user_data)
       }
       else
       {
-         volume_icon                       = GFX_SURFACE_HANDLE(state->textures[ICON_MAX]);
+         volume_icon                       = GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MAX]);
 
          bar_background                    = state->bar_loud;
          bar_foreground                    = state->bar_loudest;
@@ -221,7 +211,7 @@ static void gfx_widget_volume_frame(void* data, void *user_data)
 
       if (state->mute)
       {
-         if (!GFX_SURFACE_HANDLE(state->textures[ICON_MUTE]))
+         if (!GFX_SURFACE_HANDLE(icons[MENU_WIDGETS_ICON_VOLUME_MUTE]))
          {
             const char *text  = msg_hash_to_str(MSG_AUDIO_MUTED);
             gfx_widgets_draw_text(font_regular,
@@ -332,14 +322,22 @@ static void gfx_widget_volume_update_and_show_state(float new_volume, bool mute)
 
 void gfx_widget_volume_update_and_show(float new_volume, bool mute)
 {
+#ifdef RETRO_ATOMIC_HAS_64
+   uint32_t bits;
+   memcpy(&bits, &new_volume, sizeof(bits));
+   retro_atomic_store_release_64(&volume_pending,
+         ((int64_t)(mute ? 2 : 1) << 32) | bits);
+#else
    struct volume_cmd *cmd = (struct volume_cmd*)malloc(sizeof(*cmd));
    if (!cmd)
       return;
    cmd->db   = new_volume;
    cmd->mute = mute;
    mpsc_stack_push(&volume_pending, &cmd->link);
+#endif
 }
 
+#ifndef RETRO_ATOMIC_HAS_64
 static void gfx_widget_volume_release(mpsc_stack_node_t *link)
 {
    while (link)
@@ -350,10 +348,23 @@ static void gfx_widget_volume_release(mpsc_stack_node_t *link)
    }
 }
 
+#endif
+
 static void gfx_widget_volume_iterate(void *user_data,
       unsigned dims, bool fullscreen,
       const char *dir_assets, char *font_path, bool is_threaded)
 {
+#ifdef RETRO_ATOMIC_HAS_64
+   /* Avoid a read-modify-write on idle frames. Only iterate drains. */
+   if (retro_atomic_load_relaxed_64(&volume_pending))
+   {
+      int64_t snapshot = retro_atomic_exchange_64(&volume_pending, 0);
+      uint32_t bits = (uint32_t)snapshot;
+      float db;
+      memcpy(&db, &bits, sizeof(db));
+      gfx_widget_volume_update_and_show_state(db, (snapshot >> 32) == 2);
+   }
+#else
    /* The stack is newest first. Each command is an absolute volume
     * and mute snapshot, so only the head can reach the next frame. */
    mpsc_stack_node_t *link = mpsc_stack_drain(&volume_pending);
@@ -363,6 +374,7 @@ static void gfx_widget_volume_iterate(void *user_data,
       gfx_widget_volume_update_and_show_state(cmd->db, cmd->mute);
       gfx_widget_volume_release(link);
    }
+#endif
 }
 
 static void gfx_widget_volume_layout(
@@ -386,32 +398,14 @@ static void gfx_widget_volume_layout(
    }
 }
 
-static void gfx_widget_volume_context_reset(bool is_threaded,
-      unsigned dims, bool fullscreen,
-      const char *dir_assets, char *font_path,
-      char* menu_png_path,
-      char* widgets_png_path)
-{
-   gfx_widgets_load_monochrome(p_w_volume_st.textures, ICONS_NAMES,
-         ICON_LAST, menu_png_path);
-}
-
-static void gfx_widget_volume_context_destroy(void)
-{
-   size_t i;
-   gfx_widget_volume_state_t *state     = &p_w_volume_st;
-
-   for (i = 0; i < ICON_LAST; i++)
-   {
-      gfx_surface_free(state->textures[i]);
-      state->textures[i] = NULL;
-   }
-}
-
 static void gfx_widget_volume_free(void)
 {
    gfx_widget_volume_state_t *state     = &p_w_volume_st;
+#ifdef RETRO_ATOMIC_HAS_64
+   retro_atomic_store_release_64(&volume_pending, 0);
+#else
    gfx_widget_volume_release(mpsc_stack_drain(&volume_pending));
+#endif
 
    /* Kill all running animations */
    gfx_animation_kill_widget_by_tag(&state->tag);
@@ -428,8 +422,8 @@ static bool gfx_widget_volume_visible(void)
 const gfx_widget_t gfx_widget_volume = {
    NULL, /* init */
    gfx_widget_volume_free,
-   gfx_widget_volume_context_reset,
-   gfx_widget_volume_context_destroy,
+   NULL, /* context_reset */
+   NULL, /* context_destroy */
    gfx_widget_volume_layout,
    gfx_widget_volume_iterate,
    gfx_widget_volume_frame,

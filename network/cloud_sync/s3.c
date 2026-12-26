@@ -16,9 +16,13 @@
 #include <lrc_hash.h>
 #include <crypto/crypto.h>
 #include <crypto/kdf.h>
+#include <features/features_cpu.h>
 #include <string/stdstring.h>
 #include <time/rtime.h>
 #include <formats/rjson.h>
+#include <formats/rxml.h>
+#include <net/net_http.h>
+#include <streams/file_stream.h>
 #include <retro_miscellaneous.h>
 
 #include "../cloud_sync_driver.h"
@@ -54,6 +58,10 @@
  * task thread as the socket takes it */
 typedef struct
 {
+   /* Of what was sent, and of what was before this body: of the parts of
+    * a file in their order, that is of the file */
+   MD5_CTX md5;
+   MD5_CTX before;
    int64_t start;
    RFILE  *file;
    size_t  len;
@@ -68,6 +76,11 @@ typedef struct
    cloud_sync_complete_handler_t cb;
    void *user_data;
    RFILE *rfile;
+   cloud_sync_version_t *version;
+   /* Of a download, as it comes */
+   MD5_CTX md5;
+   /* Sent with a condition */
+   bool conditional;
 } s3_cb_state_t;
 
 typedef struct
@@ -79,6 +92,8 @@ typedef struct
    char access_key_id[128];
    char secret_access_key[186];
    bool connected;
+   /* The endpoint has no conditional writes (501): none are asked for */
+   bool unconditional;
 } s3_state_t;
 
 typedef struct
@@ -95,7 +110,30 @@ typedef struct
    char *upload_id;
    char **part_etags;
    bool aborting;
+   bool resent;                 /* the request that completes it */
 } s3_multipart_state_t;
+
+/* A listing of the bucket's objects under the sync's prefix, a page at
+ * a time */
+typedef struct
+{
+   cloud_sync_complete_handler_t cb;
+   void    *user_data;
+   RFILE   *out;
+   /* Where the next page starts, as the last one said */
+   char    *token;
+   size_t   prefix_len;
+   unsigned pages;
+   /* The bucket's own URL and what it is signed as, and the keys' common
+    * start */
+   char     root[PATH_MAX_LENGTH];
+   char     root_uri[NAME_MAX_LENGTH + 2];
+   char     prefix[PATH_MAX_LENGTH];
+   char     file[PATH_MAX_LENGTH];
+} s3_list_state_t;
+
+/* More pages than this of a thousand objects each is no sync's */
+#define S3_LIST_PAGES 1000
 
 static s3_state_t s3_driver_st = {0};
 
@@ -145,6 +183,30 @@ static bool s3_calculate_multipart_plan(size_t file_size, size_t *out_part_size,
    *out_part_size  = part_size;
    *out_part_count = part_count;
    return true;
+}
+
+/* The region in an AWS host name, @p just past its "s3." or "s3-".
+ * Nothing for an endpoint that names none (s3.amazonaws.com): those are
+ * us-east-1's, the default. */
+static void s3_aws_region(char *region, const char *p)
+{
+   const char *dot;
+
+   while ((dot = strchr(p, '.')))
+   {
+      size_t len = dot - p;
+      if (     (len == STRLEN_CONST("dualstack") && !strncmp(p, "dualstack", len))
+            || (len == STRLEN_CONST("fips")      && !strncmp(p, "fips", len)))
+      {
+         p = dot + 1;
+         continue;
+      }
+      if (     len > 0 && len < NAME_MAX_LENGTH
+            && strncmp(p, "amazonaws.", STRLEN_CONST("amazonaws."))
+            && strncmp(p, "external-1.", STRLEN_CONST("external-1.")))
+         strlcpy(region, p, len + 1);
+      return;
+   }
 }
 
 /* Parse S3 URL to extract bucket, region, and host. Supports both virtual-hosted
@@ -288,34 +350,23 @@ static bool s3_parse_url(const char *url, char *bucket,  char *region,
          size_t bucket_len = s3pos - host_start;
          if (bucket_len > 0 && bucket_len < NAME_MAX_LENGTH)
             strlcpy(bucket, host_start, bucket_len + 1);
-         s3pos += 4; /* skip ".s3." */
-         second_dot = strchr(s3pos, '.');
-         if (second_dot)
-         {
-            size_t region_len = second_dot - s3pos;
-            if (region_len > 0 && region_len < NAME_MAX_LENGTH)
-               strlcpy(region, s3pos, region_len + 1);
-         }
+         s3_aws_region(region, s3pos + STRLEN_CONST(".s3."));
       }
       else if (s3dash)
       {
          size_t bucket_len = s3dash - host_start;
          if (bucket_len > 0 && bucket_len < NAME_MAX_LENGTH)
             strlcpy(bucket, host_start, bucket_len + 1);
-         s3dash += 4; /* skip ".s3-" */
-         second_dot = strchr(s3dash, '.');
-         if (second_dot)
-         {
-            size_t region_len = second_dot - s3dash;
-            if (region_len > 0 && region_len < NAME_MAX_LENGTH)
-               strlcpy(region, s3dash, region_len + 1);
-         }
+         s3_aws_region(region, s3dash + STRLEN_CONST(".s3-"));
       }
       else
       {
          /* Path-style fallback: s3.<region>.amazonaws.com/<bucket>/... */
          if (*first_path_seg)
             strlcpy(bucket, first_path_seg, NAME_MAX_LENGTH);
+         if (     string_starts_with_case_insensitive(host, "s3.")
+               || string_starts_with_case_insensitive(host, "s3-"))
+            s3_aws_region(region, host + STRLEN_CONST("s3."));
       }
    }
    else if (strstr(host, ".backblazeb2.com"))
@@ -365,9 +416,18 @@ static bool s3_parse_url(const char *url, char *bucket,  char *region,
    }
    else if (strstr(host, ".digitaloceanspaces.com") || strstr(host, ".linodeobjects.com"))
    {
-      if (*first_label)
-         strlcpy(bucket, first_label, NAME_MAX_LENGTH);
-      if (first_dot)
+      /* <region>.<provider>.com/<bucket>/... */
+      if (     first_dot
+            && (   !strncmp(first_dot, ".digitaloceanspaces.com",
+                        STRLEN_CONST(".digitaloceanspaces.com"))
+                || !strncmp(first_dot, ".linodeobjects.com",
+                        STRLEN_CONST(".linodeobjects.com"))))
+      {
+         strlcpy(region, first_label, NAME_MAX_LENGTH);
+         strlcpy(bucket, first_path_seg, NAME_MAX_LENGTH);
+      }
+      /* <bucket>.<region>.<provider>.com/... */
+      else if (first_dot)
       {
          const char *region_start = first_dot + 1;
          second_dot = strchr(region_start, '.');
@@ -377,6 +437,7 @@ static bool s3_parse_url(const char *url, char *bucket,  char *region,
             if (region_len > 0 && region_len < NAME_MAX_LENGTH)
                strlcpy(region, region_start, region_len + 1);
          }
+         strlcpy(bucket, first_label, NAME_MAX_LENGTH);
       }
    }
    else
@@ -475,14 +536,19 @@ static int64_t s3_body_source(void *data, void *buf, size_t len)
    if (!b->pos && filestream_seek(b->file, b->start, SEEK_SET) < 0)
       return -1;
    if ((got = filestream_read(b->file, buf, (int64_t)len)) > 0)
+   {
       b->pos += (size_t)got;
+      MD5_Update(&b->md5, buf, (unsigned long)got);
+   }
    return got;
 }
 
 /* A replay on a fresh connection sends the range again from its start */
 static bool s3_body_rewind(void *data)
 {
-   ((s3_body_t*)data)->pos = 0;
+   s3_body_t *b = (s3_body_t*)data;
+   b->pos       = 0;
+   b->md5       = b->before;
    return true;
 }
 
@@ -492,6 +558,9 @@ static void s3_body_set(s3_body_t *b, RFILE *file, int64_t start, size_t len)
    b->file  = file;
    b->len   = len;
    b->pos   = 0;
+   if (!start)
+      MD5_Init(&b->md5);
+   b->before = b->md5;
 }
 
 /* URL encode a string according to RFC 3986 */
@@ -832,6 +901,8 @@ static void s3_log_http_failure(const char *path,
    else
       RARCH_WARN(S3_PFX "Failed: %s: HTTP %d\n",
             path ? path : "<unknown>", data->status);
+   if (data->silent)
+      cloud_sync_silent();
    for (h = net_http_header_next(data->headers, NULL); h;
          h = net_http_header_next(data->headers, h))
       RARCH_WARN(S3_PFX "%s\n", h);
@@ -842,11 +913,165 @@ static void s3_log_http_failure(const char *path,
       RARCH_WARN(S3_PFX "%.*s\n", (int)data->len, (const char*)data->data);
 }
 
+static bool s3_update_upload(const char *path, RFILE *file, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data);
+static bool s3_delete_object(const char *path, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data);
+
+static bool s3_body_has(const http_transfer_data_t *data, const char *tag)
+{
+   size_t i, len = strlen(tag);
+
+   if (!data->data || data->len < len)
+      return false;
+   for (i = 0; i + len <= data->len; i++)
+      if (!memcmp(data->data + i, tag, len))
+         return true;
+   return false;
+}
+
+/* The server's answer that there is no such object. Any other 400 - a
+ * timeout, a token that ran out, a wrong region - says nothing about it,
+ * and a bucket that is not there is no empty one: taken for a missing
+ * manifest, either would have every local file sent over the server's. */
+static bool s3_object_missing(const http_transfer_data_t *data)
+{
+   if (!data)
+      return false;
+   if (data->status == 404)
+      return !s3_body_has(data, "NoSuchBucket");
+   return data->status == 400 && s3_body_has(data, "NoSuchKey");
+}
+
+/* What @data says of the version of a file read or written: its ETag,
+ * or that there is none (@missing). A weak ETag is no use: If-Match never
+ * matches one. */
+static void s3_version_seen(cloud_sync_version_t *v,
+      const http_transfer_data_t *data, bool ok, bool missing)
+{
+   const char *etag;
+
+   if (!v)
+      return;
+   etag       = ok && data && !missing
+      ? net_http_header_value(data->headers, "ETag") : NULL;
+   v->known   = false;
+   v->etag[0] = '\0';
+   if (ok && missing)
+      v->known = true;
+   else if (etag && *etag == '"' && strlcpy(v->etag, etag, sizeof(v->etag)) < sizeof(v->etag))
+      v->known = true;
+   else
+      v->etag[0] = '\0';
+}
+
+/* The version of an object made of parts, which CompleteMultipartUpload
+ * names in its answer's body: <ETag>"..."</ETag>, the quotes as they are
+ * or as &quot; */
+static void s3_version_completed(cloud_sync_version_t *v,
+      const http_transfer_data_t *data)
+{
+   static const char open[] = "<ETag>";
+   size_t i, n = 0;
+
+   if (!v)
+      return;
+   v->known   = false;
+   v->etag[0] = '\0';
+   if (!data || !data->data)
+      return;
+   for (i = 0; i + STRLEN_CONST(open) <= data->len; i++)
+      if (!memcmp(data->data + i, open, STRLEN_CONST(open)))
+         break;
+   for (i += STRLEN_CONST(open); i < data->len && data->data[i] != '<'; i++)
+   {
+      char c = data->data[i];
+      if (c == '&' && i + 6 <= data->len && !memcmp(data->data + i, "&quot;", 6))
+      {
+         c  = '"';
+         i += 5;
+      }
+      if (n + 1 >= sizeof(v->etag))
+         return;
+      v->etag[n++] = c;
+   }
+   v->etag[n] = '\0';
+   if (i < data->len && n > 2 && v->etag[0] == '"' && v->etag[n - 1] == '"')
+      v->known = true;
+   else
+      v->etag[0] = '\0';
+}
+
+/* "If-Match" for the version to replace, "If-None-Match: *" when there
+ * must be no file, nothing when it is not known. */
+static size_t s3_version_condition(const cloud_sync_version_t *v,
+      char *s, size_t len)
+{
+   s[0] = '\0';
+   if (!v || !v->known)
+      return 0;
+   if (!v->etag[0])
+      return strlcpy(s, "If-None-Match: *\r\n", len);
+   return (size_t)snprintf(s, len, "If-Match: %s\r\n", v->etag);
+}
+
+/* Adds to the request @auth_header signs that it replaces @version, or
+ * no object: another device's is refused (412). With @as, the header of
+ * that name with @version's ETag instead. The condition needs no
+ * signing. False when the request asks for nothing. */
+static bool s3_add_condition_as(char **auth_header,
+      const cloud_sync_version_t *version, const char *as)
+{
+   char   condition[200];
+   size_t auth_len = strlen(*auth_header);
+   char  *with;
+
+   if (as)
+   {
+      size_t _len = strlcpy(condition, as, sizeof(condition));
+      _len       += strlcpy(condition + _len, version->etag, sizeof(condition) - _len);
+      strlcpy(condition + _len, "\r\n", sizeof(condition) - _len);
+   }
+   else if (     s3_state_get_ptr()->unconditional
+         || !s3_version_condition(version, condition, sizeof(condition)))
+      return false;
+   if (!(with = (char*)realloc(*auth_header, auth_len + strlen(condition) + 1)))
+      return false;
+   strlcpy(with + auth_len, condition, strlen(condition) + 1);
+   *auth_header = with;
+   return true;
+}
+
+#define s3_add_condition(auth_header, version) \
+   s3_add_condition_as(auth_header, version, NULL)
+
+/* The MD5 of what went over, for the caller to have */
+static void s3_version_hashed(cloud_sync_version_t *v, MD5_CTX *md5)
+{
+   unsigned char digest[16];
+   if (!v)
+      return;
+   MD5_Final(digest, md5);
+   cloud_sync_md5_hex(v->md5, digest);
+}
+
+/* What a download writes, hashed as it is written: the caller would read
+ * the file back for this otherwise. */
+static void s3_read_tap(void *tap_data, const void *data, size_t len)
+{
+   s3_cb_state_t *st = (s3_cb_state_t*)tap_data;
+   if (data)
+      MD5_Update(&st->md5, data, (unsigned long)len);
+   else
+      MD5_Init(&st->md5);
+}
+
 static void s3_read_cb(retro_task_t *task, void *task_data, void *user_data, const char *err)
 {
    s3_cb_state_t *s3_cb_st       = (s3_cb_state_t*)user_data;
    http_transfer_data_t *data    = (http_transfer_data_t*)task_data;
-   bool success                  = (data && ((data->status >= 200 && data->status < 300) || data->status == 404 || data->status == 400));
+   bool success                  = (data && data->status >= 200 && data->status < 300)
+      || s3_object_missing(data);
    RFILE *file                   = NULL;
 
    (void)task;
@@ -857,7 +1082,7 @@ static void s3_read_cb(retro_task_t *task, void *task_data, void *user_data, con
    if (!data)
       RARCH_WARN(S3_PFX "Did not get HTTP data for read '%s'%s%s\n",
             s3_cb_st->path, (err && *err) ? ": " : "", (err && *err) ? err : "");
-   else if (!success)
+   else if (!success && !(data->status == 304 && s3_cb_st->conditional))
       s3_log_http_failure(s3_cb_st->path, data, err);
 
    /* The body went to the file as it arrived */
@@ -871,6 +1096,21 @@ static void s3_read_cb(retro_task_t *task, void *task_data, void *user_data, con
          success = false;
       }
    }
+
+   s3_version_seen(s3_cb_st->version, data, success,
+         !(data && data->status >= 200 && data->status < 300));
+   /* The file the caller has */
+   if (data && data->status == 304 && s3_cb_st->conditional)
+   {
+      cloud_sync_version_t *v = s3_cb_st->version;
+      v->known = true;
+      v->same  = true;
+      snprintf(v->etag, sizeof(v->etag), "\"%s\"", v->have);
+      success  = true;
+   }
+
+   if (file)
+      s3_version_hashed(s3_cb_st->version, &s3_cb_st->md5);
 
    if (s3_cb_st->cb)
       s3_cb_st->cb(s3_cb_st->user_data, s3_cb_st->path, success, file);
@@ -894,6 +1134,29 @@ static void s3_update_cb(retro_task_t *task, void *task_data, void *user_data, c
    else if (!success)
       s3_log_http_failure(s3_cb_st->path, data, err);
 
+   /* Not every S3-compatible endpoint has conditional writes: sent again
+    * without, and the next ones too */
+   if (     s3_cb_st->conditional && data
+         && (data->status == 501 || s3_body_has(data, "NotImplemented")))
+   {
+      RARCH_WARN(S3_PFX "No conditional writes here, uploading without.\n");
+      s3_state_get_ptr()->unconditional = true;
+      if (s3_update_upload(s3_cb_st->path, s3_cb_st->rfile, s3_cb_st->version,
+               s3_cb_st->cb, s3_cb_st->user_data))
+      {
+         free(s3_cb_st);
+         return;
+      }
+   }
+
+   s3_version_seen(s3_cb_st->version, data, success, false);
+   /* 409: another write of the same key was under way */
+   if (s3_cb_st->version && s3_cb_st->conditional && data
+         && (data->status == 412 || data->status == 409))
+      s3_cb_st->version->refused = true;
+   if (success)
+      s3_version_hashed(s3_cb_st->version, &s3_cb_st->body.md5);
+
    if (s3_cb_st->cb)
       s3_cb_st->cb(s3_cb_st->user_data, s3_cb_st->path, success, s3_cb_st->rfile);
    free(s3_cb_st);
@@ -910,11 +1173,42 @@ static void s3_delete_cb(retro_task_t *task, void *task_data, void *user_data, c
    if (!s3_cb_st)
       return;
 
+   /* Not there: as removed as asked */
+   if (s3_object_missing(data))
+      success = true;
+
    if (!data)
       RARCH_WARN(S3_PFX "Did not get HTTP data for delete '%s'%s%s\n",
             s3_cb_st->path, (err && *err) ? ": " : "", (err && *err) ? err : "");
    else if (!success)
       s3_log_http_failure(s3_cb_st->path, data, err);
+
+   /* As for an upload: an endpoint without conditional requests is asked
+    * again without, another device's object stays */
+   if (     s3_cb_st->conditional && data
+         && (data->status == 501 || s3_body_has(data, "NotImplemented")))
+   {
+      RARCH_WARN(S3_PFX "No conditional deletes here, deleting without.\n");
+      s3_state_get_ptr()->unconditional = true;
+      if (s3_delete_object(s3_cb_st->path, s3_cb_st->version,
+               s3_cb_st->cb, s3_cb_st->user_data))
+      {
+         free(s3_cb_st);
+         return;
+      }
+   }
+   if (s3_cb_st->version)
+   {
+      cloud_sync_version_t *v = s3_cb_st->version;
+      if (     !success && s3_cb_st->conditional && data
+            && (data->status == 412 || data->status == 409))
+         v->refused = true;
+      if (success || v->refused)
+      {
+         v->known   = false;
+         v->etag[0] = '\0';
+      }
+   }
 
    if (s3_cb_st->cb)
       s3_cb_st->cb(s3_cb_st->user_data, s3_cb_st->path, success, NULL);
@@ -924,8 +1218,9 @@ static void s3_delete_cb(retro_task_t *task, void *task_data, void *user_data, c
 /* GET straight into @cb_state's file, as the body arrives */
 static bool s3_http_get_async(const char *url, const char *headers, s3_cb_state_t *cb_state)
 {
+   MD5_Init(&cb_state->md5);
    return task_push_http_download_staged_file(url, cb_state->file,
-         true, NULL, headers, s3_read_cb, cb_state) != NULL;
+         true, NULL, headers, s3_read_tap, cb_state, s3_read_cb, cb_state) != NULL;
 }
 
 /* PUT @cb_state's body, streamed from its file */
@@ -1214,6 +1509,7 @@ static void s3_multipart_finish(s3_multipart_state_t *mp_st, bool success)
 }
 
 static void s3_multipart_upload_next_part(s3_multipart_state_t *mp_st);
+static void s3_multipart_complete(s3_multipart_state_t *mp_st);
 static void s3_multipart_abort(s3_multipart_state_t *mp_st);
 static bool s3_multipart_start(s3_multipart_state_t *mp_st);
 
@@ -1295,6 +1591,7 @@ static bool s3_multipart_fallback_single_put(s3_multipart_state_t *mp_st)
       free(payload_hash);
       return false;
    }
+   mp_st->cb_state->conditional = s3_add_condition(&auth_header, mp_st->cb_state->version);
 
    if (!s3_http_put_async(mp_st->url, auth_header, mp_st->cb_state))
    {
@@ -1415,8 +1712,43 @@ static void s3_multipart_complete_cb(retro_task_t *task, void *task_data, void *
 
    if (!success)
    {
+      s3_cb_state_t *st = mp_st->cb_state;
+      /* No answer: once more */
+      if (data && data->lost && !mp_st->resent)
+      {
+         mp_st->resent = true;
+         s3_multipart_complete(mp_st);
+         return;
+      }
+      /* An upload that is no more, with all of its parts sent: this was
+       * asked before, here or by net_http, and it may be the object by
+       * now, which reading that tells */
+      if (st && st->version && data && data->status == 404)
+         st->version->refused = true;
+      /* As for an object sent whole: an endpoint without conditional
+       * writes is asked again without, another device's object stays */
+      if (     st && st->conditional && data
+            && (data->status == 501 || s3_body_has(data, "NotImplemented")))
+      {
+         RARCH_WARN(S3_PFX "No conditional writes here, uploading without.\n");
+         s3_state_get_ptr()->unconditional = true;
+         s3_multipart_complete(mp_st);
+         return;
+      }
+      if (st && st->version)
+      {
+         st->version->known   = false;
+         st->version->etag[0] = '\0';
+         if (st->conditional && data && (data->status == 412 || data->status == 409))
+            st->version->refused = true;
+      }
       s3_multipart_fail(mp_st, data, err, "complete");
       return;
+   }
+   if (mp_st->cb_state)
+   {
+      s3_version_completed(mp_st->cb_state->version, data);
+      s3_version_hashed(mp_st->cb_state->version, &mp_st->part.md5);
    }
 
    RARCH_LOG(S3_PFX "Multipart upload complete: %s (%zu parts)\n",
@@ -1484,6 +1816,11 @@ static void s3_multipart_complete(s3_multipart_state_t *mp_st)
          "host;x-amz-content-sha256;x-amz-date", payload_hash, s3_st);
    if (!payload_hash || !url_with_query || !auth_header)
       goto fail;
+   /* The parts become the object here, so this is the request that
+    * replaces a version */
+   if (mp_st->cb_state)
+      mp_st->cb_state->conditional = s3_add_condition(&auth_header,
+            mp_st->cb_state->version);
 
    if (!task_push_http_transfer_with_content(url_with_query, "POST",
             xml_body, xml_len, "application/xml", true, false,
@@ -1720,6 +2057,8 @@ static bool s3_sync_begin(cloud_sync_complete_handler_t cb, void *user_data)
    if (!settings)
       return false;
 
+   if (!string_is_equal(s3_st->url, settings->arrays.s3_url))
+      s3_st->unconditional = false;
    /* Copy configuration - TODO: Use actual settings when available */
    strlcpy(s3_st->url, settings->arrays.s3_url, sizeof(settings->arrays.s3_url));
    strlcpy(s3_st->access_key_id, settings->arrays.access_key_id, sizeof(settings->arrays.access_key_id));
@@ -1789,7 +2128,8 @@ static char *s3_object_urls(s3_state_t *s3_st, const char *path,
    return url;
 }
 
-static bool s3_read(const char *path, const char *file, cloud_sync_complete_handler_t cb, void *user_data)
+static bool s3_read(const char *path, const char *file, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data)
 {
    s3_cb_state_t *s3_cb_st = (s3_cb_state_t*)calloc(1, sizeof(s3_cb_state_t));
    s3_state_t *s3_st = s3_state_get_ptr();
@@ -1803,6 +2143,7 @@ static bool s3_read(const char *path, const char *file, cloud_sync_complete_hand
 
    s3_cb_st->cb = cb;
    s3_cb_st->user_data = user_data;
+   s3_cb_st->version = version;
    strlcpy(s3_cb_st->path, path, sizeof(s3_cb_st->path));
    strlcpy(s3_cb_st->file, file, sizeof(s3_cb_st->file));
 
@@ -1817,6 +2158,15 @@ static bool s3_read(const char *path, const char *file, cloud_sync_complete_hand
    {
       RARCH_ERR(S3_PFX "Failed to build authorization header\n");
       goto cleanup;
+   }
+
+   /* A file sent whole has its MD5 for a version here: the caller's own
+    * is not sent again (304). Neither is this condition signed. */
+   if (version && strlen(version->have) == 32 && !strchr(version->have, '"'))
+   {
+      cloud_sync_version_t have;
+      snprintf(have.etag, sizeof(have.etag), "\"%s\"", version->have);
+      s3_cb_st->conditional = s3_add_condition_as(&auth_header, &have, "If-None-Match: ");
    }
 
    RARCH_DBG(S3_PFX "Request URL: %s\n", url);
@@ -1842,7 +2192,8 @@ cleanup:
 }
 
 /* Update file to S3 */
-static bool s3_update_upload(const char *path, RFILE *file, cloud_sync_complete_handler_t cb, void *user_data)
+static bool s3_update_upload(const char *path, RFILE *file, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data)
 {
    s3_cb_state_t *s3_cb_st = (s3_cb_state_t*)calloc(1, sizeof(s3_cb_state_t));
    s3_multipart_state_t *mp_st = NULL;
@@ -1861,6 +2212,7 @@ static bool s3_update_upload(const char *path, RFILE *file, cloud_sync_complete_
    s3_cb_st->cb = cb;
    s3_cb_st->user_data = user_data;
    s3_cb_st->rfile = file;
+   s3_cb_st->version = version;
    strlcpy(s3_cb_st->path, path, sizeof(s3_cb_st->path));
 
    /* The body is streamed from the file, never read into memory whole:
@@ -1952,6 +2304,8 @@ static bool s3_update_upload(const char *path, RFILE *file, cloud_sync_complete_
          goto cleanup;
       }
 
+      s3_cb_st->conditional = s3_add_condition(&auth_header, version);
+
       /* Perform HTTP PUT request */
       if (!s3_http_put_async(url, auth_header, s3_cb_st))
       {
@@ -1974,7 +2328,8 @@ cleanup:
 }
 
 /* Delete file from S3 */
-static bool s3_delete_object(const char *path, cloud_sync_complete_handler_t cb, void *user_data)
+static bool s3_delete_object(const char *path, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data)
 {
    s3_cb_state_t *s3_cb_st = (s3_cb_state_t*)calloc(1, sizeof(s3_cb_state_t));
    s3_state_t *s3_st = s3_state_get_ptr();
@@ -2003,6 +2358,11 @@ static bool s3_delete_object(const char *path, cloud_sync_complete_handler_t cb,
       goto cleanup;
    }
 
+   /* Removes the version the caller knows: another device's stays (412) */
+   s3_cb_st->version     = version;
+   s3_cb_st->conditional = version && version->known && version->etag[0]
+      && s3_add_condition(&auth_header, version);
+
    /* Perform HTTP DELETE request */
    success = s3_http_delete_async(url, auth_header, s3_cb_st);
    if (!success)
@@ -2023,14 +2383,15 @@ cleanup:
 
 /* With destructive sync off, cloud sync promises not to throw away the
  * server's copy of a file: before a delete or an upload replaces it,
- * the object is copied to deleted/<path>-<yymmdd-hhmmss>, the name the
- * WebDAV driver uses.  CopyObject is server-side, so the data does not
+ * the object is copied to deleted/<path>-<yymmdd-hhmmss>-<ms>, the name
+ * the WebDAV driver uses and the milliseconds.  CopyObject is server-side, so the data does not
  * come down and go back up.  The server manifest is rewritten every
  * sync and is not backed up. */
 typedef struct
 {
    char path[PATH_MAX_LENGTH];
    RFILE *rfile;
+   cloud_sync_version_t *version;
    cloud_sync_complete_handler_t cb;
    void *user_data;
    bool is_delete;
@@ -2044,11 +2405,14 @@ static bool s3_wants_backup(const char *path)
        && !string_is_equal(path, CLOUD_SYNC_SERVER_MANIFEST);
 }
 
+/* An object is replaced without asking, and not every provider has a
+ * copy that asks. The milliseconds of a clock that only goes forward
+ * tell two backups within one second apart. */
 static bool s3_backup_key(char *s, size_t len, const char *path)
 {
    struct tm tm_;
    time_t    cur_time = time(NULL);
-   size_t    _len;
+   size_t    _len, _n;
 
    while (*path == '/')
       path++;
@@ -2059,7 +2423,11 @@ static bool s3_backup_key(char *s, size_t len, const char *path)
    if (_len >= len)
       return false;
    rtime_localtime(&cur_time, &tm_);
-   return strftime(s + _len, len - _len, "-%y%m%d-%H%M%S", &tm_) != 0;
+   if (!(_n = strftime(s + _len, len - _len, "-%y%m%d-%H%M%S", &tm_)))
+      return false;
+   _len += _n;
+   return (size_t)snprintf(s + _len, len - _len, "-%03u",
+         (unsigned)(cpu_features_get_time_usec() / 1000 % 1000)) < len - _len;
 }
 
 /* x-amz-copy-source is /<bucket>/<key>, URL-encoded, whichever
@@ -2083,21 +2451,6 @@ static bool s3_copy_source(char *s, size_t len, s3_state_t *s3_st,
    return strlcpy(s, canonical_uri, len) < len;
 }
 
-/* A CopyObject that fails part way can still answer 200, with an
- * <Error> document for a body. */
-static bool s3_body_has_error(const http_transfer_data_t *data)
-{
-   static const char tag[] = "<Error>";
-   size_t i;
-
-   if (!data->data || data->len < sizeof(tag) - 1)
-      return false;
-   for (i = 0; i + sizeof(tag) - 1 <= data->len; i++)
-      if (!memcmp(data->data + i, tag, sizeof(tag) - 1))
-         return true;
-   return false;
-}
-
 static void s3_backup_cb(retro_task_t *task, void *task_data, void *user_data, const char *err)
 {
    s3_backup_state_t    *st   = (s3_backup_state_t*)user_data;
@@ -2109,16 +2462,18 @@ static void s3_backup_cb(retro_task_t *task, void *task_data, void *user_data, c
    if (!st)
       return;
 
+   /* A CopyObject that fails part way can still answer 200, with an
+    * <Error> document for a body. */
    copied  = data && data->status >= 200 && data->status < 300
-          && !s3_body_has_error(data);
+          && !s3_body_has(data, "<Error>");
    /* 404: nothing on the server yet, so nothing to keep. */
-   missing = data && data->status == 404;
+   missing = s3_object_missing(data);
 
    if (copied || missing)
    {
       bool started = st->is_delete
-         ? s3_delete_object(st->path, st->cb, st->user_data)
-         : s3_update_upload(st->path, st->rfile, st->cb, st->user_data);
+         ? s3_delete_object(st->path, st->version, st->cb, st->user_data)
+         : s3_update_upload(st->path, st->rfile, st->version, st->cb, st->user_data);
       /* Past this point the request is asynchronous: a start that
        * fails has to be reported here, since the caller was already
        * told it began. */
@@ -2150,7 +2505,8 @@ typedef struct
    char copy_source[PATH_MAX_LENGTH + NAME_MAX_LENGTH];
 } s3_backup_names_t;
 
-static bool s3_backup_then(const char *path, RFILE *file, bool is_delete,
+static bool s3_backup_then(const char *path, RFILE *file,
+      cloud_sync_version_t *version, bool is_delete,
       cloud_sync_complete_handler_t cb, void *user_data)
 {
    s3_state_t        *s3_st       = s3_state_get_ptr();
@@ -2177,6 +2533,7 @@ static bool s3_backup_then(const char *path, RFILE *file, bool is_delete,
       goto done;
    strlcpy(st->path, path, sizeof(st->path));
    st->rfile     = file;
+   st->version   = version;
    st->cb        = cb;
    st->user_data = user_data;
    st->is_delete = is_delete;
@@ -2209,21 +2566,258 @@ done:
    return ok;
 }
 
-static bool s3_update(const char *path, RFILE *file, cloud_sync_complete_handler_t cb, void *user_data)
+static bool s3_update(const char *path, RFILE *file, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data)
 {
    if (s3_wants_backup(path))
-      return s3_backup_then(path, file, false, cb, user_data);
-   return s3_update_upload(path, file, cb, user_data);
+      return s3_backup_then(path, file, version, false, cb, user_data);
+   return s3_update_upload(path, file, version, cb, user_data);
 }
 
-static bool s3_free(const char *path, cloud_sync_complete_handler_t cb, void *user_data)
+static bool s3_free(const char *path, cloud_sync_version_t *version,
+      cloud_sync_complete_handler_t cb, void *user_data)
 {
    if (s3_wants_backup(path))
-      return s3_backup_then(path, NULL, true, cb, user_data);
-   return s3_delete_object(path, cb, user_data);
+      return s3_backup_then(path, NULL, version, true, cb, user_data);
+   return s3_delete_object(path, version, cb, user_data);
 }
 
 /* S3 cloud sync driver */
+static void s3_list_next(s3_list_state_t *st);
+
+static void s3_list_finish(s3_list_state_t *st, bool success)
+{
+   RFILE  *file = NULL;
+   int64_t len  = filestream_tell(st->out);
+
+   if (filestream_close(st->out) != 0)
+      success = false;
+   if (success && len > 0 && !(file = filestream_open(st->file,
+               RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+      success = false;
+   if (!file)
+      filestream_delete(st->file);
+   st->cb(st->user_data, NULL, success, file);
+   free(st->token);
+   free(st);
+}
+
+/* The text of @node's child element @name, or NULL. */
+static const char *s3_xml_child(struct rxml_node *node, const char *name)
+{
+   for (node = node->children; node; node = node->next)
+      if (node->name && string_is_equal(node->name, name))
+         return node->data ? node->data : "";
+   return NULL;
+}
+
+/* One <Contents> of a listing, written to the list. False when the list
+ * cannot be whole. */
+static bool s3_list_entry(s3_list_state_t *st, struct rxml_node *contents)
+{
+   char        key[PATH_MAX_LENGTH];
+   const char *coded = s3_xml_child(contents, "Key");
+   const char *etag  = s3_xml_child(contents, "ETag");
+   const char *rel;
+   size_t      i, _len;
+
+   if (!coded)
+      return true;
+   /* Asked for encoded as in a form, so that any key can be told: a
+    * space is a plus */
+   if (strlcpy(key, coded, sizeof(key)) >= sizeof(key))
+      return false;
+   for (i = 0; key[i]; i++)
+      if (key[i] == '+')
+         key[i] = ' ';
+   if (net_http_urldecode_inplace(key) < 0)
+      return false;
+   if (strncmp(key, st->prefix, st->prefix_len))
+      return true;
+   rel  = key + st->prefix_len;
+   _len = strlen(rel);
+   /* The manifest and the backups are no files of the sync's, nor is
+    * the mark some tools leave for a folder */
+   if (     !_len || rel[_len - 1] == '/'
+         || string_is_equal(rel, CLOUD_SYNC_SERVER_MANIFEST)
+         || string_starts_with(rel, "deleted/")
+         || strchr(rel, '\t') || strchr(rel, '\n'))
+      return true;
+   if (filestream_write(st->out, rel, (int64_t)_len) != (int64_t)_len)
+      return false;
+   if (etag && etag[0] == '"' && !strchr(etag, '\n') && !strchr(etag, '\t'))
+   {
+      _len = strlen(etag);
+      if (     filestream_write(st->out, "\t", 1) != 1
+            || filestream_write(st->out, etag, (int64_t)_len) != (int64_t)_len)
+         return false;
+      /* An object sent whole has its MD5 for a version */
+      if (     _len == 34 && etag[33] == '"'
+            && strspn(etag + 1, "0123456789abcdef") == 32
+            && (   filestream_write(st->out, "\t", 1) != 1
+                || filestream_write(st->out, etag + 1, 32) != 32))
+         return false;
+   }
+   return filestream_write(st->out, "\n", 1) == 1;
+}
+
+static void s3_list_cb(retro_task_t *task, void *task_data, void *user_data, const char *err)
+{
+   s3_list_state_t      *st    = (s3_list_state_t*)user_data;
+   http_transfer_data_t *data  = (http_transfer_data_t*)task_data;
+   rxml_document_t      *doc   = NULL;
+   struct rxml_node     *root  = NULL;
+   struct rxml_node     *node;
+   const char           *more  = NULL;
+   const char           *token = NULL;
+   char                 *body;
+   bool                  ok    = true;
+
+   (void)task;
+
+   if (!st)
+      return;
+   if (     !data || data->status < 200 || data->status >= 300
+         || !data->data || !data->len
+         || !(body = (char*)malloc(data->len + 1)))
+   {
+      if (data)
+         s3_log_http_failure("the list of objects", data, err);
+      s3_list_finish(st, false);
+      return;
+   }
+   memcpy(body, data->data, data->len);
+   body[data->len] = '\0';
+   /* A body with a NUL in it is no XML, and one cut short no list */
+   if (     strlen(body) != data->len
+         || !(doc  = rxml_load_document_owned_opts(body, data->len,
+               RXML_OPT_STRICT_EOF, NULL))
+         || !(root = rxml_root_node(doc))
+         || !root->name || !string_is_equal(root->name, "ListBucketResult"))
+      ok = false;
+   for (node = ok ? root->children : NULL; node && ok; node = node->next)
+      if (node->name && string_is_equal(node->name, "Contents"))
+         ok = s3_list_entry(st, node);
+   if (ok)
+   {
+      more  = s3_xml_child(root, "IsTruncated");
+      token = s3_xml_child(root, "NextContinuationToken");
+      free(st->token);
+      st->token = NULL;
+      /* More to come, and nowhere to go on from, is no whole list */
+      if (more && string_is_equal(more, "true"))
+         ok = !string_is_empty(token) && ++st->pages < S3_LIST_PAGES
+            && (st->token = strdup(token)) != NULL;
+   }
+   if (doc)
+      rxml_free_document(doc);
+   if (!ok)
+   {
+      RARCH_WARN(S3_PFX "Could not make out the list of objects.\n");
+      s3_list_finish(st, false);
+   }
+   else if (st->token)
+      s3_list_next(st);
+   else
+      s3_list_finish(st, true);
+}
+
+/* ListObjectsV2, from where the last page ended */
+static void s3_list_next(s3_list_state_t *st)
+{
+   char  *prefix = s3_url_encode_query_value(st->prefix);
+   char  *token  = st->token ? s3_url_encode_query_value(st->token) : NULL;
+   size_t len    = (prefix ? strlen(prefix) : 0) + (token ? strlen(token) : 0) + 80;
+   char  *query  = (char*)malloc(len);
+   char  *url    = NULL;
+   char  *auth   = NULL;
+   bool   ok     = false;
+
+   /* The parameters in the order they are signed in */
+   if (prefix && query && (token || !st->token))
+   {
+      snprintf(query, len, "%s%s%sencoding-type=url&list-type=2&prefix=%s",
+            token ? "continuation-token=" : "", token ? token : "",
+            token ? "&" : "", prefix);
+      url  = s3_build_url_with_query(st->root, query);
+      auth = s3_build_auth_header("GET", st->root_uri, query,
+            "host;x-amz-content-sha256;x-amz-date", S3_EMPTY_PAYLOAD_SHA256,
+            s3_state_get_ptr());
+      RARCH_DBG(S3_PFX "LIST %s\n", url ? url : "");
+      ok   = url && auth && task_push_http_transfer_with_headers(url, true,
+            "GET", auth, s3_list_cb, st) != NULL;
+   }
+   free(prefix);
+   free(token);
+   free(query);
+   free(url);
+   free(auth);
+   if (!ok)
+      s3_list_finish(st, false);
+}
+
+/* Lists by the bucket's own URL, which is the sync's with the bucket in
+ * its host or first in its path; any other shape has no list. */
+static bool s3_list(const char *file, cloud_sync_complete_handler_t cb, void *user_data)
+{
+   s3_state_t      *s3_st  = s3_state_get_ptr();
+   s3_list_state_t *st;
+   const char      *scheme = strstr(s3_st->url, "://");
+   const char      *host   = scheme ? scheme + 3 : s3_st->url;
+   const char      *path   = strchr(host, '/');
+   size_t           blen   = strlen(s3_st->bucket);
+   size_t           hlen   = path ? (size_t)(path - s3_st->url) : strlen(s3_st->url);
+   size_t           _len;
+
+   if (!blen || hlen + blen + 2 >= sizeof(st->root))
+      return false;
+   if (!(st = (s3_list_state_t*)calloc(1, sizeof(*st))))
+      return false;
+   path = path ? path + 1 : "";
+   memcpy(st->root, s3_st->url, hlen);
+   if (!strncmp(host, s3_st->bucket, blen) && host[blen] == '.')
+      strlcpy_lit(st->root_uri, "/", sizeof(st->root_uri));
+   else if (!strncmp(path, s3_st->bucket, blen) && (path[blen] == '/' || !path[blen]))
+   {
+      st->root[hlen] = '/';
+      memcpy(st->root + hlen + 1, s3_st->bucket, blen + 1);
+      st->root_uri[0] = '/';
+      strlcpy(st->root_uri + 1, s3_st->bucket, sizeof(st->root_uri) - 1);
+      path += blen;
+   }
+   else
+   {
+      free(st);
+      return false;
+   }
+   if (!st->root[hlen])
+   {
+      st->root[hlen]     = '/';
+      st->root[hlen + 1] = '\0';
+   }
+   while (*path == '/')
+      path++;
+   if (     net_http_urldecode(st->prefix, sizeof(st->prefix) - 1, path) < 0
+         || strlcpy(st->file, file, sizeof(st->file)) >= sizeof(st->file)
+         || !(st->out = filestream_open(st->file, RETRO_VFS_FILE_ACCESS_WRITE,
+               RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+   {
+      free(st);
+      return false;
+   }
+   _len = strlen(st->prefix);
+   while (_len && st->prefix[_len - 1] == '/')
+      st->prefix[--_len] = '\0';
+   if (_len)
+      st->prefix[_len++] = '/';
+   st->prefix[_len] = '\0';
+   st->prefix_len   = _len;
+   st->cb           = cb;
+   st->user_data    = user_data;
+   s3_list_next(st);
+   return true;
+}
+
 cloud_sync_driver_t cloud_sync_s3 = {
    s3_sync_begin,
    s3_sync_end,
@@ -2231,5 +2825,7 @@ cloud_sync_driver_t cloud_sync_s3 = {
    s3_update,
    s3_free,
    "s3",
-   0
+   CLOUD_SYNC_DRIVER_FLG_VERSIONS | CLOUD_SYNC_DRIVER_FLG_HASHES,
+   NULL,
+   s3_list
 };

@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include <boolean.h>
+#include <retro_timers.h>
 #include <streams/file_stream.h>
 
 /* Set to N to fail the driver's Nth allocation from here on, counting
@@ -96,7 +97,14 @@ typedef struct
    int         copy_status;
    /* nonzero: what CreateMultipartUpload answers, -1 a transport error */
    int         initiate_status;
+   /* what CompleteMultipartUpload answers, each time it is asked */
+   int         complete_status[2];
+   const char *complete_body;
+   unsigned    completes;
 } script_t;
+
+/* The version run_op()'s upload names */
+static cloud_sync_version_t *run_version;
 
 typedef struct
 {
@@ -134,7 +142,7 @@ static void use_endpoint(const char *url)
 static bool header_is(const stub_request_t *req, const char *name,
       const char *value);
 
-static void serve(const script_t *script, run_t *run)
+static void serve(script_t *script, run_t *run)
 {
    static char initiated[] =
       "<InitiateMultipartUploadResult><UploadId>up1</UploadId>"
@@ -175,6 +183,19 @@ static void serve(const script_t *script, run_t *run)
             resp.len  = strlen(initiated);
          }
       }
+      else if (!strcmp(req.method, "POST") && strstr(req.url, "?uploadId="))
+      {
+         if (script->completes < 2 && script->complete_status[script->completes])
+            resp.status = script->complete_status[script->completes];
+         resp.lost = resp.status == -1;
+         resp.silent = resp.lost && script->completes;
+         script->completes++;
+         if (script->complete_body && resp.status == 200)
+         {
+            resp.data = (char*)script->complete_body;
+            resp.len  = strlen(script->complete_body);
+         }
+      }
       else if (!strcmp(req.method, "PUT") && strstr(req.url, "partNumber="))
          resp.headers = etag;
       else if (is_copy(&req))
@@ -194,7 +215,7 @@ static void serve(const script_t *script, run_t *run)
 }
 
 static void run_op(bool is_delete, const char *path, bool destructive,
-      const script_t *script, run_t *run, const char *tmp)
+      script_t *script, run_t *run, const char *tmp)
 {
    RFILE *rfile = NULL;
    bool   started;
@@ -205,12 +226,12 @@ static void run_op(bool is_delete, const char *path, bool destructive,
    stub_pending.overlapped = false;
 
    if (is_delete)
-      started = s3_free(path, on_done, run);
+      started = s3_free(path, NULL, on_done, run);
    else
    {
       rfile   = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ,
             RETRO_VFS_FILE_ACCESS_HINT_NONE);
-      started = s3_update(path, rfile, on_done, run);
+      started = s3_update(path, rfile, run_version, on_done, run);
    }
 
    CHECK(started, "%s %s: request must start", is_delete ? "delete" : "update", path);
@@ -246,7 +267,7 @@ static bool header_is(const stub_request_t *req, const char *name,
    return strstr(req->headers, want) != NULL;
 }
 
-/* <base>deleted/saves/a.srm-yymmdd-hhmmss */
+/* <base>deleted/saves/a.srm-yymmdd-hhmmss-mmm */
 static bool backup_url(const char *url, const char *base)
 {
    char want[512];
@@ -256,10 +277,10 @@ static bool backup_url(const char *url, const char *base)
    if (strncmp(url, want, strlen(want)))
       return false;
    p = url + strlen(want);
-   for (i = 0; i < 13; i++)
-      if (i == 6 ? p[i] != '-' : !isdigit((unsigned char)p[i]))
+   for (i = 0; i < 17; i++)
+      if (i == 6 || i == 13 ? p[i] != '-' : !isdigit((unsigned char)p[i]))
          return false;
-   return p[13] == '\0';
+   return p[17] == '\0';
 }
 
 static void check_backup_first(const char *what, const run_t *run,
@@ -274,7 +295,7 @@ static void check_backup_first(const char *what, const run_t *run,
    if (copy < 0)
       return;
    CHECK(backup_url(run->req[copy].url, base),
-         "%s: copy must target deleted/saves/a.srm-<yymmdd-hhmmss>, got %s",
+         "%s: copy must target deleted/saves/a.srm-<yymmdd-hhmmss>-<ms>, got %s",
          what, run->req[copy].url);
    CHECK(header_is(&run->req[copy], "x-amz-copy-source", source),
          "%s: x-amz-copy-source must be %s", what, source);
@@ -324,6 +345,23 @@ static void test_delete(const char *tmp)
          "/bucket/retroarch/saves/a.srm", "DELETE");
 }
 
+/* Backups of one file within a second have names of their own */
+static void test_backup_names_differ(void)
+{
+   char     name[8][64];
+   unsigned i, j;
+
+   for (i = 0; i < 8; i++)
+   {
+      CHECK(s3_backup_key(name[i], sizeof(name[i]), "saves/a.srm"), "name %u", i);
+      for (j = 0; j < i; j++)
+         CHECK(strcmp(name[i], name[j]), "backups %u and %u are both %s", j, i, name[i]);
+      retro_sleep(2);
+   }
+   CHECK(!s3_backup_key(name[0], sizeof("deleted/saves/a.srm-yymmdd-hhmmss-mm"), "saves/a.srm"),
+         "a name that does not fit whole must be refused");
+}
+
 static void test_nothing_to_keep(const char *tmp)
 {
    script_t script = {NULL, 404};
@@ -336,6 +374,62 @@ static void test_nothing_to_keep(const char *tmp)
    run_op(true, "saves/a.srm", false, &script, &run, tmp);
    CHECK(find(&run, false, "DELETE") >= 0 && run.calls == 1 && run.success,
          "delete: 404 on the copy must still delete");
+}
+
+/* Answers the one request pending with @status and @body */
+static void answer(int status, const char *body)
+{
+   http_transfer_data_t resp;
+   stub_request_t       req = stub_pending;
+
+   memset(&resp, 0, sizeof(resp));
+   resp.status      = status;
+   resp.data        = (char*)body;
+   resp.len         = body ? strlen(body) : 0;
+   CHECK(stub_has_pending, "a request must be waiting for its answer");
+   stub_has_pending = false;
+   req.cb(NULL, &resp, req.user_data, NULL);
+}
+
+/* What counts as "no such object": for a read, success with no file, on
+ * which cloud sync takes the server for empty; for a delete, done. */
+static void test_missing_or_failed(const char *tmp)
+{
+   static const struct { int status; const char *body; bool missing; } c[] = {
+      { 404, NULL, true },
+      { 404, "<Error><Code>NoSuchKey</Code></Error>", true },
+      { 400, "<Error><Code>NoSuchKey</Code></Error>", true },
+      { 404, "<Error><Code>NoSuchBucket</Code></Error>", false },
+      { 400, NULL, false },
+      { 400, "<Error><Code>RequestTimeout</Code></Error>", false },
+      { 400, "<Error><Code>ExpiredToken</Code></Error>", false },
+      { 403, "<Error><Code>AccessDenied</Code></Error>", false },
+      { 503, NULL, false }
+   };
+   unsigned i;
+   run_t    run;
+
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   config_get_ptr()->bools.cloud_sync_destructive = true;
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      const char *body = c[i].body ? c[i].body : "no body";
+
+      memset(&run, 0, sizeof(run));
+      stub_has_pending = false;
+      CHECK(s3_read(CLOUD_SYNC_SERVER_MANIFEST, tmp, NULL, on_done, &run), "read must start");
+      answer(c[i].status, c[i].body);
+      CHECK(run.calls == 1 && run.success == c[i].missing,
+            "read: %d, %s: must %s", c[i].status, body,
+            c[i].missing ? "count as no such object" : "fail");
+
+      memset(&run, 0, sizeof(run));
+      CHECK(s3_free("saves/a.srm", NULL, on_done, &run), "delete must start");
+      answer(c[i].status, c[i].body);
+      CHECK(run.calls == 1 && run.success == c[i].missing,
+            "delete: %d, %s: must %s", c[i].status, body,
+            c[i].missing ? "count as removed" : "fail");
+   }
 }
 
 static void test_copy_fails(const char *tmp)
@@ -419,6 +513,23 @@ static void sha_of(char *out, const char *path, long start, size_t len)
    out[64] = '\0';
 }
 
+/* The MD5 of the file @path, as hex */
+static void md5_of(const char *path, char *out)
+{
+   static uint8_t run[65536];
+   unsigned char  digest[16];
+   MD5_CTX        md5;
+   size_t         n;
+   FILE          *f = fopen(path, "rb");
+   MD5_Init(&md5);
+   while (f && (n = fread(run, 1, sizeof(run), f)))
+      MD5_Update(&md5, run, (unsigned long)n);
+   if (f)
+      fclose(f);
+   MD5_Final(digest, &md5);
+   cloud_sync_md5_hex(out, digest);
+}
+
 /* A file past the multipart threshold goes up in parts, each streamed
  * from its own range of the file and signed for those bytes; when the
  * multipart start fails in transport, the whole file goes up in one
@@ -473,6 +584,102 @@ static void test_multipart_streamed(const char *big)
             "multipart fallback: the single PUT must go to the object itself");
    }
    CHECK(run.calls == 1 && run.success, "multipart fallback: must report success once");
+
+   /* A version to replace is named where the parts become the object, and
+    * nowhere before; the new one is in the answer's body */
+   {
+      static const char *done[] = {
+         "<CompleteMultipartUploadResult><Key>k</Key><ETag>\"abc-3\"</ETag></CompleteMultipartUploadResult>",
+         "<CompleteMultipartUploadResult><ETag>&quot;abc-3&quot;</ETag></CompleteMultipartUploadResult>",
+         "<CompleteMultipartUploadResult><ETag>abc-3</ETag></CompleteMultipartUploadResult>",
+         "<CompleteMultipartUploadResult><ETag>\"abc-3\"",
+         NULL };
+      cloud_sync_version_t v;
+      char md5[33];
+      unsigned c;
+      for (c = 0; c < 5; c++)
+      {
+         memset(&script, 0, sizeof(script));
+         script.complete_body = done[c];
+         memset(&v, 0, sizeof(v));
+         v.known = true;
+         strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+         run_version = &v;
+         run_op(false, "saves/big.srm", true, &script, &run, big);
+         CHECK(run.steps == 5 && run.calls == 1 && run.success, "multipart, named: goes up");
+         for (i = 0; i + 1 < run.steps; i++)
+            CHECK(!strstr(run.req[i].headers, "If-"), "multipart: request %u asks for nothing", i);
+         CHECK(strstr(run.req[run.steps - 1].headers, "If-Match: \"v1\"\r\n") != NULL,
+               "multipart: the completion names the version");
+         if (c < 2)
+            CHECK(v.known && !v.refused && !strcmp(v.etag, "\"abc-3\""),
+                  "multipart %u: the new version is \"%s\"", c, v.etag);
+         else
+            CHECK(!v.known && !v.refused && !*v.etag, "multipart %u: no version named", c);
+         /* of all parts together, each of them replayed */
+         md5_of(big, md5);
+         CHECK(!strcmp(v.md5, md5), "multipart: MD5 \"%s\", wanted \"%s\"", v.md5, md5);
+      }
+      /* Refused: the parts are given up, and nothing is known */
+      memset(&script, 0, sizeof(script));
+      script.complete_status[0] = 412;
+      v.known = true;
+      strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(run.calls == 1 && !run.success && v.refused && !v.known,
+            "multipart: a refused completion is reported as refused");
+      CHECK(run.steps == 6 && !strcmp(run.req[5].method, "DELETE"),
+            "multipart: and its parts are given up");
+      /* Another failure refuses nothing */
+      script.completes          = 0;
+      script.complete_status[0] = 500;
+      v.refused = false;
+      v.known   = true;
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(run.calls == 1 && !run.success && !v.refused && !v.known,
+            "multipart: a server error refuses nothing");
+      /* No answer: asked for again, once. An upload that is no more may be
+       * the object, whoever asked for it before */
+      for (c = 0; c < 4; c++)
+      {
+         static const int  st[4][2] = { { -1, 200 }, { -1, 404 }, { 404, 0 }, { -1, -1 } };
+         memset(&script, 0, sizeof(script));
+         script.complete_status[0] = st[c][0];
+         script.complete_status[1] = st[c][1];
+         v.refused = false;
+         v.known   = true;
+         strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+         stub_silences = 0;
+         run_op(false, "saves/big.srm", true, &script, &run, big);
+         CHECK(stub_silences == (c == 3), "multipart: a silent server is told of %u times", stub_silences);
+         CHECK(script.completes == (c == 2 ? 1 : 2) && run.calls == 1
+               && run.success == (c == 0) && v.refused == (c == 1 || c == 2),
+               "multipart: completion %u: asked %u times, %d, refused %d",
+               c, script.completes, run.success, v.refused);
+      }
+      memset(&script, 0, sizeof(script));
+      /* No conditional writes: completed again without */
+      script.completes          = 0;
+      script.complete_status[0] = 501;
+      v.known = true;
+      strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(run.steps == 6 && run.calls == 1 && run.success && !v.refused
+            && strstr(run.req[4].headers, "If-Match")
+            && !strstr(run.req[5].headers, "If-")
+            && strstr(run.req[5].url, "?uploadId="),
+            "multipart: completed again without the condition");
+      /* The start failing, the one PUT names it */
+      use_endpoint(base);
+      memset(&script, 0, sizeof(script));
+      script.initiate_status = -1;
+      v.known = true;
+      strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(run.steps == 2 && strstr(run.req[1].headers, "If-Match: \"v1\"\r\n"),
+            "multipart fallback: the single PUT names the version");
+      run_version = NULL;
+   }
 }
 
 /* An upload of nothing still goes up, with the empty payload hash */
@@ -514,11 +721,11 @@ static void test_names_out_of_memory(const char *tmp)
                RETRO_VFS_FILE_ACCESS_HINT_NONE);
       fail_alloc = 1;
       if (i == 0 || i == 2)
-         started = s3_update("saves/a.srm", rfile, on_done, &run);
+         started = s3_update("saves/a.srm", rfile, NULL, on_done, &run);
       else if (i == 4)
-         started = s3_read("saves/a.srm", tmp, on_done, &run);
+         started = s3_read("saves/a.srm", tmp, NULL, on_done, &run);
       else
-         started = s3_free("saves/a.srm", on_done, &run);
+         started = s3_free("saves/a.srm", NULL, on_done, &run);
       fail_alloc = 0;
       CHECK(!started && !stub_has_pending && !run.calls,
             "%s, out of memory: it started anyway", what[i]);
@@ -681,6 +888,515 @@ static void test_signature_known(void)
    }
 }
 
+static void on_read(void *user_data, const char *path, bool success,
+      RFILE *file)
+{
+   (void)user_data; (void)path; (void)success;
+   if (file)
+      filestream_close(file);
+}
+
+/* A file is replaced only as its caller last saw it; an endpoint without
+ * conditional writes gets it without, from then on. */
+static void test_version_condition(const char *tmp)
+{
+   static char v1[]  = "ETag: \"v1\"\0";
+   static char v2[]  = "ETag: \"v2\"\0";
+   static const char *paths[] = { CLOUD_SYNC_SERVER_MANIFEST, "saves/a.srm" };
+   http_transfer_data_t resp;
+   stub_request_t       req;
+   run_t                run;
+   cloud_sync_version_t v;
+   RFILE               *rfile = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   unsigned             i, p;
+#define REPLY(st, h, b) do { req = stub_pending; stub_has_pending = false; \
+      memset(&resp, 0, sizeof(resp)); resp.status = st; resp.headers = h; \
+      resp.data = (char*)b; resp.len = strlen(b); \
+      req.cb(NULL, &resp, req.user_data, NULL); } while (0)
+#define READ(path, st, h) do { stub_has_pending = false; memset(&v, 0xff, sizeof(v)); \
+      v.refused = v.same = false; v.have[0] = '\0'; \
+      s3_read(path, tmp, &v, on_read, NULL); REPLY(st, h, ""); } while (0)
+#define PUT(path, ver) do { memset(&run, 0, sizeof(run)); stub_has_pending = false; \
+      CHECK(s3_update_upload(path, rfile, ver, on_done, &run), "upload must start"); } while (0)
+
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   config_get_ptr()->bools.cloud_sync_destructive = true;
+
+   for (p = 0; p < 2; p++)
+   {
+      READ(paths[p], 200, v1);
+      CHECK(v.known && !strcmp(v.etag, "\"v1\""), "read at v1");
+      PUT(paths[p], NULL);
+      CHECK(!strstr(stub_pending.headers, "If-"), "no version, no condition");
+      REPLY(200, v2, "");
+      PUT(paths[p], &v);
+      CHECK(strstr(stub_pending.headers, "\r\nIf-Match: \"v1\"\r\n") != NULL
+            && !strstr(stub_pending.headers, "if-match"),
+            "wanted If-Match v1, unsigned, in %s", stub_pending.headers);
+      REPLY(200, v2, "");
+      CHECK(run.calls == 1 && run.success && v.known && !v.refused
+            && !strcmp(v.etag, "\"v2\""), "the write succeeds, and leaves v2");
+      PUT(paths[p], &v);
+      CHECK(strstr(stub_pending.headers, "If-Match: \"v2\"\r\n") != NULL, "then v2");
+      REPLY(412, NULL, "<Error><Code>PreconditionFailed</Code></Error>");
+      CHECK(run.calls == 1 && !run.success && v.refused && !v.known,
+            "a refused write fails, once, as refused");
+      v.refused = false;
+      v.known   = true;
+      strlcpy(v.etag, "\"v2\"", sizeof(v.etag));
+      PUT(paths[p], &v);
+      REPLY(409, NULL, "<Error><Code>ConditionalRequestConflict</Code></Error>");
+      CHECK(run.calls == 1 && !run.success && v.refused, "another write under way refuses too");
+      v.refused = false;
+      PUT(paths[p], &v);
+      CHECK(!strstr(stub_pending.headers, "If-"), "nothing known, nothing asked");
+      REPLY(503, NULL, "");
+      CHECK(!v.refused, "a server error refuses nothing");
+      /* unconditional, a 409 is not about the version */
+      PUT(paths[p], &v);
+      REPLY(409, NULL, "<Error><Code>OperationAborted</Code></Error>");
+      CHECK(!v.refused, "nor a conflict nobody asked about");
+
+      READ(paths[p], 404, NULL);
+      CHECK(v.known && !*v.etag, "read as not there");
+      PUT(paths[p], &v);
+      CHECK(strstr(stub_pending.headers, "If-None-Match: *\r\n") != NULL, "none there: must stay so");
+      REPLY(200, v1, "");
+      READ(paths[p], 503, NULL);
+      CHECK(!v.known, "not read, not known");
+      PUT(paths[p], &v);
+      CHECK(!strstr(stub_pending.headers, "If-"), "not read: no condition");
+      REPLY(200, v1, "");
+   }
+
+   /* The copy kept of the file replaced is asked for nothing; the upload
+    * after it is */
+   config_get_ptr()->bools.cloud_sync_destructive = false;
+   READ("saves/a.srm", 200, v1);
+   memset(&run, 0, sizeof(run));
+   stub_has_pending = false;
+   v.md5[0]         = '\0';
+   CHECK(s3_update("saves/a.srm", rfile, &v, on_done, &run), "update must start");
+   for (i = 0; i < 4 && stub_has_pending
+         && (strcmp(stub_pending.method, "PUT") || strstr(stub_pending.url, "deleted/")); i++)
+   {
+      CHECK(!strstr(stub_pending.headers ? stub_pending.headers : "", "If-"),
+            "%s asks for no version", stub_pending.method);
+      REPLY(200, NULL, "");
+   }
+   CHECK(i > 0, "a copy is kept first");
+   CHECK(stub_has_pending && !strcmp(stub_pending.method, "PUT")
+         && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n")
+         && !strstr(stub_pending.url, "deleted/"),
+         "the upload after the backup names the version");
+   REPLY(412, NULL, "");
+   CHECK(run.calls == 1 && !run.success && v.refused, "and is refused as any other");
+   CHECK(!*v.md5, "one refused was not stored");
+   config_get_ptr()->bools.cloud_sync_destructive = true;
+
+   /* What was sent is told by its MD5 */
+   {
+      char md5[33];
+      md5_of(tmp, md5);
+      PUT("saves/a.srm", &v);
+      REPLY(200, v1, "");
+      CHECK(!strcmp(v.md5, md5), "sent: MD5 \"%s\", wanted \"%s\"", v.md5, md5);
+      v.md5[0] = '\0';
+      PUT("saves/a.srm", &v);
+      REPLY(500, NULL, "");
+      CHECK(!*v.md5, "not stored: none");
+      v.known = false;
+   }
+
+   /* No conditional writes: sent again without, and reported once */
+   for (i = 0; i < 2; i++)
+   {
+      READ(CLOUD_SYNC_SERVER_MANIFEST, 200, v1);
+      PUT(CLOUD_SYNC_SERVER_MANIFEST, &v);
+      if (!i)
+      {
+         CHECK(strstr(stub_pending.headers, "If-Match") != NULL, "asked for at first");
+         REPLY(501, NULL, "<Error><Code>NotImplemented</Code></Error>");
+         CHECK(!run.calls && stub_has_pending, "sent again");
+      }
+      CHECK(!strstr(stub_pending.headers, "If-"), "try %u: without the condition", i);
+      REPLY(200, v2, "");
+      CHECK(run.calls == 1 && run.success && !v.refused, "and reported once");
+   }
+   /* until the endpoint is another */
+   strlcpy(config_get_ptr()->arrays.s3_url, "https://other.s3.us-east-1.amazonaws.com/",
+         sizeof(config_get_ptr()->arrays.s3_url));
+   strlcpy(config_get_ptr()->arrays.access_key_id, "k", sizeof(config_get_ptr()->arrays.access_key_id));
+   strlcpy(config_get_ptr()->arrays.secret_access_key, "s", sizeof(config_get_ptr()->arrays.secret_access_key));
+   s3_sync_begin(NULL, NULL);
+   READ(CLOUD_SYNC_SERVER_MANIFEST, 200, v1);
+   PUT(CLOUD_SYNC_SERVER_MANIFEST, &v);
+   CHECK(strstr(stub_pending.headers, "If-Match") != NULL, "another endpoint is asked again");
+   REPLY(200, v2, "");
+   filestream_close(rfile);
+
+   /* A delete removes only the version named, and none is known after */
+   {
+      static const struct { int status; const char *body; bool ok, refused, known; } d[] = {
+         { 204, "", true,  false, false },
+         { 404, "<Error><Code>NoSuchKey</Code></Error>", true, false, false },
+         { 412, "<Error><Code>PreconditionFailed</Code></Error>", false, true, false },
+         { 409, "<Error><Code>ConditionalRequestConflict</Code></Error>", false, true, false },
+         { 500, "", false, false, true }
+      };
+#define FREE(ver) do { memset(&run, 0, sizeof(run)); stub_has_pending = false; \
+      CHECK(s3_free("saves/a.srm", ver, on_done, &run), "delete must start"); } while (0)
+#define NAMED() do { memset(&v, 0, sizeof(v)); v.known = true; \
+      strlcpy(v.etag, "\"v1\"", sizeof(v.etag)); } while (0)
+      use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+      config_get_ptr()->bools.cloud_sync_destructive = true;
+      for (i = 0; i < sizeof(d) / sizeof(d[0]); i++)
+      {
+         NAMED();
+         FREE(&v);
+         CHECK(!strcmp(stub_pending.method, "DELETE")
+               && strstr(stub_pending.headers, "\r\nIf-Match: \"v1\"\r\n")
+               && !strstr(stub_pending.headers, "if-match"),
+               "delete names the version, unsigned, got %s", stub_pending.headers);
+         REPLY(d[i].status, NULL, d[i].body);
+         CHECK(run.calls == 1 && run.success == d[i].ok && v.refused == d[i].refused
+               && v.known == d[i].known, "delete answered %d: ok %d refused %d known %d",
+               d[i].status, run.success, v.refused, v.known);
+      }
+      /* Nothing to name: whatever is there goes */
+      for (i = 0; i < 3; i++)
+      {
+         memset(&v, 0, sizeof(v));
+         v.known = i == 1;
+         FREE(i == 2 ? NULL : &v);
+         CHECK(!strstr(stub_pending.headers, "If-"), "delete %u asks for nothing", i);
+         REPLY(409, NULL, "");
+         CHECK(!v.refused, "and an answer it did not ask for refuses nothing");
+      }
+      /* The copy kept of it is asked for nothing; the delete after it is */
+      config_get_ptr()->bools.cloud_sync_destructive = false;
+      NAMED();
+      FREE(&v);
+      CHECK(stub_has_pending && !strcmp(stub_pending.method, "PUT")
+            && !strstr(stub_pending.headers, "If-"), "the copy asks for nothing");
+      REPLY(200, NULL, "");
+      CHECK(stub_has_pending && !strcmp(stub_pending.method, "DELETE")
+            && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n"),
+            "the delete after the backup names the version");
+      REPLY(412, NULL, "");
+      CHECK(run.calls == 1 && !run.success && v.refused, "and is refused as any other");
+      config_get_ptr()->bools.cloud_sync_destructive = true;
+      /* No conditional requests: sent again without, and from then on */
+      for (i = 0; i < 2; i++)
+      {
+         NAMED();
+         FREE(&v);
+         if (!i)
+         {
+            CHECK(strstr(stub_pending.headers, "If-Match") != NULL, "asked for at first");
+            REPLY(501, NULL, "<Error><Code>NotImplemented</Code></Error>");
+            CHECK(!run.calls && stub_has_pending, "sent again");
+         }
+         CHECK(!strstr(stub_pending.headers, "If-"), "delete %u: without the condition", i);
+         REPLY(204, NULL, "");
+         CHECK(run.calls == 1 && run.success && !v.refused, "and reported once");
+      }
+#undef FREE
+#undef NAMED
+   }
+
+   /* A reader that has a file is not sent it again: asked by its MD5,
+    * which is the version of an object sent whole */
+   {
+      static const char *have[] = { "0123456789abcdef0123456789abcdef", "",
+         "0123456789abcdef", "0123456789abcdef0123456789abcde\"" };
+      use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+      for (i = 0; i < 4; i++)
+      {
+         memset(&v, 0, sizeof(v));
+         strlcpy(v.have, have[i], sizeof(v.have));
+         memset(&run, 0, sizeof(run));
+         stub_has_pending = false;
+         CHECK(s3_read("saves/a.srm", tmp, &v, on_done, &run), "read must start");
+         if (i)
+         {
+            CHECK(!strstr(stub_pending.headers, "If-"), "read %u names nothing", i);
+            REPLY(304, NULL, "");
+            CHECK(run.calls == 1 && !run.success && !v.same && !v.known,
+                  "and an answer it did not ask for is a failure");
+            continue;
+         }
+         CHECK(strstr(stub_pending.headers,
+                  "\r\nIf-None-Match: \"0123456789abcdef0123456789abcdef\"\r\n")
+               && !strstr(stub_pending.headers, "if-none-match"),
+               "read names the file had, unsigned, got %s", stub_pending.headers);
+         REPLY(304, NULL, "");
+         CHECK(run.calls == 1 && run.success && v.same && v.known && !v.refused
+               && !strcmp(v.etag, "\"0123456789abcdef0123456789abcdef\""),
+               "the server has it: ok %d same %d \"%s\"", run.success, v.same, v.etag);
+      }
+      /* Another file is sent as ever */
+      memset(&v, 0, sizeof(v));
+      strlcpy(v.have, have[0], sizeof(v.have));
+      stub_has_pending = false;
+      s3_read("saves/a.srm", tmp, &v, on_read, NULL);
+      REPLY(200, v1, "");
+      CHECK(!v.same && v.known && !strcmp(v.etag, "\"v1\""), "another file: its own version");
+      stub_has_pending = false;
+      s3_read("saves/a.srm", tmp, &v, on_read, NULL);
+      REPLY(404, NULL, "<Error><Code>NoSuchKey</Code></Error>");
+      CHECK(!v.same && v.known && !*v.etag, "no file: none");
+   }
+}
+
+/* Hands the tap of the download begun @plan: a letter is that byte, a '|'
+ * ends a run, and a '<' is the file starting over */
+static void feed(const char *plan)
+{
+   const char *run = plan;
+   for (;; plan++)
+   {
+      if (*plan && *plan != '|' && *plan != '<')
+         continue;
+      if (plan > run)
+         stub_tap(stub_tap_data, run, (size_t)(plan - run));
+      if (*plan == '<')
+         stub_tap(stub_tap_data, NULL, 0);
+      if (!*plan)
+         break;
+      run = plan + 1;
+   }
+}
+
+/* A file read comes with the MD5 of what was received: hashed as it came,
+ * so nobody reads the file back for it.  Only of a file that is handed
+ * over, and of nothing an earlier request or attempt received. */
+static void test_read_hashes(const char *tmp)
+{
+   static char v1[]   = "ETag: \"v1\"\0";
+   static char gone[] = "<Error><Code>NoSuchKey</Code></Error>";
+   static const struct { const char *plan; int status; const char *body;
+      bool file; const char *have; const char *want; } c[] = {
+      { "hel|lo",      200, "",   true,  "", "5d41402abc4b2a76b9719d911017c592" },
+      { "hello",       200, "",   true,  "", "5d41402abc4b2a76b9719d911017c592" },
+      { "junk<hello",  200, "",   true,  "", "5d41402abc4b2a76b9719d911017c592" },
+      { "junk<he|llo", 200, "",   true,  "", "5d41402abc4b2a76b9719d911017c592" },
+      { "",            200, "",   true,  "", "d41d8cd98f00b204e9800998ecf8427e" },
+      { "junk<",       200, "",   true,  "", "d41d8cd98f00b204e9800998ecf8427e" },
+      { "hello",       500, "",   true,  "", "" },
+      { "hello",       404, gone, true,  "", "" },
+      { "hello",       200, "",   false, "", "" },
+      { "",            304, "",   true,  "5d41402abc4b2a76b9719d911017c592", "" }
+   };
+   http_transfer_data_t resp;
+   stub_request_t       req;
+   cloud_sync_version_t v;
+   unsigned             i;
+
+   CHECK((cloud_sync_s3.flags & CLOUD_SYNC_DRIVER_FLG_HASHES) != 0,
+         "the driver says it hashes what it reads");
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   for (i = 0; i <= sizeof(c) / sizeof(c[0]); i++)
+   {
+      /* the last time round, with nobody to tell */
+      bool told = i < sizeof(c) / sizeof(c[0]);
+      unsigned k = told ? i : 0;
+      remove(tmp);
+      if (c[k].file)
+         filestream_write_file(tmp, "hello", 5);
+      memset(&v, 0, sizeof(v));
+      strlcpy(v.have, c[k].have, sizeof(v.have));
+      stub_has_pending = false;
+      stub_tap         = NULL;
+      CHECK(s3_read("saves/a.srm", tmp, told ? &v : NULL, on_read, NULL) && stub_tap
+            && stub_tap_data == stub_pending.user_data,
+            "read %u: the download is tapped, for its own request", i);
+      if (!stub_tap)
+         continue;
+      feed(c[k].plan);
+      req              = stub_pending;
+      stub_has_pending = false;
+      memset(&resp, 0, sizeof(resp));
+      resp.status  = c[k].status;
+      resp.headers = c[k].status == 200 ? v1 : NULL;
+      resp.data    = (char*)c[k].body;
+      resp.len     = strlen(c[k].body);
+      req.cb(NULL, &resp, req.user_data, NULL);
+      CHECK(!strcmp(v.md5, told ? c[k].want : ""),
+            "read %u (\"%s\", %d): MD5 \"%s\", wanted \"%s\"",
+            i, c[k].plan, c[k].status, v.md5, c[k].want);
+   }
+   filestream_write_file(tmp, "SAVEDATA", 8);
+}
+
+/* What a list handed over, and how */
+static char listed[512];
+static bool listed_file;
+static void on_list(void *user_data, const char *path, bool success, RFILE *file)
+{
+   run_t  *run = (run_t*)user_data;
+   int64_t n   = file ? filestream_read(file, listed, sizeof(listed) - 1) : 0;
+   (void)path;
+   listed[n > 0 ? n : 0] = '\0';
+   listed_file           = file != NULL;
+   if (file)
+      filestream_close(file);
+   run->calls++;
+   run->success = success;
+}
+
+/* The bucket lists the objects under the sync's prefix, a page at a time */
+static void test_list(const char *tmp)
+{
+#define MD5 "0123456789abcdef0123456789abcdef"
+#define OBJ(k, e) "<Contents><Key>" k "</Key><LastModified>2026-12-25T00:00:00.000Z</LastModified>" \
+      "<ETag>&quot;" e "&quot;</ETag><Size>3</Size></Contents>"
+#define HEAD "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" \
+      "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name>" \
+      "<Prefix>retroarch/</Prefix><EncodingType>url</EncodingType>"
+   static const char page1[] = HEAD "<IsTruncated>true</IsTruncated>"
+      "<NextContinuationToken>tok/1=</NextContinuationToken>"
+      OBJ("retroarch/manifest.server", MD5)
+      OBJ("retroarch/saves/it%27s+a+%231%2B.srm", MD5)
+      OBJ("retroarch/deleted/saves/a.srm-261225-000000-000", MD5)
+      OBJ("retroarch/saves/", MD5)
+      OBJ("other/x.srm", MD5)
+      "</ListBucketResult>";
+   static const char page2[] = HEAD "<IsTruncated>false</IsTruncated>"
+      OBJ("retroarch/saves/big.srm", "0123456789abcdef0123456789abcdef-3")
+      OBJ("retroarch/saves/UP.srm", "0123456789ABCDEF0123456789abcdef")
+      "<Contents><Key>retroarch/saves/bare.srm</Key></Contents>"
+      "</ListBucketResult>";
+   static const char *bad[] = {
+      HEAD "<IsTruncated>true</IsTruncated>" OBJ("retroarch/saves/a.srm", MD5) "</ListBucketResult>",
+      HEAD "<IsTruncated>false</IsTruncated>" OBJ("retroarch/saves/a.srm", MD5),
+      "<Error><Code>AccessDenied</Code></Error>", "" };
+   static const struct { const char *url, *first; } shape[] = {
+      { "https://bucket.s3.us-east-1.amazonaws.com/retroarch/",
+        "https://bucket.s3.us-east-1.amazonaws.com/?encoding-type=url&list-type=2&prefix=retroarch%2F" },
+      { "https://s3.us-east-1.amazonaws.com/bucket/retroarch",
+        "https://s3.us-east-1.amazonaws.com/bucket?encoding-type=url&list-type=2&prefix=retroarch%2F" },
+      { "https://bucket.s3.us-east-1.amazonaws.com",
+        "https://bucket.s3.us-east-1.amazonaws.com/?encoding-type=url&list-type=2&prefix=" } };
+   http_transfer_data_t resp;
+   stub_request_t       req;
+   run_t                run;
+   unsigned             i;
+
+   for (i = 0; i < 3; i++)
+   {
+      use_endpoint(shape[i].url);
+      memset(&run, 0, sizeof(run));
+      stub_has_pending = false;
+      CHECK(s3_list(tmp, on_list, &run), "the list must start for %s", shape[i].url);
+      CHECK(stub_has_pending && !strcmp(stub_pending.method, "GET")
+            && !strcmp(stub_pending.url, shape[i].first),
+            "the bucket is asked, got %s", stub_pending.url);
+      CHECK(strstr(stub_pending.headers, "Authorization: AWS4-HMAC-SHA256 "),
+            "and the request is signed");
+      if (i == 2)
+      {
+         /* no prefix: every key is the sync's */
+         REPLY(200, NULL, HEAD "<IsTruncated>false</IsTruncated>" OBJ("saves/a.srm", MD5) "</ListBucketResult>");
+         CHECK(run.calls == 1 && run.success && !strcmp(listed, "saves/a.srm\t\"" MD5 "\"\t" MD5 "\n"),
+               "no prefix: got \"%s\"", listed);
+         continue;
+      }
+      REPLY(200, NULL, page1);
+      CHECK(stub_has_pending && strstr(stub_pending.url,
+               "?continuation-token=tok%2F1%3D&encoding-type=url&list-type=2&prefix=retroarch%2F"),
+            "the next page is asked for from where the first ended, got %s", stub_pending.url);
+      REPLY(200, NULL, page2);
+      CHECK(!stub_has_pending && run.calls == 1 && run.success && listed_file, "and that is all");
+      CHECK(!strcmp(listed, "saves/it's a #1+.srm\t\"" MD5 "\"\t" MD5 "\n"
+               "saves/big.srm\t\"" MD5 "-3\"\nsaves/UP.srm\t\"0123456789ABCDEF0123456789abcdef\"\n"
+               "saves/bare.srm\n"),
+            "the objects, each with its version, and its MD5 where that is it: got \"%s\"", listed);
+   }
+   /* A URL the bucket cannot be told from has no list */
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   strlcpy(s3_state_get_ptr()->bucket, "another", sizeof(s3_state_get_ptr()->bucket));
+   stub_has_pending = false;
+   CHECK(!s3_list(tmp, on_list, &run) && !stub_has_pending, "no bucket in the URL, no list");
+   use_endpoint("https://bucketeer.s3.us-east-1.amazonaws.com/retroarch/");
+   strlcpy(s3_state_get_ptr()->bucket, "bucket", sizeof(s3_state_get_ptr()->bucket));
+   CHECK(!s3_list(tmp, on_list, &run) && !stub_has_pending, "nor with one that only starts the host's name");
+
+   /* Nothing there is an empty list, and one that cannot be whole is none */
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   memset(&run, 0, sizeof(run));
+   s3_list(tmp, on_list, &run);
+   REPLY(200, NULL, HEAD "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>");
+   CHECK(run.calls == 1 && run.success && !listed_file && access(tmp, F_OK) != 0,
+         "no objects: an empty list, and no file");
+   for (i = 0; i < 6; i++)
+   {
+      memset(&run, 0, sizeof(run));
+      stub_has_pending = false;
+      s3_list(tmp, on_list, &run);
+      if (i < 4)
+         REPLY(200, NULL, bad[i]);
+      else if (i == 4)
+         REPLY(403, NULL, "<Error><Code>AccessDenied</Code></Error>");
+      else
+      {
+         REPLY(200, NULL, page1);
+         REPLY(500, NULL, "");
+      }
+      CHECK(!stub_has_pending && run.calls == 1 && !run.success && !listed_file
+            && access(tmp, F_OK) != 0, "list %u: must fail, once, and leave no file", i);
+   }
+   {
+      FILE *f = fopen(tmp, "wb");
+      if (f)
+      {
+         fputs("SAVEDATA", f);
+         fclose(f);
+      }
+   }
+#undef MD5
+#undef OBJ
+#undef HEAD
+}
+
+/* What a URL is signed for */
+static void test_regions(void)
+{
+   static const struct { const char *url, *bucket, *region; } c[] = {
+      { "https://b.s3.eu-west-1.amazonaws.com/ra/",           "b", "eu-west-1" },
+      { "https://b.s3-eu-west-1.amazonaws.com/ra/",           "b", "eu-west-1" },
+      { "https://b.s3.amazonaws.com/ra/",                     "b", "us-east-1" },
+      { "https://b.s3-external-1.amazonaws.com/ra/",          "b", "us-east-1" },
+      { "https://b.s3.dualstack.eu-west-1.amazonaws.com/ra/", "b", "eu-west-1" },
+      { "https://b.s3-fips.dualstack.us-west-2.amazonaws.com/", "b", "us-west-2" },
+      { "https://b.s3.cn-north-1.amazonaws.com.cn/ra/",       "b", "cn-north-1" },
+      { "https://b.s3-accelerate.amazonaws.com/ra/",          "b", "us-east-1" },
+      { "https://s3.eu-west-1.amazonaws.com/b/ra/",           "b", "eu-west-1" },
+      { "https://s3-eu-west-1.amazonaws.com/b/ra/",           "b", "eu-west-1" },
+      { "https://s3.dualstack.eu-west-1.amazonaws.com/b/",    "b", "eu-west-1" },
+      { "https://s3.amazonaws.com/b/ra/",                     "b", "us-east-1" },
+      { "https://b.nyc3.digitaloceanspaces.com/ra/",          "b", "nyc3" },
+      { "https://nyc3.digitaloceanspaces.com/b/ra/",          "b", "nyc3" },
+      { "https://b.us-east-1.linodeobjects.com/ra/",          "b", "us-east-1" },
+      { "https://eu-central-1.linodeobjects.com/b/ra/",       "b", "eu-central-1" },
+      { "https://b.s3.us-west-004.backblazeb2.com/ra/",       "b", "us-west-004" },
+      { "https://s3.us-west-004.backblazeb2.com/b/ra/",       "b", "us-west-004" },
+      { "https://acct.r2.cloudflarestorage.com/b/ra/",        "b", "auto" },
+      { "http://127.0.0.1:9000/b/ra/",                        "b", "us-east-1" }
+   };
+   unsigned i;
+
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      const s3_state_t *s3_st = s3_state_get_ptr();
+      use_endpoint(c[i].url);
+      CHECK(!strcmp(s3_st->bucket, c[i].bucket) && !strcmp(s3_st->region, c[i].region),
+            "%s: bucket \"%s\", region \"%s\"; wanted \"%s\", \"%s\"", c[i].url,
+            s3_st->bucket, s3_st->region, c[i].bucket, c[i].region);
+   }
+}
+
 int main(void)
 {
    char  tmp[64];
@@ -699,7 +1415,9 @@ int main(void)
    test_update_path_style(tmp);
    test_delete(tmp);
    test_nothing_to_keep(tmp);
+   test_backup_names_differ();
    test_copy_fails(tmp);
+   test_missing_or_failed(tmp);
    test_no_backup_wanted(tmp);
    test_names_out_of_memory(tmp);
 
@@ -723,6 +1441,10 @@ int main(void)
    test_signer_out_of_memory();
    test_query_order();
    test_signature_known();
+   test_version_condition(tmp);
+   test_list(tmp);
+   test_read_hashes(tmp);
+   test_regions();
 
    remove(tmp);
 

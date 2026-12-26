@@ -9807,7 +9807,7 @@ static void netplay_announce_cb(retro_task_t *task, void *task_data,
 
 static void netplay_announce(netplay_t *netplay)
 {
-   char buf[4096];
+   char buf[3584]; /* the request, estimated below */
    char frontend_architecture_tmp[24];
    const frontend_ctx_driver_t *frontend_drv;
    char *username                   = NULL;
@@ -10655,8 +10655,11 @@ bool init_netplay(const char *server, unsigned port, const char *mitm_session)
    if (!core_set_netplay_callbacks())
       goto failure;
 
-   /* Map the core's quirks to our quirks. */
-   if (serialization_quirks & RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE)
+   /* Map the core's quirks to our quirks. A core that sends packets of its
+    * own is never asked for a state, so there is none to wait for: waiting
+    * would leave the socket buffers without room for one packet. */
+   if (     (serialization_quirks & RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE)
+         && modus != NETPLAY_MODUS_CORE_PACKET_INTERFACE)
       quirks |= NETPLAY_QUIRK_INITIALIZATION;
    if (serialization_quirks & RETRO_SERIALIZATION_QUIRK_ENDIAN_DEPENDENT)
       quirks |= NETPLAY_QUIRK_ENDIAN_DEPENDENT;
@@ -11542,6 +11545,54 @@ static void RETRO_CALLCONV netplay_netpacket_poll_receive_cb(void)
    if (!netplay) return;
 
    netplay_poll_net_input(netplay);
+}
+
+bool netplay_netpacket_wait(int timeout_ms)
+{
+#ifdef NETWORK_HAVE_POLL
+   struct pollfd fds[MAX_CLIENTS];
+#else
+   fd_set fds;
+   struct timeval tv;
+   int fd_max                 = -1;
+#endif
+   net_driver_state_t *net_st = &networking_driver_st;
+   netplay_t *netplay         = net_st->data;
+   unsigned count             = 0;
+   size_t i;
+
+   if (!netplay)
+      return false;
+   netplay_send_flush_all(netplay, NULL);
+#ifndef NETWORK_HAVE_POLL
+   FD_ZERO(&fds);
+#endif
+   for (i = 0; i < netplay->connections_size && count < MAX_CLIENTS; i++)
+   {
+      int fd = netplay->connections[i].fd;
+      if (!(netplay->connections[i].flags & NETPLAY_CONN_FLAG_ACTIVE))
+         continue;
+#ifdef NETWORK_HAVE_POLL
+      NET_POLL_FD(fd, &fds[count]);
+      fds[count].events  = POLLIN;
+      fds[count].revents = 0;
+#else
+      FD_SET(fd, &fds);
+      if (fd > fd_max)
+         fd_max = fd;
+#endif
+      count++;
+   }
+   if (!count)
+      return false;
+#ifdef NETWORK_HAVE_POLL
+   socket_poll(fds, count, timeout_ms);
+#else
+   tv.tv_sec  = timeout_ms / 1000;
+   tv.tv_usec = (timeout_ms % 1000) * 1000;
+   socket_select(fd_max + 1, &fds, NULL, NULL, &tv);
+#endif
+   return true;
 }
 
 /* Netplay Widgets */

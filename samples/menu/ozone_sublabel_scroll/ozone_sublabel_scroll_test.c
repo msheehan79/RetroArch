@@ -134,13 +134,12 @@ static ozone_node_t *pending_cover_node(void)
    ozone_node_t *node = ozone_alloc_node();
    if (!node)
       return NULL;
-   node->cover = (ozone_cover_t*)calloc(1, sizeof(*node->cover));
+   node->cover = ozone_alloc_cover();
    if (!node->cover)
    {
       ozone_free_node_cb(node);
       return NULL;
    }
-   gfx_thumbnail_init_blank(&node->cover->image);
    node->cover->image.status = GFX_THUMBNAIL_STATUS_PENDING;
    return node;
 }
@@ -153,9 +152,24 @@ static void check_cover_retirement(void)
    CHECK(node, "individual cover fixture allocation failed", 0, 0);
    if (node)
    {
+      ozone_cover_t *original = node->cover;
       cover_cancel_count = 0;
       cover_cancel_saw_live = false;
+      original->ticker_selected = true;
+      original->current_content = true;
+      strlcpy(original->sublabel, "old", sizeof(original->sublabel));
       cover_cancel_expected_node = node;
+      ozone_free_cover(node, NULL);
+      CHECK(cover_cancel_count == 1 && cover_cancel_saw_live,
+            "cover storage reused before cancellation", 0, 0);
+      node->cover = ozone_alloc_cover();
+      CHECK(node->cover && node->cover == original
+            && !node->cover->ticker_selected && !node->cover->current_content
+            && !*node->cover->sublabel
+            && node->cover->image.status == GFX_THUMBNAIL_STATUS_UNKNOWN,
+            "reused cover retains old row state", 0, 0);
+      cover_cancel_count = 0;
+      cover_cancel_saw_live = false;
       ozone_free_node_cb(node);
       cover_cancel_expected_node = NULL;
       CHECK(cover_cancel_count == 1 && cover_cancel_saw_live,
@@ -562,6 +576,13 @@ int main(int argc, char *argv[])
             ozone_populate_entries(ozone, "", "", 0);
             CHECK(ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR,
                   "clearing a search enters a list that is still empty", 0, 0);
+            ozone->flags &= ~(OZONE_FLAG_IS_PLAYLIST | OZONE_FLAG_NEED_COMPUTE);
+            ozone->selection = 0;
+            menu_st->selection_ptr = 0;
+            menu_st->flags |= MENU_ST_FLAG_PREVENT_POPULATE;
+            ozone_populate_entries(ozone, "", "", 0);
+            CHECK(ozone->flags & OZONE_FLAG_NEED_COMPUTE,
+                  "staged replacement leaves rows unmeasured", 0, 0);
             entries()->list[0].type = saved_type;
             ozone->show_sidebar = saved_sidebar;
             ozone->flags = saved_flags | OZONE_FLAG_NEED_COMPUTE;
@@ -1164,13 +1185,15 @@ int main(int argc, char *argv[])
             static frontend_ctx_driver_t focus_frontend;
             frontend_state_t *frontend_st = frontend_state_get_ptr();
             frontend_ctx_driver_t *saved_frontend = frontend_st->current_frontend_ctx;
-            menu_entry_t *entry = &ozone->draw_entry.entry;
+            struct menu_row_view *entry = &ozone->draw_entry.entry;
             const char *label;
             size_t stack_size = MENU_LIST_GET_STACK_SIZE(menu_st->entries.list, 0);
             focus_frontend.accessibility_speak = ozone_harness_focus_speak;
             frontend_st->current_frontend_ctx = &focus_frontend;
             MENU_ENTRY_INITIALIZE((*entry));
-            entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+            entry->path_buffer = ozone->draw_entry.fields.path;
+            entry->rich_label = ozone->draw_entry.title;
+            entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED;
             menu_entry_get(entry, 0, menu_st->selection_ptr, NULL, true);
             label = *entry->rich_label ? entry->rich_label : entry->path;
             speech_count = 0;

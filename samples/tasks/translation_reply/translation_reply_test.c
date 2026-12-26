@@ -137,7 +137,13 @@ static int           g_hw_frame;
 bool audio_driver_is_ai_service_speech_running(void) { return g_speech != 0; }
 bool command_event(enum event_command cmd, void *data)
 { (void)data; if (cmd == CMD_EVENT_AI_SERVICE_CALL) g_calls++; return true; }
-retro_task_t *task_init(void) { return (retro_task_t*)calloc(1, sizeof(retro_task_t)); }
+retro_task_t *task_init_with_state(size_t size)
+{
+   retro_task_t *task = (retro_task_t*)calloc(1, sizeof(*task) + size);
+   if (task)
+      task->state = size ? task + 1 : NULL;
+   return task;
+}
 bool task_queue_push(retro_task_t *task) { g_pushed = task; return true; }
 uint8_t task_get_flags(retro_task_t *task) { return (uint8_t)task->flags; }
 void task_set_flags(retro_task_t *task, uint8_t flags, bool set)
@@ -165,7 +171,7 @@ static size_t    g_frame_pitch;
 static uint8_t  *g_frame;
 static int       g_reused_decode;
 
-void video_driver_frame(const void *data, unsigned width,
+void video_driver_frame_transient(const void *data, unsigned width,
       unsigned height, size_t pitch)
 {
    size_t n = pitch * height;
@@ -182,6 +188,7 @@ void video_driver_frame(const void *data, unsigned width,
 /* ---- rpng: native ARGB texels with varying alpha, or a failure ---- */
 static int g_png_ok;
 static unsigned g_png_width = 2, g_png_height = 2;
+static unsigned g_png_calls, g_png_type = 6, g_png_trns;
 struct rpng { int unused; };
 static struct rpng g_rpng;
 
@@ -191,12 +198,23 @@ bool rpng_set_buf_ptr(rpng_t *r, void *d, size_t n)
 { (void)r; (void)d; (void)n; return true; }
 bool rpng_start(rpng_t *r) { (void)r; return true; }
 bool rpng_iterate_image(rpng_t *r) { (void)r; return false; }
+bool rpng_get_info(const rpng_t *r, struct rpng_info *info)
+{
+   (void)r;
+   memset(info, 0, sizeof(*info));
+   info->width = g_png_width;
+   info->height = g_png_height;
+   info->color_type = g_png_type;
+   info->has_trns = g_png_trns;
+   return true;
+}
 int rpng_process_image(rpng_t *r, void **data, size_t size,
       unsigned *w, unsigned *h, bool rgba)
 {
    unsigned x, y;
    uint32_t *pixels;
    (void)r; (void)size; (void)rgba;
+   g_png_calls++;
    if (!g_png_ok)
       return IMAGE_PROCESS_ERROR;
    *w    = g_png_width;
@@ -206,7 +224,7 @@ int rpng_process_image(rpng_t *r, void **data, size_t size,
    if (pixels)
       for (y = 0; y < *h; y++)
          for (x = 0; x < *w; x++)
-            pixels[(size_t)y * *w + x] = (((x + y * 3) * 67 & 255) << 24)
+            pixels[(size_t)y * *w + x] = ((g_png_type < 3 && !g_png_trns ? 255u : (x + y * 3) * 67 & 255) << 24)
                | (((x * 31 + 17) & 255) << 16)
                | (((y * 53 + 29) & 255) << 8)
                | ((x * 19 + y * 7 + 13) & 255);
@@ -250,21 +268,27 @@ static uint8_t *make_bmp(int w, int h, size_t *len)
    return b;
 }
 
-static void reply(const void *data, size_t len)
+static void reply_capacity(const void *data, size_t len, size_t capacity)
 {
    translation_response_t r;
    memset(&r, 0, sizeof(r));
    r.image_data = (void*)data;
    r.image_size = len;
+   r.image_capacity = capacity;
    check(g_live == 0, "live allocations before reply");
    g_response_ptr = data;
-   g_response_size = len;
+   g_response_size = capacity ? capacity : len;
    g_peak = g_total = 0;
    g_alloc_calls = 0;
    handle_translation_response(&r, NULL);
    check(g_live == 0, "reply leaked callback allocations");
    check(g_decoded_pixels == NULL, "reply leaked decoded PNG pixels");
    g_response_ptr = NULL;
+}
+
+static void reply(const void *data, size_t len)
+{
+   reply_capacity(data, len, 0);
 }
 
 /* Green and blue of the drawn pixel at (x, y). */
@@ -419,12 +443,11 @@ static void lane_png(unsigned fw, unsigned fh, enum retro_pixel_format fmt)
    check(g_frames == 1, "PNG %ux%u: no frame", fw, fh);
    if (g_frames != 1)
       return;
-   if (fw == 7 && fh == 5)
+   if (fw <= 7 && fh <= 5)
       check(g_alloc_calls == 0 && g_total == 0 && g_reused_decode,
-            "native PNG frame was not reused without allocations");
+            "PNG frame was not reused without allocations");
    else
-      check(g_alloc_calls == 2 && g_total == sizeof(struct scaler_ctx)
-            + (size_t)fw * fh * (fmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2)
+      check(g_alloc_calls == 1 && g_total == (size_t)fw * fh * (fmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2)
             && !g_reused_decode, "PNG conversion did not use its own output");
    for (y = 0; y < fh; y++)
       for (x = 0; x < fw; x++)
@@ -449,6 +472,17 @@ static void lane_png(unsigned fw, unsigned fh, enum retro_pixel_format fmt)
 
 static void lane_png_guards(void)
 {
+   unsigned before;
+   for (g_png_type = 0; g_png_type <= 2; g_png_type += 2)
+   {
+      g_png_trns = 0;
+      lane_png(7, 5, RETRO_PIXEL_FORMAT_XRGB8888);
+      g_png_trns = 1;
+      lane_png(7, 5, RETRO_PIXEL_FORMAT_XRGB8888);
+   }
+   g_png_type = 6;
+   g_png_trns = 0;
+   before = g_png_calls;
    g_png_ok = 1;
    g_png_width = 7;
    g_png_height = 5;
@@ -463,33 +497,143 @@ static void lane_png_guards(void)
    start(7, 5, RETRO_PIXEL_FORMAT_SCRGB_RGBA16F);
    reply(png_reply, sizeof(png_reply));
    check(g_frames == 0, "native PNG accepted an HDR software frame");
+   start(7, 5, RETRO_PIXEL_FORMAT_XRGB8888);
+   g_png_width = TRANSLATION_IMAGE_DIM_MAX + 1;
+   reply(png_reply, sizeof(png_reply));
+   check(!g_frames && g_png_calls == before,
+         "unusable PNG reached pixel decoding");
+   g_png_width = 7;
 }
 #endif
+
+static void lane_http_storage(void)
+{
+   size_t len;
+   uint8_t *bmp = make_bmp(64, 48, &len);
+   size_t capacity = (len + 2) / 3 * 4;
+   uint8_t *storage = (uint8_t*)malloc(capacity + 17);
+   uint8_t expected[32 * 24 * 4];
+   unsigned shift, fmt;
+   for (fmt = 0; fmt < 2; fmt++)
+   {
+      size_t bytes = 32 * 24 * (fmt ? 2 : 4);
+      start(32, 24, fmt ? RETRO_PIXEL_FORMAT_RGB565 : RETRO_PIXEL_FORMAT_XRGB8888);
+      reply(bmp, len);
+      memcpy(expected, g_frame, bytes);
+      for (shift = 0; shift < 16; shift++)
+      {
+         uint8_t *field = storage + shift;
+         size_t pad = (16 - ((uintptr_t)(field + len) & 15)) & 15;
+         size_t exact = len + pad + bytes;
+         memcpy(field, bmp, len);
+         field[exact] = 0xa5;
+         reply_capacity(field, len, exact);
+         check(!g_alloc_calls && !memcmp(g_frame, expected, bytes)
+               && !memcmp(field, bmp, len) && field[exact] == 0xa5,
+               "BMP reply storage shift %u format %u", shift, fmt);
+         reply_capacity(field, len, exact - 1);
+         check(g_alloc_calls == 1 && !memcmp(g_frame, expected, bytes),
+               "short BMP reply storage shift %u format %u", shift, fmt);
+      }
+   }
+#ifdef HAVE_RPNG
+   start(8, 6, RETRO_PIXEL_FORMAT_XRGB8888);
+   g_png_ok = 1;
+   g_png_width = 7;
+   g_png_height = 5;
+   reply(png_reply, sizeof(png_reply));
+   memcpy(expected, g_frame, 8 * 6 * 4);
+   memcpy(storage + 1, png_reply, sizeof(png_reply));
+   reply_capacity(storage + 1, sizeof(png_reply), 8 * 6 * 4 + 15);
+   check(!g_alloc_calls && !memcmp(g_frame, expected, 8 * 6 * 4),
+         "PNG reply storage");
+#endif
+   free(storage);
+   free(bmp);
+}
 
 static void lane_allocation_failures(void)
 {
    size_t len;
    uint8_t *bmp = make_bmp(7, 5, &len);
-   int png, budget, formats = 1;
+   static const struct {
+      unsigned w, h;
+      enum retro_pixel_format fmt;
+      int reuse;
+   } cases[] = {
+      {7, 5, RETRO_PIXEL_FORMAT_XRGB8888, 0}, /* BMP */
 #ifdef HAVE_RPNG
-   formats = 5;
+      {7, 5, RETRO_PIXEL_FORMAT_XRGB8888, 1},
+      {3, 2, RETRO_PIXEL_FORMAT_XRGB8888, 1},
+      {7, 5, RETRO_PIXEL_FORMAT_RGB565, 1},
+      {3, 2, RETRO_PIXEL_FORMAT_RGB565, 1},
+      {13, 9, RETRO_PIXEL_FORMAT_XRGB8888, 0},
+      {13, 9, RETRO_PIXEL_FORMAT_RGB565, 0},
 #endif
-   for (png = 0; png < formats; png++)
+   };
+   unsigned png;
+   int budget;
+   for (png = 0; png < sizeof(cases) / sizeof(cases[0]); png++)
       for (budget = 0; budget <= 2; budget++)
       {
-         start(png == 2 || png == 4 ? 3 : 7, png == 2 || png == 4 ? 2 : 5,
-               png >= 3 ? RETRO_PIXEL_FORMAT_RGB565 : RETRO_PIXEL_FORMAT_XRGB8888);
+         start(cases[png].w, cases[png].h, cases[png].fmt);
          g_png_ok = 1;
          g_png_width = 7;
          g_png_height = 5;
          g_alloc_budget = budget;
          reply(png ? png_reply : bmp, png ? sizeof(png_reply) : len);
          g_alloc_budget = -1;
-         check(g_frames == (png == 1 || png == 3 || budget == 2 ? 1u : 0u),
-               "image case %d allocation budget %d: %u frames", png,
+         check(g_frames == (cases[png].reuse || budget >= 1 ? 1u : 0u),
+               "image case %u allocation budget %d: %u frames", png,
                budget, g_frames);
       }
    free(bmp);
+}
+
+/* Compare every output byte with the original point-scaler path. */
+static void lane_bmp_formats(void)
+{
+   unsigned top, fmt, w, h;
+   for (top = 0; top < 2; top++)
+   {
+      size_t len;
+      uint8_t *bmp = make_bmp(13, top ? -9 : 9, &len);
+      const uint8_t *src = bmp + 54 + (top ? 0 : 8 * 40);
+      size_t i;
+      for (i = 54; i < len; i++)
+         bmp[i] = (uint8_t)(i * 37 + i / 11);
+      for (fmt = 0; fmt < 2; fmt++)
+         for (w = 1; w <= 19; w++)
+            for (h = 1; h <= 15; h++)
+            {
+               struct scaler_ctx ctx = {0};
+               uint32_t expected[19 * 15];
+               ctx.in_fmt      = SCALER_FMT_BGR24;
+               ctx.out_fmt     = fmt ? SCALER_FMT_RGB565 : SCALER_FMT_ARGB8888;
+               ctx.scaler_type = SCALER_TYPE_POINT;
+               ctx.in_width    = 13;
+               ctx.in_height   = 9;
+               ctx.in_stride   = top ? 40 : -40;
+               ctx.out_width   = w;
+               ctx.out_height  = h;
+               ctx.out_stride  = w * (fmt ? 2 : 4);
+               if (!scaler_ctx_gen_filter(&ctx))
+               {
+                  check(0, "BMP reference scaler failed");
+                  continue;
+               }
+               scaler_ctx_scale_direct((&ctx), expected, src);
+               scaler_ctx_gen_reset(&ctx);
+               start(w, h, fmt ? RETRO_PIXEL_FORMAT_RGB565
+                     : RETRO_PIXEL_FORMAT_XRGB8888);
+               reply(bmp, len);
+               check(g_frames == 1 && g_alloc_calls == 1
+                     && g_frame_pitch == w * (fmt ? 2u : 4u)
+                     && !memcmp(g_frame, expected, g_frame_pitch * h),
+                     "BMP %ux%u top=%u rgb565=%u", w, h, top, fmt);
+            }
+      free(bmp);
+   }
 }
 
 static void lane_odd_offset(void)
@@ -509,7 +653,7 @@ static void lane_odd_offset(void)
    {
       drawn(6, 4, &g, &b);
       check(g == 4 && b == 6, "unaligned BMP pixels: wrong color");
-      check(g_alloc_calls == 2, "BMP copied borrowed pixels");
+      check(g_alloc_calls == 1, "BMP copied borrowed pixels");
    }
    free(bmp);
    free(shifted);
@@ -539,16 +683,18 @@ static void benchmark(void)
             (unsigned long)g_peak, g_alloc_calls);
    }
 #ifdef HAVE_RPNG
-   for (png = 0; png < 2; png++)
+   for (png = 0; png < 3; png++)
    {
       clock_t begin = clock();
+      g_png_type = png == 2 ? 2 : 6;
       for (i = 0; i < 20; i++)
       {
-         start(1920, 1080, png ? RETRO_PIXEL_FORMAT_RGB565 : RETRO_PIXEL_FORMAT_XRGB8888);
+         start(1920, 1080, png == 1 ? RETRO_PIXEL_FORMAT_RGB565 : RETRO_PIXEL_FORMAT_XRGB8888);
          reply(png_reply, sizeof(png_reply));
       }
       printf("PNG native 1920x1080 %s: %.3f ms, callback peak %lu bytes, %u allocations, reused=%d\n",
-            png ? "RGB565" : "XRGB8888", 1000.0 * (clock() - begin) / CLOCKS_PER_SEC / 20,
+            png == 2 ? "opaque XRGB8888" : (png ? "RGB565" : "XRGB8888"),
+            1000.0 * (clock() - begin) / CLOCKS_PER_SEC / 20,
             (unsigned long)g_peak, g_alloc_calls, g_reused_decode);
    }
 #endif
@@ -562,6 +708,7 @@ int main(int argc, char **argv)
    size_t   len;
    uint8_t *bmp;
    (void)argv;
+   (void)reply_calloc; /* Keep tracking future calloc regressions. */
    if (argc > 1)
    {
       benchmark();
@@ -580,15 +727,20 @@ int main(int argc, char **argv)
    lane_auto_translate_waits();
    lane_scaled("larger than the frame",               128, 96, 64, 48);
 #ifdef HAVE_RPNG
-   lane_png(7, 5, RETRO_PIXEL_FORMAT_XRGB8888);
-   lane_png(3, 2, RETRO_PIXEL_FORMAT_XRGB8888);
-   lane_png(13, 9, RETRO_PIXEL_FORMAT_XRGB8888);
-   lane_png(7, 5, RETRO_PIXEL_FORMAT_RGB565);
-   lane_png(3, 2, RETRO_PIXEL_FORMAT_RGB565);
-   lane_png(13, 9, RETRO_PIXEL_FORMAT_RGB565);
+   {
+      unsigned w, h;
+      for (w = 1; w <= 15; w++)
+         for (h = 1; h <= 11; h++)
+         {
+            lane_png(w, h, RETRO_PIXEL_FORMAT_XRGB8888);
+            lane_png(w, h, RETRO_PIXEL_FORMAT_RGB565);
+         }
+   }
    lane_png_guards();
 #endif
+   lane_http_storage();
    lane_allocation_failures();
+   lane_bmp_formats();
    lane_odd_offset();
 
    bmp = make_bmp(64, 48, &len);

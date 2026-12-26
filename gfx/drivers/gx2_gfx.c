@@ -24,6 +24,7 @@
 
 #include <encodings/utf.h>
 #include <formats/image.h>
+#include "../common/video_mvp.h"
 #include <streams/image_texture_file.h>
 #include <file/file_path.h>
 #include <string/stdstring.h>
@@ -61,6 +62,7 @@
 #include "../../os/wiiu/wiiu_dbg.h"
 
 #include "../common/menu_bloom.h"
+#include "../video_frame_held.h"
 #include "../font_driver.h"
 
 #undef _X
@@ -206,7 +208,7 @@ typedef struct
       frame_vertex_t *v;
       unsigned count[2];
       /* Each quad's place on its display */
-      video_views_rect_t dst[2][RETRO_VIDEO_VIEWS_MAX];
+      video_views_rect_t dst[2][VIDEO_VIEWS_MAX_SHOWN];
       /* The quads drawn black, a bit each: blank insets */
       unsigned blank[2];
       /* The part of the last frame the texture holds */
@@ -226,6 +228,11 @@ typedef struct
     * copy, or by a core it was lent to */
    void *frame_image[2];
    unsigned frame_slot;
+   /* Where in the shown one the frame starts: a part of a loan */
+   unsigned frame_x;
+   unsigned frame_y;
+   /* The frame it holds, for its redraws */
+   video_frame_held_t frame_held;
    int frames;
    OSTime last_vsync;
    unsigned rotation;
@@ -713,7 +720,14 @@ static void gfx_display_wiiu_draw_pipeline(
       wiiu->menu_shader_ubo = MEM2_alloc(
             sizeof(*wiiu->menu_shader_ubo),
             GX2_UNIFORM_BLOCK_ALIGNMENT);
-      matrix_4x4_ortho(wiiu->menu_shader_ubo->mvp, 0, 1, 1, 0, -1, 1);
+      /* Keep the GX2 type on the stores for little-endian uniforms. */
+      memset(&wiiu->menu_shader_ubo->mvp, 0, sizeof(GX2_mat4x4));
+      wiiu->menu_shader_ubo->mvp.data[0]  =  2;
+      wiiu->menu_shader_ubo->mvp.data[5]  = -2;
+      wiiu->menu_shader_ubo->mvp.data[10] = -1;
+      wiiu->menu_shader_ubo->mvp.data[12] = -1;
+      wiiu->menu_shader_ubo->mvp.data[13] =  1;
+      wiiu->menu_shader_ubo->mvp.data[15] =  1;
       wiiu->menu_shader_ubo->OutputSize.width = wiiu->color_buffer.surface.width;
       wiiu->menu_shader_ubo->OutputSize.height = wiiu->color_buffer.surface.height;
       wiiu->menu_shader_ubo->time = 0.0f;
@@ -761,7 +775,9 @@ static bool gx2_bloom_shader(wiiu_video_t *wiiu)
       return false;
    memcpy(wiiu->bloom.ps.program, code, size);
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, wiiu->bloom.ps.program, size);
-   matrix_4x4_identity((*wiiu->bloom.mvp));
+   memset(wiiu->bloom.mvp, 0, sizeof(*wiiu->bloom.mvp));
+   wiiu->bloom.mvp->data[0]  = wiiu->bloom.mvp->data[5] =
+   wiiu->bloom.mvp->data[10] = wiiu->bloom.mvp->data[15] = 1;
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_UNIFORM_BLOCK,
          wiiu->bloom.mvp, sizeof(*wiiu->bloom.mvp));
    return true;
@@ -1429,24 +1445,20 @@ static void gx2_set_tex_coords(frame_vertex_t *v,
 
 static void gx2_set_projection(wiiu_video_t *wiiu)
 {
-   static math_matrix_4x4 rot     = {
-      { 0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   float radians, cosine, sine;
-   math_matrix_4x4 proj;
+   GX2_mat4x4 *mvp = wiiu->ubo_mvp;
+   float cosine, sine;
+   video_mvp_quarter_turn(wiiu->rotation, &cosine, &sine);
 
-   matrix_4x4_ortho(proj, 0, 1, 1, 0, -1, 1);
-   radians                 = wiiu->rotation * M_PI_2;
-   cosine                  = cosf(radians);
-   sine                    = sinf(radians);
-   MAT_ELEM_4X4(rot, 0, 0) = cosine;
-   MAT_ELEM_4X4(rot, 0, 1) = -sine;
-   MAT_ELEM_4X4(rot, 1, 0) = sine;
-   MAT_ELEM_4X4(rot, 1, 1) = cosine;
-   matrix_4x4_multiply((*wiiu->ubo_mvp), rot, proj);
+   /* Rotate the Y-flipped unit projection, flattening Z. A float *
+    * would lose GX2's scalar storage order on PowerPC. */
+   memset(mvp, 0, sizeof(*mvp));
+   mvp->data[0]  = 2.0f * cosine;
+   mvp->data[1]  = 2.0f * sine;
+   mvp->data[4]  = 2.0f * sine;
+   mvp->data[5]  = -2.0f * cosine;
+   mvp->data[12] = -cosine - sine;
+   mvp->data[13] = cosine - sine;
+   mvp->data[15] = 1.0f;
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_UNIFORM_BLOCK, wiiu->ubo_mvp, sizeof(*wiiu->ubo_mvp));
 }
 
@@ -1456,8 +1468,6 @@ static void gx2_update_viewport(wiiu_video_t *wiiu)
          wiiu->color_buffer.surface.height);
    video_driver_update_viewport(&wiiu->vp, wiiu->views.active,
          wiiu->keep_aspect, true);
-
-   gx2_set_projection(wiiu);
 }
 
 static void gx2_set_aspect_ratio(void *data, unsigned aspect_ratio_idx)
@@ -2125,7 +2135,7 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
    video_views_map_t sub;
    video_views_layout_t layout;
    unsigned index[RETRO_VIDEO_VIEWS_MAX];
-   frame_vertex_t *v = wiiu->views.v + d * RETRO_VIDEO_VIEWS_MAX * 4;
+   frame_vertex_t *v = wiiu->views.v + d * VIDEO_VIEWS_MAX_SHOWN * 4;
    GX2Surface *tex   = &wiiu->texture.surface;
 
    wiiu->views.count[d] = 0;
@@ -2141,15 +2151,17 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
    video_driver_views_layout_flat(&sub, settings, dims, d == GX2_VIEWS_TV,
          &layout);
    for (i = 0; i < layout.num_placements
-         && wiiu->views.count[d] < RETRO_VIDEO_VIEWS_MAX; i++)
+         && wiiu->views.count[d] < VIDEO_VIEWS_MAX_SHOWN; i++)
    {
       frame_vertex_t *q;
       const video_views_placement_t *p  = &layout.placements[i];
       const struct retro_video_view *rv = &map->views[index[p->view]];
-      float u0 = (float)rv->x / tex->width;
-      float v0 = (float)rv->y / tex->height;
-      float u1 = (float)(rv->x + rv->width)  / tex->width;
-      float v1 = (float)(rv->y + rv->height) / tex->height;
+      unsigned x = wiiu->frame_x + rv->x;
+      unsigned y = wiiu->frame_y + rv->y;
+      float u0 = (float)x / tex->width;
+      float v0 = (float)y / tex->height;
+      float u1 = (float)(x + rv->width)  / tex->width;
+      float v1 = (float)(y + rv->height) / tex->height;
       if (p->flags & VIDEO_VIEWS_PLACEMENT_BLANK)
       {
          if (!(p->flags & VIDEO_VIEWS_PLACEMENT_INSET))
@@ -2189,8 +2201,8 @@ static void gx2_views_seed(const wiiu_video_t *wiiu)
 }
 
 /* Whether this frame draws its views: no preset, and the map fits the
- * frame. Sets views.split, the GamePad taking the screens after the
- * first. */
+ * frame. Sets views.split, the GamePad taking every place but the first
+ * screen's. */
 static bool gx2_views_setup(wiiu_video_t *wiiu,
       const video_views_map_t *map, bool prefer_drc, bool secondary)
 {
@@ -2201,7 +2213,7 @@ static bool gx2_views_setup(wiiu_video_t *wiiu,
 
    if (views && !wiiu->views.v)
    {
-      wiiu->views.v = (frame_vertex_t*)MEM2_alloc(2 * RETRO_VIDEO_VIEWS_MAX
+      wiiu->views.v = (frame_vertex_t*)MEM2_alloc(2 * VIDEO_VIEWS_MAX_SHOWN
             * 4 * sizeof(frame_vertex_t), GX2_VERTEX_BUFFER_ALIGNMENT);
       views         = wiiu->views.v != NULL;
       wiiu->views.failed = !views;
@@ -2240,7 +2252,7 @@ static bool gx2_views_setup(wiiu_video_t *wiiu,
 static void gx2_views_draw(wiiu_video_t *wiiu, unsigned d)
 {
    unsigned i;
-   frame_vertex_t *v = wiiu->views.v + d * RETRO_VIDEO_VIEWS_MAX * 4;
+   frame_vertex_t *v = wiiu->views.v + d * VIDEO_VIEWS_MAX_SHOWN * 4;
    for (i = 0; i < wiiu->views.count[d]; i++)
    {
       const video_views_rect_t *r = &wiiu->views.dst[d][i];
@@ -2732,20 +2744,59 @@ static void gx2_update_uniform_block(wiiu_video_t *wiiu,
 
 /* A frame into the frame texture's image the last frame does not show,
  * which then becomes the shown one: copied there, or already there when
- * the core wrote it into that image as lent. */
+ * the core wrote it into that image as lent, whole or a part of it. */
 static void gx2_frame_upload(wiiu_video_t *wiiu, const void *frame,
       unsigned width, unsigned height, unsigned pitch)
 {
    unsigned i;
-   unsigned next = wiiu->frame_slot ^ 1;
-   /* A frame the core wrote into the image it was lent is shown
-    * from there */
-   bool     lent = wiiu->frame_image[next]
-      && frame == wiiu->frame_image[next]
-      && pitch == wiiu->texture.surface.pitch * sizeof(uint32_t);
+   void *replaced       = NULL;
+   unsigned next        = wiiu->frame_slot ^ 1;
+   const uint8_t *image = NULL;
+   bool lent            = false;
+
+   /* In the image lent, or, drawn again, in the one shown */
+   for (i = 0; i < 2 && !lent; i++)
+   {
+      unsigned slot = i ? wiiu->frame_slot : (wiiu->frame_slot ^ 1);
+      image         = (const uint8_t*)wiiu->frame_image[slot];
+      if (     image && (const uint8_t*)frame >= image
+            && (const uint8_t*)frame < image
+               + wiiu->texture.surface.imageSize)
+      {
+         next       = slot;
+         lent       = true;
+      }
+   }
+
+   wiiu->frame_x = wiiu->frame_y = 0;
+   if (lent)
+   {
+      /* A frame the core wrote into the image it was lent is shown
+       * from there, wherever in it it starts */
+      size_t off = (size_t)((const uint8_t*)frame - image);
+      unsigned x = pitch ? (unsigned)(off % pitch) / sizeof(uint32_t) : 0;
+      unsigned y = pitch ? (unsigned)(off / pitch) : 0;
+      if (     wiiu->rgb32 && !(off % sizeof(uint32_t))
+            && pitch      == wiiu->texture.surface.pitch * sizeof(uint32_t)
+            && x + width  <= wiiu->texture.surface.width
+            && y + height <= wiiu->texture.surface.height)
+      {
+         wiiu->frame_x = x;
+         wiiu->frame_y = y;
+      }
+      else
+      {
+         /* Not as it lies: that image goes once the frame is copied */
+         video_driver_cached_frame_retire();
+         replaced                = wiiu->frame_image[next];
+         wiiu->frame_image[next] = NULL;
+         lent                    = false;
+      }
+   }
 
    if (     !lent
-         && (    (width  != wiiu->texture.surface.width)
+         && (    replaced
+              || (width  != wiiu->texture.surface.width)
               || (height != wiiu->texture.surface.height)))
    {
       wiiu_init_frame_textures(wiiu, width, height);
@@ -2790,6 +2841,7 @@ static void gx2_frame_upload(wiiu_video_t *wiiu, const void *frame,
       }
    }
 
+   MEM2_free(replaced);
    if (wiiu->frame_image[next])
       GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
             wiiu->frame_image[next], wiiu->texture.surface.imageSize);
@@ -2862,24 +2914,34 @@ static bool gx2_frame(void *data, const void *frame,
 
    if (frame)
    {
-      gx2_frame_upload(wiiu, frame, width, height, pitch);
-      gx2_set_tex_coords(wiiu->v, &wiiu->texture, 0, 0, width, height, wiiu->rotation);
+      if (!video_frame_held_is(&wiiu->frame_held, frame, dims, pitch,
+               video_info))
+      {
+         gx2_frame_upload(wiiu, frame, width, height, pitch);
+         video_frame_held_set(&wiiu->frame_held,
+               wiiu->texture.surface.image ? frame : NULL, dims, pitch, video_info);
+      }
+      gx2_set_tex_coords(wiiu->v, &wiiu->texture,
+            wiiu->frame_x, wiiu->frame_y,
+            wiiu->frame_x + width, wiiu->frame_y + height, wiiu->rotation);
    }
 
    if (views)
    {
       const video_views_map_t *map = &video_info->views;
       unsigned roots               = video_views_roots(map);
+      /* The first screen's place is the TV */
+      unsigned on_tv               = wiiu->views.split
+         ? video_views_swapped(map, roots & 1u) : roots;
       unsigned tv_dims             = VIDEO_SCALE_PACK(
             wiiu->color_buffer.surface.width,
             wiiu->color_buffer.surface.height);
       /* The GamePad's touches land on what it shows */
       gx2_views_place(wiiu, map, &video_info->views_settings,
-            wiiu->views.split ? (roots & 1u) : roots, tv_dims,
-            GX2_VIEWS_TV, !wiiu->views.split);
+            on_tv, tv_dims, GX2_VIEWS_TV, !wiiu->views.split);
       if (wiiu->views.split)
          gx2_views_place(wiiu, map, &video_info->views_settings,
-               roots & ~1u,
+               roots & ~on_tv,
                VIDEO_SCALE_PACK(GX2_VIEWS_DRC_WIDTH, GX2_VIEWS_DRC_HEIGHT),
                GX2_VIEWS_DRC, true);
    }
@@ -2892,7 +2954,10 @@ static bool gx2_frame(void *data, const void *frame,
    GX2Texture *texture = &wiiu->texture;
 
    if (wiiu->shader_preset && !wiiu->pass[0].texture.surface.image)
+   {
       wiiu_init_frame_textures(wiiu, width, height);
+      wiiu->frame_held.held_src = NULL;
+   }
 
    if (wiiu->shader_preset)
    {
@@ -3221,8 +3286,11 @@ static void gx2_set_rotation(void *data,
 
    if (wiiu)
    {
-      wiiu->rotation = rotation;
-      gx2_set_projection(wiiu);
+      if (wiiu->rotation != rotation)
+      {
+         wiiu->rotation = rotation;
+         gx2_set_projection(wiiu);
+      }
       wiiu->should_resize = true;
    }
 }

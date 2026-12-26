@@ -187,13 +187,13 @@ enum content_information_flags
 
 struct content_information_ctx
 {
-   char *name_ips;
-   char *name_bps;
-   char *name_ups;
-   char *name_xdelta;
+   const char *name_ips;
+   const char *name_bps;
+   const char *name_ups;
+   const char *name_xdelta;
 
-   char *valid_extensions;
-   char *directory_cache;
+   const char *valid_extensions;
+   const char *directory_cache;
 
    struct
    {
@@ -221,118 +221,103 @@ static bool content_load_animation_showing = false;
 static void content_file_override_free(
       content_state_t *p_content)
 {
-   size_t i;
-
-   if (!p_content->content_override_list)
-      return;
-
-   for (i = 0; i < p_content->content_override_list_size.count; i++)
-   {
-      content_file_override_t *override =
-            &p_content->content_override_list[i];
-      if (override && override->ext)
-         free(override->ext);
-   }
-
-   RETRO_ARRAY_FREE(p_content->content_override_list, p_content->content_override_list_size);
+   free(p_content->content_override_list);
+   p_content->content_override_list  = NULL;
+   p_content->content_override_count = 0;
 }
 
-/* Returns true if an override for content files
- * of extension 'ext' has been set */
 static bool content_file_override_get_ext(
       content_state_t *p_content,
       const char *ext,
       const content_file_override_t **override)
 {
-   size_t num_overrides;
    size_t i;
+   if (!p_content || !ext || !*ext)
+      return false;
 
-   if (p_content && (ext && *ext))
+   for (i = 0; i < p_content->content_override_count; i++)
    {
-      if ((num_overrides = p_content->content_override_list_size.count) >= 1)
+      const content_file_override_t *entry = &p_content->content_override_list[i];
+      if (string_is_equal_noncase(entry->ext, ext))
       {
-         for (i = 0; i < num_overrides; i++)
-         {
-            content_file_override_t *content_override =
-               &p_content->content_override_list[i];
-
-            if (   !content_override
-                || !content_override->ext)
-               continue;
-
-            if (string_is_equal_noncase(
-                     content_override->ext, ext))
-            {
-               if (override)
-                  *override = content_override;
-
-               return true;
-            }
-         }
+         if (override)
+            *override = entry;
+         return true;
       }
    }
-
    return false;
 }
 
 bool content_file_override_set(
       const struct retro_system_content_info_override *overrides)
 {
-   size_t i;
    content_state_t *p_content = content_state_get_ptr();
+   content_file_override_t *entries = NULL;
+   size_t i, pass, slots = 0, bytes = 0, count = 0;
+   char *name = NULL;
+
    if (!p_content || !overrides)
       return false;
-   /* Free any existing override list */
-   content_file_override_free(p_content);
-   for (i = 0; overrides[i].extensions; i++)
+
+   /* Count valid tokens, then fill one owned block of entries and names. */
+   for (pass = 0; pass < 2; pass++)
    {
-      const char *ptr = overrides[i].extensions;
-      while (*ptr)
+      for (i = 0; overrides[i].extensions; i++)
       {
-         char ext[32];
-         size_t num_entries, _len;
-         content_file_override_t *override = NULL;
-         /* Find next '|' delimiter or end of string */
-         const char *delim = ptr;
-         while (*delim && *delim != '|')
-            delim++;
-         _len              = (size_t)(delim - ptr);
-
-         /* Extract extension token */
-         if (_len > 0 && _len < sizeof(ext))
+         const char *ptr = overrides[i].extensions;
+         while (*ptr)
          {
-            memcpy(ext, ptr, _len);
-            ext[_len] = '\0';
-
-            /* Check whether extension has already been
-             * registered */
-            if (!content_file_override_get_ext(p_content, ext, NULL))
+            size_t j;
+            size_t len = strcspn(ptr, "|");
+            if (len && len < 32)
             {
-               /* Add current override to the list */
-               num_entries = p_content->content_override_list_size.count;
-               if (!RETRO_ARRAY_RESERVE(content_file_override_t, p_content->content_override_list,
-            p_content->content_override_list_size, num_entries + 1))
-                  return false;
-
-               p_content->content_override_list_size.count++;
-
-               RARCH_LOG("[Content Override] File Extension: '%3s' - need_fullpath: %s, persistent_data: %s\n",
-                     ext, overrides[i].need_fullpath ? "TRUE" : "FALSE",
-                     overrides[i].persistent_data    ? "TRUE" : "FALSE");
-
-               override                  = &p_content->content_override_list[num_entries];
-               override->ext             = strdup(ext);
-               override->need_fullpath   = overrides[i].need_fullpath;
-               override->persistent_data = overrides[i].persistent_data;
+               if (!pass)
+               {
+                  if (bytes > SIZE_MAX - (len + 1))
+                     return false;
+                  bytes += len + 1;
+                  slots++;
+               }
+               else
+               {
+                  memcpy(name, ptr, len);
+                  name[len] = '\0';
+                  for (j = 0; j < count; j++)
+                     if (string_is_equal_noncase(entries[j].ext, name))
+                        break;
+                  if (j == count)
+                  {
+                     entries[count].ext             = name;
+                     entries[count].need_fullpath   = overrides[i].need_fullpath;
+                     entries[count].persistent_data = overrides[i].persistent_data;
+                     RARCH_LOG("[Content Override] File Extension: '%3s' - need_fullpath: %s, persistent_data: %s\n",
+                           name, overrides[i].need_fullpath ? "TRUE" : "FALSE",
+                           overrides[i].persistent_data ? "TRUE" : "FALSE");
+                     count++;
+                     name += len + 1;
+                  }
+               }
             }
+            ptr += len;
+            if (*ptr)
+               ptr++;
          }
+      }
 
-         /* Advance past token and delimiter */
-         ptr += _len;
-         if (*ptr == '|')
-            ptr++;
+      if (!pass && slots)
+      {
+         if (slots > (SIZE_MAX - bytes) / sizeof(*entries))
+            return false;
+         entries = (content_file_override_t*)malloc(slots * sizeof(*entries) + bytes);
+         if (!entries)
+            return false;
+         name = (char*)(entries + slots);
       }
    }
+
+   content_file_override_free(p_content);
+   p_content->content_override_list  = entries;
+   p_content->content_override_count = count;
    return true;
 }
 
@@ -444,13 +429,6 @@ static void content_file_list_free(
       }
    }
 
-   if (file_list->size != 1)
-   {
-      free(file_list->entries);
-      free(file_list->game_info);
-      free(file_list->game_info_ext);
-   }
-
    free(file_list);
 }
 
@@ -463,56 +441,22 @@ static content_file_list_t *content_file_list_init(size_t len)
 {
    content_file_list_t *file_list;
 
-   /* The count is fixed until unload. Single-file loads, including
-    * each extra console, keep all three descriptors with the list. */
-   if (len == 1)
-   {
-      struct content_single_file
-      {
-         content_file_list_t list;
-         content_file_info_t entry;
-         struct retro_game_info info;
-         struct retro_game_info_ext ext;
-      } *single = (struct content_single_file*)calloc(1, sizeof(*single));
-      if (!single)
-         return NULL;
-      file_list                  = &single->list;
-      file_list->entries         = &single->entry;
-      file_list->game_info       = &single->info;
-      file_list->game_info_ext   = &single->ext;
-      file_list->size            = 1;
-      return file_list;
-   }
+   size_t per_file = sizeof(*file_list->entries)
+                   + sizeof(*file_list->game_info)
+                   + sizeof(*file_list->game_info_ext);
 
-   if ((file_list = (content_file_list_t *)malloc(sizeof(*file_list))))
-   {
-      /* Set initial 'values' */
-      file_list->entries         = NULL;
-      file_list->size            = 0;
-      file_list->game_info       = NULL;
-      file_list->game_info_ext   = NULL;
-      file_list->temporary_files = NULL;
-
-      /* Create entries list */
-      if ((file_list->entries             = (content_file_info_t *)
-            calloc(len, sizeof(content_file_info_t))))
-      {
-         file_list->size                  = len;
-         /* Create retro_game_info object */
-         if ((file_list->game_info        = (struct retro_game_info *)
-                  calloc(len, sizeof(struct retro_game_info))))
-         {
-            /* Create retro_game_info_ext object */
-            if ((file_list->game_info_ext =
-                     (struct retro_game_info_ext *)
-                     calloc(len, sizeof(struct retro_game_info_ext))))
-               return file_list;
-         }
-      }
-   }
-
-   content_file_list_free(file_list);
-   return NULL;
+   /* All three descriptors have pointer/size_t alignment. Their count
+    * and addresses stay fixed for the lifetime of the core's content. */
+   if (len > ((size_t)-1 - sizeof(*file_list)) / per_file)
+      return NULL;
+   file_list = (content_file_list_t*)calloc(1, sizeof(*file_list) + len * per_file);
+   if (!file_list)
+      return NULL;
+   file_list->size          = len;
+   file_list->entries       = (content_file_info_t*)(file_list + 1);
+   file_list->game_info     = (struct retro_game_info*)(file_list->entries + len);
+   file_list->game_info_ext = (struct retro_game_info_ext*)(file_list->game_info + len);
+   return file_list;
 }
 
 static struct content_temporary_file *content_temporary_new(
@@ -588,14 +532,18 @@ static bool content_file_list_set_info(
 
    if (path && *path)
    {
-      char dir[DIR_MAX_LENGTH];
-      char name[NAME_MAX_LENGTH];
+      char dir_buf[DIR_MAX_LENGTH];
+      const char *dir;
+      const char *name;
+      bool borrow_name;
       char archive[PATH_MAX_LENGTH];
       const char *delim = path_get_archive_delim(path);
       const char *ext   = path_get_extension(path);
       const char *base  = path;
       size_t path_len   = strlen(path) + 1;
-      size_t ext_len    = strlen(ext) + 1;
+      size_t ext_offset = *ext ? (size_t)(ext - path) : path_len - 1;
+      size_t ext_len    = 0;
+      const unsigned char *ch;
       size_t archive_len = 0;
       size_t dir_len, name_len, extra;
       char *p;
@@ -612,15 +560,45 @@ static bool content_file_list_set_info(
          base = archive;
       }
 
-      dir_len = fill_pathname_parent_dir(dir, base, sizeof(dir));
-      fill_pathname_base(name, base, sizeof(name));
-      path_remove_extension(name);
-      if (dir_len && PATH_CHAR_IS_SLASH(dir[dir_len - 1]))
-         dir[--dir_len] = '\0';
-      if (dir_len)
-         dir_len++;
-      name_len = *name ? strlen(name) + 1 : 0;
-      extra    = archive_len + dir_len + name_len;
+      name = path_basename(base);
+      if (name > base && *name
+            && (delim ? archive_len : path_len) <= sizeof(dir_buf))
+      {
+         /* The basename starts just after the final directory separator. */
+         dir = base;
+         dir_len = (size_t)(name - base) - 1;
+      }
+      else
+      {
+         /* Preserve parent handling for roots, bare names, trailing
+          * separators and paths truncated at the directory limit. */
+         dir = dir_buf;
+         dir_len = fill_pathname_parent_dir(dir_buf, base, sizeof(dir_buf));
+         if (dir_len && PATH_CHAR_IS_SLASH(dir_buf[dir_len - 1]))
+            dir_len--;
+      }
+      /* The core name is the basename truncated to NAME_MAX_LENGTH
+       * before removing its last extension. */
+      {
+         size_t i;
+         size_t dot = SIZE_MAX;
+         for (i = 0; i < NAME_MAX_LENGTH - 1 && name[i]; i++)
+            if (name[i] == '.')
+               dot = i;
+         name_len    = dot == SIZE_MAX ? i : dot;
+         borrow_name = !name[i] && dot == SIZE_MAX;
+      }
+      /* An ASCII extension already in lowercase can borrow the suffix of
+       * full_path. Non-ASCII bytes still go through string_to_lower(). */
+      for (ch = (const unsigned char*)ext; *ch; ch++)
+         if ((*ch >= 'A' && *ch <= 'Z') || *ch >= 0x80)
+         {
+            ext_len = path_len - ext_offset;
+            break;
+         }
+      extra = archive_len + (dir_len ? dir_len + 1 : 0);
+      if (name_len && !borrow_name)
+         extra += name_len + 1;
       if (   path_len > SIZE_MAX - extra
           || ext_len > SIZE_MAX - extra - path_len)
          return false;
@@ -645,18 +623,30 @@ static bool content_file_list_set_info(
       {
          file_info->dir = p;
          memcpy(p, dir, dir_len);
-         p += dir_len;
+         p[dir_len] = '\0';
+         p += dir_len + 1;
       }
       if (name_len)
       {
-         file_info->name = p;
-         memcpy(p, name, name_len);
-         p += name_len;
+         if (borrow_name)
+            file_info->name = (delim ? file_info->archive_path
+                  : file_info->full_path) + (name - base);
+         else
+         {
+            file_info->name = p;
+            memcpy(p, name, name_len);
+            p[name_len] = '\0';
+            p += name_len + 1;
+         }
       }
       /* The core expects a lowercase extension, even for mixed-case paths. */
-      file_info->ext = p;
-      memcpy(p, ext, ext_len);
-      string_to_lower(p);
+      if (ext_len)
+      {
+         memcpy(p, ext, ext_len);
+         file_info->ext = string_to_lower(p);
+      }
+      else
+         file_info->ext = file_info->full_path + ext_offset;
    }
 
    /* Take ownership only after all fallible work has succeeded. */
@@ -707,9 +697,7 @@ static const char *content_prepare_cache_directory(const settings_t *settings)
 /**
  * content_information_ctx_init:
  *
- * Initialises a content_information_ctx_t, reading
- * current settings and runloop state. Caller must
- * call content_information_ctx_free() when done.
+ * Borrows settings and runloop strings for the synchronous content_init() call.
  *
  * @param content_ctx          : context to initialise.
  * @param settings             : current settings (may be NULL).
@@ -752,26 +740,23 @@ static void content_information_ctx_init(
    {
       rarch_system_info_t *sys_info     = &runloop_st->system;
       struct retro_system_info *sysinfo = &sys_info->info;
-      const char *dir;
 
       if (*runloop_st->name.ips)
-         content_ctx->name_ips      = strdup(runloop_st->name.ips);
+         content_ctx->name_ips      = runloop_st->name.ips;
       if (*runloop_st->name.bps)
-         content_ctx->name_bps      = strdup(runloop_st->name.bps);
+         content_ctx->name_bps      = runloop_st->name.bps;
       if (*runloop_st->name.ups)
-         content_ctx->name_ups      = strdup(runloop_st->name.ups);
+         content_ctx->name_ups      = runloop_st->name.ups;
       if (*runloop_st->name.xdelta)
-         content_ctx->name_xdelta   = strdup(runloop_st->name.xdelta);
+         content_ctx->name_xdelta   = runloop_st->name.xdelta;
 
       if (settings && settings->bools.set_supports_no_game_enable)
          content_ctx->flags |= CONTENT_INFO_FLAG_SET_SUPPORTS_NO_GAME_ENABLE;
 
-      dir = content_prepare_cache_directory(settings);
-      if (dir)
-         content_ctx->directory_cache = strdup(dir);
+      content_ctx->directory_cache = content_prepare_cache_directory(settings);
 
       if (sysinfo->valid_extensions && *sysinfo->valid_extensions)
-         content_ctx->valid_extensions = strdup(sysinfo->valid_extensions);
+         content_ctx->valid_extensions = sysinfo->valid_extensions;
 
       if (sysinfo->block_extract)
          content_ctx->flags |= CONTENT_INFO_FLAG_BLOCK_EXTRACT;
@@ -781,28 +766,6 @@ static void content_information_ctx_init(
       content_ctx->subsystem.data = sys_info->subsystem.data;
       content_ctx->subsystem.size = sys_info->subsystem.size;
    }
-}
-
-/**
- * content_information_ctx_free:
- *
- * Frees all heap-allocated members of a content_information_ctx_t.
- **/
-static void content_information_ctx_free(
-      content_information_ctx_t *content_ctx)
-{
-   if (content_ctx->name_ips)
-      free(content_ctx->name_ips);
-   if (content_ctx->name_bps)
-      free(content_ctx->name_bps);
-   if (content_ctx->name_ups)
-      free(content_ctx->name_ups);
-   if (content_ctx->name_xdelta)
-      free(content_ctx->name_xdelta);
-   if (content_ctx->directory_cache)
-      free(content_ctx->directory_cache);
-   if (content_ctx->valid_extensions)
-      free(content_ctx->valid_extensions);
 }
 
 /***************************************************/
@@ -1724,8 +1687,10 @@ static bool content_file_list_build(
                *  I am genuinely really proud of these work arounds
                */
                wchar_t wcontent_path[MAX_PATH];
-               mbstowcs(wcontent_path, content_path, MAX_PATH);
-               uwp_set_acl(wcontent_path, L"S-1-15-2-1");
+               /* A path that does not convert, or does not fit with
+                * its terminator, has no ACL set */
+               if (mbstowcs(wcontent_path, content_path, MAX_PATH) < MAX_PATH)
+                  uwp_set_acl(wcontent_path, L"S-1-15-2-1");
                if (!is_path_accessible_using_standard_io(content_path))
                {
                   /* Fallback to a file copy into an accessible directory */
@@ -2167,80 +2132,110 @@ static bool content_file_init(
  * Generates an @argc and @argv pair based on @args
  * of type rarch_main_wrap.
  **/
-static void content_load_init_wrap(
+static char *content_load_init_wrap(
       const struct rarch_main_wrap *args,
-      int *argc, char **argv)
+      int *argc, char **argv, bool lend_session)
 {
+   const char *source[MAX_ARGS];
+   char *block, *tail;
+   size_t bytes = 0;
+   int i, owned;
    bool has_session = args->session_count >= 2
       && args->session_count <= RARCH_MAIN_WRAP_SESSION_MAX;
 
    *argc = 0;
-   argv[(*argc)++] = strldup("retroarch", sizeof("retroarch"));
+   source[(*argc)++] = "retroarch";
 
    if (has_session)
    {
       if (*argc < MAX_ARGS)
-         argv[(*argc)++] = strldup("--session", sizeof("--session"));
+         source[(*argc)++] = "--session";
    }
    else if (args->content_path)
    {
       RARCH_LOG("[Core] Using content: \"%s\".\n", args->content_path);
-      argv[(*argc)++] = strdup(args->content_path);
+      source[(*argc)++] = args->content_path;
    }
 #ifdef HAVE_MENU
    else
    {
       RARCH_LOG("[Core] %s\n",
             msg_hash_to_str(MSG_NO_CONTENT_STARTING_DUMMY_CORE));
-      argv[(*argc)++] = strldup("--menu", sizeof("--menu"));
+      source[(*argc)++] = "--menu";
    }
 #endif
 
    if (args->sram_path && *argc + 1 < MAX_ARGS)
    {
-      argv[(*argc)++] = strldup("-s", sizeof("-s"));
-      argv[(*argc)++] = strdup(args->sram_path);
+      source[(*argc)++] = "-s";
+      source[(*argc)++] = args->sram_path;
    }
 
    if (args->state_path && *argc + 1 < MAX_ARGS)
    {
-      argv[(*argc)++] = strldup("-S", sizeof("-S"));
-      argv[(*argc)++] = strdup(args->state_path);
+      source[(*argc)++] = "-S";
+      source[(*argc)++] = args->state_path;
    }
 
    if (args->config_path && *argc + 1 < MAX_ARGS)
    {
-      argv[(*argc)++] = strldup("-c", sizeof("-c"));
-      argv[(*argc)++] = strdup(args->config_path);
+      source[(*argc)++] = "-c";
+      source[(*argc)++] = args->config_path;
    }
 
 #ifdef HAVE_DYNAMIC
    if (args->libretro_path && *argc + 1 < MAX_ARGS)
    {
-      argv[(*argc)++] = strldup("-L", sizeof("-L"));
-      argv[(*argc)++] = strdup(args->libretro_path);
+      source[(*argc)++] = "-L";
+      source[(*argc)++] = args->libretro_path;
    }
 #endif
 
    if ((args->flags & RARCH_MAIN_WRAP_FLAG_VERBOSE) && *argc < MAX_ARGS)
-      argv[(*argc)++] = strldup("-v", sizeof("-v"));
+      source[(*argc)++] = "-v";
 
+   owned = *argc;
    if (has_session)
    {
-      unsigned i;
+      unsigned r;
       if (*argc < MAX_ARGS)
-         argv[(*argc)++] = strldup("--", sizeof("--"));
-      /* Lent by the job, which owns them past the parse */
-      for (i = 0; i < args->session_count && *argc < MAX_ARGS; i++)
+         source[(*argc)++] = "--";
+      owned = *argc;
+      for (r = 0; r < args->session_count && *argc < MAX_ARGS; r++)
       {
-         if (args->session_roms[i])
+         if (args->session_roms[r])
          {
             RARCH_LOG("[Core] Using session content %u: \"%s\".\n",
-                  i, args->session_roms[i]);
-            argv[(*argc)++] = (char*)args->session_roms[i];
+                  r, args->session_roms[r]);
+            source[(*argc)++] = args->session_roms[r];
          }
       }
    }
+
+   /* Frontends receive writable argv. Only the job's session ROMs are
+    * already owned for the entire parse and frontend argument pass. */
+   if (!lend_session)
+      owned = *argc;
+   for (i = 0; i < owned; i++)
+   {
+      size_t n = strlen(source[i]) + 1;
+      if (n > SIZE_MAX - bytes)
+         return NULL;
+      bytes += n;
+   }
+   if (!(block = (char*)malloc(bytes)))
+      return NULL;
+   tail = block;
+   for (i = 0; i < owned; i++)
+   {
+      size_t n = strlen(source[i]) + 1;
+      argv[i] = tail;
+      memcpy(tail, source[i], n);
+      tail += n;
+   }
+   for (; i < *argc; i++)
+      argv[i] = (char*)source[i];
+   return block;
 }
 
 /* ---- the content load: a job the frame loop advances in stages ---- */
@@ -2345,14 +2340,8 @@ static void content_firmware_download_finish(struct content_firmware *firmware,
 static void content_firmware_extracted(retro_task_t *task,
       void *task_data, void *user_data, const char *err)
 {
-   decompress_task_data_t *data = (decompress_task_data_t*)task_data;
    struct content_firmware *firmware = (struct content_firmware*)user_data;
    content_firmware_download_finish(firmware, !err);
-   if (data)
-   {
-      free(data->source_file);
-      free(data);
-   }
 }
 #endif
 
@@ -2390,11 +2379,11 @@ struct content_load_job
 #ifdef HAVE_MENU
    struct content_firmware *firmware;
 #endif
-   struct rarch_main_wrap *wrap_args;
+   struct rarch_main_wrap wrap_args;
    char **argv_ptr;
    int   *argc_ptr;
    char *rarch_argv[MAX_ARGS];
-   char *argv_copy [MAX_ARGS];
+   char *argv_storage;
    char *session_roms[CORE_SESSION_MAX]; /* borrowed from session_block */
    char *session_block;
    content_ctx_info_t info;
@@ -2442,6 +2431,8 @@ static bool content_load_job_result;
 #ifdef HAVE_CORE_LOAD_CHECK
 /* Borrowed from the core check until it retires or re-runs the park. */
 static struct content_load_parked *content_load_session_park;
+/* Main-thread pending slots can outlive the rerun callback. */
+static struct content_load_parked *content_pending_subsystem_park;
 static void content_load_parked_free(void *ud);
 #ifdef HAVE_MENU
 static void content_load_prev_park_end(enum core_load_park_end end);
@@ -2864,16 +2855,12 @@ static void content_load_job_clear_session(struct content_load_job *job)
 
 static void content_load_job_free(struct content_load_job *job)
 {
-   size_t i;
 #ifdef HAVE_IMAGEVIEWER
    free(job->image.pixels);
    job->image.pixels = NULL;
 #endif
-   for (i = 0; i < ARRAY_SIZE(job->argv_copy); i++)
-   {
-      free(job->argv_copy[i]);
-      job->argv_copy[i] = NULL;
-   }
+   free(job->argv_storage);
+   job->argv_storage = NULL;
    content_load_job_clear_session(job);
 #ifdef HAVE_MENU
    if (job->firmware)
@@ -2886,8 +2873,6 @@ static void content_load_job_free(struct content_load_job *job)
       job->firmware = NULL;
    }
 #endif
-   free(job->wrap_args);
-   job->wrap_args = NULL;
 #ifdef HAVE_CORE_LOAD_CHECK
    content_load_parked_free(job->parked);
    job->parked    = NULL;
@@ -2900,7 +2885,7 @@ static void content_load_job_free(struct content_load_job *job)
 /* The arguments the core stage parses, from the job's content info. */
 static void content_load_job_args(struct content_load_job *job)
 {
-   struct rarch_main_wrap *wrap_args = job->wrap_args;
+   struct rarch_main_wrap *wrap_args = &job->wrap_args;
 
    /* The following snippet breaks command-line arguments on Haiku which in turn
       prevents from using RA without a menu or to start it from a front-end like ES-DE.
@@ -2920,20 +2905,11 @@ static void content_load_job_args(struct content_load_job *job)
    }
    if (wrap_args->flags & RARCH_MAIN_WRAP_FLAG_TOUCHED)
    {
-      content_load_init_wrap(wrap_args, &job->rarch_argc, job->rarch_argv);
-      memcpy(job->argv_copy, job->rarch_argv, sizeof(job->rarch_argv));
-      /* The lent session ROMs are freed with the job, not the argv */
-      if (wrap_args->session_count)
-      {
-         int a;
-         for (a = 0; a < job->rarch_argc; a++)
-         {
-            unsigned r;
-            for (r = 0; r < job->session_count; r++)
-               if (job->argv_copy[a] == job->session_roms[r])
-                  job->argv_copy[a] = NULL;
-         }
-      }
+      job->argv_storage = content_load_init_wrap(wrap_args, &job->rarch_argc,
+            job->rarch_argv, job->session_count >= 2 &&
+                  job->session_count <= CORE_SESSION_MAX);
+      if (!job->argv_storage)
+         job->rarch_argc = 0;
       job->argv_ptr = job->rarch_argv;
       job->argc_ptr = &job->rarch_argc;
    }
@@ -2951,27 +2927,14 @@ void menu_content_environment_get(int *argc, char *argv[],
  * the drivers come back and the menu has something to run against. */
 static void content_load_job_fall_back(struct content_load_job *job)
 {
-   struct rarch_main_wrap *wrap_args = job->wrap_args;
-   size_t i;
+   struct rarch_main_wrap *wrap_args = &job->wrap_args;
 
-   for (i = 0; i < ARRAY_SIZE(job->argv_copy); i++)
-   {
-      free(job->argv_copy[i]);
-      job->argv_copy[i] = NULL;
-   }
+   free(job->argv_storage);
+   job->argv_storage = NULL;
    memset(job->rarch_argv, 0, sizeof(job->rarch_argv));
    job->rarch_argc          = 0;
    content_load_job_clear_session(job);
-   wrap_args->argv          = NULL;
-   wrap_args->content_path  = NULL;
-   wrap_args->sram_path     = NULL;
-   wrap_args->state_path    = NULL;
-   wrap_args->config_path   = NULL;
-   wrap_args->libretro_path = NULL;
-   memset((void*)wrap_args->session_roms, 0, sizeof(wrap_args->session_roms));
-   wrap_args->session_count = 0;
-   wrap_args->flags         = 0;
-   wrap_args->argc          = 0;
+   memset(wrap_args, 0, sizeof(*wrap_args));
 
    job->info.argc           = 0;
    job->info.argv           = NULL;
@@ -3010,8 +2973,10 @@ static bool content_load_stage_core(struct content_load_job *job)
 {
    /* Staged, the previous session's drivers are still up: they are
     * found once freed, in the driver stage. */
-   return retroarch_main_init_core(job->wrap_args->argc,
-         job->wrap_args->argv, !job->staged, &job->verbosity);
+   if ((job->wrap_args.flags & RARCH_MAIN_WRAP_FLAG_TOUCHED) && !job->argv_storage)
+      return false;
+   return retroarch_main_init_core(job->wrap_args.argc,
+         job->wrap_args.argv, !job->staged, &job->verbosity);
 }
 
 static bool content_load_stage_drivers(struct content_load_job *job)
@@ -3589,9 +3554,9 @@ struct content_load_parked
    const char *db_name;
    const char *crc32;
    const char *subsystem_ident;
-   char *subsystem_roms[RARCH_MAX_SUBSYSTEM_ROMS];
    char *session_roms[CORE_SESSION_MAX]; /* borrowed from session_block */
    char *session_block;
+   unsigned owners; /* park callback and pending subsystem */
    unsigned after;
    unsigned session_count;
    unsigned subsystem_rom_id;
@@ -3600,10 +3565,15 @@ struct content_load_parked
    bool subsystem_init;
 };
 
+static void content_load_parked_release(struct content_load_parked *d)
+{
+   if (--d->owners == 0)
+      free(d);
+}
+
 static void content_load_parked_free(void *ud)
 {
    struct content_load_parked *d = (struct content_load_parked*)ud;
-   int i;
    if (!d)
       return;
    if (content_load_session_park == d)
@@ -3613,10 +3583,8 @@ static void content_load_parked_free(void *ud)
    }
    if (d->cb)
       d->cb(NULL, NULL, d->user_data, "failed");
-   for (i = 0; i < RARCH_MAX_SUBSYSTEM_ROMS; i++)
-      free(d->subsystem_roms[i]);
    free(d->session_block);
-   free(d);
+   content_load_parked_release(d);
 }
 
 static void content_load_parked_run(void *ud)
@@ -3624,7 +3592,6 @@ static void content_load_parked_run(void *ud)
    struct content_load_parked *d = (struct content_load_parked*)ud;
    runloop_state_t *runloop_st   = runloop_state_get_ptr();
    content_state_t *p_content    = content_state_get_ptr();
-   int i;
    if (d->session_count >= 2)
    {
       retro_task_callback_t cb = d->cb;
@@ -3684,11 +3651,10 @@ static void content_load_parked_run(void *ud)
       p_content->pending_subsystem_id      = d->subsystem_id;
       p_content->pending_subsystem_rom_num = d->subsystem_rom_num;
       p_content->pending_subsystem_rom_id  = d->subsystem_rom_id;
-      for (i = 0; i < RARCH_MAX_SUBSYSTEM_ROMS; i++)
-      {
-         p_content->pending_subsystem_roms[i] = d->subsystem_roms[i];
-         d->subsystem_roms[i]                 = NULL;
-      }
+      d->owners++;
+      content_pending_subsystem_park = d;
+      memcpy(p_content->pending_subsystem_content_paths, d + 1,
+            d->subsystem_rom_id * sizeof(const char*));
       p_content->flags |= CONTENT_ST_FLAG_PENDING_SUBSYSTEM_INIT;
    }
    runloop_set_current_core_type(CORE_TYPE_PLAIN, true);
@@ -3722,7 +3688,8 @@ static const char *content_load_parked_put(char **tail, const char *s, size_t n)
 /* The struct and its strings in one block; content NULL or "" for none */
 static struct content_load_parked *content_load_parked_alloc(
       const char *core, const char *content, const char *label,
-      const char *db_name, const char *crc32, const char *ident)
+      const char *db_name, const char *crc32, const char *ident,
+      const char *const *paths, unsigned count)
 {
    struct content_load_parked *d = NULL;
    char *tail                    = NULL;
@@ -3734,9 +3701,25 @@ static struct content_load_parked *content_load_parked_alloc(
    size_t ident_len    = content_load_parked_size(ident);
    size_t len = sizeof(*d) + core_len + content_len + label_len
          + db_name_len + crc32_len + ident_len;
+   unsigned i;
+   size_t path_size[RARCH_MAX_SUBSYSTEM_ROMS];
+   const char **stored;
+   if (count > RARCH_MAX_SUBSYSTEM_ROMS)
+      return NULL;
+   len += count * sizeof(*stored);
+   for (i = 0; i < count; i++)
+   {
+      path_size[i] = content_load_parked_size(paths[i]);
+      if (path_size[i] > SIZE_MAX - len)
+         return NULL;
+      len += path_size[i];
+   }
    if (!(d = (struct content_load_parked*)calloc(1, len)))
       return NULL;
-   tail               = (char*)(d + 1);
+   d->owners          = 1;
+   /* Only selected slots need pointers. Their owned strings follow. */
+   stored             = (const char**)(d + 1);
+   tail               = (char*)(stored + count);
    d->core_path       = content_load_parked_put(&tail, core, core_len);
    d->content_path    = content_len
       ? content_load_parked_put(&tail, content, content_len) : NULL;
@@ -3744,6 +3727,8 @@ static struct content_load_parked *content_load_parked_alloc(
    d->db_name         = content_load_parked_put(&tail, db_name, db_name_len);
    d->crc32           = content_load_parked_put(&tail, crc32, crc32_len);
    d->subsystem_ident = content_load_parked_put(&tail, ident, ident_len);
+   for (i = 0; i < count; i++)
+      stored[i] = content_load_parked_put(&tail, paths[i], path_size[i]);
    return d;
 }
 
@@ -3755,13 +3740,15 @@ static struct content_load_parked *content_load_parked_new(
    struct content_load_parked *d = NULL;
    runloop_state_t *runloop_st   = runloop_state_get_ptr();
    content_state_t *p_content    = content_state_get_ptr();
-   int i;
+   bool subsystem = (p_content->flags & CONTENT_ST_FLAG_PENDING_SUBSYSTEM_INIT) != 0;
    if (!(d = content_load_parked_alloc(path_get(RARCH_PATH_CORE),
                job->session_count ? NULL : path_get(RARCH_PATH_CONTENT),
                runloop_st->name.label,
                p_content->companion_ui_db_name,
                p_content->companion_ui_crc32,
-               p_content->pending_subsystem_ident)))
+               subsystem ? p_content->pending_subsystem_ident : NULL,
+               p_content->pending_subsystem_content_paths,
+               subsystem ? p_content->pending_subsystem_rom_id : 0)))
       return NULL;
    /* A menu load again: no startup argv */
    d->info.environ_get   = job->info.environ_get;
@@ -3771,14 +3758,10 @@ static struct content_load_parked *content_load_parked_new(
    if (job->firmware && job->firmware->shown)
       d->after          |= CONTENT_LOAD_AFTER_FIRMWARE_ASKED;
 #endif
-   d->subsystem_init     = (p_content->flags
-         & CONTENT_ST_FLAG_PENDING_SUBSYSTEM_INIT) ? true : false;
+   d->subsystem_init     = subsystem;
    d->subsystem_id       = p_content->pending_subsystem_id;
    d->subsystem_rom_num  = p_content->pending_subsystem_rom_num;
    d->subsystem_rom_id   = p_content->pending_subsystem_rom_id;
-   for (i = 0; i < RARCH_MAX_SUBSYSTEM_ROMS; i++)
-      if (p_content->pending_subsystem_roms[i])
-         d->subsystem_roms[i] = strdup(p_content->pending_subsystem_roms[i]);
    return d;
 }
 
@@ -4078,7 +4061,7 @@ bool task_content_park_startup(const char *core_path,
    if (     !core_path || !*core_path
           || !core_load_check_refused(core_path)
           || !(d = content_load_parked_alloc(core_path, count ? NULL : content_path,
-                NULL, NULL, NULL, NULL)))
+                NULL, NULL, NULL, NULL, NULL, 0)))
       goto release;
    /* Dummy fallback unloads the request; the park owns what Load Once
     * will give back to the staged session launcher. */
@@ -4445,27 +4428,10 @@ static bool content_load_session(content_ctx_info_t *info,
       char **session_block, retro_task_callback_t cb, void *user_data)
 {
    struct content_load_job *job      = &content_load_job;
-   struct rarch_main_wrap *wrap_args = NULL;
-
    if (content_load_in_flight())
       return false;
-   if (!(wrap_args = (struct rarch_main_wrap*)
-      malloc(sizeof(*wrap_args))))
-      return false;
-
-   wrap_args->argv           = NULL;
-   wrap_args->content_path   = NULL;
-   wrap_args->sram_path      = NULL;
-   wrap_args->state_path     = NULL;
-   wrap_args->config_path    = NULL;
-   wrap_args->libretro_path  = NULL;
-   memset((void*)wrap_args->session_roms, 0, sizeof(wrap_args->session_roms));
-   wrap_args->session_count  = 0;
-   wrap_args->flags          = 0;
-   wrap_args->argc           = 0;
 
    memset(job, 0, sizeof(*job));
-   job->wrap_args = wrap_args;
    job->info      = *info;
    job->cb        = cb;
    job->user_data = user_data;
@@ -5835,7 +5801,6 @@ static void content_session_validation_cleanup(retro_task_t *task)
    struct content_session_validation *load =
       (struct content_session_validation*)task->state;
    free(load->core_path);
-   free(load);
 }
 
 bool task_content_explicit_core_exists(const char *path)
@@ -5988,14 +5953,10 @@ bool task_push_load_session_with_core(
       goto release;
    }
 
-   if (!(task = task_init()))
+   if (!(task = task_init_with_state(sizeof(*load))))
       goto release;
-   if (!(load = (struct content_session_validation*)calloc(1, sizeof(*load))))
-   {
-      free(task);
-      goto release;
-   }
-   task->state = load;
+   load = (struct content_session_validation*)task->state;
+   memset(load, 0, sizeof(*load));
    load->count = count;
    load->cb = cb;
    load->user_data = user_data;
@@ -6028,23 +5989,39 @@ uint8_t content_get_flags(void)
    return p_content->flags;
 }
 
-/* Clears the pending subsystem rom buffer*/
+/* Appending a path must keep paths already lent to a caller valid. */
+struct subsystem_content_path_block
+{
+   struct subsystem_content_path_block *previous;
+   size_t used;
+   size_t capacity;
+};
+
+/* Clear the pending subsystem content paths. */
 void content_clear_subsystem(void)
 {
-   size_t i;
-   content_state_t  *p_content          = content_state_get_ptr();
+   content_state_t *p_content = content_state_get_ptr();
+   struct subsystem_content_path_block *block = p_content->pending_path_block;
+   unsigned i;
 
    p_content->pending_subsystem_rom_id  = 0;
    p_content->flags                    &= ~CONTENT_ST_FLAG_PENDING_SUBSYSTEM_INIT;
-
    for (i = 0; i < RARCH_MAX_SUBSYSTEM_ROMS; i++)
+      p_content->pending_subsystem_content_paths[i] = NULL;
+   p_content->pending_path_block = NULL;
+   while (block)
    {
-      if (p_content->pending_subsystem_roms[i])
-      {
-         free(p_content->pending_subsystem_roms[i]);
-         p_content->pending_subsystem_roms[i] = NULL;
-      }
+      struct subsystem_content_path_block *previous = block->previous;
+      free(block);
+      block = previous;
    }
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (content_pending_subsystem_park)
+   {
+      content_load_parked_release(content_pending_subsystem_park);
+      content_pending_subsystem_park = NULL;
+   }
+#endif
 }
 
 /* Set the current subsystem*/
@@ -6123,38 +6100,67 @@ size_t content_get_subsystem_friendly_name(const char* subsystem_name, char *s, 
    return 0;
 }
 
-/* Add a rom to the subsystem ROM buffer */
-void content_add_subsystem(const char* path)
+static const char *content_store_subsystem_path(content_state_t *p_content,
+      unsigned index, const char *path)
 {
-   content_state_t *p_content = content_state_get_ptr();
+   struct subsystem_content_path_block *block = p_content->pending_path_block;
    size_t len;
-   char *rom_buf              = NULL;
+   char *dest;
 
-   if (p_content->pending_subsystem_rom_id >= RARCH_MAX_SUBSYSTEM_ROMS)
-   {
-      RARCH_ERR("[Subsystem] Cannot add ROM - maximum subsystem ROM count reached.\n");
-      return;
-   }
-
+   if (!*path)
+      return "";
    len = strlen(path);
    if (len >= PATH_MAX_LENGTH)
       len = PATH_MAX_LENGTH - 1;
-   if (!(rom_buf = (char*)malloc(len + 1)))
+   if (!block || block->capacity - block->used < len + 1)
    {
-      RARCH_ERR("[Subsystem] Failed to allocate memory for subsystem ROM path.\n");
+      /* Reserve for the expected slots at the current path length. */
+      unsigned slots = 1;
+      size_t capacity;
+      if (p_content->pending_subsystem_rom_num > (int)index)
+      {
+         unsigned total = (unsigned)p_content->pending_subsystem_rom_num;
+         slots = (total > RARCH_MAX_SUBSYSTEM_ROMS
+               ? RARCH_MAX_SUBSYSTEM_ROMS : total) - index;
+      }
+      capacity = slots * (len + 1);
+      block = (struct subsystem_content_path_block*)malloc(sizeof(*block) + capacity);
+      if (!block)
+      {
+         RARCH_ERR("[Subsystem] Failed to allocate pending subsystem content paths.\n");
+         return NULL;
+      }
+      block->previous = p_content->pending_path_block;
+      block->used = 0;
+      block->capacity = capacity;
+      p_content->pending_path_block = block;
+   }
+   dest = (char*)(block + 1) + block->used;
+   block->used += len + 1;
+   memcpy(dest, path, len);
+   dest[len] = '\0';
+   return dest;
+}
+
+/* Append a pending subsystem content path. */
+void content_add_subsystem(const char* path)
+{
+   content_state_t *p_content = content_state_get_ptr();
+   unsigned index = p_content->pending_subsystem_rom_id;
+
+   if (index >= RARCH_MAX_SUBSYSTEM_ROMS)
+   {
+      RARCH_ERR("[Subsystem] Cannot add content - maximum subsystem content count reached.\n");
       return;
    }
-
-   memcpy(rom_buf, path, len);
-   rom_buf[len] = '\0';
-   p_content->pending_subsystem_roms[p_content->pending_subsystem_rom_id] = rom_buf;
+   if (!(path = content_store_subsystem_path(p_content, index, path)))
+      return;
+   p_content->pending_subsystem_content_paths[index] = path;
    RARCH_LOG("[Subsystem] Subsystem id: %d Subsystem ident:"
          " %s Content ID: %d, Content Path: \"%s\".\n",
          p_content->pending_subsystem_id,
          p_content->pending_subsystem_ident,
-         p_content->pending_subsystem_rom_id,
-         p_content->pending_subsystem_roms[
-         p_content->pending_subsystem_rom_id]);
+         index, path);
    p_content->pending_subsystem_rom_id++;
 }
 
@@ -6173,10 +6179,10 @@ void content_unset_does_not_need_content(void)
 
 
 
-char* content_get_subsystem_rom(unsigned index)
+const char *content_get_subsystem_rom(unsigned index)
 {
    content_state_t *p_content = content_state_get_ptr();
-   return p_content->pending_subsystem_roms[index];
+   return p_content->pending_subsystem_content_paths[index];
 }
 
 bool content_is_inited(void)
@@ -6229,7 +6235,7 @@ void content_set_subsystem_info(void)
       return;
 
    path_set(RARCH_PATH_SUBSYSTEM, p_content->pending_subsystem_ident);
-   runloop_path_set_special(p_content->pending_subsystem_roms,
+   runloop_path_set_special(p_content->pending_subsystem_content_paths,
          p_content->pending_subsystem_rom_num);
 }
 
@@ -6287,8 +6293,6 @@ bool content_init(void)
       if (content.elems != local)
          free(content.elems);
    }
-
-   content_information_ctx_free(&content_ctx);
 
    if (error_enum != MSG_UNKNOWN)
    {

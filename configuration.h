@@ -311,6 +311,9 @@ typedef struct settings
       unsigned video_rotation;
       unsigned video_stereo_mode;
       unsigned video_screen_layout;
+      unsigned video_screen_small_position;
+      unsigned video_screen_small_size;
+      unsigned video_screen_gap;
       unsigned video_split_screens;
       unsigned video_split_gap;
       unsigned video_screen_corner[RETRO_VIDEO_VIEWS_MAX];
@@ -403,6 +406,7 @@ typedef struct settings
       unsigned menu_materialui_thumbnail_view_portrait;
       unsigned menu_materialui_thumbnail_view_landscape;
       unsigned menu_materialui_landscape_layout_optimization;
+      unsigned menu_ozone_main_menu_layout;
       unsigned menu_ozone_header_icon;
       unsigned menu_ozone_header_separator;
       unsigned menu_ozone_font_scale;
@@ -445,6 +449,7 @@ typedef struct settings
       unsigned menu_startup_page;
       unsigned menu_file_browser_remote_video;
       unsigned menu_file_browser_view;
+      unsigned menu_icon_resolution;
       unsigned menu_file_browser_tile_density;
       unsigned menu_file_browser_sort;
       unsigned menu_file_browser_extension_display;
@@ -665,6 +670,7 @@ typedef struct settings
       float video_hdr_display_paper_white_nits[VIDEO_HDR_DISPLAYS_MAX];
       float video_hdr_display_menu_nits[VIDEO_HDR_DISPLAYS_MAX];
 #endif
+      float video_screen_ratio;
       float video_openxr_distance;
       float video_openxr_width;
 
@@ -679,6 +685,7 @@ typedef struct settings
       float menu_rgui_particle_effect_speed;
       float menu_screensaver_animation_speed;
       float ozone_padding_factor;
+      float menu_ozone_grid_zoom;
       float ozone_thumbnail_scale_factor;
       float ozone_font_scale_factor_global;
       float ozone_font_scale_factor_title;
@@ -764,6 +771,13 @@ typedef struct settings
       bool video_pal60_enable;
       bool video_smooth;
       bool video_stereo_swap_eyes;
+      bool video_screen_swap;
+      bool video_layout_next_vertical;
+      bool video_layout_next_horizontal;
+      bool video_layout_next_auto;
+      bool video_layout_next_large_small;
+      bool video_layout_next_hybrid;
+      bool video_layout_next_single;
       bool video_openxr_enable;
       bool video_openxr_menu_follow;
       bool video_openxr_perf_boost;
@@ -1040,6 +1054,7 @@ typedef struct settings
       bool menu_xmb_ribbon_bloom_enable;
       bool menu_xmb_ribbon_particles_enable;
       bool menu_xmb_show_horizontal_list;
+      bool menu_xmb_submenu_background_icons;
       bool menu_xmb_show_title_header;
       bool menu_xmb_title_icons;
       bool menu_xmb_entry_icons;
@@ -1097,6 +1112,9 @@ typedef struct settings
       bool quick_menu_show_resume_content;
       bool quick_menu_show_restart_content;
       bool quick_menu_show_close_content;
+#if defined(HAVE_RUNAHEAD) && defined(HAVE_DYNAMIC)
+      bool quick_menu_show_session_start_with_content;
+#endif
       bool quick_menu_show_take_screenshot;
 #ifdef HAVE_PYROWAVE
       bool quick_menu_show_pyrowave_devices;
@@ -1139,6 +1157,7 @@ typedef struct settings
       bool netplay_allow_pausing;
       bool netplay_analog_joypads;
       bool netplay_lockstep;
+      bool netplay_link;
       bool netplay_allow_slaves;
       bool netplay_require_slaves;
       bool netplay_nat_traversal;
@@ -1367,6 +1386,7 @@ typedef struct settings
 
       bool ai_service_enable;
       bool ai_service_pause;
+      bool nfc_hardware_reader;
 
       bool gamemode_enable;
       bool win32_power_plan;
@@ -1603,6 +1623,7 @@ typedef struct settings
       char directory_osk_overlay[DIR_MAX_LENGTH];
       char directory_screenshot[DIR_MAX_LENGTH];
       char directory_system[DIR_MAX_LENGTH];
+      char directory_nfc_tag[DIR_MAX_LENGTH];
       char directory_dlss[DIR_MAX_LENGTH];
       char directory_fsr[DIR_MAX_LENGTH];
       char directory_xess[DIR_MAX_LENGTH];
@@ -1646,6 +1667,7 @@ typedef struct settings
       char path_menu_wallpaper[PATH_MAX_LENGTH];
       char path_audio_dsp_plugin[PATH_MAX_LENGTH];
       char path_softfilter_plugin[PATH_MAX_LENGTH];
+      char path_nfc_tag[PATH_MAX_LENGTH];
       char path_core_options[PATH_MAX_LENGTH];
       char path_content_favorites[PATH_MAX_LENGTH];
       char desktop_menu_initial_playlist[PATH_MAX_LENGTH];
@@ -1914,7 +1936,8 @@ struct video_screen_prefs;
 struct video_screen_shaders;
 /* $CONFIG/<library_name>/<library_name>.screens.cfg, $CONFIG as
  * overrides and core options find it, into @prefs, which the caller has
- * cleared: each valid entry marked set; in_use when the file was there.
+ * cleared: each valid entry marked set, the layout settings' under their
+ * global keys; in_use when the file was there.
  * A Shader's path goes to @shaders as written; NULL @shaders: a path is
  * no entry. False with no file or no name. */
 bool config_load_video_screen_prefs(const char *library_name,
@@ -1955,6 +1978,12 @@ void config_clear_salamander_pending(void);
 void retroarch_config_init(void);
 
 void retroarch_config_deinit(void);
+
+#ifdef HAVE_OVERLAY
+const char *config_overlay_path(void);
+const char *config_overlay_directory(void);
+void config_set_overlay_path(const char *path);
+#endif
 
 settings_t *config_get_ptr(void);
 

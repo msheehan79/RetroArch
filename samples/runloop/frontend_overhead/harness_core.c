@@ -58,7 +58,7 @@ unsigned harness_reset_dupes;
 static uint16_t *harness_mapped_frame;
 static uint16_t *harness_retired_frame;
 static int harness_dupe_next;
-/* HARNESS_CORE_SESSION: retro_unserialize's calls. A state holds "HSTA",
+/* retro_unserialize's calls. With HARNESS_CORE_SESSION a state holds "HSTA",
  * the client id and harness_runs; only the console that saved it takes
  * it back. */
 unsigned harness_unserialized;
@@ -402,6 +402,27 @@ void harness_core_trace_last(unsigned *buttons, int *axes)
 {
    *buttons = trace_buttons;
    memcpy(axes, trace_axes, sizeof(trace_axes));
+}
+
+/* A core that runs on to a point it can be saved at reads its pads
+ * from retro_serialize and not from retro_run: with @on, pad 1's
+ * buttons are polled and read one by one there, and the frame reads
+ * nothing. */
+static int      serialize_reads;
+static unsigned serialize_buttons;
+
+void harness_core_serialize_reads(int on)
+{
+   serialize_reads   = on;
+   serialize_buttons = 0;
+}
+
+/* The buttons the states written since the last call saw down. */
+unsigned harness_core_serialize_seen(void)
+{
+   unsigned seen     = serialize_buttons;
+   serialize_buttons = 0;
+   return seen;
 }
 
 /* Rumble: @calls set_rumble_state calls a frame on port 0's strong
@@ -839,7 +860,11 @@ void retro_run(void)
       harness_link_frame();
    frame_number++;
    harness_in_run = 1;
-   if (trace_mode)
+   if (serialize_reads)
+   {
+      /* the frame's read is retro_serialize's */
+   }
+   else if (trace_mode)
    {
       unsigned i;
       unsigned b = 0;
@@ -1126,12 +1151,13 @@ bool   retro_load_game(const struct retro_game_info *game)
             environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &harness_link);
          }
       }
-      /* HARNESS_CORE_HW_RENDER: a core that draws with the GPU only */
+      /* HARNESS_CORE_HW_RENDER: a core that draws with the GPU only, in
+       * a context that a session's consoles cannot share */
       if (getenv("HARNESS_CORE_HW_RENDER"))
       {
          struct retro_hw_render_callback hw;
          memset(&hw, 0, sizeof(hw));
-         hw.context_type = RETRO_HW_CONTEXT_OPENGL;
+         hw.context_type = RETRO_HW_CONTEXT_OPENGLES2;
          if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw))
             return false;
       }
@@ -1212,6 +1238,14 @@ bool   retro_serialize(void *d, size_t n)
       memcpy((uint8_t*)d + 8, &harness_runs, sizeof(harness_runs));
       return true;
    }
+   if (serialize_reads)
+   {
+      unsigned i;
+      poll_cb();
+      for (i = 0; i < 16; i++)
+         if (state_cb(0, RETRO_DEVICE_JOYPAD, 0, i))
+            serialize_buttons |= 1u << i;
+   }
    memcpy(d, frame, sizeof(frame));
    memcpy((uint8_t*)d + sizeof(frame), &frame_number, sizeof(frame_number));
    return true;
@@ -1219,8 +1253,7 @@ bool   retro_serialize(void *d, size_t n)
 bool   retro_unserialize(const void *d, size_t n)
 {
    log_entry(HARNESS_ENTRY_unserialize);
-   if (session_mode)
-      harness_unserialized++;
+   harness_unserialized++;
    if (no_states || n < state_size() || (must_initialize && !harness_runs) || refuse_states)
       return false;
    if (session_mode)

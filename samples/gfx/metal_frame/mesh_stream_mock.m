@@ -2,11 +2,8 @@
 #include <assert.h>
 #include <string.h>
 /* DISPLAY_HEADER */
-typedef struct { float m[16]; } matrix_float4x4;
 typedef struct { float v[4]; } vector_float4;
-static matrix_float4x4 make_matrix_float4x4(const float *m)
-{ matrix_float4x4 v; memcpy(v.m, m, sizeof(v.m)); return v; }
-static matrix_float4x4 simd_mul(matrix_float4x4 a, matrix_float4x4 b) { (void)b; return a; }
+typedef struct { vector_float4 columns[4]; } matrix_float4x4;
 static vector_float4 simd_make_float4(float a, float b, float c, float d)
 { vector_float4 v = { { a, b, c, d } }; return v; }
 @protocol MTLRenderPipelineState
@@ -71,7 +68,12 @@ typedef struct { void *data; NSUInteger offset; id buffer; } BufferRange;
 - (void)setViewport:(MTLViewport)v { assert(v.width == 640 && v.height == 480); }
 - (void)setScissorRect:(unsigned)s { (void)s; }
 - (void)setRenderPipelineState:(id)s { assert(s); }
-- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(unsigned)i { (void)i; assert(p && n); }
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(unsigned)i {
+   const matrix_float4x4 *m = (const matrix_float4x4 *)p;
+   assert(i == BufferIndexUniforms && n == 80);
+   assert(m->columns[3].v[0] == 4 && m->columns[3].v[1] == -4);
+   assert(m->columns[3].v[2] == 5 && m->columns[3].v[3] == 2);
+}
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(unsigned)i { (void)i; buffer = b; offset = o; }
 - (void)setFragmentTexture:(id)t atIndex:(unsigned)i { (void)i; assert(t); }
 - (void)setFragmentSamplerState:(id)s atIndex:(unsigned)i { (void)i; assert(s); }
@@ -83,59 +85,35 @@ typedef struct { void *data; NSUInteger offset; id buffer; } BufferRange;
 @end
 struct mesh_viewport { unsigned full_dims; };
 @interface MeshContext : NSObject
-{ @public NSMutableArray *stores; MeshEncoder *encoder; BOOL refuse; MeshBlit *blit; struct mesh_viewport vp; }
-- (id<MTLRenderCommandEncoder>)rce;
-- (BOOL)hdrEnabled;
-- (MeshContext *)blitCommandBuffer;
+{ @public NSMutableArray *stores; MeshEncoder *encoder; BOOL refuse, hdr_enabled; MeshBlit *blit; struct mesh_viewport viewport; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder;
-- (struct mesh_viewport *)viewport;
-- (bool)allocRange:(BufferRange *)range length:(NSUInteger)length;
-- (void)resetRenderViewport:(unsigned)v;
-- (void)drawQuadX:(float)x y:(float)y w:(float)w h:(float)h r:(float)r g:(float)g b:(float)b a:(float)a;
 @end
 @implementation MeshContext
-- (id)init { if ((self = [super init])) { stores = [NSMutableArray new]; encoder = [MeshEncoder new]; blit = [MeshBlit new]; vp.full_dims = VIDEO_SCALE_PACK(640, 480); } return self; }
+- (id)init { if ((self = [super init])) { stores = [NSMutableArray new]; encoder = [MeshEncoder new]; blit = [MeshBlit new]; viewport.full_dims = VIDEO_SCALE_PACK(640, 480); } return self; }
 - (void)dealloc { [stores release]; [encoder release]; [blit release]; [super dealloc]; }
-- (id<MTLRenderCommandEncoder>)rce { return encoder; }
-- (BOOL)hdrEnabled { return NO; }
-- (MeshContext *)blitCommandBuffer { return self; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder { return blit; }
-- (struct mesh_viewport *)viewport { return &vp; }
-- (bool)allocRange:(BufferRange *)range length:(NSUInteger)length
-{ if (refuse) return false; assert(length == 60 || length == 2048); MeshBuffer *b = [MeshBuffer new]; memset(b->bytes, 0xab, sizeof(b->bytes)); [stores addObject:b]; range->buffer = b; range->offset = 128; range->data = b->bytes + 128; [b release]; return true; }
-- (void)resetRenderViewport:(unsigned)v { (void)v; }
-- (void)drawQuadX:(float)x y:(float)y w:(float)w h:(float)h r:(float)r g:(float)g b:(float)b a:(float)a
-{ (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a; }
 @end
-@interface MeshDisplay : NSObject
+typedef MeshContext metal_context_t;
+static id<MTLRenderCommandEncoder> metal_context_rce(metal_context_t *context) { return context->encoder; }
+static MeshContext *metal_context_blit_command_buffer(metal_context_t *context) { return context; }
+static bool metal_context_alloc_range(metal_context_t *context, BufferRange *range, NSUInteger length)
+{ if (context->refuse) return false; assert(length == 60 || length == 2048); MeshBuffer *b = [MeshBuffer new]; memset(b->bytes, 0xab, sizeof(b->bytes)); [context->stores addObject:b]; range->buffer = b; range->offset = 128; range->data = b->bytes + 128; [b release]; return true; }
+typedef struct
 {
-   MeshContext *_context;
-   id _meshState, _meshStateF16, _musicState, _musicStateF16;
-   BOOL _musicStateFailed;
-   BOOL _meshStateFailed, _clearNextRender, _useScissorRect;
-   unsigned _scissorRect;
-   id _meshVbo[4], _meshIbo[4];
-   uint64_t _meshLast[4], _meshDraws;
-   struct { matrix_float4x4 projectionMatrix; } _uniforms;
-   struct { float red, green, blue, alpha; } _clearColor;
-}
-- (id)initWithContext:(MeshContext *)c;
-- (Texture *)_whiteTexture;
-- (BOOL)_initMeshState;
-- (BOOL)_initMusicState;
-- (enum video_texture_update)updateMusicTexture:(Texture *)texture row:(unsigned)row pixels:(const void *)pixels;
-- (int)_meshSlot:(const gfx_display_mesh_t *)mesh;
-- (BOOL)drawMesh:(const gfx_display_mesh_t *)mesh mvp:(const float *)mvp texture:(uintptr_t)texture tint:(const float *)tint dims:(unsigned)video_dims;
-@end
-@implementation MeshDisplay
-- (id)initWithContext:(MeshContext *)c { if ((self = [super init])) { _context = c; _meshState = c; } return self; }
-- (Texture *)_whiteTexture { return nil; }
-- (BOOL)_initMeshState { return NO; }
-- (BOOL)_initMusicState { _musicState = _context; return YES; }
+   metal_context_t *context;
+   id mesh_state, mesh_state_f16, music_state, music_state_f16;
+   id mesh_vbo[4], mesh_ibo[4];
+   uint64_t mesh_last[4], mesh_draws;
+   struct { matrix_float4x4 projectionMatrix; } uniforms;
+   unsigned scissor;
+   bool scissor_on, mesh_state_failed, music_state_failed;
+} metal_display_t;
+static Texture *metal_display_white(metal_display_t *disp) { (void)disp; return nil; }
+static bool metal_display_init_mesh(metal_display_t *disp) { (void)disp; return false; }
+static bool metal_display_init_music(metal_display_t *disp) { disp->music_state = disp->context; return true; }
 /* SHIPPING_MUSIC_UPLOAD */
-- (int)_meshSlot:(const gfx_display_mesh_t *)mesh { (void)mesh; return -1; }
+static int metal_display_mesh_slot(metal_display_t *disp, const gfx_display_mesh_t *mesh) { (void)disp; (void)mesh; return -1; }
 /* SHIPPING_MESH_DRAW */
-@end
 static unsigned writes;
 static bool short_write;
 static unsigned mesh_write(void *user, gfx_display_mesh_vertex_t *out)
@@ -144,33 +122,34 @@ int main(void)
 {
    NSAutoreleasePool *pool = [NSAutoreleasePool new];
    MeshContext *context = [MeshContext new];
-   MeshDisplay *display = [[MeshDisplay alloc] initWithContext:context];
+   metal_display_t display;
    Texture *texture = [Texture new];
    gfx_display_mesh_stream_t stream = { mesh_write, &writes, 3 };
    gfx_display_mesh_t mesh;
-   float mvp[16] = { 0 }, tint[4] = { 1, 1, 1, 1 };
+   float mvp[16] = { [12] = 3, -1, 5, 2 }, tint[4] = { 1, 1, 1, 1 };
    MeshBuffer *first;
    uint8_t row[1936];
+   memset(&display, 0, sizeof(display)); display.context = context; display.mesh_state = context;
    memset(&mesh, 0, sizeof(mesh)); mesh.vertices = (gfx_display_mesh_vertex_t*)&stream; mesh.vertex_count = 3;
-   assert([display drawMesh:&mesh mvp:mvp texture:(uintptr_t)texture tint:tint dims:VIDEO_SCALE_PACK(640, 480)]);
+   assert(metal_display_draw_mesh(&display, &mesh, mvp, (uintptr_t)texture, tint, VIDEO_SCALE_PACK(640, 480)));
    first = context->encoder->buffer;
    assert(context->encoder->offset == 128 && context->encoder->draws == 1);
    assert(first->bytes[127] == 0xab && first->bytes[188] == 0xab);
-   assert([display drawMesh:&mesh mvp:mvp texture:(uintptr_t)texture tint:tint dims:VIDEO_SCALE_PACK(640, 480)]);
+   assert(metal_display_draw_mesh(&display, &mesh, mvp, (uintptr_t)texture, tint, VIDEO_SCALE_PACK(640, 480)));
    assert(((gfx_display_mesh_vertex_t *)(first->bytes + 128))->x == 1.0f);
    context->refuse = YES;
-   assert(![display drawMesh:&mesh mvp:mvp texture:(uintptr_t)texture tint:tint dims:VIDEO_SCALE_PACK(640, 480)] && writes == 2);
+   assert(!metal_display_draw_mesh(&display, &mesh, mvp, (uintptr_t)texture, tint, VIDEO_SCALE_PACK(640, 480)) && writes == 2);
    context->refuse = NO; short_write = true;
-   assert(![display drawMesh:&mesh mvp:mvp texture:(uintptr_t)texture tint:tint dims:VIDEO_SCALE_PACK(640, 480)] && context->encoder->draws == 2);
+   assert(!metal_display_draw_mesh(&display, &mesh, mvp, (uintptr_t)texture, tint, VIDEO_SCALE_PACK(640, 480)) && context->encoder->draws == 2);
    memset(row, 0x37, sizeof(row));
-   assert([display updateMusicTexture:texture row:255 pixels:row] == VIDEO_TEXTURE_UPDATE_DONE);
+   assert(metal_display_update_music(&display, texture, 255, row) == VIDEO_TEXTURE_UPDATE_DONE);
    memset(row, 0, sizeof(row));
    assert(context->blit->rows == 1 && context->blit->offset == 128);
    assert(context->blit->buffer->bytes[128] == 0x37 && context->blit->buffer->bytes[2063] == 0x37);
    context->refuse = YES;
-   assert([display updateMusicTexture:texture row:0 pixels:row] == VIDEO_TEXTURE_UPDATE_DROPPED);
-   assert([display updateMusicTexture:texture row:256 pixels:row] == VIDEO_TEXTURE_UPDATE_REFUSED);
-   [texture release]; [display release]; [context release]; [pool drain];
+   assert(metal_display_update_music(&display, texture, 0, row) == VIDEO_TEXTURE_UPDATE_DROPPED);
+   assert(metal_display_update_music(&display, texture, 256, row) == VIDEO_TEXTURE_UPDATE_REFUSED);
+   [texture release]; [context release]; [pool drain];
    puts("PASS: shipping Metal mesh draw uses the offset frame lend and preserves queued geometry");
    return 0;
 }

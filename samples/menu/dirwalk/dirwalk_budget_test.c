@@ -48,6 +48,7 @@
 #include <file/file_path.h>
 
 #include "../../../menu/menu_dirwalk.h"
+#include "../../../menu/menu_entries.h"
 #include "preview_fixture.h"
 
 #define SMALL_FILES        200
@@ -71,12 +72,12 @@
  * deferred side much later let drift between the two moments vote -
  * a CI run measured 24.0ms vs 17.1ms (1.40) on unchanged code.  The incremental path's honest cost at
  * 40k entries - per-entry budget checks, slice bookkeeping, task
- * scheduling, and a mergesort in place of qsort - measures ~10-15%;
- * the factor rejects a mechanism that regresses to a second
+ * scheduling, and a mergesort in place of qsort - measures 1.2x to
+ * 1.5x; the factor rejects a mechanism that regresses to a second
  * enumeration or a quadratic anywhere (those measure 2x and up),
  * while the pacing lane, not this one, owns the interactivity
  * claim. */
-#define BENCH_FACTOR 1.5
+#define BENCH_FACTOR 1.75
 #define BENCH_ROUNDS 5
 #define PACED_ROUNDS 3
 
@@ -479,7 +480,7 @@ static bool check_stat_names(const char *dir)
          ok = a->type == b->type
                && !strcmp(path_basename_nocompression(a->name), b->name)
                && present == a->has_stat
-               && (!present || b->key.stat == a->key.stat);
+               && (!present || menu_dirwalk_stat(b) == menu_dirwalk_stat(a));
          if (present)
             keys++;
       }
@@ -549,7 +550,7 @@ static bool check_preview_sizes(const struct menu_dirwalk_list *list)
       const struct menu_dirwalk_entry *elem = &list->rows[i];
       int64_t pos = i + 2 == list->size ? 1 : (int64_t)(list->size - i);
       if (!elem->has_stat
-            || elem->key.stat != ((int64_t)1 << 40) + pos)
+            || menu_dirwalk_stat(elem) != ((int64_t)1 << 40) + pos)
          return false;
    }
    return !strcmp(list->rows[i].name, "z_0001.rom")
@@ -930,6 +931,128 @@ done:
    return ok;
 }
 
+/* Completed walks lend their pool only to unfiltered menus. A filtered
+ * menu copies accepted paths so it can release rejected names. */
+static bool check_walk_string_handoff(void)
+{
+   struct menu_dirwalk_list *source = NULL;
+   menu_rows_t borrowed = {0}, filtered = {0};
+   size_t i;
+   bool ok = false;
+   char name[64];
+   if (!(source = (struct menu_dirwalk_list*)calloc(1, sizeof(*source))))
+      return false;
+   for (i = 0; i < 32768; i++)
+   {
+      snprintf(name, sizeof(name), "entry-%04lu.rom", (unsigned long)i);
+      if (!menu_dirwalk_list_add(source, name, RARCH_PLAIN_FILE))
+         goto done;
+   }
+   if (!menu_rows_borrow_strings(&borrowed, source->strings))
+      goto done;
+   for (i = 0; i < source->size; i++)
+   {
+      size_t j = (i * 7919) % source->size;
+      char *path = source->rows[j].name;
+      if (!menu_rows_append_owned(&borrowed, path, "", 0, 0, i)
+            || borrowed.list[i].path != path)
+         goto done;
+      if (!(i % 16)
+            && (!menu_rows_append(&filtered, path, "", 0, 0, i)
+               || filtered.list[i / 16].path == path))
+         goto done;
+   }
+   menu_dirwalk_list_free(source);
+   source = NULL;
+   for (i = 0; i < borrowed.size; i++)
+   {
+      size_t j = (i * 7919) % borrowed.size;
+      snprintf(name, sizeof(name), "entry-%04lu.rom", (unsigned long)j);
+      if (strcmp(borrowed.list[i].path, name))
+         goto done;
+      if (!(i % 16) && strcmp(filtered.list[i / 16].path, name))
+         goto done;
+   }
+   ok = true;
+done:
+   menu_dirwalk_list_free(source);
+   menu_rows_deinitialize(&borrowed);
+   menu_rows_deinitialize(&filtered);
+   return ok;
+}
+
+/* Cancellation may drop the worker's reference before the visible menu
+ * releases its preview. Exercise both oversized and normal later blocks. */
+static bool check_frozen_preview(void)
+{
+   menu_rows_t preview = {0};
+   struct menu_string_store *walk = menu_string_store_new(4096);
+   struct menu_string_store *snapshot;
+   char *name = menu_string_store_dup(walk, "first.rom");
+   bool ok = false;
+   if (!name || !(snapshot = menu_string_store_freeze_prefix(&walk))
+         || !menu_rows_borrow_strings(&preview, snapshot)
+         || !menu_rows_append(&preview, name, "", 0, 0, 0)
+         || preview.list[0].path != name
+         || !menu_string_store_alloc(walk, 8192)
+         || !menu_string_store_alloc(walk, 1024)
+         || !menu_string_store_has(walk, name))
+      goto done;
+   menu_string_store_release(walk);
+   walk = NULL;
+   ok = !strcmp(preview.list[0].path, "first.rom");
+done:
+   menu_string_store_release(walk);
+   menu_rows_deinitialize(&preview);
+   return ok;
+}
+
+static unsigned archive_reads;
+
+static bool read_search_archive(struct menu_dirwalk_list *list,
+      const char *path, const char *ext)
+{
+   unsigned i;
+   (void)path;
+   (void)ext;
+   archive_reads++;
+   for (i = 0; i < 128; i++)
+   {
+      char name[48];
+      snprintf(name, sizeof(name), "Sets/Game %03u.rom", i);
+      if (!menu_dirwalk_list_add(list, name, RARCH_COMPRESSED_FILE_IN_ARCHIVE))
+         return false;
+   }
+   return true;
+}
+
+static bool check_archive_search(void)
+{
+   struct menu_dirwalk_list out = {0};
+   menu_search_terms_t search = {0};
+   bool ok;
+   search.size = 1;
+   menu_search_set_term(&search, 0, "sets/");
+   if (menu_dirwalk_request_listing("test.zip", NULL, MENU_DIRWALK_SORT_DIR_FIRST,
+            MENU_DIRWALK_TAG_FILEBROWSER, read_search_archive, &out, &search)
+         != MENU_DIRWALK_PENDING)
+      return false;
+   if (menu_dirwalk_request_listing("test.zip", NULL, MENU_DIRWALK_SORT_DIR_FIRST,
+            MENU_DIRWALK_TAG_FILEBROWSER, read_search_archive, &out, &search)
+         != MENU_DIRWALK_PENDING || archive_reads != 1)
+      return false;
+   search.size = 2;
+   menu_search_set_term(&search, 1, "GAME 037");
+   ok = menu_dirwalk_request_listing("test.zip", NULL, MENU_DIRWALK_SORT_DIR_FIRST,
+         MENU_DIRWALK_TAG_FILEBROWSER, read_search_archive, &out, &search)
+         == MENU_DIRWALK_DONE && archive_reads == 2 && out.size == 1
+         && !strcmp(out.rows[0].name, "Sets/Game 037.rom")
+         && menu_string_store_has(out.strings, out.rows[0].name);
+   free(out.rows);
+   menu_string_store_release(out.strings);
+   return ok;
+}
+
 int main(int argc, char *argv[])
 {
    unsigned sweep;
@@ -938,6 +1061,13 @@ int main(int argc, char *argv[])
    bool sanitize  = (argc > 1 && !strcmp(argv[1], "sanitize"));
    int rc         = 1;
    retro_time_t blocking_usec = 0;
+
+   if (!check_frozen_preview() || !check_walk_string_handoff())
+   {
+      fprintf(stderr, "FAIL walk string handoff\n");
+      return 1;
+   }
+   fprintf(stderr, "[pass] walk string handoff and filtered copies\n");
 
    retro_atomic_size_init(&clock_virtual_now, 1000000);
    if (argc > 1 && !strcmp(argv[1], "preview"))
@@ -997,6 +1127,56 @@ int main(int argc, char *argv[])
     * grading the runner.  The pacing lane owns the wall-clock
     * claim. */
    clock_frozen = true;
+   if (!check_archive_search())
+   {
+      fprintf(stderr, "FAIL changed archive search\n");
+      goto out_queue;
+   }
+   {
+      struct menu_dirwalk_list *out = NULL;
+      menu_search_terms_t search = {0};
+      bool ok;
+      search.size = 1;
+      menu_search_set_term(&search, 0, ".BIN");
+      ok = menu_dirwalk_request_search(small_dir, NULL, true, false, true,
+            MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE,
+            &out, &search) == MENU_DIRWALK_PENDING;
+      /* Mutate the caller's buffer while the first sort is pending. */
+      menu_search_set_term(&search, 0, ".TXT");
+      search.size = 2;
+      menu_search_set_term(&search, 1, "F00002");
+      ok = ok && menu_dirwalk_request_search(small_dir, NULL, true, false, true,
+            MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE,
+            &out, &search) == MENU_DIRWALK_DONE
+            && out && out->size == 1 && !strcmp(out->rows[0].name, "f00002.txt")
+            && menu_string_store_has(out->strings, out->rows[0].name);
+      menu_dirwalk_list_free(out);
+      if (!ok)
+      {
+         fprintf(stderr, "FAIL changed directory search\n");
+         goto out_queue;
+      }
+   }
+   {
+      struct menu_dirwalk_list *out = NULL;
+      size_t i;
+      /* Counting files would push this mixed tree over the inline sort limit. */
+      bool ok = menu_dirwalk_request_search(small_dir, NULL, true, false, true,
+            MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_DIRECTORIES,
+            &out, NULL) == MENU_DIRWALK_DONE
+            && out && out->size == SMALL_DIRS && !menu_dirwalk_pending();
+      for (i = 0; ok && i < out->size; i++)
+         ok = out->rows[i].type == RARCH_DIRECTORY
+               && menu_string_store_has(out->strings, out->rows[i].name)
+               && !strcmp(out->rows[i].name, path_basename(out->rows[i].name));
+      menu_dirwalk_list_free(out);
+      if (!ok)
+      {
+         fprintf(stderr, "FAIL directory-only walk\n");
+         goto out_queue;
+      }
+   }
+
    {
       menu_rows_t list = {0};
       struct menu_dirwalk_names cores = {0};

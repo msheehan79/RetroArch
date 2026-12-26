@@ -242,66 +242,131 @@ static HWND win32_clipboard_owner(void)
 }
 
 #ifdef HAVE_CLIPBOARD_IMAGE_WRITE
-bool frontend_clipboard_set_image(const struct texture_image *image)
+#include "../../gfx/common/win32_dib.h"
+
+static bool win32_publish_image(const struct texture_image *image,
+      void (*paint)(uint32_t *pixels, unsigned side))
 {
    HWND owner = win32_clipboard_owner();
-   size_t pixels, i;
    HGLOBAL block;
-   BITMAPINFOHEADER *header;
-   uint32_t *dst;
-   if (!owner || !image->pixels || !image->width || !image->height
-         || image->width > CLIPBOARD_MAX_PIXELS / image->height
-         || image->pix10 || image->fp16)
+   if (!owner || !(block = win32_make_dib(image, paint)))
       return false;
-   pixels = (size_t)image->width * image->height;
-   block = GlobalAlloc(GHND, sizeof(*header) + pixels * sizeof(*dst));
-   if (!block)
-      return false;
-   header = (BITMAPINFOHEADER*)GlobalLock(block);
-   if (header)
+   /* The foreground window may be on the video thread. EmptyClipboard
+    * synchronously notifies the old owner, so making that window the
+    * owner can make a later copy wait for a busy renderer. Publish
+    * eagerly from a hidden window belonging to this thread instead.
+    * Windows keeps the DIB after the temporary owner is destroyed. */
+   owner = CreateWindowExA(0, "STATIC", NULL, WS_POPUP,
+         0, 0, 0, 0, NULL, NULL, GetModuleHandle(NULL), NULL);
+   if (owner)
    {
-      header->biSize = sizeof(*header);
-      header->biWidth = image->width;
-      header->biHeight = -(LONG)image->height;
-      header->biPlanes = 1;
-      header->biBitCount = 32;
-      header->biCompression = BI_RGB;
-      dst = (uint32_t*)(header + 1);
-      if (!image->supports_rgba)
-         memcpy(dst, image->pixels, pixels * sizeof(*dst));
-      else
-         for (i = 0; i < pixels; i++)
-         {
-            uint32_t v = image->pixels[i];
-            dst[i] = (v & 0xff00ff00u) | ((v & 0xff) << 16) | ((v >> 16) & 0xff);
-         }
-      GlobalUnlock(block);
-      /* The foreground window may be on the video thread. EmptyClipboard
-       * synchronously notifies the old owner, so making that window the
-       * owner can make a later copy wait for a busy renderer. Publish
-       * eagerly from a hidden window belonging to this thread instead.
-       * Windows keeps the DIB after the temporary owner is destroyed. */
-      owner = CreateWindowExA(0, "STATIC", NULL, WS_POPUP,
-            0, 0, 0, 0, NULL, NULL, GetModuleHandle(NULL), NULL);
-      if (owner)
+      bool ok = false;
+      if (OpenClipboard(owner))
       {
-         bool ok = false;
-         if (OpenClipboard(owner))
-         {
-            ok = EmptyClipboard() && SetClipboardData(CF_DIB, block);
-            CloseClipboard();
-         }
-         DestroyWindow(owner);
-         if (ok)
-            return true;
+         ok = EmptyClipboard() && SetClipboardData(CF_DIB, block);
+         CloseClipboard();
       }
+      DestroyWindow(owner);
+      if (ok)
+         return true;
    }
    GlobalFree(block);
    return false;
 }
+
+bool frontend_clipboard_set_image(const struct texture_image *image)
+{
+   return win32_publish_image(image, NULL);
+}
+
+#ifdef HAVE_RQR
+size_t frontend_clipboard_read_utf8_into(uint8_t *dst, size_t capacity)
+{
+   HANDLE block;
+   const uint16_t *wide;
+   size_t length = 0;
+   if (!dst || !capacity || !IsClipboardFormatAvailable(CF_UNICODETEXT) ||
+         !OpenClipboard(NULL))
+      return 0;
+   block = GetClipboardData(CF_UNICODETEXT);
+   wide = block ? (const uint16_t*)GlobalLock(block) : NULL;
+   if (wide)
+   {
+      size_t units = GlobalSize(block)/sizeof(*wide);
+      size_t i = 0;
+      while (i < units && i < capacity && wide[i])
+         i++;
+      /* utf16_conv_utf8 takes no output bound. A UTF-16 unit emits
+       * at most three bytes, so count first only near capacity. */
+      if (i < units && i < capacity && !wide[i] &&
+            (i <= (capacity-1)/3 ||
+             (utf16_conv_utf8(NULL, &length, wide, i) && length < capacity)) &&
+            utf16_conv_utf8(dst, &length, wide, i))
+         dst[length] = 0;
+      else
+         length = 0;
+      GlobalUnlock(block);
+   }
+   CloseClipboard();
+   return length;
+}
+
+bool frontend_clipboard_visit_bgrx(void (*visit)(const void *pixels,
+      unsigned width, unsigned height, void *ctx), void *ctx)
+{
+   HANDLE block;
+   const BITMAPINFOHEADER *dib;
+   bool visited = false;
+   if (!visit || !IsClipboardFormatAvailable(CF_DIB) || !OpenClipboard(NULL))
+      return false;
+   block = GetClipboardData(CF_DIB);
+   dib = block ? (const BITMAPINFOHEADER*)GlobalLock(block) : NULL;
+   if (dib)
+   {
+      size_t size = GlobalSize(block);
+      /* Only the plain header has a known offset without parsing
+       * palettes, masks or color profiles. Other layouts use GetDIBits. */
+      if (size >= sizeof(*dib) && dib->biSize == sizeof(*dib) &&
+            dib->biPlanes == 1 && dib->biBitCount == 32 &&
+            dib->biCompression == BI_RGB && !dib->biClrUsed &&
+            dib->biWidth > 0 && dib->biHeight < 0 && dib->biHeight >= -65535)
+      {
+         unsigned w = (unsigned)dib->biWidth;
+         unsigned h = (unsigned)-dib->biHeight;
+         if (w <= CLIPBOARD_MAX_PIXELS/h &&
+               w <= (size - sizeof(*dib))/sizeof(uint32_t)/h)
+         {
+            visit(dib+1, w, h, ctx);
+            visited = true;
+         }
+      }
+      GlobalUnlock(block);
+   }
+   CloseClipboard();
+   return visited;
+}
+
+bool frontend_clipboard_draw_square(unsigned side,
+      void (*paint)(uint32_t *pixels, unsigned side))
+{
+   struct texture_image image = {0};
+   image.width = image.height = side;
+   return paint && win32_publish_image(&image, paint);
+}
+#endif
 #endif
 
+#ifdef HAVE_CLIPBOARD_PNG_VISIT
 bool frontend_clipboard_get_image(struct clipboard_image *image)
+{
+   return frontend_clipboard_get_image_or_visit_png(image, NULL);
+}
+
+bool frontend_clipboard_get_image_or_visit_png(struct clipboard_image *image,
+      bool (*visit)(const void *, size_t))
+#else
+bool frontend_clipboard_get_image(struct clipboard_image *image)
+#endif
 {
    BITMAP bitmap;
    BITMAPINFO info;
@@ -316,7 +381,16 @@ bool frontend_clipboard_get_image(struct clipboard_image *image)
       char *bytes = h ? (char*)GlobalLock(h) : NULL;
       if (bytes)
       {
-         ok = frontend_clipboard_decode_png(bytes, GlobalSize(h), image);
+         size_t size = GlobalSize(h);
+#ifdef HAVE_CLIPBOARD_PNG_VISIT
+         if (visit && visit(bytes, size))
+         {
+            image->pixels = NULL;
+            ok = true;
+         }
+         else
+#endif
+            ok = frontend_clipboard_decode_png(bytes, size, image);
          GlobalUnlock(h);
       }
       CloseClipboard();
@@ -2165,7 +2239,8 @@ static bool accessibility_speak_windows(int speed,
 #ifdef HAVE_NVDA
    else if (g_plat_win32_flags & PLAT_WIN32_FLAG_USE_NVDA)
    {
-      wchar_t        *wc = utf8_to_utf16_string_alloc(speak_text);
+      wchar_t speech_buf[256];
+      wchar_t *wc = utf8_to_utf16_string_buf_or_alloc(speak_text, speech_buf, ARRAY_SIZE(speech_buf));
 
       if (!wc || nvda_controller_test_if_running() != 0)
       {
@@ -2173,7 +2248,7 @@ static bool accessibility_speak_windows(int speed,
          /* Fallback on powershell immediately and retry */
          g_plat_win32_flags &= ~PLAT_WIN32_FLAG_USE_NVDA;
          g_plat_win32_flags |= PLAT_WIN32_FLAG_USE_POWERSHELL;
-         if (wc)
+         if (wc != speech_buf)
             free(wc);
          return accessibility_speak_windows(speed, speak_text, priority);
       }
@@ -2184,7 +2259,8 @@ static bool accessibility_speak_windows(int speed,
          nvda_controller_braille_message(wc);
       else
          nvda_controller_speak_text(wc);
-      free(wc);
+      if (wc != speech_buf)
+         free(wc);
    }
 #endif
 #ifdef HAVE_SAPI
@@ -2208,11 +2284,13 @@ static bool accessibility_speak_windows(int speed,
 
       if (SUCCEEDED(hr))
       {
-         wchar_t *wc = utf8_to_utf16_string_alloc(speak_text);
+         wchar_t speech_buf[256];
+         wchar_t *wc = utf8_to_utf16_string_buf_or_alloc(speak_text, speech_buf, ARRAY_SIZE(speech_buf));
          if (!wc)
             return false;
          hr = ISpVoice_Speak(voice_ptr, wc, SPF_ASYNC /*SVSFlagsAsync*/, NULL);
-         free(wc);
+         if (wc != speech_buf)
+            free(wc);
       }
    }
 #endif
@@ -2423,14 +2501,16 @@ static char *frontend_win32_winrar_image(const char *image)
    free(query_buffer);
    for (i = 1; arguments && i < count; i++)
    {
-      char *archive = utf16_to_utf8_string_alloc(arguments[i]);
+      char buf[MAX_PATH];
+      char *archive = utf16_to_utf8_string_buf_or_alloc(arguments[i], buf, sizeof(buf));
       const char *ext = archive ? path_get_extension(archive) : NULL;
       if (ext && (string_is_equal_noncase(ext, "zip")
                || (string_is_equal_noncase(ext, "rar")
                   && file_archive_get_rar_file_backend()))
             && path_is_valid(archive))
          result = frontend_win32_winrar_member(archive, image);
-      free(archive);
+      if (archive != buf)
+         free(archive);
       if (result)
          break;
    }
@@ -2443,6 +2523,9 @@ static char *frontend_win32_winrar_image(const char *image)
 int frontend_win32_main(int argc, char *argv[],
       int (*entry)(int, char *[], void *))
 {
+   char scratch[2048];
+   char *next = scratch;
+   size_t remaining = sizeof(scratch);
    char **utf8_argv;
    int i;
    int result = 1;
@@ -2457,30 +2540,48 @@ int frontend_win32_main(int argc, char *argv[],
          return 1;
    }
 #endif
-   utf8_argv = (char**)calloc((size_t)argc + 1, sizeof(*utf8_argv));
+   utf8_argv = (char**)calloc((size_t)argc + 1, 2 * sizeof(*utf8_argv));
    if (utf8_argv)
    {
+      /* entry may reorder argv. Keep ownership separate from its pointers. */
+      char **owned = utf8_argv + (size_t)argc + 1;
       for (i = 0; i < argc; i++)
       {
+         char *arg;
 #if !defined(LEGACY_WIN32)
-         if (wide_argv)
-            utf8_argv[i] = *wide_argv[i]
-               ? utf16_to_utf8_string_alloc(wide_argv[i])
-               : (char*)calloc(1, 1);
-         else
+         if (wide_argv && *wide_argv[i])
+            arg = utf16_to_utf8_string_buf_or_alloc(wide_argv[i], next, remaining);
+         else if (!wide_argv && *argv[i])
+#else
+         if (*argv[i])
 #endif
-            utf8_argv[i] = *argv[i]
-               ? local_to_utf8_string_alloc(argv[i])
-               : (char*)calloc(1, 1);
-         if (!utf8_argv[i])
+            arg = local_to_utf8_string_buf_or_alloc(argv[i], next, remaining);
+         else if (remaining)
+         {
+            arg  = next;
+            *arg = '\0';
+         }
+         else
+            arg = (char*)calloc(1, 1);
+         if (!arg)
             break;
+         if (arg == next)
+         {
+            size_t used = strlen(arg) + 1;
+            next      += used;
+            remaining -= used;
+         }
+         else
+            owned[i] = arg;
+         utf8_argv[i] = arg;
 #if defined(HAVE_COMPRESSION) && !defined(LEGACY_WIN32)
          if (i > 0)
          {
             char *member = frontend_win32_winrar_image(utf8_argv[i]);
             if (member)
             {
-               free(utf8_argv[i]);
+               free(owned[i]);
+               owned[i] = member;
                utf8_argv[i] = member;
             }
          }
@@ -2489,7 +2590,7 @@ int frontend_win32_main(int argc, char *argv[],
       if (i == argc)
          result = entry(argc, utf8_argv, NULL);
       for (i = 0; i < argc; i++)
-         free(utf8_argv[i]);
+         free(owned[i]);
       free(utf8_argv);
    }
 #if !defined(LEGACY_WIN32)

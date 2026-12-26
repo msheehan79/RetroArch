@@ -585,11 +585,7 @@ bool rslc_ctx_init(struct rslc_ctx *c, const struct rslc_opts *opts,
       rslc_err(c, "unknown stage", NULL, 0);
       return false;
    }
-#ifdef RSLC_EXTENDED
-   if (opts->dst > RSLC_DST_DXBC)
-#else
-   if (opts->dst > RSLC_DST_REFLECT)
-#endif
+   if (!RSLC_DST_KNOWN(opts->dst))
    {
       rslc_err(c, "unknown destination", NULL, 0);
       return false;
@@ -887,9 +883,9 @@ bool rslc_blob_open(void *blob, size_t len, struct rslc_result *result)
          || !rslc_blob_range_ok(h->payload_off, 1, h->payload_len, h->total_len))
       return false;
 #ifdef RSLC_EXTENDED
-   if (h->stage > RSLC_STAGE_COMPUTE || h->dst > RSLC_DST_DXBC)
+   if (h->stage > RSLC_STAGE_COMPUTE || !RSLC_DST_KNOWN(h->dst))
 #else
-   if (h->stage > RSLC_STAGE_FRAGMENT || h->dst > RSLC_DST_REFLECT)
+   if (h->stage > RSLC_STAGE_FRAGMENT || !RSLC_DST_KNOWN(h->dst))
 #endif
       return false;
 
@@ -927,6 +923,10 @@ bool rslc_blob_open(void *blob, size_t len, struct rslc_result *result)
       case RSLC_DST_SPIRV:
 #ifdef RSLC_EXTENDED
       case RSLC_DST_DXBC:
+      case RSLC_DST_DXIL:
+#endif
+#ifdef RSLC_AIR
+      case RSLC_DST_AIR:
 #endif
          if (h->payload_len & 3)
             return false;
@@ -1001,6 +1001,9 @@ static void rslc_layout_of(const struct rslc_type *t, bool std140,
             uint32_t fa, fs, fst;
             rslc_layout_of(t->fields[i].type, std140, &fa, &fs, &fst);
             off  = (off + fa - 1) / fa * fa;
+            /* a member at a stated offset, which the rest follow */
+            if (t->fields[i].offset_p1)
+               off = t->fields[i].offset_p1 - 1;
             off += fs;
             if (fa > maxa)
                maxa = fa;
@@ -5758,7 +5761,7 @@ bool rslc_emit_dst(struct rslc_ctx *c, struct rslc_result *result)
    }
    if (     c->prog.binary_only
          && c->opts->dst != RSLC_DST_SPIRV && c->opts->dst != RSLC_DST_REFLECT
-         && c->opts->dst != RSLC_DST_DXBC)
+         && c->opts->dst != RSLC_DST_DXBC && c->opts->dst != RSLC_DST_DXIL)
    {
       rslc_err(c, "only the SPIR-V and Direct3D bytecode destinations take ", c->prog.binary_only, 0);
       return false;
@@ -5775,12 +5778,17 @@ bool rslc_emit_dst(struct rslc_ctx *c, struct rslc_result *result)
          return false;
 #ifdef RSLC_EXTENDED
       case RSLC_DST_DXBC:
+      case RSLC_DST_DXIL:
 #ifdef RSLC_NO_DXBC
          rslc_err(c, "built without the Direct3D bytecode backend", NULL, 0);
          return false;
 #else
          return rslc_emit_dxbc(c, result);
 #endif
+#endif
+#ifdef RSLC_AIR
+      case RSLC_DST_AIR:
+         return rslc_emit_air(c, result);
 #endif
       default:
          break;

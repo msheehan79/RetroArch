@@ -41,6 +41,7 @@ typedef void (*DkDebugFunc)(void *userData, const char *context,
 enum
 {
    DkDeviceFlags_DepthZeroToOne  = 0U << 8,
+   DkDeviceFlags_OriginUpperLeft = 0U << 9,
    DkDeviceFlags_OriginLowerLeft = 1U << 9
 };
 
@@ -100,12 +101,20 @@ typedef struct DkQueueMaker
 {
    DkDevice device;
    uint32_t flags;
+   uint32_t commandMemorySize;
+   uint32_t flushThreshold;
+   uint32_t perWarpScratchMemorySize;
+   uint32_t maxConcurrentComputeJobs;
 } DkQueueMaker;
 
 static inline void dkQueueMakerDefaults(DkQueueMaker *maker, DkDevice device)
 {
    maker->device = device;
    maker->flags  = DkQueueFlags_Graphics;
+   maker->commandMemorySize        = 0x10000;
+   maker->flushThreshold           = 0x2000;
+   maker->perWarpScratchMemorySize = 0x800;
+   maker->maxConcurrentComputeJobs = 0;
 }
 
 /* The fence's state lives in the test's model */
@@ -293,8 +302,16 @@ typedef enum
    DkPrimitive_TriangleStrip = 5
 } DkPrimitive;
 
-typedef enum { DkVtxAttribSize_2x32 = 0x04, DkVtxAttribSize_4x32 = 0x01 } DkVtxAttribSize;
-typedef enum { DkVtxAttribType_Float = 7 } DkVtxAttribType;
+typedef enum
+{
+   DkVtxAttribSize_4x32 = 0x01,
+   DkVtxAttribSize_3x32 = 0x02,
+   DkVtxAttribSize_2x32 = 0x04,
+   DkVtxAttribSize_4x8  = 0x0a,
+   DkVtxAttribSize_2x16 = 0x0f
+} DkVtxAttribSize;
+typedef enum { DkVtxAttribType_Unorm = 2, DkVtxAttribType_Float = 7 } DkVtxAttribType;
+typedef enum { DkIdxFormat_Uint16 = 1 } DkIdxFormat;
 
 typedef struct DkVtxAttribState
 {
@@ -476,6 +493,11 @@ void       dkCmdBufSetViewports(DkCmdBuf obj, uint32_t firstId,
 void       dkCmdBufSetScissors(DkCmdBuf obj, uint32_t firstId,
       DkScissor const scissors[], uint32_t numScissors);
 void       dkCmdBufClearColor(DkCmdBuf obj, uint32_t targetId, uint32_t clearMask, const void *clearData);
+void       dkCmdBufBindIdxBuffer(DkCmdBuf obj, DkIdxFormat format,
+      DkGpuAddr address);
+void       dkCmdBufDrawIndexed(DkCmdBuf obj, DkPrimitive prim,
+      uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex,
+      int32_t vertexOffset, uint32_t firstInstance);
 void       dkCmdBufDraw(DkCmdBuf obj, DkPrimitive prim, uint32_t vertexCount,
       uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 void       dkCmdBufPushConstants(DkCmdBuf obj, DkGpuAddr uboAddr, uint32_t uboSize,

@@ -18,7 +18,7 @@
 
 #include <string.h>
 #include <string/stdstring.h>
-#include <queues/mpsc_stack.h>
+#include "gfx_widget_message_gate.h"
 
 #include "../gfx_widgets.h"
 #include "../gfx_animation.h"
@@ -28,11 +28,11 @@
  * iterate() */
 struct progress_message_cmd
 {
-   mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
    unsigned duration;
    unsigned priority;
    int8_t   progress;
-   uint8_t  len; /* NUL-terminated message follows the command */
+   uint8_t  len;
+   char     text[256];
 };
 
 /* Widget state */
@@ -104,7 +104,6 @@ static void gfx_widget_progress_message_fadeout_cb(void *userdata)
    gfx_widget_progress_message_state_t *state = (gfx_widget_progress_message_state_t*)userdata;
 
    /* Deactivate widget */
-   free(state->current);
    state->current = NULL;
 }
 
@@ -150,69 +149,60 @@ static void gfx_widget_set_progress_message_state(
    /* Set initial widget opacity */
    state->alpha  = 1.0f;
 
-   free(state->current);
    state->current = cmd;
 }
 
-static mpsc_stack_t progress_message_pending;
+/* One slot for the displayed message and one for the next frame's
+ * winner. Writers only touch the pending slot. The owner swaps slots
+ * before starting timers, so rendering can borrow the text directly. */
+static struct progress_message_cmd progress_slots[2];
+static unsigned progress_write_slot;
+static retro_atomic_int_t progress_status;
 
 void gfx_widget_set_progress_message(
       const char *message, unsigned duration,
       unsigned priority, int8_t progress)
 {
    struct progress_message_cmd *cmd;
-   size_t len;
-   char *text;
+   int status;
+   size_t len = 0;
    if (!message || !*message)
       return;
-   len = strlen(message);
-   if (len > 255)
-      len = 255;
-   cmd = (struct progress_message_cmd*)malloc(sizeof(*cmd) + len + 1);
-   if (!cmd)
-      return;
-   cmd->duration = duration;
-   cmd->priority = priority;
-   cmd->progress = progress;
-   cmd->len      = (uint8_t)len;
-   text          = (char*)(cmd + 1);
-   memcpy(text, message, len);
-   text[len]     = '\0';
-   mpsc_stack_push(&progress_message_pending, &cmd->link);
+   while (len < sizeof(cmd->text) - 1 && message[len])
+      len++;
+
+   status = widget_message_acquire(&progress_status);
+   cmd = &progress_slots[progress_write_slot];
+   /* The newest command wins ties. Never retain a caller's string. */
+   if (status == WIDGET_MSG_EMPTY || priority >= cmd->priority)
+   {
+      cmd->duration = duration;
+      cmd->priority = priority;
+      cmd->progress = progress;
+      cmd->len      = (uint8_t)len;
+      memcpy(cmd->text, message, len);
+      cmd->text[len] = '\0';
+   }
+   retro_atomic_store_release_int(&progress_status, WIDGET_MSG_READY);
 }
 
 static void gfx_widget_progress_message_iterate(void *user_data,
       unsigned dims, bool fullscreen,
       const char *dir_assets, char *font_path, bool is_threaded)
 {
-   mpsc_stack_node_t *link = mpsc_stack_drain(&progress_message_pending);
-   struct progress_message_cmd *best = NULL;
+   struct progress_message_cmd *best;
+   struct progress_message_cmd *current = p_w_progress_message_st.current;
+   if (!widget_message_try_take(&progress_status))
+      return;
 
-   /* Newest first: keep the first command at the highest priority.
-    * A tie with the previously displayed message still replaces it. */
-   while (link)
-   {
-      struct progress_message_cmd *cmd = (struct progress_message_cmd*)link;
-      link = link->next;
-      if (!best || cmd->priority > best->priority)
-      {
-         free(best);
-         best = cmd;
-      }
-      else
-         free(cmd);
-   }
+   best = &progress_slots[progress_write_slot];
+   if (current && current->priority > best->priority)
+      best = NULL;
+   else
+      progress_write_slot ^= 1;
+   retro_atomic_store_release_int(&progress_status, WIDGET_MSG_EMPTY);
    if (best)
-   {
-      struct progress_message_cmd *current = p_w_progress_message_st.current;
-      if (current && current->priority > best->priority)
-         free(best);
-      else
-      {
-         best->link.next = NULL;
-         gfx_widget_set_progress_message_state(best);
-      }
-   }
+      gfx_widget_set_progress_message_state(best);
 }
 
 /* Widget layout() */
@@ -334,7 +324,7 @@ static void gfx_widget_progress_message_frame(void *data, void *user_data)
       /* Draw message text */
       gfx_widgets_draw_text_len(
             font_regular,
-            (const char*)(state->current + 1), state->current->len,
+            state->current->text, state->current->len,
             state->text_x,
             state->text_y,
             VIDEO_SCALE_PACK(video_width, video_height),
@@ -357,15 +347,9 @@ static void gfx_widget_progress_message_free(void)
    gfx_widget_progress_message_state_t *state = &p_w_progress_message_st;
    uintptr_t alpha_tag                        = (uintptr_t)&state->alpha;
    uintptr_t timer_tag                        = (uintptr_t)&state->timer;
-   mpsc_stack_node_t *link                    =
-         mpsc_stack_drain(&progress_message_pending);
 
-   while (link)
-   {
-      mpsc_stack_node_t *next = link->next;
-      free(link);
-      link                    = next;
-   }
+   widget_message_acquire(&progress_status);
+   retro_atomic_store_release_int(&progress_status, WIDGET_MSG_EMPTY);
 
    /* Kill any existing timer / animation */
    gfx_animation_kill_widget_by_tag(&timer_tag);
@@ -373,7 +357,6 @@ static void gfx_widget_progress_message_free(void)
 
    /* Deactivate widget */
    state->alpha  = 0.0f;
-   free(state->current);
    state->current = NULL;
 }
 

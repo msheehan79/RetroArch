@@ -10,6 +10,9 @@
  * headset's format pick against a fake runtime; a screen window's
  * output is checked for whether it encodes HDR, and its repeat runs
  * with its publishes stubbed as video_driver.c keeps them. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200112L
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
@@ -92,12 +95,9 @@ struct vk_hdr_handles
 
 typedef struct { float data[16]; } math_matrix_4x4;
 #define MAT_ELEM_4X4(mat, r, c) ((mat).data[4 * (c) + (r)])
-#define matrix_4x4_identity(mat) do { \
-   memset(&(mat), 0, sizeof(mat)); \
-   MAT_ELEM_4X4(mat, 0, 0) = MAT_ELEM_4X4(mat, 1, 1) = \
-      MAT_ELEM_4X4(mat, 2, 2) = MAT_ELEM_4X4(mat, 3, 3) = 1.0f; \
-} while (0)
-#define matrix_4x4_multiply(out, a, b) ((out) = (a), (void)(b))
+#include <math.h>
+#include <retro_math.h>
+#include "gfx/common/video_mvp.h"
 
 struct vk_texture
 {
@@ -245,7 +245,8 @@ typedef struct
    VkCommandBuffer cmd;
    struct video_viewport vp;
    VkViewport vk_vp;
-   math_matrix_4x4 mvp, mvp_no_rot;
+   math_matrix_4x4 mvp, mvp_no_rot, mvp_menu;
+   float rotation_cos, rotation_sin, translate_x, translate_y;
    struct { VkSampler linear, nearest; } samplers;
    struct { bool smooth, source_fp16; } video;
    struct vk_per_frame
@@ -313,6 +314,7 @@ typedef struct
    struct vk_image cached[3];
    struct vk_texture default_texture;
    unsigned rotation_raw;
+   uint64_t media_shader_frame;
    struct
    {
       struct
@@ -327,6 +329,8 @@ typedef struct
          unsigned index[2];
          bool drawn;
          bool released;
+         unsigned char stale;
+         uint64_t stale_frame;
          video_xr_slot_t plan;
          video_xr_inset_t insets[RETRO_VIDEO_VIEWS_MAX];
          unsigned num_insets;
@@ -364,7 +368,13 @@ typedef struct
    struct
    {
       struct vk_window win[RETRO_VIDEO_VIEWS_MAX];
-      struct { unsigned display[RETRO_VIDEO_VIEWS_MAX]; } held;
+      struct
+      {
+         unsigned failed;
+         unsigned closed;
+         unsigned closed_edit[RETRO_VIDEO_VIEWS_MAX];
+         unsigned display[RETRO_VIDEO_VIEWS_MAX];
+      } held;
    } windows;
 } vk_t;
 
@@ -379,7 +389,10 @@ typedef struct video_window_layout
 typedef struct
 {
    video_views_map_t core;
+   struct { unsigned edit; } settings[RETRO_VIDEO_VIEWS_MAX];
+   unsigned retry;
    unsigned window_screens[RETRO_VIDEO_VIEWS_MAX];
+   unsigned window_places[RETRO_VIDEO_VIEWS_MAX];
    unsigned core_dims;
 } video_windows_frame_t;
 
@@ -695,6 +708,16 @@ void vulkan_filter_chain_free_retired(vulkan_filter_chain_t *chain)
       chains_freed++;
 }
 
+/* The frame count the chains have, and had at the last offscreen run */
+static uint64_t chain_frame, offscreen_frame;
+
+static void vulkan_filter_chain_set_frame_count(vulkan_filter_chain_t *chain,
+      uint64_t count)
+{
+   (void)chain;
+   chain_frame = count;
+}
+
 static void vulkan_filter_chain_forget_final_targets(
       vulkan_filter_chain_t *chain)
 {
@@ -750,6 +773,7 @@ static void vulkan_filter_chain_build_offscreen_passes(
    (void)chain;
    (void)cmd;
    offscreen_passes++;
+   offscreen_frame = chain_frame;
    last_offscreen = *vp;
 }
 
@@ -1385,6 +1409,29 @@ static void video_driver_publish_window_layout(unsigned window,
    win_last       = win_next + 1;
    win_next      ^= 1;
    win_publishes++;
+}
+
+static unsigned win_attached, win_closed, win_retired;
+
+static void video_driver_attach_windows(unsigned screens, unsigned retry)
+{
+   (void)retry;
+   win_attached |= screens;
+}
+
+static void video_driver_close_windows(const video_windows_frame_t *f,
+      unsigned screens)
+{
+   (void)f;
+   win_closed |= screens;
+}
+
+static void vulkan_window_retire(vk_t *vk, unsigned w, bool keep)
+{
+   (void)vk;
+   (void)w;
+   (void)keep;
+   win_retired++;
 }
 
 #include "driver_code.inc"
@@ -2503,6 +2550,51 @@ static void test_xr_draw_resize_repeat(void)
    CHECK(slot_creates[0] == 2);
 }
 
+/* A slot whose image missed a new frame - none free, or its screen
+ * hidden - runs its chains again, once, on the repeat that shows it, with
+ * the frame count of the first repeat that tried. */
+static void test_xr_draw_repeat_missed(void)
+{
+   vk_t vk;
+   test_context_t context;
+   test_chain_t chain;
+   vulkan_filter_chain_t *chains[RETRO_VIDEO_VIEWS_MAX];
+   unsigned dims = VIDEO_SCALE_PACK(64, 32);
+   unsigned hidden;
+   memset(chains, 0, sizeof(chains));
+   for (hidden = 0; hidden < 2; hidden++)
+   {
+      init(&vk, &context, &chain);
+      acquire_fails = 0;
+      xr_plan(dims, 1);
+      xr_draw_views(&vk, dims, true, chains);
+      xr_release(&vk);
+      if (hidden)
+         planned.slots[0].dims = 0;
+      else
+         acquire_fails = 1u << 0;
+      xr_draw_views(&vk, dims, true, chains);
+      CHECK(!vk.xr.slots[0].drawn);
+      xr_release(&vk);
+      planned.slots[0].dims = dims;
+      acquire_fails         = 1u << 0;
+      offscreen_passes = viewport_passes = replays = frames_ended = 0;
+      vk.media_shader_frame = chain_frame = 7;
+      xr_draw_views(&vk, dims, false, chains);
+      CHECK(!vk.xr.slots[0].drawn && offscreen_passes == 0);
+      xr_release(&vk);
+      acquire_fails         = 0;
+      vk.media_shader_frame = chain_frame = 9;
+      xr_draw_views(&vk, dims, false, chains);
+      CHECK(vk.xr.slots[0].drawn);
+      CHECK(offscreen_passes == 1 && viewport_passes == 1 && replays == 0);
+      CHECK(offscreen_frame == 7 && chain_frame == 9);
+      xr_release(&vk);
+      xr_draw_views(&vk, dims, false, chains);
+      CHECK(!vk.xr.slots[0].drawn && offscreen_passes == 1);
+   }
+}
+
 /* A chain with no frame drawn since it was built - a preset loaded while
  * paused - has nothing to replay: its passes run, and no frame ends. */
 static void test_xr_draw_repeat_unready(void)
@@ -3556,6 +3648,7 @@ static void test_window_repeat_no_input(void)
    win_laid.placements[0].dst.dims  = VIDEO_SCALE_PACK(64, 32);
    win_laid.canvas_dims             = VIDEO_SCALE_PACK(64, 32);
    f.window_screens[1]              = 0x2;
+   f.window_places[1]               = 0x2;
    info.windows                     = &f;
    /* The frame with data, as vulkan_windows_present publishes it */
    win->layout  = &win_slots[win_next].layout;
@@ -3579,6 +3672,28 @@ static void test_window_repeat_no_input(void)
    win->layout                  = &win_slots[win_next].layout;
    CHECK(vulkan_window_repeat(&vk, &info, 1));
    CHECK(win_publishes == publishes);
+}
+
+/* Swapped, screen 1's window shows screen 0: a failure and a close are
+ * still screen 1's */
+static void test_window_attach_swapped(void)
+{
+   vk_t vk;
+   video_windows_frame_t f;
+   memset(&vk, 0, sizeof(vk));
+   memset(&f, 0, sizeof(f));
+   win_attached        = win_closed = win_retired = 0;
+   f.settings[1].edit  = 7;
+   f.window_screens[1] = 1u << 0;
+   f.window_places[1]  = 1u << 1;
+   vulkan_window_attach(&vk, &f, 1, false);
+   CHECK(win_attached == 1u << 1 && !win_closed);
+   CHECK(vk.windows.held.failed == 1u << 1);
+   vulkan_window_attach(&vk, &f, 1, true);
+   CHECK(win_closed == 1u << 1);
+   CHECK(vk.windows.held.closed == 1u << 1);
+   CHECK(vk.windows.held.closed_edit[1] == 7);
+   CHECK(win_retired == 2);
 }
 
 /* An image screen's slot is cleared and its picture drawn whole, with
@@ -4142,6 +4257,7 @@ static void test_windows_images_wanted(void)
    memset(&windows, 0, sizeof(windows));
    info.windows                         = &windows;
    windows.window_screens[2]            = 1u << 3;
+   windows.window_places[2]             = 1u << 3;
    vk.windows.win[2].picks.images_wanted = (1u << 3) | (1u << 5);
    info.views.image                     = (1u << 3) | (1u << 5);
    CHECK(vulkan_views_windows_images_wanted(&vk, &info) == 1u << 3);
@@ -4399,8 +4515,59 @@ static void test_xr_warm_compose(void)
    warmed_clear();
 }
 
+static void test_member_projection(void)
+{
+   static const float xy[4][2] = {{1,0}, {0,1}, {-1,0}, {0,-1}};
+   static vk_t vk;
+   video_views_placement_t p = {0};
+   math_matrix_4x4 expected, scratch;
+   unsigned turn, i;
+   video_mvp_unit(vk.mvp_no_rot.data, 0);
+   vk.mvp_menu = vk.mvp_no_rot;
+   vk.vp.dims = VIDEO_SCALE_PACK(64, 32);
+   CHECK(vulkan_views_turn_mvp(&vk, 0) == &vk.mvp_no_rot);
+   for (turn = 0; turn < 4; turn++)
+   {
+      float c = xy[turn][0], s = xy[turn][1];
+      const math_matrix_4x4 *mvp;
+      vk.translate_x = vk.translate_y = 0;
+      vulkan_set_rotation(&vk, turn);
+      CHECK(vk.rotation_raw == turn);
+      vk.translate_x = -16;
+      vk.translate_y = -4;
+      vulkan_set_projection(&vk, false);
+      CHECK(vk.mvp.data[12] == -1.25f && vk.mvp.data[13] == -1.125f);
+      CHECK(vk.mvp.data[10] == -1.0f);
+      vulkan_set_projection(&vk, true);
+      video_mvp_affine(expected.data, vk.mvp_no_rot.data,
+            c, s, -s, c, -0.25f, -0.125f, 0);
+      for (i = 0; i < 16; i++)
+         CHECK(fabs(vk.mvp.data[i] - expected.data[i]) < 0.00001);
+      p.flags = VIDEO_VIEWS_PLACEMENT_TURN_BITS(turn);
+      mvp = vulkan_views_member_mvp(&vk, &p, &scratch);
+      CHECK(mvp == vulkan_views_turn_mvp(&vk, turn + 4));
+      video_mvp_affine(expected.data, vk.mvp_no_rot.data,
+            c, s, -s, c, 0, 0, 1);
+      for (i = 0; i < 16; i++)
+         CHECK(mvp->data[i] == expected.data[i]);
+
+      p.flags |= VIDEO_VIEWS_PLACEMENT_CUT;
+      p.src.width = 0.5f;
+      p.src.height = 0.25f;
+      p.src.x = 0.25f;
+      p.src.y = 0.125f;
+      mvp = vulkan_views_member_mvp(&vk, &p, &scratch);
+      CHECK(mvp == &scratch);
+      video_mvp_affine(expected.data, vk.mvp_no_rot.data,
+            2*c, 2*s, -4*s, 4*c, 0, 2, 1);
+      for (i = 0; i < 16; i++)
+         CHECK(mvp->data[i] == expected.data[i]);
+   }
+}
+
 int main(void)
 {
+   test_member_projection();
    test_desktop_failure(false);
    test_desktop_failure(true);
    test_compose_setup_failure();
@@ -4412,6 +4579,7 @@ int main(void)
    test_xr_draw_direct();
    test_xr_draw_movie_frame();
    test_xr_draw_resize_repeat();
+   test_xr_draw_repeat_missed();
    test_xr_draw_repeat_unready();
    test_xr_draw_blank();
    test_xr_draw_slot_refused();
@@ -4451,6 +4619,7 @@ int main(void)
    test_xr_draw_repeat_choice();
    test_xr_draw_repeat_no_map();
    test_window_repeat_no_input();
+   test_window_attach_swapped();
    test_xr_draw_image();
    test_xr_draw_image_inset();
    test_xr_draw_image_target();
@@ -4464,6 +4633,6 @@ int main(void)
    test_window_drop_view_clears_shaded_members();
    test_xr_stack_stereo_preset_gen_and_gate();
    test_xr_warm_compose();
-   printf("%u failed (63 Vulkan target cases)\n", failures);
+   printf("%u failed (64 Vulkan target cases)\n", failures);
    return failures ? 1 : 0;
 }

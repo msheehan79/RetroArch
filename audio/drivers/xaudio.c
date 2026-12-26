@@ -322,16 +322,27 @@ static void *xa_device_list_with_rate(const char *name, int index)
       XAUDIO2_DEVICE_DETAILS dev_detail;
       if (IXAudio2_GetDeviceDetails(ixa2, i, &dev_detail) == S_OK)
       {
-         char *str = utf16_to_utf8_string_alloc(dev_detail.DisplayName);
+         /* Up to three UTF-8 bytes per UTF-16 code unit, plus NUL. */
+         char str[3 * (ARRAY_SIZE(dev_detail.DisplayName) - 1) + 1];
+         int bytes;
+         char *dest;
 
-         if (str)
-         {
-            sample_rate = name && (string_is_equal(name, str) ||
-                  (index >= 0 && sl->size == (size_t)index))
-                  ? (int)dev_detail.OutputFormat.Format.nSamplesPerSec : 0;
-            audio_device_list_append(sl, str, sample_rate);
-            free(str);
-         }
+         if (!dev_detail.DisplayName[0])
+            continue;
+         bytes = WideCharToMultiByte(CP_UTF8, 0, dev_detail.DisplayName,
+               -1, str, sizeof(str), NULL, NULL);
+         if (!bytes)
+            bytes = WideCharToMultiByte(CP_ACP, 0, dev_detail.DisplayName,
+                  -1, str, sizeof(str), NULL, NULL);
+         if (!bytes)
+            continue;
+
+         sample_rate = name && (string_is_equal(name, str) ||
+               (index >= 0 && sl->size == (size_t)index))
+               ? (int)dev_detail.OutputFormat.Format.nSamplesPerSec : 0;
+         dest = audio_device_list_append_alloc(sl, (size_t)bytes - 1, sample_rate);
+         if (dest)
+            memcpy(dest, str, bytes);
       }
    }
 
@@ -444,15 +455,18 @@ static xaudio2_t *xaudio2_new(unsigned *rate, unsigned channels,
 
 #if (_WIN32_WINNT >= 0x0602 /*_WIN32_WINNT_WIN8*/)
    {
+      wchar_t wide_buf[MAX_PATH];
       wchar_t *temp = NULL;
       /* NULL selects the system default when no entry matched. */
       if (idx_found >= 0)
-         temp = utf8_to_utf16_string_alloc((const char*)list->entries[idx_found].backend_data);
+         temp = utf8_to_utf16_string_buf_or_alloc(
+               (const char*)list->entries[idx_found].backend_data, wide_buf, MAX_PATH);
 
       hr = IXAudio2_CreateMasteringVoice(handle->pXAudio2,
                   &handle->pMasterVoice, channels, *rate, 0,
                   (LPCWSTR)(uintptr_t)temp, NULL, AudioCategory_GameEffects);
-      free(temp);
+      if (temp != wide_buf)
+         free(temp);
    }
 #else
 #if defined(HAVE_MMDEVICE) && !defined(_XBOX) && !defined(__WINRT__)
@@ -461,10 +475,12 @@ static xaudio2_t *xaudio2_new(unsigned *rate, unsigned channels,
       /* XAudio2 2.7 puts the default endpoint first. Resolve the
        * selected MMDevice ID in the engine's own enumeration. */
       UINT32 i, count = 0;
+      wchar_t wide_buf[MAX_PATH];
       wchar_t *id;
       if (FAILED(IXAudio2_GetDeviceCount(handle->pXAudio2, &count)))
          goto error;
-      id = utf8_to_utf16_string_alloc((const char*)list->entries[idx_found].backend_data);
+      id = utf8_to_utf16_string_buf_or_alloc(
+            (const char*)list->entries[idx_found].backend_data, wide_buf, MAX_PATH);
       if (!id)
          goto error;
       for (i = 0; i < count; i++)
@@ -474,7 +490,8 @@ static xaudio2_t *xaudio2_new(unsigned *rate, unsigned channels,
                && wcscmp(details.DeviceID, id) == 0)
             break;
       }
-      free(id);
+      if (id != wide_buf)
+         free(id);
       if (i == count)
          goto error;
       idx_found = (int32_t)i;

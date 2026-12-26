@@ -29,6 +29,7 @@
 #include <malloc.h>
 
 #include <retro_inline.h>
+#include "../common/video_mvp.h"
 #include <retro_common_api.h>
 #include <retro_timers.h>
 
@@ -72,6 +73,9 @@
 #include "../common/menu_bloom.h"
 #include "../font_driver.h"
 #include "../gfx_instrument.h"
+#include "../gfx_menu_mask.h"
+#include "../video_frame_held.h"
+#include "../common/record_ring.h"
 #include "../common/win32_common.h"
 #include "../../performance_counters.h"
 #include "../../menu/menu_driver.h"
@@ -244,6 +248,9 @@ typedef ID3D12InfoQueue*                          D3D12InfoQueue;
 /* A constant buffer's slots lie this far apart: root views take
  * 256-byte aligned addresses */
 #define D3D12_CB_STRIDE(size) (((UINT)(size) + 255u) & ~255u)
+
+/* Most draws of a view's last pass in a frame */
+#define D3D12_CHAIN_DRAWS (VIDEO_VIEWS_MAX_PLACEMENTS / RETRO_VIDEO_VIEWS_MAX)
 /* The part of the sprite ring the frame being recorded writes */
 #define D3D12_SPRITES_BASE(d3d12) \
    ((int)(d3d12)->queue.slot * (d3d12)->sprites.capacity)
@@ -358,6 +365,7 @@ typedef struct d3d12_texture
    d3d12_media_version_t             *media_version;
    unsigned                           media_version_count;
    bool                               media_borrowable;
+   D3D12Heap                          mask_heap;
    bool                               media_storage_only;
    bool                               media_compute;
    D3D12Resource                      handle;
@@ -440,21 +448,17 @@ struct d3d12_retired
    int                        gen;
 };
 
+typedef struct
+{
+   float width, height, time, alpha;
+} d3d12_effect_params_t;
+
 typedef struct ALIGN(16)
 {
    math_matrix_4x4 mvp;
-   struct
-   {
-      float width;
-      float height;
-   } OutputSize;
-   float time;
-   float alpha;
+   d3d12_effect_params_t params;
    float ribbon[50][4];
 } d3d12_uniform_t;
-
-/* What every effect reads: the uniforms before the ribbon's data */
-#define D3D12_UBO_HEAD offsetof(d3d12_uniform_t, ribbon)
 
 typedef struct d3d12_pass
 {
@@ -575,6 +579,8 @@ typedef struct d3d12_filter_chain
    bool                        history_made;
    D3D12Resource               frame_res;
    d3d12_texture_t            *final;
+   /* Its last pass's draws into placements this frame */
+   unsigned                    draws;
    /* The frame its passes read sensors for */
    uint64_t                    sensor_frame;
    /* An own chain's clone's passes reading sensors, counted as readers */
@@ -716,15 +722,24 @@ typedef struct
       UINT64                   capture_value;
    } hw_ring;
    /* libretro_d3d12.h version 2, served by the driver itself (no
-    * threaded wrapper in front). The frame is consumed inside
-    * video_refresh, so there is one sync index; `done` is signalled
-    * behind the frame that read the core's texture, and is what
-    * wait_sync_index waits. */
+    * threaded wrapper in front). The frame is recorded inside
+    * video_refresh and read by the GPU after it, so there is a sync
+    * index a frame slot (D3D12_FRAMES): with one, the core waited for
+    * the last frame to be off the GPU before it could give the GPU the
+    * next. `done` is signalled behind each frame that reads a core's
+    * texture; slot_value is the signal behind the last to read each
+    * index's, which wait_sync_index waits. `index` is the next frame's,
+    * `shown` that of the texture on screen, which repeats read again,
+    * and `handed` a frame's texture not drawn yet. */
    struct
    {
       D3D12Fence done;
       HANDLE     done_event;
       UINT64     done_value;     /* last value queued for signal    */
+      UINT64     slot_value[D3D12_FRAMES];
+      unsigned   index;
+      unsigned   shown;
+      bool       handed;
       bool       frame_took_texture;
    } hw_v2;
    /* Interface version 2, no shader preset: the frame is drawn straight
@@ -732,19 +747,22 @@ typedef struct
     * filter.history[0] first and draw from that. A version 2 core keeps a
     * texture per sync index and leaves one alone until the frontend is
     * done with it, which is what makes this safe. A descriptor per
-    * texture is made once and found again; four are kept, with the
-    * resources they are of, until another wants the place. `eligible` is
+    * texture is made once and found again; eight are kept, with the
+    * resources they are of, and the one unread longest makes room for
+    * another. A core goes through its indices' textures and one or two
+    * it draws into meanwhile. `eligible` is
     * set by whoever handed the frame's texture over; `current` is what
     * the frame on screen is drawn from, repeats of it included, until a
     * frame arrives another way. */
    struct
    {
-      d3d12_frame_srv_t           cache[4];
+      d3d12_frame_srv_t           cache[8];
+      /* queue.fence behind the last frame that read each */
+      UINT64                      cache_read[8];
 #ifdef HAVE_TEMPORAL_UPSCALER
       d3d12_frame_srv_t           output[D3D12_FRAMES];
       uint64_t                    last_read[D3D12_FRAMES];
 #endif
-      unsigned                    next;
       D3D12Resource               current;
       D3D12_GPU_DESCRIPTOR_HANDLE current_gpu;
       bool                        eligible;
@@ -851,6 +869,8 @@ typedef struct
    struct
    {
       HANDLE                      frameLatencyWaitableObject;
+      /* Turns on it frames took ahead of it (d3d12_latency_wait) */
+      unsigned                    latency_owed;
       DXGISwapChain               handle;
       D3D12Resource               renderTargets[2];
       /* Copy of the last presented backbuffer, taken before the present
@@ -887,13 +907,12 @@ typedef struct
 
    struct
    {
-      D3D12Resource                   ubo;
-      D3D12_CONSTANT_BUFFER_VIEW_DESC ubo_view;
       D3D12Resource                   vbo;
       D3D12_VERTEX_BUFFER_VIEW        vbo_view;
       D3D12_VIEWPORT                  viewport;
       D3D12_RECT                      scissorRect;
-      int                             rotation;
+      unsigned                        rotation;
+      unsigned                        mvp_stale;
    } frame;
 
    /* GET_CURRENT_SOFTWARE_FRAMEBUFFER's upload buffers, lent to the core
@@ -944,15 +963,6 @@ typedef struct
    struct
    {
       dxgi_hdr_uniform_t               ubo_values;
-      D3D12Resource                    ubo;
-      D3D12_CONSTANT_BUFFER_VIEW_DESC  ubo_view;
-      D3D12Resource                    ubo_post;
-      D3D12_CONSTANT_BUFFER_VIEW_DESC  ubo_post_view;
-      /* Tiny per-frame CB for the HDR-aware sprite/font entries
-       * (SpriteHDR at register b1, bound via ROOT_ID_PC):
-       * { mode, paper_white_nits, expand_gamut, pad } */
-      D3D12Resource                    ubo_sprites;
-      D3D12_CONSTANT_BUFFER_VIEW_DESC  ubo_sprites_view;
       D3D12PipelineState               pso_readback; /* lazy: HDR -> SDR tonemap PSO for read_viewport */
       float                            menu_nits;
       float                            max_output_nits;
@@ -1076,16 +1086,17 @@ typedef struct
    bool                            video_decode;
    bool                            nvdec_decode;
 #endif
-   d3d12_uniform_t                 ubo_values;
+   math_matrix_4x4                 unit_mvp;
+   float                           effect_width, effect_height;
+   uint8_t                        *ubo_mapped;
    D3D12Resource                   ubo;
    D3D12_CONSTANT_BUFFER_VIEW_DESC ubo_view;
-   /* What ubo was last written with, bound by draws that write it
-    * not, and the slots whose copy has yet to have it */
-   d3d12_uniform_t                 ubo_written;
+   /* Last submitted effect parameters, independent of pending resizes. */
+   d3d12_effect_params_t           ubo_written;
    unsigned                        ubo_stale;
    DXGI_FORMAT                     format;
    D3D12_GPU_DESCRIPTOR_HANDLE     samplers[RARCH_FILTER_MAX][RARCH_WRAP_MAX];
-   math_matrix_4x4                 mvp, mvp_no_rot, identity;
+   math_matrix_4x4                 mvp, identity;
    struct video_viewport           vp;
    /* gfx_display meshes the effects draw from, by mesh id, in upload
     * buffers of their own. One that gives way is retired until the
@@ -1219,26 +1230,30 @@ typedef struct
    unsigned swapchain_bit_depth_latched;
    int8_t wait_for_vblank;
 
-   /* Streamed recording readback. While recording, every frame's
-    * command list copies the back buffer into the next readback buffer
-    * of this ring, a fence value is signalled behind the list, and
-    * read_viewport maps the buffer copied D3D12_RECORD_RING frames ago
-    * once its fence has passed - never waiting on the GPU. A GPU
-    * screenshot copies one frame into it with a list of its own and
-    * waits for that; the next frame not recorded frees the ring. */
-#define D3D12_RECORD_RING 3
+   /* GPU recording and screenshots. While recording, every frame's
+    * command list copies the back buffer into a readback buffer, a fence
+    * value is signalled behind the list, and read_viewport maps them in
+    * turn once their fence has passed. A GPU screenshot has its frame
+    * copied the same way into a buffer of its own (read_viewport_begin),
+    * or copies one frame into the ring with a list of its own and waits
+    * for that; the next frame not recorded frees the ring. */
    struct
    {
-      D3D12Resource readback[D3D12_RECORD_RING];
-      UINT64        fence[D3D12_RECORD_RING];
-      bool          valid[D3D12_RECORD_RING];
-      unsigned      index;
+      record_ring_t ring;
+      D3D12Resource readback[RECORD_RING_SLOTS];
+      UINT64        fence[RECORD_RING_SLOTS];
       unsigned      dims;
       DXGI_FORMAT   format;
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
       UINT64        total_bytes;
       bool          enable;
       bool          streaming;
+      /* The next frame is a screenshot's, copied into this buffer */
+      bool          shot;
+      D3D12Resource shot_readback;
+      UINT64        shot_fence;
+      /* The ring's slot that the capture is for, or -1 */
+      int           slot;
       /* Set by the capture recorded into a frame's list, consumed by
        * the signal after that list is executed. */
       bool          pending;
@@ -1251,7 +1266,7 @@ typedef struct
 #define D3D12_RECORD_RETIRED 4
       struct
       {
-         D3D12Resource readback[D3D12_RECORD_RING];
+         D3D12Resource readback[RECORD_RING_SLOTS];
          UINT64        fence;
       } retired[D3D12_RECORD_RETIRED];
       unsigned      retired_count;
@@ -1267,15 +1282,15 @@ typedef struct
    unsigned            hdr_mode_latched;
 #endif
    /* The software frame filter.history[0] holds: a redraw of it is
-    * drawn from there, not uploaded again. Without the threaded
-    * wrapper only, whose buffers a frame the driver never drew can
-    * refill. src NULL for none. */
+    * drawn from there, not uploaded again. */
    struct
    {
-      const void  *src;
-      unsigned     pitch;
-      unsigned     dims;
+      video_frame_held_t held;
       DXGI_FORMAT  format;
+      /* What the device gives a texture for a frame of @format_asked:
+       * not the same where it cannot sample it (d3d12_frame_format) */
+      DXGI_FORMAT  format_asked;
+      DXGI_FORMAT  format_given;
    } upload;
    /* The filter chain's passes reading sensors, counted */
    unsigned            sensor_readers;
@@ -1297,6 +1312,35 @@ static D3D12_RENDER_TARGET_BLEND_DESC d3d12_blend_factor_desc = {
 
 /* Every present of the swapchain, with Driver Pacing's markers
  * around it: the frame's own, or one out of band on the same frame */
+/* A frame's turn on the swap chain's latency object, which each present
+ * that leaves the queue gives one of. @block waits for it, so the last
+ * frame is off the GPU before this one starts. A fast-forward goes on
+ * without, which has the CPU and the GPU at work on different frames,
+ * and owes the turn: it is taken as soon as it is there, and what is
+ * still owed at the first frame that waits is waited for then, or the
+ * queue, and the latency, would stay that much longer for good. */
+static void d3d12_latency_wait(d3d12_video_t *d3d12, bool block)
+{
+   HANDLE turn = d3d12->chain.frameLatencyWaitableObject;
+   if (!(d3d12->flags & D3D12_ST_FLAG_WAITABLE_SWAPCHAINS) || !turn)
+      return;
+   /* (the most DXGI has a chain queue: past it they are presents the
+    * window did not take, which give none back) */
+   if (d3d12->chain.latency_owed < 16)
+      d3d12->chain.latency_owed++;
+   while (d3d12->chain.latency_owed)
+   {
+      if (WaitForSingleObjectEx(turn, block ? 1000 : 0, block)
+            == WAIT_TIMEOUT)
+      {
+         if (block)
+            d3d12->chain.latency_owed = 0;
+         return;
+      }
+      d3d12->chain.latency_owed--;
+   }
+}
+
 static void d3d12_present(d3d12_video_t *d3d12, unsigned sync_interval,
       unsigned flags)
 {
@@ -1519,57 +1563,68 @@ static D3D12_GPU_VIRTUAL_ADDRESS d3d12_cb_slot(
       + (D3D12_GPU_VIRTUAL_ADDRESS)slot * D3D12_CB_STRIDE(view->SizeInBytes);
 }
 
-/* @len bytes of @src into slot @slot of @buffer; false when it could
- * not be mapped, and the slot keeps what it had */
-static bool d3d12_cb_write_slot(D3D12Resource buffer,
-      const D3D12_CONSTANT_BUFFER_VIEW_DESC *view, unsigned slot,
-      const void *src, size_t len)
+/* Root CBVs share one fenced upload slot. Keep queued draws disjoint. */
+#ifdef HAVE_DXGI_HDR
+#define D3D12_HDR_GAME_OFFSET D3D12_CB_STRIDE(sizeof(d3d12_uniform_t))
+#define D3D12_HDR_POST_OFFSET (D3D12_HDR_GAME_OFFSET + D3D12_CB_STRIDE(sizeof(dxgi_hdr_uniform_t)))
+#define D3D12_HDR_SPRITE_OFFSET (D3D12_HDR_POST_OFFSET + D3D12_CB_STRIDE(sizeof(dxgi_hdr_uniform_t)))
+#define D3D12_MVP_OFFSET (D3D12_HDR_SPRITE_OFFSET + D3D12_CB_STRIDE(4 * sizeof(float)))
+#else
+#define D3D12_MVP_OFFSET D3D12_CB_STRIDE(sizeof(d3d12_uniform_t))
+#endif
+#define D3D12_SLOT_BYTES (D3D12_MVP_OFFSET + D3D12_CB_STRIDE(sizeof(math_matrix_4x4)))
+
+/* The frame fence protects this slot. Its projection stays fixed. */
+static d3d12_uniform_t *d3d12_effect_slot(d3d12_video_t *d3d12, unsigned slot)
 {
-   D3D12_RANGE none;
-   uint8_t *mapped = NULL;
-   none.Begin      = 0;
-   none.End        = 0;
-   if (     !buffer
-         || FAILED(buffer->lpVtbl->Map(buffer, 0, &none, (void**)&mapped))
-         || !mapped)
-      return false;
-   memcpy(mapped + (size_t)slot * D3D12_CB_STRIDE(view->SizeInBytes),
-         src, len);
-   buffer->lpVtbl->Unmap(buffer, 0, NULL);
-   return true;
+   return (d3d12_uniform_t*)(d3d12->ubo_mapped
+         + (size_t)slot * D3D12_CB_STRIDE(d3d12->ubo_view.SizeInBytes));
 }
 
-/* Two parts into one slot under one map: the second, when there is
- * one, written right after the first */
-static bool d3d12_cb_write_slot2(D3D12Resource buffer,
-      const D3D12_CONSTANT_BUFFER_VIEW_DESC *view, unsigned slot,
-      const void *head, size_t head_len, const void *tail, size_t tail_len)
+/* Upload only when the stock draw uses this slot after a rotation. */
+static D3D12_GPU_VIRTUAL_ADDRESS d3d12_frame_mvp(d3d12_video_t *d3d12)
 {
-   D3D12_RANGE none;
-   uint8_t *mapped = NULL;
-   none.Begin      = 0;
-   none.End        = 0;
-   if (     !buffer
-         || FAILED(buffer->lpVtbl->Map(buffer, 0, &none, (void**)&mapped))
-         || !mapped)
-      return false;
-   mapped += (size_t)slot * D3D12_CB_STRIDE(view->SizeInBytes);
-   memcpy(mapped, head, head_len);
-   if (tail)
-      memcpy(mapped + head_len, tail, tail_len);
-   buffer->lpVtbl->Unmap(buffer, 0, NULL);
-   return true;
+   unsigned slot = d3d12->queue.slot;
+   if (d3d12->frame.mvp_stale & (1u << slot))
+   {
+      uint8_t *base = (uint8_t*)d3d12_effect_slot(d3d12, slot);
+      memcpy(base + D3D12_MVP_OFFSET, &d3d12->mvp, sizeof(d3d12->mvp));
+      d3d12->frame.mvp_stale &= ~(1u << slot);
+   }
+   return d3d12_cb_slot(&d3d12->ubo_view, slot) + D3D12_MVP_OFFSET;
 }
 
-/* The same into every slot: what a buffer starts with */
-static void d3d12_cb_write_all(D3D12Resource buffer,
-      const D3D12_CONSTANT_BUFFER_VIEW_DESC *view, const void *src,
-      size_t len)
+static void d3d12_effect_write(d3d12_video_t *d3d12, unsigned slot,
+      const float *ribbon)
+{
+   d3d12_uniform_t *ubo = d3d12_effect_slot(d3d12, slot);
+   ubo->params = d3d12->ubo_written;
+   if (ribbon)
+      memcpy(ubo->ribbon, ribbon, sizeof(ubo->ribbon));
+   d3d12->ubo_stale &= ~(1u << slot);
+}
+
+#ifdef HAVE_DXGI_HDR
+static void d3d12_hdr_init_slots(d3d12_video_t *d3d12)
 {
    unsigned slot;
    for (slot = 0; slot < D3D12_FRAMES; slot++)
-      d3d12_cb_write_slot(buffer, view, slot, src, len);
+   {
+      uint8_t *base = (uint8_t*)d3d12_effect_slot(d3d12, slot);
+      memcpy(base + D3D12_HDR_GAME_OFFSET, &d3d12->hdr.ubo_values, sizeof(dxgi_hdr_uniform_t));
+      memcpy(base + D3D12_HDR_POST_OFFSET, &d3d12->hdr.ubo_values, sizeof(dxgi_hdr_uniform_t));
+   }
 }
+
+static void d3d12_hdr_write(d3d12_video_t *d3d12, size_t offset)
+{
+   /* The unit projection never changes after initialization. */
+   const size_t start = offsetof(dxgi_hdr_uniform_t, source_size);
+   uint8_t *base = (uint8_t*)d3d12_effect_slot(d3d12, d3d12->queue.slot);
+   memcpy(base + offset + start, (const uint8_t*)&d3d12->hdr.ubo_values + start,
+         sizeof(dxgi_hdr_uniform_t) - start);
+}
+#endif
 
    static INLINE D3D12_CPU_DESCRIPTOR_HANDLE
 D3D12GetCPUDescriptorHandleForHeapStart(D3D12DescriptorHeap descriptor_heap)
@@ -1807,10 +1862,8 @@ static void d3d12_slot_begin(d3d12_video_t *d3d12)
          : d3d12->queue.frameSignal);
    d3d12->queue.slot     = slot;
    d3d12->sprites.offset = (int)slot * d3d12->sprites.capacity;
-   if (     (d3d12->ubo_stale & (1u << slot))
-         && d3d12_cb_write_slot(d3d12->ubo, &d3d12->ubo_view, slot,
-            &d3d12->ubo_written, D3D12_UBO_HEAD))
-      d3d12->ubo_stale &= ~(1u << slot);
+   if (d3d12->ubo_stale & (1u << slot))
+      d3d12_effect_write(d3d12, slot, NULL);
 }
 
 static void d3d12_retire(d3d12_video_t *d3d12,
@@ -1857,6 +1910,7 @@ static void d3d12_release_texture(d3d12_video_t *d3d12,
          texture->media_version = NULL;
          texture->media_version_count = 0;
          texture->handle         = NULL;
+         texture->mask_heap      = NULL;
          texture->upload_buffer  = NULL;
          texture->upload_buffer2 = NULL;
          texture->planar         = NULL;
@@ -1959,6 +2013,7 @@ static void d3d12_release_texture(d3d12_video_t *d3d12,
 #endif
 
    Release(texture->handle);
+   Release(texture->mask_heap);
    Release(texture->upload_buffer);
    Release(texture->upload_buffer2);
    texture->lend_mapped[0] = NULL;
@@ -2134,8 +2189,8 @@ static unsigned d3d12_mip_levels(unsigned width, unsigned height,
    return requested < levels ? requested : levels;
 }
 
-static void d3d12_texture_upload_init(D3D12Device device,
-      d3d12_texture_t *texture)
+static void d3d12_texture_upload_init_set(D3D12Device device,
+      d3d12_texture_t *texture, unsigned count)
 {
    D3D12_HEAP_PROPERTIES heap_props;
    D3D12_RESOURCE_DESC   buffer_desc;
@@ -2153,6 +2208,8 @@ static void d3d12_texture_upload_init(D3D12Device device,
    buffer_desc.Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER;
    buffer_desc.Alignment          = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
    buffer_desc.Width              = texture->total_bytes;
+   if (count > 1)
+      buffer_desc.Width = (UINT64)texture->layout.Footprint.RowPitch * texture->num_rows * count;
    buffer_desc.Height             = 1;
    buffer_desc.DepthOrArraySize   = 1;
    buffer_desc.MipLevels          = 1;
@@ -2167,7 +2224,79 @@ static void d3d12_texture_upload_init(D3D12Device device,
          D3D12_RESOURCE_STATE_GENERIC_READ, NULL, uuidof(ID3D12Resource), (void**)&texture->upload_buffer);
 }
 
-static void d3d12_init_texture(D3D12Device device, d3d12_texture_t* texture)
+static void d3d12_texture_upload_init(D3D12Device device,
+      d3d12_texture_t *texture)
+{
+   d3d12_texture_upload_init_set(device, texture, 1);
+}
+
+/* The format filter.history[0] has for a software frame of @format, as
+ * d3d12_init_texture() picks it: RGB565 is optional in Direct3D 12. The
+ * device is asked when the frames' format changes, not each frame. */
+static DXGI_FORMAT d3d12_frame_format(d3d12_video_t *d3d12,
+      DXGI_FORMAT format)
+{
+   if (d3d12->upload.format_asked != format)
+   {
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT wanted;
+      wanted.Format   = format;
+      wanted.Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+         | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+      wanted.Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+      d3d12->upload.format_given = d3d12_get_closest_match(
+            d3d12->device, &wanted);
+      d3d12->upload.format_asked = format;
+   }
+   return d3d12->upload.format_given;
+}
+
+typedef struct d3d12_mask_batch
+{
+   D3D12Heap heap;
+   UINT64 stride;
+   unsigned count;
+   unsigned index;
+} d3d12_mask_batch_t;
+
+/* Each batch has identical, single-sample descriptions. Reserve disjoint
+ * ranges for their entire lifetimes so no two icons ever alias. */
+static bool d3d12_place_mask(D3D12Device device, d3d12_texture_t *texture,
+      d3d12_mask_batch_t *batch, const D3D12_HEAP_PROPERTIES *props)
+{
+   if (!batch->index && batch->count > 1)
+   {
+      D3D12_RESOURCE_ALLOCATION_INFO info;
+      D3D12_HEAP_DESC desc = {0};
+      ((void(STDMETHODCALLTYPE*)(ID3D12Device*, D3D12_RESOURCE_ALLOCATION_INFO*,
+            UINT, UINT, const D3D12_RESOURCE_DESC*))
+            device->lpVtbl->GetResourceAllocationInfo)(
+            device, &info, 0, 1, &texture->desc);
+      if (!info.SizeInBytes || !info.Alignment
+            || info.SizeInBytes % info.Alignment
+            || info.SizeInBytes > UINT64_MAX / batch->count)
+         return false;
+      batch->stride    = info.SizeInBytes;
+      desc.SizeInBytes = batch->stride * batch->count;
+      desc.Properties  = *props;
+      desc.Flags       = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+      if (FAILED(device->lpVtbl->CreateHeap(device, &desc,
+                  uuidof(ID3D12Heap), (void**)&batch->heap)))
+         return false;
+   }
+   if (!batch->heap || FAILED(device->lpVtbl->CreatePlacedResource(
+               device, batch->heap, batch->stride * batch->index,
+               &texture->desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               NULL, uuidof(ID3D12Resource), (void**)&texture->handle)))
+      return false;
+
+   /* Individual icons can retire behind different fences. */
+   texture->mask_heap = batch->heap;
+   batch->heap->lpVtbl->AddRef(batch->heap);
+   return true;
+}
+
+static void d3d12_init_texture_ex(D3D12Device device, d3d12_texture_t* texture,
+      d3d12_mask_batch_t *batch)
 {
    int i;
 
@@ -2221,6 +2350,8 @@ static void d3d12_init_texture(D3D12Device device, d3d12_texture_t* texture)
                device, &heap_props, D3D12_HEAP_FLAG_NONE, &texture->desc,
                initial_state, &clear_value, uuidof(ID3D12Resource), (void**)&texture->handle);
       }
+      else if (batch && d3d12_place_mask(device, texture, batch, &heap_props))
+         hr = S_OK;
       else
          hr = device->lpVtbl->CreateCommittedResource(
                device, &heap_props, D3D12_HEAP_FLAG_NONE, &texture->desc,
@@ -2249,6 +2380,8 @@ static void d3d12_init_texture(D3D12Device device, d3d12_texture_t* texture)
       desc.Texture2D.MipLevels       = texture->desc.MipLevels;
 
       texture->cpu_descriptor[0]     = d3d12_descriptor_heap_slot_alloc(texture->srv_heap);
+      if (!texture->cpu_descriptor[0].ptr)
+         return;
       device->lpVtbl->CreateShaderResourceView(device, texture->handle, &desc, texture->cpu_descriptor[0]);
       texture->gpu_descriptor[0].ptr = texture->cpu_descriptor[0].ptr - texture->srv_heap->cpu.ptr +
          texture->srv_heap->gpu.ptr;
@@ -2279,6 +2412,11 @@ static void d3d12_init_texture(D3D12Device device, d3d12_texture_t* texture)
    texture->size_data.y = texture->desc.Height;
    texture->size_data.z = 1.0f / texture->desc.Width;
    texture->size_data.w = 1.0f / texture->desc.Height;
+}
+
+static void d3d12_init_texture(D3D12Device device, d3d12_texture_t* texture)
+{
+   d3d12_init_texture_ex(device, texture, NULL);
 }
 
 static void d3d12_generate_mipmaps(D3D12GraphicsCommandList cmd,
@@ -3263,8 +3401,6 @@ static bool gfx_display_d3d12_mesh_draw_static(void *data, unsigned video_dims,
       float tint[4];
       float music[8];
    } *ubo;
-   /* The caller's MVP, read in place */
-   struct { const float *data; } user;
    D3D12GraphicsCommandList cmd;
    d3d12_video_t *d3d12  = (d3d12_video_t*)data;
    d3d12_texture_t *tex;
@@ -3304,8 +3440,7 @@ static bool gfx_display_d3d12_mesh_draw_static(void *data, unsigned video_dims,
     * space lands where theirs does */
    ubo = (struct mesh_ubo*)(d3d12->mesh_cb_mapped
          + (size_t)cb * D3D12_MESH_CB_SIZE);
-   user.data = mvp;
-   matrix_4x4_multiply(ubo->mvp, d3d12->ubo_values.mvp, user);
+   video_mvp_unit_mesh(ubo->mvp.data, mvp, 0);
    memcpy(ubo->tint, tint, sizeof(ubo->tint));
    memset(ubo->music, 0, sizeof(ubo->music));
    if (mesh->music)
@@ -3400,20 +3535,13 @@ static void gfx_display_d3d12_draw_pipeline(gfx_display_ctx_draw_t *draw,
    cmd->lpVtbl->IASetPrimitiveTopology(cmd,
          D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-   d3d12->ubo_values.time   = p_disp->effect_time;
-   d3d12->ubo_values.alpha  = draw->color ? draw->color[3] : 1.0f;
-
-   /* The frame's slot now, the others when their frames come with the
-    * constants only: the ribbon draw writes its data into the slot it
-    * binds, straight from gfx_display. */
-   memcpy(&d3d12->ubo_written, &d3d12->ubo_values, D3D12_UBO_HEAD);
-   d3d12->ubo_stale   = (1u << D3D12_FRAMES) - 1u;
-   if (d3d12_cb_write_slot2(d3d12->ubo, &d3d12->ubo_view, d3d12->queue.slot,
-            &d3d12->ubo_values, D3D12_UBO_HEAD,
-            (fx->flags & GFX_EFFECT_RIBBON)
-               ? gfx_display_ribbon_data(p_disp) : NULL,
-            sizeof(d3d12->ubo_values.ribbon)))
-      d3d12->ubo_stale &= ~(1u << d3d12->queue.slot);
+   d3d12->ubo_written.width  = d3d12->effect_width;
+   d3d12->ubo_written.height = d3d12->effect_height;
+   d3d12->ubo_written.time   = p_disp->effect_time;
+   d3d12->ubo_written.alpha  = draw->color ? draw->color[3] : 1.0f;
+   d3d12->ubo_stale          = (1u << D3D12_FRAMES) - 1u;
+   d3d12_effect_write(d3d12, d3d12->queue.slot,
+         (fx->flags & GFX_EFFECT_RIBBON) ? gfx_display_ribbon_data(p_disp) : NULL);
    cmd->lpVtbl->SetGraphicsRootConstantBufferView(cmd, ROOT_ID_UBO,
          d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot));
 }
@@ -3939,7 +4067,18 @@ static void d3d12_font_render_msg(
 
       range.Begin = 0;
       range.End   = 0;
-      D3D12Map(d3d12->sprites.vbo, 0, &range, (void**)&vbo_start);
+      /* A removed device maps nothing: there is no text this frame,
+       * and the runloop is told to rebuild the driver */
+      vbo_start   = NULL;
+      {
+         HRESULT hr = D3D12Map(d3d12->sprites.vbo, 0, &range,
+               (void**)&vbo_start);
+         if (FAILED(hr) || !vbo_start)
+         {
+            d3d12_device_removed(d3d12, hr);
+            return;
+         }
+      }
 
       v           = vbo_start + d3d12->sprites.offset;
    }
@@ -4340,17 +4479,24 @@ static d3d12_sprite_t *d3d12_overlay_sprite(d3d12_video_t *d3d12,
 }
 
 static void
-d3d12_overlay_vertex_geom(void* data, unsigned index, float x, float y, float w, float h)
+d3d12_overlay_vertex_rotate(void* data, unsigned index, float x, float y, float w, float h, float radians)
 {
    d3d12_sprite_t* sprite = d3d12_overlay_sprite((d3d12_video_t*)data, index);
 
    if (!sprite)
       return;
 
+   sprite->params.rotation = radians;
    sprite->pos.x = x;
    sprite->pos.y = y;
    sprite->pos.w = w;
    sprite->pos.h = h;
+}
+
+static void d3d12_overlay_vertex_geom(void *data, unsigned index,
+      float x, float y, float w, float h)
+{
+   d3d12_overlay_vertex_rotate(data, index, x, y, w, h, 0.0f);
 }
 
 static void d3d12_overlay_tex_geom(void* data, unsigned index, float u, float v, float w, float h)
@@ -4493,7 +4639,7 @@ static void d3d12_get_overlay_interface(void* data, const video_overlay_interfac
    static const video_overlay_interface_t overlay_interface = {
       d3d12_overlay_enable,      d3d12_overlay_load,        d3d12_overlay_load_textures,
       d3d12_overlay_tex_geom,    d3d12_overlay_vertex_geom, d3d12_overlay_full_screen,
-      d3d12_overlay_set_alpha,
+      d3d12_overlay_set_alpha, NULL, d3d12_overlay_vertex_rotate,
    };
 
    *iface = &overlay_interface;
@@ -4872,38 +5018,25 @@ static void d3d12_set_filtering(void* data, unsigned index, bool smooth, bool ct
 
 static void d3d12_gfx_set_rotation(void* data, unsigned rotation)
 {
-   math_matrix_4x4* mvp;
-   float radians, cosine, sine;
-   static math_matrix_4x4 rot  = {
-      { 0.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   D3D12_RANGE      read_range;
-   d3d12_video_t*   d3d12      = (d3d12_video_t*)data;
-
-   if (!d3d12)
+   d3d12_video_t *d3d12 = (d3d12_video_t*)data;
+   if (!d3d12 || rotation == d3d12->frame.rotation)
       return;
 
-   /* frame.ubo is rewritten below: the last frame is done reading it */
-   d3d12_fence_wait(d3d12, d3d12->queue.frameSignal);
-   d3d12->frame.rotation = rotation;
-
-   radians                 = d3d12->frame.rotation * (M_PI / 2.0f);
-   cosine                  = cosf(radians);
-   sine                    = sinf(radians);
-   MAT_ELEM_4X4(rot, 0, 0) = cosine;
-   MAT_ELEM_4X4(rot, 0, 1) = -sine;
-   MAT_ELEM_4X4(rot, 1, 0) = sine;
-   MAT_ELEM_4X4(rot, 1, 1) = cosine;
-   matrix_4x4_multiply(d3d12->mvp, rot, d3d12->mvp_no_rot);
-
-   read_range.Begin            = 0;
-   read_range.End              = 0;
-   D3D12Map(d3d12->frame.ubo, 0, &read_range, (void**)&mvp);
-   *mvp                        = d3d12->mvp;
-   D3D12Unmap(d3d12->frame.ubo, 0, NULL);
+   if (!rotation)
+   {
+      d3d12->mvp = d3d12->unit_mvp;
+      d3d12->mvp.data[10] = 0.0f;
+   }
+   else
+   {
+      float radians = rotation * (M_PI / 2.0f);
+      float cosine  = cosf(radians);
+      float sine    = sinf(radians);
+      video_mvp_affine(d3d12->mvp.data, d3d12->unit_mvp.data,
+            cosine, -sine, sine, cosine, 0, 0, 0);
+   }
+   d3d12->frame.rotation  = rotation;
+   d3d12->frame.mvp_stale = (1u << D3D12_FRAMES) - 1u;
 }
 
 static void d3d12_update_viewport(d3d12_video_t *d3d12, bool force_full)
@@ -5972,7 +6105,7 @@ static bool d3d12_gfx_set_shader(void* data, enum rarch_shader_type type, const 
       d3d12_queue_drain(d3d12);
    }
    d3d12_free_shader_preset(d3d12);
-   d3d12->upload.src = NULL;
+   d3d12->upload.held.held_src = NULL;
 
    if (!path || !*path)
    {
@@ -6873,13 +7006,9 @@ static void d3d12_gfx_free(void* data)
    d3d12_sw_fb_free(d3d12);
 
 #ifdef HAVE_DXGI_HDR
-   Release(d3d12->hdr.ubo);
-   Release(d3d12->hdr.ubo_sprites);
-   Release(d3d12->hdr.ubo_post);
    Release(d3d12->hdr.pso_readback);
 #endif
 
-   Release(d3d12->frame.ubo);
    Release(d3d12->frame.vbo);
    Release(d3d12->filter.history[0].handle);
    Release(d3d12->filter.history[0].upload_buffer);
@@ -6904,6 +7033,8 @@ static void d3d12_gfx_free(void* data)
    Release(d3d12->desc.sl_rootSignature);
    Release(d3d12->desc.rootSignature);
 
+   if (d3d12->ubo_mapped)
+      D3D12Unmap(d3d12->ubo, 0, NULL);
    Release(d3d12->ubo);
 
    for (i = 0; i < GFX_MAX_SHADERS; i++)
@@ -7217,6 +7348,7 @@ static bool d3d12_init_swapchain(d3d12_video_t* d3d12,
 #endif
 
    d3d12->chain.frame_index = DXGIGetCurrentBackBufferIndex(d3d12->chain.handle);
+   d3d12->chain.latency_owed = 0;
 
    d3d12_chain_buffers(d3d12);
 
@@ -7316,6 +7448,16 @@ static void d3d12_init_base(d3d12_video_t* d3d12)
                   uuidof(ID3D12Device),
                   (void**)&d3d12->device)))
          return;
+      if (d3d12->adapter)
+      {
+         D3D12_FEATURE_DATA_ARCHITECTURE caps = {0};
+         DXGI_ADAPTER_DESC gpu;
+         if (SUCCEEDED(d3d12->device->lpVtbl->CheckFeatureSupport(d3d12->device,
+                     D3D12_FEATURE_ARCHITECTURE, &caps, sizeof(caps)))
+               && !caps.UMA
+               && SUCCEEDED(d3d12->adapter->lpVtbl->GetDesc(d3d12->adapter, &gpu)))
+            video_state_get_ptr()->local_memory_mb = (unsigned)(gpu.DedicatedVideoMemory >> 20);
+      }
    }
 
 #ifdef DEVICE_DEBUG
@@ -7784,15 +7926,24 @@ static bool d3d12_output_lookup(d3d12_video_t *d3d12,
    return true;
 }
 
-static void d3d12_output_submitted(d3d12_video_t *d3d12)
+#endif
+
+/* The frame just given the GPU may read the current texture: its
+ * descriptor stays until that has executed */
+static void d3d12_hw_direct_submitted(d3d12_video_t *d3d12)
 {
    unsigned i;
-   if (d3d12->hw_direct.current)
-      for (i = 0; i < D3D12_FRAMES; i++)
-         if (d3d12->hw_direct.output[i].resource == d3d12->hw_direct.current)
-            d3d12->hw_direct.last_read[i] = d3d12->queue.frameSignal;
-}
+   if (!d3d12->hw_direct.current)
+      return;
+   for (i = 0; i < countof(d3d12->hw_direct.cache); i++)
+      if (d3d12->hw_direct.cache[i].resource == d3d12->hw_direct.current)
+         d3d12->hw_direct.cache_read[i] = d3d12->queue.frameSignal;
+#ifdef HAVE_TEMPORAL_UPSCALER
+   for (i = 0; i < D3D12_FRAMES; i++)
+      if (d3d12->hw_direct.output[i].resource == d3d12->hw_direct.current)
+         d3d12->hw_direct.last_read[i] = d3d12->queue.frameSignal;
 #endif
+}
 
 /* The descriptor to draw the core's texture through, in the driver's
  * own heap. False if there is none to be had; the frame is copied then. */
@@ -7800,7 +7951,7 @@ static bool d3d12_hw_direct_lookup(d3d12_video_t *d3d12,
       D3D12Resource resource, DXGI_FORMAT format,
       D3D12_GPU_DESCRIPTOR_HANDLE *gpu)
 {
-   unsigned i;
+   unsigned i, take = 0;
 
 #ifdef HAVE_TEMPORAL_UPSCALER
    if (resource == d3d12->ngx_out.texture)
@@ -7813,22 +7964,31 @@ static bool d3d12_hw_direct_lookup(d3d12_video_t *d3d12,
          *gpu = d3d12->hw_direct.cache[i].gpu;
          return true;
       }
+      /* The first free place, or the one unread longest */
+      if (     d3d12->hw_direct.cache[take].resource
+            && (!d3d12->hw_direct.cache[i].resource
+               || d3d12->hw_direct.cache_read[i]
+                  < d3d12->hw_direct.cache_read[take]))
+         take = i;
    }
 
-   i = d3d12->hw_direct.next;
+   i = take;
    if (d3d12->hw_direct.cache[i].resource)
    {
-      /* The place is taken: a core's textures changed, which is a change
-       * of resolution. Work recorded with the old descriptor may still be
-       * on the queue, and it is about to be written over. */
-      d3d12_queue_drain(d3d12);
+      /* All taken: a core's textures changed, which is a change of
+       * resolution. The descriptor unread longest is written over, which
+       * a frame still on the queue may have been recorded with. */
+      if (     d3d12->queue.fence
+            && d3d12->queue.fence->lpVtbl->GetCompletedValue(
+                  d3d12->queue.fence) < d3d12->hw_direct.cache_read[i])
+         d3d12_queue_drain(d3d12);
       d3d12_hw_direct_slot_free(d3d12, &d3d12->hw_direct.cache[i]);
    }
 
    if (!d3d12_frame_srv_make(d3d12, resource, format,
             &d3d12->hw_direct.cache[i]))
       return false;
-   d3d12->hw_direct.next = (i + 1) % countof(d3d12->hw_direct.cache);
+   d3d12->hw_direct.cache_read[i] = d3d12->queue.fenceValue + 1;
    *gpu = d3d12->hw_direct.cache[i].gpu;
    return true;
 }
@@ -7900,7 +8060,6 @@ static bool d3d12_pyrowave_attach(void *data, void *codec, bool source)
       for (k = 0; k < countof(d3d12->hw_direct.cache); k++)
          if (!d3d12->hw_direct.cache[k].resource) break;
       if (k == countof(d3d12->hw_direct.cache)) break;
-      d3d12->hw_direct.next = k;
       if (!d3d12_hw_direct_lookup(d3d12, resource, DXGI_FORMAT_R32G32B32A32_FLOAT, &gpu)) break;
       d3d12->pyrowave_views[i] = d3d12->hw_direct.cache[k].cpu;
    }
@@ -8047,31 +8206,35 @@ static void d3d12_hw_direct_free(d3d12_video_t *d3d12)
 
 /* --- libretro_d3d12.h version 2, without the threaded wrapper ---------
  *
- * The driver's frame runs inside video_refresh and reads the core's
- * texture there, so one sync index is all there is, and the texture is
- * the core's again once the frame that read it has executed. */
+ * The driver's frame is recorded inside video_refresh and reads the
+ * core's texture on the GPU after it. An index a frame slot: the texture
+ * is the core's again once the last frame that read it has executed,
+ * and the core draws the next meanwhile. The driver's own wait
+ * (d3d12_slot_begin) is what keeps the frames in flight to its depth. */
 
 static unsigned d3d12_hw_v2_get_sync_index(void *data)
 {
-   (void)data;
-   return 0;
+   d3d12_video_t *d3d12 = (d3d12_video_t*)data;
+   return d3d12 ? d3d12->hw_v2.index : 0;
 }
 
 static unsigned d3d12_hw_v2_get_sync_index_mask(void *data)
 {
    (void)data;
-   return 1;
+   return (1u << D3D12_FRAMES) - 1u;
 }
 
 static void d3d12_hw_v2_wait_sync_index(void *data)
 {
    d3d12_video_t *d3d12 = (d3d12_video_t*)data;
    D3D12Fence fence;
-   if (!d3d12 || !(fence = d3d12->hw_v2.done) || !d3d12->hw_v2.done_value)
+   UINT64 value;
+   if (     !d3d12 || !(fence = d3d12->hw_v2.done)
+         || !(value = d3d12->hw_v2.slot_value[d3d12->hw_v2.index]))
       return;
-   if (fence->lpVtbl->GetCompletedValue(fence) >= d3d12->hw_v2.done_value)
+   if (fence->lpVtbl->GetCompletedValue(fence) >= value)
       return;
-   fence->lpVtbl->SetEventOnCompletion(fence, d3d12->hw_v2.done_value,
+   fence->lpVtbl->SetEventOnCompletion(fence, value,
          d3d12->hw_v2.done_event);
    if (WaitForSingleObject(d3d12->hw_v2.done_event, D3D12_FENCE_WAIT_MS)
          != WAIT_OBJECT_0)
@@ -8092,6 +8255,7 @@ static void d3d12_hw_v2_set_texture_fenced(void *data, ID3D12Resource *texture,
    d3d12->hw_render_texture        = texture;
    d3d12->hw_render_texture_format = format;
    d3d12->hw_direct.eligible       = texture != NULL;
+   d3d12->hw_v2.handed             = true;
    if (texture && fence)
       d3d12->queue.handle->lpVtbl->Wait(d3d12->queue.handle, fence, value);
 }
@@ -8319,25 +8483,28 @@ static void *d3d12_gfx_init(const video_info_t* video)
          d3d12->sprites.vbo_view.SizeInBytes, &d3d12->sprites.vbo);
 
    d3d12_cb_create(d3d12->device, d3d12->cpu_write_heap, &d3d12->ubo_view,
-         sizeof(d3d12_uniform_t), &d3d12->ubo);
+         D3D12_SLOT_BYTES, &d3d12->ubo);
 
-   d3d12->frame.ubo_view.SizeInBytes = sizeof(d3d12_uniform_t);
-   d3d12->frame.ubo_view.BufferLocation =
-      d3d12_create_buffer(d3d12->device, d3d12->cpu_write_heap, d3d12->frame.ubo_view.SizeInBytes, &d3d12->frame.ubo);
+   video_mvp_unit(d3d12->unit_mvp.data, 0);
 
-   matrix_4x4_ortho(d3d12->mvp_no_rot, 0.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f);
+   d3d12->effect_width  = d3d12->chain.viewport.Width;
+   d3d12->effect_height = d3d12->chain.viewport.Height;
 
-   d3d12->ubo_values.mvp               = d3d12->mvp_no_rot;
-   d3d12->ubo_values.OutputSize.width  = d3d12->chain.viewport.Width;
-   d3d12->ubo_values.OutputSize.height = d3d12->chain.viewport.Height;
-   d3d12->ubo_values.alpha             = 1.0f;
-
-   /* The projection alone, until a draw writes the rest */
-   memset(&d3d12->ubo_written, 0, sizeof(d3d12->ubo_written));
-   d3d12->ubo_written.mvp = d3d12->mvp_no_rot;
-   d3d12->ubo_stale       = 0;
-   d3d12_cb_write_all(d3d12->ubo, &d3d12->ubo_view, &d3d12->ubo_written,
-         sizeof(d3d12->ubo_written));
+   {
+      unsigned slot;
+      D3D12_RANGE none = {0, 0};
+      if (!d3d12->ubo || FAILED(D3D12Map(d3d12->ubo, 0, &none,
+                  (void**)&d3d12->ubo_mapped)) || !d3d12->ubo_mapped)
+         goto error;
+      for (slot = 0; slot < D3D12_FRAMES; slot++)
+      {
+         d3d12_uniform_t *ubo = d3d12_effect_slot(d3d12, slot);
+         ubo->mvp = d3d12->unit_mvp;
+         memset(&ubo->params, 0, sizeof(ubo->params));
+         memset(ubo->ribbon, 0, sizeof(ubo->ribbon));
+      }
+   }
+   d3d12->ubo_stale = 0;
 
    if (video->source_hdr10)
       d3d12->flags             |=  D3D12_ST_FLAG_SOURCE_HDR10;
@@ -8349,14 +8516,7 @@ static void *d3d12_gfx_init(const video_info_t* video)
       d3d12->flags             &= ~D3D12_ST_FLAG_SOURCE_FP16;
 
 #ifdef HAVE_DXGI_HDR
-   d3d12_cb_create(d3d12->device, d3d12->cpu_write_heap, &d3d12->hdr.ubo_view,
-         sizeof(dxgi_hdr_uniform_t), &d3d12->hdr.ubo);
-   d3d12_cb_create(d3d12->device, d3d12->cpu_write_heap, &d3d12->hdr.ubo_post_view,
-         sizeof(dxgi_hdr_uniform_t), &d3d12->hdr.ubo_post);
-   d3d12_cb_create(d3d12->device, d3d12->cpu_write_heap, &d3d12->hdr.ubo_sprites_view,
-         256, &d3d12->hdr.ubo_sprites);
-
-   d3d12->hdr.ubo_values.mvp                 = d3d12->mvp_no_rot;
+   d3d12->hdr.ubo_values.mvp                 = d3d12->unit_mvp;
    d3d12->hdr.menu_nits           = video_driver_hdr_main()->menu_nits;
    d3d12->hdr.ubo_values.paper_white_nits    = video_driver_hdr_main()->paper_white_nits;
 
@@ -8374,14 +8534,15 @@ static void *d3d12_gfx_init(const video_info_t* video)
          &d3d12->hdr.ubo_values.hdr10,
          &d3d12->hdr.ubo_values.hdr_mode);
 
-   d3d12_cb_write_all(d3d12->hdr.ubo, &d3d12->hdr.ubo_view,
-         &d3d12->hdr.ubo_values, sizeof(d3d12->hdr.ubo_values));
-   d3d12_cb_write_all(d3d12->hdr.ubo_post, &d3d12->hdr.ubo_post_view,
-         &d3d12->hdr.ubo_values, sizeof(d3d12->hdr.ubo_values));
+   d3d12_hdr_init_slots(d3d12);
 #endif
 
-   matrix_4x4_identity(d3d12->identity);
+   {
+      static const math_matrix_4x4 identity = VIDEO_MVP_IDENTITY;
+      d3d12->identity = identity;
+   }
 
+   d3d12->frame.rotation = ~0u;
    d3d12_gfx_set_rotation(d3d12, 0);
    video_driver_set_output_dims(d3d12->vp.full_dims);
    d3d12->chain.viewport.Width  = VIDEO_SCALE_W(d3d12->vp.full_dims);
@@ -8508,7 +8669,7 @@ static void d3d12_frame_storage(d3d12_video_t *d3d12,
    front->desc.Width  = width;
    front->desc.Height = height;
    front->srv_heap    = &d3d12->desc.srv_heap;
-   d3d12->upload.src  = NULL;
+   d3d12->upload.held.held_src = NULL;
    if (borrowed)
    {
       front->size_data.x = (float)width;
@@ -8887,7 +9048,7 @@ static void d3d12_record_reclaim(d3d12_video_t *d3d12)
       if (d3d12->record.retired[g].fence <= done)
       {
          unsigned i;
-         for (i = 0; i < D3D12_RECORD_RING; i++)
+         for (i = 0; i < RECORD_RING_SLOTS; i++)
             Release(d3d12->record.retired[g].readback[i]);
       }
       else
@@ -8910,7 +9071,7 @@ static void d3d12_record_free(d3d12_video_t *d3d12)
    UINT64 last = 0;
    bool any    = false;
 
-   for (i = 0; i < D3D12_RECORD_RING; i++)
+   for (i = 0; i < RECORD_RING_SLOTS; i++)
    {
       if (d3d12->record.readback[i])
          any = true;
@@ -8925,13 +9086,13 @@ static void d3d12_record_free(d3d12_video_t *d3d12)
          /* Table full: wait for the oldest generation, bounded as the
           * queue drain is, then release it to make room. */
          d3d12_fence_wait(d3d12, d3d12->record.retired[0].fence);
-         for (i = 0; i < D3D12_RECORD_RING; i++)
+         for (i = 0; i < RECORD_RING_SLOTS; i++)
             Release(d3d12->record.retired[0].readback[i]);
          memmove(&d3d12->record.retired[0], &d3d12->record.retired[1],
                (D3D12_RECORD_RETIRED - 1) * sizeof(d3d12->record.retired[0]));
          d3d12->record.retired_count--;
       }
-      for (i = 0; i < D3D12_RECORD_RING; i++)
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
          d3d12->record.retired[d3d12->record.retired_count].readback[i]
             = d3d12->record.readback[i];
       d3d12->record.retired[d3d12->record.retired_count].fence = last;
@@ -8939,17 +9100,16 @@ static void d3d12_record_free(d3d12_video_t *d3d12)
    }
    else
    {
-      for (i = 0; i < D3D12_RECORD_RING; i++)
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
          Release(d3d12->record.readback[i]);
    }
 
-   for (i = 0; i < D3D12_RECORD_RING; i++)
+   for (i = 0; i < RECORD_RING_SLOTS; i++)
    {
       d3d12->record.readback[i] = NULL;
-      d3d12->record.valid[i]    = false;
       d3d12->record.fence[i]    = 0;
    }
-   d3d12->record.index   = 0;
+   record_ring_reset(&d3d12->record.ring);
    d3d12->record.dims    = 0;
    d3d12->record.enable  = false;
    d3d12->record.pending = false;
@@ -8963,29 +9123,85 @@ static void d3d12_record_teardown(d3d12_video_t *d3d12)
    unsigned g, i;
    d3d12_record_free(d3d12);
    for (g = 0; g < d3d12->record.retired_count; g++)
-      for (i = 0; i < D3D12_RECORD_RING; i++)
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
          Release(d3d12->record.retired[g].readback[i]);
    d3d12->record.retired_count = 0;
 }
 
-/* Record a copy of this frame's back buffer into the ring, into the
- * frame's own command list, with the back buffer already transitioned
- * to PRESENT. Recreates the ring when the swapchain changes size or
- * format. The fence for the slot is signalled by d3d12_record_signal()
- * once the list is executed. */
-static void d3d12_record_capture(d3d12_video_t *d3d12, D3D12GraphicsCommandList cmd)
+/* A buffer for a copy of the back buffer */
+static bool d3d12_record_buffer(d3d12_video_t *d3d12, D3D12Resource *buffer)
 {
-   DXGI_SWAP_CHAIN_DESC1 sc;
-   D3D12Resource back_buffer = d3d12->chain.renderTargets[d3d12->chain.frame_index];
+   D3D12_HEAP_PROPERTIES heap_props;
+   D3D12_RESOURCE_DESC   buf_desc;
+
+   heap_props.Type                 = D3D12_HEAP_TYPE_READBACK;
+   heap_props.CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+   heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+   heap_props.CreationNodeMask     = 1;
+   heap_props.VisibleNodeMask      = 1;
+   buf_desc.Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER;
+   buf_desc.Alignment          = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+   buf_desc.Width              = d3d12->record.total_bytes;
+   buf_desc.Height             = 1;
+   buf_desc.DepthOrArraySize   = 1;
+   buf_desc.MipLevels          = 1;
+   buf_desc.Format             = DXGI_FORMAT_UNKNOWN;
+   buf_desc.SampleDesc.Count   = 1;
+   buf_desc.Layout             = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+   buf_desc.Flags              = D3D12_RESOURCE_FLAG_NONE;
+   buf_desc.SampleDesc.Quality = 0;
+   if (SUCCEEDED(d3d12->device->lpVtbl->CreateCommittedResource(d3d12->device,
+               &heap_props, D3D12_HEAP_FLAG_NONE,
+               &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+               uuidof(ID3D12Resource), (void**)buffer)))
+      return true;
+   RARCH_ERR("[D3D12] Recording readback buffer failed.\n");
+   *buffer = NULL;
+   return false;
+}
+
+static void d3d12_record_copy(d3d12_video_t *d3d12,
+      D3D12GraphicsCommandList cmd, D3D12Resource back_buffer,
+      D3D12Resource buffer)
+{
    D3D12_TEXTURE_COPY_LOCATION src_loc;
    D3D12_TEXTURE_COPY_LOCATION dst_loc;
    D3D12_BOX src_box;
-   unsigned dims;
+   src_loc.pResource        = back_buffer;
+   src_loc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+   src_loc.SubresourceIndex = 0;
+   dst_loc.pResource        = buffer;
+   dst_loc.Type             = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+   dst_loc.PlacedFootprint  = d3d12->record.footprint;
+   src_box.left   = 0;
+   src_box.top    = 0;
+   src_box.front  = 0;
+   src_box.right  = VIDEO_SCALE_W(d3d12->record.dims);
+   src_box.bottom = VIDEO_SCALE_H(d3d12->record.dims);
+   src_box.back   = 1;
+   cmd->lpVtbl->CopyTextureRegion(cmd, &dst_loc, 0, 0, 0, &src_loc, &src_box);
+}
 
+/* Records a copy of this frame's back buffer into the frame's own command
+ * list, with the back buffer already transitioned to PRESENT: into the
+ * ring with @ring, and for the screenshot that waits for one. Starts over
+ * when the swapchain changes size or format. d3d12_record_signal() follows
+ * once the list is executed. */
+static bool d3d12_record_capture(d3d12_video_t *d3d12,
+      D3D12GraphicsCommandList cmd, bool ring)
+{
+   DXGI_SWAP_CHAIN_DESC1 sc;
+   D3D12Resource back_buffer = d3d12->chain.renderTargets[d3d12->chain.frame_index];
+   unsigned i, dims;
+   unsigned made = 0;
+   int slot      = -1;
+   bool shot     = d3d12->record.shot && !d3d12->record.shot_readback;
+
+   d3d12->record.shot = false;
    if (!back_buffer)
-      return;
+      return false;
    if (FAILED(d3d12->chain.handle->lpVtbl->GetDesc1(d3d12->chain.handle, &sc)))
-      return;
+      return false;
    dims = VIDEO_SCALE_PACK(sc.Width, sc.Height);
 
    if (     !d3d12->record.enable
@@ -8993,11 +9209,8 @@ static void d3d12_record_capture(d3d12_video_t *d3d12, D3D12GraphicsCommandList 
          || d3d12->record.format != sc.Format)
    {
       D3D12_RESOURCE_DESC   tex_desc;
-      D3D12_HEAP_PROPERTIES heap_props;
-      D3D12_RESOURCE_DESC   buf_desc;
       UINT   num_rows        = 0;
       UINT64 row_size_bytes  = 0;
-      unsigned i;
 
       d3d12_record_free(d3d12);
 
@@ -9016,75 +9229,63 @@ static void d3d12_record_capture(d3d12_video_t *d3d12, D3D12GraphicsCommandList 
             &tex_desc, 0, 1, 0, &d3d12->record.footprint, &num_rows,
             &row_size_bytes, &d3d12->record.total_bytes);
 
-      heap_props.Type                 = D3D12_HEAP_TYPE_READBACK;
-      heap_props.CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-      heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-      heap_props.CreationNodeMask     = 1;
-      heap_props.VisibleNodeMask      = 1;
-      buf_desc.Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER;
-      buf_desc.Alignment          = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-      buf_desc.Width              = d3d12->record.total_bytes;
-      buf_desc.Height             = 1;
-      buf_desc.DepthOrArraySize   = 1;
-      buf_desc.MipLevels          = 1;
-      buf_desc.Format             = DXGI_FORMAT_UNKNOWN;
-      buf_desc.SampleDesc.Count   = 1;
-      buf_desc.Layout             = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-      buf_desc.Flags              = D3D12_RESOURCE_FLAG_NONE;
-      buf_desc.SampleDesc.Quality = 0;
-      for (i = 0; i < D3D12_RECORD_RING; i++)
-      {
-         if (FAILED(d3d12->device->lpVtbl->CreateCommittedResource(d3d12->device,
-                     &heap_props, D3D12_HEAP_FLAG_NONE,
-                     &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
-                     uuidof(ID3D12Resource), (void**)&d3d12->record.readback[i])))
-         {
-            RARCH_ERR("[D3D12] Recording readback buffer failed.\n");
-            d3d12_record_free(d3d12);
-            return;
-         }
-      }
       d3d12->record.dims   = dims;
       d3d12->record.format = sc.Format;
-      d3d12->record.enable = true;
    }
+
+   if (ring)
+   {
+      /* The buffers are made as a recording comes to need them */
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
+         if (d3d12->record.readback[i])
+            made |= 1u << i;
+      if (     (slot = record_ring_slot(&d3d12->record.ring, 0, made)) >= 0
+            && !d3d12->record.readback[slot]
+            && !d3d12_record_buffer(d3d12, &d3d12->record.readback[slot]))
+         slot = -1;
+      if (slot >= 0)
+         d3d12->record.enable = true;
+   }
+   if (shot)
+      shot = d3d12_record_buffer(d3d12, &d3d12->record.shot_readback);
+   if (slot < 0 && !shot)
+      return false;
 
    D3D12_RESOURCE_TRANSITION(cmd, back_buffer,
          D3D12_RESOURCE_STATE_PRESENT,
          D3D12_RESOURCE_STATE_COPY_SOURCE);
-   src_loc.pResource        = back_buffer;
-   src_loc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-   src_loc.SubresourceIndex = 0;
-   dst_loc.pResource        = d3d12->record.readback[d3d12->record.index];
-   dst_loc.Type             = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-   dst_loc.PlacedFootprint  = d3d12->record.footprint;
-   src_box.left   = 0;
-   src_box.top    = 0;
-   src_box.front  = 0;
-   src_box.right  = (UINT)sc.Width;
-   src_box.bottom = sc.Height;
-   src_box.back   = 1;
-   cmd->lpVtbl->CopyTextureRegion(cmd, &dst_loc, 0, 0, 0, &src_loc, &src_box);
+   if (slot >= 0)
+      d3d12_record_copy(d3d12, cmd, back_buffer,
+            d3d12->record.readback[slot]);
+   if (shot)
+      d3d12_record_copy(d3d12, cmd, back_buffer,
+            d3d12->record.shot_readback);
    D3D12_RESOURCE_TRANSITION(cmd, back_buffer,
          D3D12_RESOURCE_STATE_COPY_SOURCE,
          D3D12_RESOURCE_STATE_PRESENT);
+   d3d12->record.slot    = slot;
    d3d12->record.pending = true;
+   return slot >= 0 || !ring;
 }
 
 /* After the list carrying the capture is executed: a signal behind it
- * marks the slot readable once the queue reaches it. */
+ * marks the copy readable once the queue reaches it. */
 static void d3d12_record_signal(d3d12_video_t *d3d12)
 {
-   unsigned slot;
+   UINT64 fence;
    if (!d3d12->record.pending)
       return;
    d3d12->record.pending = false;
-   slot = d3d12->record.index;
-   d3d12->record.fence[slot] = ++d3d12->queue.fenceValue;
+   fence                 = ++d3d12->queue.fenceValue;
    d3d12->queue.handle->lpVtbl->Signal(d3d12->queue.handle,
-         d3d12->queue.fence, d3d12->record.fence[slot]);
-   d3d12->record.valid[slot] = true;
-   d3d12->record.index = (slot + 1) % D3D12_RECORD_RING;
+         d3d12->queue.fence, fence);
+   if (d3d12->record.shot_readback)
+      d3d12->record.shot_fence = fence;
+   if (d3d12->record.slot >= 0)
+   {
+      d3d12->record.fence[d3d12->record.slot] = fence;
+      record_ring_shown(&d3d12->record.ring, d3d12->record.slot);
+   }
 }
 
 static void d3d12_retain_backbuffer(d3d12_video_t *d3d12,
@@ -9158,8 +9359,7 @@ static bool d3d12_present_retained_once(d3d12_video_t *d3d12)
    D3D12GraphicsCommandList cmd = d3d12->queue.cmd;
    D3D12Resource backbuffer;
 
-   if (d3d12->flags & D3D12_ST_FLAG_WAITABLE_SWAPCHAINS)
-      WaitForSingleObjectEx(d3d12->chain.frameLatencyWaitableObject, 1000, true);
+   d3d12_latency_wait(d3d12, true);
 
    d3d12_cmd_begin(d3d12, d3d12->pipes[VIDEO_SHADER_STOCK_BLEND]);
 
@@ -9206,8 +9406,7 @@ static unsigned d3d12_present_last(void *data)
    }
    for (i = 0; i < d3d12->chain.retained_dark; i++)
    {
-      if (d3d12->flags & D3D12_ST_FLAG_WAITABLE_SWAPCHAINS)
-         WaitForSingleObjectEx(d3d12->chain.frameLatencyWaitableObject, 1000, true);
+      d3d12_latency_wait(d3d12, true);
       dx12_inject_black_frame(d3d12);
       done++;
    }
@@ -9484,6 +9683,9 @@ static void *d3d12_frame_mem_alloc(void *data, size_t size, uintptr_t *id,
    d3d12_video_t *d3d12 = (d3d12_video_t*)data;
    if (!d3d12 || !d3d12->device || !size)
       return NULL;
+   /* The CPU converts such frames: ordinary memory reads faster */
+   if (d3d12_frame_format(d3d12, d3d12->format) != d3d12->format)
+      return NULL;
    return d3d12_upload_mem_alloc(data, size, id, cached, pitch_align);
 }
 
@@ -9732,11 +9934,14 @@ static void d3d12_pass_sampler(d3d12_video_t *d3d12,
 
 /* Pass @i's pipe, constants, textures and samplers, bound under the
  * preset root signature; with @frame_res, the frame read there in place
- * of history[0]. */
+ * of history[0]. @draw: which of the frame's draws of a view's last
+ * pass this is, as the GPU reads each one's constants later. */
 static void d3d12_chain_bind_pass(d3d12_video_t *d3d12,
-      d3d12_filter_chain_t *c, unsigned i, D3D12Resource frame_res)
+      d3d12_filter_chain_t *c, unsigned i, D3D12Resource frame_res,
+      unsigned draw)
 {
    unsigned j;
+   unsigned cb_slot             = d3d12->queue.slot + draw * D3D12_FRAMES;
    D3D12GraphicsCommandList cmd = d3d12->queue.cmd;
    d3d12_pass_t *pass           = &c->pass[i];
    const float *sensors         = pass->semantics.reads_sensors
@@ -9766,8 +9971,8 @@ static void d3d12_chain_bind_pass(d3d12_video_t *d3d12,
             d3d12_device_removed(d3d12, hr);
             continue;
          }
-         /* The frame's slot of the buffer */
-         mapped_data += (size_t)d3d12->queue.slot
+         /* The frame's slot of the buffer, for this draw */
+         mapped_data += (size_t)cb_slot
             * D3D12_CB_STRIDE(pass->buffer_view[j].SizeInBytes);
          while (uniform->size)
          {
@@ -9790,7 +9995,7 @@ static void d3d12_chain_bind_pass(d3d12_video_t *d3d12,
                cmd, j == SLANG_CBUFFER_UBO
                ? ROOT_ID_UBO
                : ROOT_ID_PC,
-               d3d12_cb_slot(&pass->buffer_view[j], d3d12->queue.slot));
+               d3d12_cb_slot(&pass->buffer_view[j], cb_slot));
       }
    }
 #if 0
@@ -9899,8 +10104,8 @@ static void d3d12_chain_bind_pass(d3d12_video_t *d3d12,
 }
 
 /* Draws @c's passes, each into its render target, and returns the last
- * one's; NULL when the last pass draws into the target bound after, its
- * state left bound for that draw. @rolling: the frame's info, when a
+ * one's; NULL when the last pass draws into the target bound after, the
+ * main chain's left bound for that draw. @rolling: the frame's info, when a
  * rolling scanline cuts each pass to this sub-frame's rows. */
 static d3d12_texture_t *d3d12_chain_render(d3d12_video_t *d3d12,
       d3d12_filter_chain_t *c, D3D12Resource frame_res,
@@ -9911,10 +10116,14 @@ static d3d12_texture_t *d3d12_chain_render(d3d12_video_t *d3d12,
       d3d12_chain_history_data(c, c->history);
    D3D12GraphicsCommandList cmd = d3d12->queue.cmd;
 
+   c->draws = 0;
    for (i = 0; i < c->shader_preset->passes; i++)
    {
       d3d12_pass_t *pass = &c->pass[i];
-      d3d12_chain_bind_pass(d3d12, c, i, frame_res);
+      /* Each draw of a view's last pass binds it, at that draw's size */
+      if (!pass->rt.handle && c != &d3d12->filter)
+         return NULL;
+      d3d12_chain_bind_pass(d3d12, c, i, frame_res, 0);
       if (pass->rt.handle)
       {
          UINT start_vertex_location = 4;
@@ -9987,8 +10196,7 @@ static d3d12_texture_t *d3d12_chain_render(d3d12_video_t *d3d12,
    return texture;
 }
 
-/* Views: what each draw's constants slot holds, and how many slots a
- * frame has: every placement, the blend and both eyes' UI layer. */
+/* View constants shared by the stock and layer pipelines. */
 typedef struct
 {
    math_matrix_4x4 mvp;
@@ -9998,8 +10206,11 @@ typedef struct
 /* The main window's placements and blend, then the screen windows'
  * from the same frame's part, and their HDR passes', and the overlay's
  * values on the one window that shows it */
-#define D3D12_VIEWS_CB_SLOTS (VIDEO_VIEWS_MAX_PLACEMENTS * 2 + 3 \
+#define D3D12_VIEWS_CB_SLOTS (VIDEO_VIEWS_MAX_PLACEMENTS * 2 \
       + RETRO_VIDEO_VIEWS_MAX * 2 + 1)
+/* One immutable slot after the frame rings replaces the blend and both
+ * UI slots in every frame. */
+#define D3D12_VIEWS_QUAD_OFFSET (D3D12_FRAMES * D3D12_VIEWS_CB_SLOTS * D3D12_MESH_CB_SIZE)
 
 /* What a frame's placement draws read */
 struct d3d12_views_draw
@@ -10221,11 +10432,20 @@ static bool d3d12_views_init(d3d12_video_t *d3d12)
       read_range.End    = 0;
       d3d12->views.cb_va = d3d12_create_buffer(d3d12->device,
             d3d12->cpu_write_heap,
-            D3D12_FRAMES * D3D12_VIEWS_CB_SLOTS * D3D12_MESH_CB_SIZE,
+            D3D12_VIEWS_QUAD_OFFSET + D3D12_MESH_CB_SIZE,
             &d3d12->views.cb);
       if (     d3d12->views.cb
-            && SUCCEEDED(D3D12Map(d3d12->views.cb, 0, &read_range, &mapped)))
+            && SUCCEEDED(D3D12Map(d3d12->views.cb, 0, &read_range, &mapped))
+            && mapped)
+      {
+         static const float whole[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+         d3d12_views_ubo_t *quad = (d3d12_views_ubo_t*)((uint8_t*)mapped
+               + D3D12_VIEWS_QUAD_OFFSET);
+         quad->mvp = d3d12->unit_mvp;
+         memcpy(quad->rect, whole, sizeof(whole));
+         memcpy(quad->clamp, whole, sizeof(whole));
          d3d12->views.cb_mapped = (uint8_t*)mapped;
+      }
    }
 
    if (     d3d12->views.cb_mapped
@@ -10929,14 +11149,10 @@ static void d3d12_views_quad(d3d12_video_t *d3d12, D3D12PipelineState pipe,
       D3D12_GPU_DESCRIPTOR_HANDLE view, D3D12_GPU_DESCRIPTOR_HANDLE sampler,
       const video_views_rect_t *r)
 {
-   static const float whole[4]  = { 0.0f, 0.0f, 1.0f, 1.0f };
    D3D12_VIEWPORT vp;
    D3D12_RECT sc;
    D3D12GraphicsCommandList cmd = d3d12->queue.cmd;
-   D3D12_GPU_VIRTUAL_ADDRESS cb = d3d12_views_cb(d3d12, &d3d12->mvp_no_rot,
-         whole, whole);
-   if (!cb)
-      return;
+   D3D12_GPU_VIRTUAL_ADDRESS cb = d3d12->views.cb_va + D3D12_VIEWS_QUAD_OFFSET;
    d3d12_views_vp(r, &vp, &sc);
    cmd->lpVtbl->SetPipelineState(cmd, pipe);
    cmd->lpVtbl->SetGraphicsRootConstantBufferView(cmd, ROOT_ID_UBO, cb);
@@ -11110,16 +11326,21 @@ static d3d12_filter_chain_t *d3d12_chain_clone(d3d12_video_t *d3d12,
                goto error;
             memcpy(u, sb->uniforms, n * sizeof(*u));
             for (k = 0; k < n; k++)
-               u[k].data = D3D12_REBASE(u[k].data);
+               u[k].data = viewer && u[k].data == (void*)&d3d12->mvp
+                  ? (void*)&d3d12->unit_mvp : D3D12_REBASE(u[k].data);
             pass->semantics.cbuffers[j].uniforms = u;
          }
          if (sp->buffers[j])
          {
+            /* The last pass's, with a slot for each draw */
+            unsigned size = sp->buffer_view[j].SizeInBytes;
             d3d12_cb_create(d3d12->device, d3d12->cpu_write_heap,
-                  &pass->buffer_view[j], sp->buffer_view[j].SizeInBytes,
+                  &pass->buffer_view[j], (i == passes - 1)
+                  ? D3D12_CHAIN_DRAWS * D3D12_CB_STRIDE(size) : size,
                   &pass->buffers[j]);
             if (!pass->buffers[j])
                goto error;
+            pass->buffer_view[j].SizeInBytes = size;
          }
       }
    }
@@ -11629,7 +11850,7 @@ static void d3d12_views_draw_pass(d3d12_video_t *d3d12,
       clamp[2] = 1.0f - 0.5f / tw;
       clamp[3] = 1.0f - 0.5f / th;
       if (!(cb = d3d12_views_cb(d3d12, c == d3d12->media_shader_chain
-            ? &d3d12->mvp_no_rot : &d3d12->mvp, whole, clamp)))
+            ? &d3d12->unit_mvp : &d3d12->mvp, whole, clamp)))
          return;
       d3d12_views_bind(d3d12);
       cmd->lpVtbl->SetPipelineState(cmd, d3d12->views.blended
@@ -11645,12 +11866,30 @@ static void d3d12_views_draw_pass(d3d12_video_t *d3d12,
    }
    else
    {
+      /* This placement's OutputSize and FinalViewportSize, for this
+       * draw only: the passes ran sized for the first placement */
       d3d12_pass_t *last = &c->pass[c->shader_preset->passes - 1];
+      float4_t out_size  = last->rt.size_data;
+      float4_t vp_size   = c->output_size;
+      bool turned        = c != d3d12->media_shader_chain
+            && (video_driver_get_rotation_snapshot() % 2);
+      if (c->draws >= D3D12_CHAIN_DRAWS)
+         return;
+      c->output_size.x     = (float)VIDEO_SCALE_W(dst->dims);
+      c->output_size.y     = (float)VIDEO_SCALE_H(dst->dims);
+      c->output_size.z     = 1.0f / c->output_size.x;
+      c->output_size.w     = 1.0f / c->output_size.y;
+      last->rt.size_data.x = turned ? c->output_size.y : c->output_size.x;
+      last->rt.size_data.y = turned ? c->output_size.x : c->output_size.y;
+      last->rt.size_data.z = 1.0f / last->rt.size_data.x;
+      last->rt.size_data.w = 1.0f / last->rt.size_data.y;
       d3d12_views_bind(d3d12);
       cmd->lpVtbl->SetGraphicsRootSignature(cmd,
             d3d12->desc.sl_rootSignature);
       d3d12_chain_bind_pass(d3d12, c, c->shader_preset->passes - 1,
-            c->frame_res);
+            c->frame_res, c->draws++);
+      last->rt.size_data = out_size;
+      c->output_size     = vp_size;
       if (d3d12->views.blended && last->alpha_pipe)
          cmd->lpVtbl->SetPipelineState(cmd, last->alpha_pipe);
    }
@@ -12019,7 +12258,8 @@ static void d3d12_sprites_begin(d3d12_video_t *d3d12)
          d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot));
 #ifdef HAVE_DXGI_HDR
    cmd->lpVtbl->SetGraphicsRootConstantBufferView(cmd, ROOT_ID_PC,
-         d3d12_cb_slot(&d3d12->hdr.ubo_sprites_view, d3d12->queue.slot));
+         d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+            + D3D12_HDR_SPRITE_OFFSET);
 #endif
    cmd->lpVtbl->RSSetViewports(cmd, 1, &d3d12->chain.viewport);
    cmd->lpVtbl->RSSetScissorRects(cmd, 1, &d3d12->chain.scissorRect);
@@ -12378,13 +12618,14 @@ static void d3d12_window_hdr_encode(d3d12_video_t *d3d12,
    unsigned made                = win->hdr_made;
    if (!ubo)
       return;
-   *ubo                         = d3d12->hdr.ubo_values;
-   ubo->mvp                     = d3d12->mvp_no_rot;
+   ubo->mvp                     = d3d12->unit_mvp;
    ubo->source_size.width       = (float)VIDEO_SCALE_W(dims);
    ubo->source_size.height      = (float)VIDEO_SCALE_H(dims);
    ubo->output_size.width       = (float)VIDEO_SCALE_W(dims);
    ubo->output_size.height      = (float)VIDEO_SCALE_H(dims);
    ubo->paper_white_nits        = values->paper_white_nits;
+   ubo->subpixel_layout         = d3d12->hdr.ubo_values.subpixel_layout;
+   ubo->expand_gamut            = d3d12->hdr.ubo_values.expand_gamut;
    ubo->scanlines               = 0.0f;
    ubo->inverse_tonemap         = 0.0f;
    ubo->hdr10                   = 0.0f;
@@ -12632,13 +12873,13 @@ static void d3d12_window_attach(d3d12_video_t *d3d12,
 {
    if (user)
    {
-      video_driver_close_windows(f, f->window_screens[w]);
+      video_driver_close_windows(f, f->window_places[w]);
       d3d12->windows.held.closed_edit[w] = f->settings[w].edit;
       d3d12->windows.held.closed        |= 1u << w;
    }
    else
    {
-      video_driver_attach_windows(f->window_screens[w], f->retry);
+      video_driver_attach_windows(f->window_places[w], f->retry);
       d3d12->windows.held.failed        |= 1u << w;
    }
    if (d3d12->windows.held.live & (1u << w))
@@ -12652,7 +12893,7 @@ static void d3d12_window_request(d3d12_video_t *d3d12,
 {
    memset(out, 0, sizeof(*out));
    out->screen     = w;
-   out->screens    = f->window_screens[w] & ~f->core.over;
+   out->screens    = f->window_places[w] & ~f->core.over;
    out->generation = d3d12->windows.win[w].native.generation;
    out->settings   = f->settings[w];
    out->display    = f->display;
@@ -13210,20 +13451,19 @@ static bool d3d12_gfx_frame_body(
    d3d_driver_pacing_frame_begin(&d3d12->driver_pacing, d3d12->device,
          video_info->driver_pacing_id, video_info->driver_pacing_interval_us);
 
-   if (d3d12->flags & D3D12_ST_FLAG_WAITABLE_SWAPCHAINS)
-      WaitForSingleObjectEx(
-            d3d12->chain.frameLatencyWaitableObject,
-            1000,
-            true);
+   d3d12_latency_wait(d3d12, !nonblock_state);
 
    /* What the last frame read - its constants, its upload buffers - is
     * free once its own signal is reached; the queue is not drained, so
     * a hardware core's work queued since runs on. A frame Driver
     * Pacing released waits only for the frame before the last, whose
     * slot it takes: the driver's sleep keeps the queue short in the
-    * wait's place, and the last frame runs on. */
-   d3d12->queue.depth = d3d_driver_pacing_paced(&d3d12->driver_pacing,
-         video_info->driver_pacing_id) ? D3D12_FRAMES : 1;
+    * wait's place, and the last frame runs on. So does a frame of a
+    * fast-forward, which is after throughput and not latency: the core
+    * makes the next while the GPU has the last. */
+   d3d12->queue.depth = (nonblock_state
+         || d3d_driver_pacing_paced(&d3d12->driver_pacing,
+            video_info->driver_pacing_id)) ? D3D12_FRAMES : 1;
    d3d12_slot_begin(d3d12);
 #ifdef HAVE_PYROWAVE
    /* Waiting for the previous slot can discover asynchronous removal. */
@@ -13239,22 +13479,19 @@ static bool d3d12_gfx_frame_body(
     * (mode 0) and the composite encodes. The two cases never mix
     * within one frame. */
    {
-      float vals[4];
-
-      vals[0] = 0.0f;
-      vals[1] = d3d12->hdr.menu_nits;
-      vals[2] = (float)d3d12->hdr.ubo_values.expand_gamut;
-      vals[3] = 0.0f;
+      float *vals = (float*)((uint8_t*)d3d12_effect_slot(d3d12, d3d12->queue.slot)
+            + D3D12_HDR_SPRITE_OFFSET);
+      float mode = 0.0f;
 
       if (     (d3d12->flags & D3D12_ST_FLAG_HDR_ENABLE)
             && !(d3d12->flags & D3D12_ST_FLAG_MENU_ENABLE)
             && !(d3d12->flags & D3D12_ST_FLAG_OVERLAYS_ENABLE))
-         vals[0] = (back_buffer_format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+         mode = (back_buffer_format == DXGI_FORMAT_R16G16B16A16_FLOAT)
                ? 2.0f : 1.0f;
-
-      d3d12_cb_write_slot(d3d12->hdr.ubo_sprites,
-            &d3d12->hdr.ubo_sprites_view, d3d12->queue.slot, vals,
-            sizeof(vals));
+      vals[0] = mode;
+      vals[1] = d3d12->hdr.menu_nits;
+      vals[2] = (float)d3d12->hdr.ubo_values.expand_gamut;
+      vals[3] = 0.0f;
    }
 
    {
@@ -13348,8 +13585,8 @@ static bool d3d12_gfx_frame_body(
             d3d12->chain.scissorRect.right      = VIDEO_SCALE_W(d3d12->vp.full_dims);
             d3d12->chain.scissorRect.bottom     = VIDEO_SCALE_H(d3d12->vp.full_dims);
 
-            d3d12->ubo_values.OutputSize.width  = d3d12->chain.viewport.Width;
-            d3d12->ubo_values.OutputSize.height = d3d12->chain.viewport.Height;
+            d3d12->effect_width  = d3d12->chain.viewport.Width;
+            d3d12->effect_height = d3d12->chain.viewport.Height;
 
             d3d12->flags                       &= ~(D3D12_ST_FLAG_RESIZE_CHAIN
                   | D3D12_ST_FLAG_FLIPS_ASKED);
@@ -13485,11 +13722,21 @@ recording_resize_deferred:;
    if (frame && width && height)
    {
       DXGI_FORMAT source_format = frame == RETRO_HW_FRAME_BUFFER_VALID
-         ? d3d12->hw_render_texture_format : d3d12->format;
+         ? d3d12->hw_render_texture_format
+         : d3d12_frame_format(d3d12, d3d12->format);
       d3d12_texture_t *front = &d3d12->filter.history[0];
       bool history = d3d12->filter.shader_preset
          && d3d12->filter.shader_preset->history_size;
       bool borrowed;
+
+      /* The core's next frame goes by the next index, and this one's
+       * texture is read until another is shown. */
+      if (frame == RETRO_HW_FRAME_BUFFER_VALID && d3d12->hw_v2.handed)
+      {
+         d3d12->hw_v2.handed = false;
+         d3d12->hw_v2.shown  = d3d12->hw_v2.index;
+         d3d12->hw_v2.index  = (d3d12->hw_v2.index + 1) % D3D12_FRAMES;
+      }
 
       /* A frame that arrives any other way is drawn from
        * filter.history[0] as always, which is its size. */
@@ -13544,7 +13791,7 @@ recording_resize_deferred:;
       {
          front->desc.Format = source_format;
          d3d12->flags |= D3D12_ST_FLAG_INIT_HISTORY;
-         d3d12->upload.src = NULL;
+         d3d12->upload.held.held_src = NULL;
          /* History initialization allocates every slot, including the
           * front. Do not allocate it twice on a format change. */
          if (!history)
@@ -13596,7 +13843,7 @@ recording_resize_deferred:;
                   ? D3D12_FRAME_MAPPING_2101010 : 0;
                d3d12_chain_init_history(d3d12, &d3d12->filter, width, height);
                d3d12->flags &= ~D3D12_ST_FLAG_INIT_HISTORY;
-               d3d12->upload.src = NULL;
+               d3d12->upload.held.held_src = NULL;
             }
             else
             {
@@ -13608,7 +13855,7 @@ recording_resize_deferred:;
                for (k = d3d12->filter.shader_preset->history_size; k > 0; k--)
                   d3d12->filter.history[k] = d3d12->filter.history[k - 1];
                d3d12->filter.history[0] = tmp;
-               d3d12->upload.src        = NULL;
+               d3d12->upload.held.held_src = NULL;
             }
 
             /* History rotation moves texture[0] to a history slot,
@@ -13688,23 +13935,22 @@ recording_resize_deferred:;
           * pointer partway into the loan with the window's size
           * (beetle-psx does) - the copy takes that window. */
          D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+         /* The GPU copies between like formats only: a frame whose
+          * format the device cannot sample is converted instead. */
+         bool gpu_copies = d3d12_frame_format(d3d12, d3d12->format)
+            == d3d12->format;
          sw_src.buffer = NULL;
          sw_src.frame  = frame;
          sw_src.pitch  = pitch;
          /* The cached frame redrawn: already in history[0], drawn from
           * there again. Not while views take the frame. */
-         if (     video_info->frame_repeat
-               && !video_info->views.num_views
-               && frame  == d3d12->upload.src
-               && pitch  == d3d12->upload.pitch
-               && VIDEO_SCALE_PACK(width, height) == d3d12->upload.dims
-               && d3d12->format == d3d12->upload.format)
-         {
-            GFX_INSTR_INC(GFX_INSTR_FRAME_KEPT);
+         if (     !video_info->views.num_views
+               && d3d12->format == d3d12->upload.format
+               && video_frame_held_is(&d3d12->upload.held, frame,
+                  VIDEO_SCALE_PACK(width, height), pitch, video_info))
             sw_kept = true;
-         }
-         else if (d3d12_frame_mem_window(d3d12, frame, width, height, pitch,
-                  &slot, &layout, &window))
+         else if (gpu_copies && d3d12_frame_mem_window(d3d12, frame,
+                  width, height, pitch, &slot, &layout, &window))
          {
             /* In one of the threaded wrapper's frame buffers: copied
              * out where the push or the core put it */
@@ -13714,8 +13960,8 @@ recording_resize_deferred:;
             sw_src.window                = window;
             d3d12->frame_mem[slot].fence = d3d12->queue.fenceValue + 1;
          }
-         else if (d3d12_sw_fb_window(d3d12, frame, width, height, pitch,
-                  &slot, &window))
+         else if (gpu_copies && d3d12_sw_fb_window(d3d12, frame,
+                  width, height, pitch, &slot, &window))
          {
             GFX_INSTR_INC(GFX_INSTR_FRAME_LENT_WINDOW);
             sw_src.buffer            = d3d12->sw_fb.buffer[slot];
@@ -13732,7 +13978,7 @@ recording_resize_deferred:;
           * preset they may have each view written straight in */
          sw_pending = !sw_kept;
          if (!sw_kept)
-            d3d12->upload.src = NULL;
+            d3d12->upload.held.held_src = NULL;
       }
    }
    cmd->lpVtbl->IASetVertexBuffers(cmd, 0, 1, &d3d12->frame.vbo_view);
@@ -13778,13 +14024,11 @@ recording_resize_deferred:;
    {
       d3d12_sw_upload(d3d12, &d3d12->filter.history[0], &sw_src, 0, 0,
             width, height);
-      if (     !video_driver_thread_wrapper_active()
-            && !(  d3d12->filter.shader_preset
-                && d3d12->filter.shader_preset->history_size))
+      if (!(  d3d12->filter.shader_preset
+            && d3d12->filter.shader_preset->history_size))
       {
-         d3d12->upload.src    = frame;
-         d3d12->upload.pitch  = pitch;
-         d3d12->upload.dims   = VIDEO_SCALE_PACK(width, height);
+         video_frame_held_set(&d3d12->upload.held, frame,
+               VIDEO_SCALE_PACK(width, height), pitch, video_info);
          d3d12->upload.format = d3d12->format;
       }
    }
@@ -13887,13 +14131,12 @@ recording_resize_deferred:;
                   &d3d12->hdr.ubo_values.hdr10,
                   &d3d12->hdr.ubo_values.hdr_mode);
 
-            d3d12_cb_write_slot(d3d12->hdr.ubo, &d3d12->hdr.ubo_view,
-                  d3d12->queue.slot, &d3d12->hdr.ubo_values,
-                  sizeof(d3d12->hdr.ubo_values));
+            d3d12_hdr_write(d3d12, D3D12_HDR_GAME_OFFSET);
 
             cmd->lpVtbl->SetGraphicsRootConstantBufferView(
                   cmd, ROOT_ID_UBO,
-                  d3d12_cb_slot(&d3d12->hdr.ubo_view, d3d12->queue.slot));
+                  d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+                     + D3D12_HDR_GAME_OFFSET);
          }     
       }
       else
@@ -13904,7 +14147,7 @@ recording_resize_deferred:;
 
          cmd->lpVtbl->SetGraphicsRootConstantBufferView(
                cmd, ROOT_ID_UBO,
-               d3d12->frame.ubo_view.BufferLocation);
+               d3d12_frame_mvp(d3d12));
       }
 
       /* The core's own texture when the frame was handed over that way
@@ -14099,7 +14342,8 @@ recording_resize_deferred:;
       cmd->lpVtbl->SetGraphicsRootSignature(cmd, d3d12->desc.rootSignature);
 #ifdef HAVE_DXGI_HDR
    cmd->lpVtbl->SetGraphicsRootConstantBufferView(cmd, ROOT_ID_PC,
-         d3d12_cb_slot(&d3d12->hdr.ubo_sprites_view, d3d12->queue.slot));
+         d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+            + D3D12_HDR_SPRITE_OFFSET);
 #endif
       cmd->lpVtbl->SetGraphicsRootDescriptorTable(cmd, ROOT_ID_TEXTURE_T,
             d3d12->chain.back_buffer.gpu_descriptor[0]);
@@ -14127,14 +14371,13 @@ recording_resize_deferred:;
                &d3d12->hdr.ubo_values.hdr_mode);
 
          /* The game draw did not use the HDR UBO on this path. The UI
-          * composite uses ubo_post; sharing it rewrites this queued draw. */
-         d3d12_cb_write_slot(d3d12->hdr.ubo, &d3d12->hdr.ubo_view,
-               d3d12->queue.slot, &d3d12->hdr.ubo_values,
-               sizeof(d3d12->hdr.ubo_values));
+          * composite must leave this queued draw intact. */
+         d3d12_hdr_write(d3d12, D3D12_HDR_GAME_OFFSET);
 
          cmd->lpVtbl->SetGraphicsRootConstantBufferView(
                cmd, ROOT_ID_UBO,
-               d3d12_cb_slot(&d3d12->hdr.ubo_view, d3d12->queue.slot));
+               d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+                  + D3D12_HDR_GAME_OFFSET);
 
          d3d12->hdr.ubo_values.scanlines           = prev_iscanlines;
          d3d12->hdr.ubo_values.inverse_tonemap     = prev_inverse_tonemap;
@@ -14191,7 +14434,8 @@ recording_resize_deferred:;
    cmd->lpVtbl->SetGraphicsRootSignature(cmd, d3d12->desc.rootSignature);
 #ifdef HAVE_DXGI_HDR
    cmd->lpVtbl->SetGraphicsRootConstantBufferView(cmd, ROOT_ID_PC,
-         d3d12_cb_slot(&d3d12->hdr.ubo_sprites_view, d3d12->queue.slot));
+         d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+            + D3D12_HDR_SPRITE_OFFSET);
 #endif
 
    message_visible                    = ((statistics_show) && (osd_params)) || (msg && *msg);
@@ -14382,7 +14626,8 @@ recording_resize_deferred:;
       cmd->lpVtbl->SetGraphicsRootSignature(cmd, d3d12->desc.rootSignature);
 #ifdef HAVE_DXGI_HDR
    cmd->lpVtbl->SetGraphicsRootConstantBufferView(cmd, ROOT_ID_PC,
-         d3d12_cb_slot(&d3d12->hdr.ubo_sprites_view, d3d12->queue.slot));
+         d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+            + D3D12_HDR_SPRITE_OFFSET);
 #endif
       cmd->lpVtbl->SetGraphicsRootDescriptorTable(cmd, ROOT_ID_TEXTURE_T,
             d3d12->chain.ui_buffer.gpu_descriptor[0]);
@@ -14422,13 +14667,12 @@ recording_resize_deferred:;
             d3d12->hdr.ubo_values.hdr_mode         = 0;
          }
 
-         d3d12_cb_write_slot(d3d12->hdr.ubo_post, &d3d12->hdr.ubo_post_view,
-               d3d12->queue.slot, &d3d12->hdr.ubo_values,
-               sizeof(d3d12->hdr.ubo_values));
+         d3d12_hdr_write(d3d12, D3D12_HDR_POST_OFFSET);
 
          cmd->lpVtbl->SetGraphicsRootConstantBufferView(
                cmd, ROOT_ID_UBO,
-               d3d12_cb_slot(&d3d12->hdr.ubo_post_view, d3d12->queue.slot));
+               d3d12_cb_slot(&d3d12->ubo_view, d3d12->queue.slot)
+                  + D3D12_HDR_POST_OFFSET);
 
          d3d12->hdr.ubo_values.scanlines           = prev_iscanlines;
          d3d12->hdr.ubo_values.inverse_tonemap     = prev_inverse_tonemap;
@@ -14487,9 +14731,9 @@ recording_resize_deferred:;
     * Torn down when recording stops. */
    d3d12_record_reclaim(d3d12);
    d3d12->record.streaming = video_info->gpu_recording;
-   if (video_info->gpu_recording
+   if (     (video_info->gpu_recording || d3d12->record.shot)
          && !(d3d12->flags & D3D12_ST_FLAG_FRAME_DUPE_LOCK))
-      d3d12_record_capture(d3d12, cmd);
+      d3d12_record_capture(d3d12, cmd, d3d12->record.streaming);
    else if (!video_info->gpu_recording && d3d12->record.enable)
       d3d12_record_free(d3d12);
 
@@ -14516,8 +14760,8 @@ recording_resize_deferred:;
    else
 #endif
       d3d12_cmd_execute(d3d12);
+   d3d12_hw_direct_submitted(d3d12);
 #ifdef HAVE_TEMPORAL_UPSCALER
-   d3d12_output_submitted(d3d12);
    if (d3d12->ngx)
       d3d12_upscaler_frame_done(d3d12->ngx);
 #endif
@@ -14540,8 +14784,11 @@ recording_resize_deferred:;
    {
       d3d12->hw_v2.frame_took_texture = false;
       if (d3d12->hw_v2.done)
+      {
          d3d12->queue.handle->lpVtbl->Signal(d3d12->queue.handle,
                d3d12->hw_v2.done, ++d3d12->hw_v2.done_value);
+         d3d12->hw_v2.slot_value[d3d12->hw_v2.shown] = d3d12->hw_v2.done_value;
+      }
    }
 
    if (vsync && d3d12->wait_for_vblank < 0)
@@ -14669,10 +14916,10 @@ static bool d3d12_gfx_alive(void* data)
 
    win32_check_window(NULL, &quit, &resize_chain, &d3d12->vp.full_dims);
 
+   /* Set until the frame that resizes the chain clears it: this may be
+    * asked again before that frame, and no resize then is not news. */
    if (resize_chain)
       d3d12->flags |=  D3D12_ST_FLAG_RESIZE_CHAIN;
-   else
-      d3d12->flags &= ~D3D12_ST_FLAG_RESIZE_CHAIN;
 
    if (     (d3d12->flags & D3D12_ST_FLAG_RESIZE_CHAIN)
          && (VIDEO_SCALE_W(d3d12->vp.full_dims)  != 0)
@@ -14750,9 +14997,17 @@ static bool d3d12_gfx_read_viewport_hdr(void *data, uint16_t *buffer,
    is_scrgb = (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
    if (!is_scrgb && (fmt != DXGI_FORMAT_R10G10B10A2_UNORM))
       return false;
+   if (!buffer)
+      return true;
 
    if (!is_idle)
+   {
+      /* The destination was sized before the cached redraw. */
+      unsigned dims = d3d12->vp.dims;
       video_driver_cached_frame();
+      if (d3d12->vp.dims != dims)
+         return false;
+   }
 
    /* Ensure the cached_frame submission has finished before reusing the
     * command allocator. */
@@ -14893,159 +15148,279 @@ static bool d3d12_gfx_read_viewport_hdr(void *data, uint16_t *buffer,
 }
 #endif /* HAVE_DXGI_HDR */
 
-static bool d3d12_gfx_read_viewport(void* data, uint8_t* buffer, bool is_idle)
+static bool d3d12_record_there(d3d12_video_t *d3d12, int slot)
 {
-   d3d12_video_t*  d3d12    = (d3d12_video_t*)data;
-   D3D12Resource   readback = NULL;
-   D3D12_RANGE     read_range;
-   const uint8_t*  src_pixels = NULL;
-   uint8_t*        mapped     = NULL;
-   unsigned        slot, vp_x, vp_y, vp_w, vp_h, y, x;
-   enum { READBACK_RGBA8, READBACK_BGRA8, READBACK_HDR10, READBACK_SCRGB }
-                   readback_mode;
-   bool            ret = true;
-   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprint;
+   return d3d12->queue.fence->lpVtbl->GetCompletedValue(d3d12->queue.fence)
+      >= d3d12->record.fence[slot];
+}
 
-   if (!d3d12)
-      return false;
+/* The copy in @slot, that the GPU is through with */
+static bool d3d12_record_fetch(d3d12_video_t *d3d12, int slot,
+      uint8_t *buffer, bool bgrx)
+{
+   bool ret;
+   D3D12_RANGE range;
+   uint8_t *mapped        = NULL;
+   D3D12Resource readback = d3d12->record.readback[slot];
+   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprint
+                          = &d3d12->record.footprint;
+   float paper_white      = 0.0f;
 
-   if (d3d12->record.enable && d3d12->record.streaming)
-      /* Recording: the oldest copy, made RING frames ago. The recorder
-       * treats false as "not this frame" and tries again. */
-      slot = d3d12->record.index;
-   else
-   {
-      /* A screenshot: the frame drawn again (idle, as it stands), then
-       * the buffer it was presented from copied with a list of its
-       * own, and that copy waited for. */
-      D3D12GraphicsCommandList cmd = d3d12->queue.cmd;
-      if (!is_idle)
-         video_driver_cached_frame();
-      d3d12_queue_drain(d3d12);
-      d3d12->queue.allocator[d3d12->queue.slot]->lpVtbl->Reset(
-            d3d12->queue.allocator[d3d12->queue.slot]);
-      cmd->lpVtbl->Reset(cmd, d3d12->queue.allocator[d3d12->queue.slot],
-            d3d12->pipes[VIDEO_SHADER_STOCK_BLEND]);
-      d3d12_record_capture(d3d12, cmd);
-      cmd->lpVtbl->Close(cmd);
-      d3d12->queue.handle->lpVtbl->ExecuteCommandLists(d3d12->queue.handle,
-            1, (ID3D12CommandList* const*)&d3d12->queue.cmd);
-      d3d12_record_signal(d3d12);
-      d3d12_queue_drain(d3d12);
-      if (!d3d12->record.enable)
-         return false;
-      slot = (d3d12->record.index + D3D12_RECORD_RING - 1)
-         % D3D12_RECORD_RING;
-   }
-   readback = d3d12->record.readback[slot];
-   if (!d3d12->record.valid[slot] || !readback)
-      return false;
-
-   /* Not executed yet: read on a later frame, never waited for. */
-   if (d3d12->queue.fence->lpVtbl->GetCompletedValue(d3d12->queue.fence)
-         < d3d12->record.fence[slot])
-      return false;
-   d3d12->record.valid[slot] = false;
-
-   switch (d3d12->record.format)
-   {
-      case DXGI_FORMAT_R8G8B8A8_UNORM:
-      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-         readback_mode = READBACK_RGBA8;
-         break;
-      case DXGI_FORMAT_B8G8R8A8_UNORM:
-      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-         readback_mode = READBACK_BGRA8;
-         break;
-#ifdef HAVE_DXGI_HDR
-      case DXGI_FORMAT_R10G10B10A2_UNORM:
-         readback_mode = READBACK_HDR10;
-         break;
-      case DXGI_FORMAT_R16G16B16A16_FLOAT:
-         readback_mode = READBACK_SCRGB;
-         break;
-#endif
-      default:
-         RARCH_ERR("[D3D12] Unexpected swapchain format %u.\n",
-               (unsigned)d3d12->record.format);
-         return false;
-   }
-
-   vp_x = (VIDEO_POS_X(d3d12->vp.pos) > 0) ? VIDEO_POS_X(d3d12->vp.pos) : 0;
-   vp_y = (VIDEO_POS_Y(d3d12->vp.pos) > 0) ? VIDEO_POS_Y(d3d12->vp.pos) : 0;
-   vp_w = (VIDEO_SCALE_W(d3d12->vp.dims)  > VIDEO_SCALE_W(d3d12->vp.full_dims))
-         ? VIDEO_SCALE_W(d3d12->vp.full_dims)  : VIDEO_SCALE_W(d3d12->vp.dims);
-   vp_h = (VIDEO_SCALE_H(d3d12->vp.dims) > VIDEO_SCALE_H(d3d12->vp.full_dims))
-         ? VIDEO_SCALE_H(d3d12->vp.full_dims) : VIDEO_SCALE_H(d3d12->vp.dims);
-   dxgi_readback_clamp_window(
-         VIDEO_SCALE_W(d3d12->record.dims), VIDEO_SCALE_H(d3d12->record.dims),
-         &vp_x, &vp_y, &vp_w, &vp_h);
-
-   footprint        = &d3d12->record.footprint;
-   read_range.Begin = 0;
-   read_range.End   = (SIZE_T)d3d12->record.total_bytes;
-   if (FAILED(readback->lpVtbl->Map(readback, 0, &read_range,
+   range.Begin            = 0;
+   range.End              = (SIZE_T)d3d12->record.total_bytes;
+   if (     !d3d12_record_there(d3d12, slot)
+         || FAILED(readback->lpVtbl->Map(readback, 0, &range,
                (void**)&mapped)))
    {
       RARCH_ERR("[D3D12] Failed to map readback buffer.\n");
       return false;
    }
-   src_pixels = mapped + footprint->Offset;
+#ifdef HAVE_DXGI_HDR
+   paper_white = d3d12->hdr.ubo_values.paper_white_nits;
+#endif
+   ret = dxgi_readback_pixels(buffer, mapped + footprint->Offset,
+         footprint->Footprint.RowPitch, d3d12->record.format,
+         VIDEO_SCALE_W(d3d12->record.dims), VIDEO_SCALE_H(d3d12->record.dims),
+         &d3d12->vp, bgrx, paper_white);
+   range.End = 0;
+   readback->lpVtbl->Unmap(readback, 0, &range);
+   return ret;
+}
 
-   switch (readback_mode)
+static bool d3d12_read_viewport(void* data, uint8_t* buffer, bool is_idle,
+      bool bgrx)
+{
+   d3d12_video_t *d3d12 = (d3d12_video_t*)data;
+   D3D12GraphicsCommandList cmd;
+   unsigned dims;
+   bool ret;
+
+   if (!d3d12)
+      return false;
+
+   if (d3d12->record.enable && d3d12->record.streaming)
    {
-      case READBACK_RGBA8:
-      case READBACK_BGRA8:
-         src_pixels += (size_t)footprint->Footprint.RowPitch * vp_y;
-         /* Unswizzle into the caller's BGR24 bottom-up output buffer,
-          * clamped to the current viewport. */
-         for (y = 0; y < vp_h; y++, src_pixels += footprint->Footprint.RowPitch)
-         {
-            uint8_t* dst = buffer + 3 * (vp_h - y - 1) * vp_w;
-            if (readback_mode == READBACK_BGRA8)
-            {
-               for (x = 0; x < vp_w; x++)
-               {
-                  dst[3 * x + 0] = src_pixels[4 * (x + vp_x) + 0];
-                  dst[3 * x + 1] = src_pixels[4 * (x + vp_x) + 1];
-                  dst[3 * x + 2] = src_pixels[4 * (x + vp_x) + 2];
-               }
-            }
-            else
-            {
-               for (x = 0; x < vp_w; x++)
-               {
-                  dst[3 * x + 0] = src_pixels[4 * (x + vp_x) + 2];
-                  dst[3 * x + 1] = src_pixels[4 * (x + vp_x) + 1];
-                  dst[3 * x + 2] = src_pixels[4 * (x + vp_x) + 0];
-               }
-            }
-         }
-         break;
+      /* The next frame in turn. The recorder treats false as "not this
+       * frame" and tries again; the GPU is waited for only where the
+       * recording would get too far behind. */
+      record_ring_t *ring = &d3d12->record.ring;
+      int slot            = record_ring_next(ring);
+      if (slot < 0)
+         return false;
+      if (!d3d12_record_there(d3d12, slot))
+      {
+         if (ring->behind < RECORD_RING_FULL)
+            return false;
+         d3d12_fence_wait(d3d12, d3d12->record.fence[slot]);
+      }
+      ret = d3d12_record_fetch(d3d12, slot, buffer, bgrx);
+      record_ring_read(ring, slot);
+      return ret;
+   }
+
+   /* A screenshot: the frame drawn again (idle, as it stands), then
+    * the buffer it was presented from copied with a list of its
+    * own, and that copy waited for. */
+   cmd  = d3d12->queue.cmd;
+   dims = d3d12->vp.dims;
+   if (!is_idle)
+      video_driver_cached_frame();
+   if (dims != d3d12->vp.dims)
+      return false;
+   d3d12_queue_drain(d3d12);
+   d3d12->queue.allocator[d3d12->queue.slot]->lpVtbl->Reset(
+         d3d12->queue.allocator[d3d12->queue.slot]);
+   cmd->lpVtbl->Reset(cmd, d3d12->queue.allocator[d3d12->queue.slot],
+         d3d12->pipes[VIDEO_SHADER_STOCK_BLEND]);
+   ret = d3d12_record_capture(d3d12, cmd, true);
+   cmd->lpVtbl->Close(cmd);
+   d3d12->queue.handle->lpVtbl->ExecuteCommandLists(d3d12->queue.handle,
+         1, (ID3D12CommandList* const*)&d3d12->queue.cmd);
+   d3d12_record_signal(d3d12);
+   d3d12_queue_drain(d3d12);
+   return ret && d3d12_record_fetch(d3d12, d3d12->record.ring.newest,
+         buffer, bgrx);
+}
+
+static bool d3d12_gfx_read_viewport(void* data, uint8_t* buffer, bool is_idle)
+{
+   return d3d12_read_viewport(data, buffer, is_idle, false);
+}
+
+static bool d3d12_gfx_read_viewport_bgrx(void *data, uint8_t *buffer,
+      bool is_idle, bool *bottom_up)
+{
+   *bottom_up = false;
+   return d3d12_read_viewport(data, buffer, is_idle, true);
+}
+
+/* A screenshot under way (read_viewport_begin): the buffer its
+ * frame was copied into, and the queue's fence at that frame. Both are
+ * held here, and with them the device: it outlives the driver. */
+typedef struct
+{
+   D3D12Resource readback;
+   D3D12Fence fence;
+   UINT64 value;
+   uint8_t *rows;
+   uint8_t *converted;           /* of a format no PNG is made from */
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+   SIZE_T size;
+   DXGI_FORMAT format;
+   unsigned pos, dims;           /* the visible part, in the buffer */
+   float paper_white, max_nits, min_nits;
+} d3d12_screenshot_t;
+
+/* Nobody else waits on this event: the driver's own is its thread's */
+static bool d3d12_screenshot_reached(d3d12_screenshot_t *shot)
+{
+   D3D12Fence fence = shot->fence;
+   if (fence->lpVtbl->GetCompletedValue(fence) < shot->value)
+   {
+      HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
+      if (event)
+      {
+         if (SUCCEEDED(fence->lpVtbl->SetEventOnCompletion(fence,
+                     shot->value, event)))
+            WaitForSingleObject(event, D3D12_FENCE_WAIT_MS);
+         CloseHandle(event);
+      }
+   }
+   return fence->lpVtbl->GetCompletedValue(fence) >= shot->value;
+}
+
+/* The visible part's rows as the GPU wrote them */
+static uint8_t *d3d12_screenshot_map(d3d12_screenshot_t *shot)
+{
+   unsigned bpp = shot->format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+   if (!shot->rows)
+   {
+      D3D12_RANGE range;
+      void *mapped = NULL;
+      range.Begin  = 0;
+      range.End    = shot->size;
+      if (     !d3d12_screenshot_reached(shot)
+            /* a removed device's fence is at the top of its range */
+            || shot->fence->lpVtbl->GetCompletedValue(shot->fence)
+               == ~(UINT64)0
+            || FAILED(shot->readback->lpVtbl->Map(shot->readback, 0,
+                  &range, &mapped)))
+         return NULL;
+      shot->rows   = (uint8_t*)mapped + shot->footprint.Offset
+         + (size_t)VIDEO_POS_Y(shot->pos) * shot->footprint.Footprint.RowPitch
+         + (size_t)VIDEO_POS_X(shot->pos) * bpp;
+   }
+   return shot->rows;
+}
+
+static const void *d3d12_screenshot_wait(void *handle, ptrdiff_t *pitch)
+{
+   d3d12_screenshot_t *shot = (d3d12_screenshot_t*)handle;
+   uint8_t *rows            = d3d12_screenshot_map(shot);
+   *pitch                   = (ptrdiff_t)shot->footprint.Footprint.RowPitch;
+   return rows ? dxgi_screenshot_rows(rows, pitch, &shot->format, shot->dims,
+         shot->paper_white, &shot->converted) : NULL;
+}
 
 #ifdef HAVE_DXGI_HDR
-      case READBACK_HDR10:
-      case READBACK_SCRGB:
-         /* HDR10 PQ or scRGB, decoded on the CPU from the readback
-          * copy. The GPU tonemap pass renders from the live back
-          * buffer and waits for the result; the screenshot path keeps
-          * it, this streamed path does not wait on the GPU. */
-         if (!dxgi_hdr_readback_to_bgr24(
-               d3d12->record.format,
-               src_pixels, (unsigned)footprint->Footprint.RowPitch,
-               vp_x, vp_y, vp_w, vp_h,
-               d3d12->hdr.ubo_values.paper_white_nits,
-               buffer))
-            ret = false;
-         break;
+static bool d3d12_screenshot_wait_hdr(void *handle, uint16_t *rgb,
+      struct rpng_hdr_metadata *meta)
+{
+   d3d12_screenshot_t *shot = (d3d12_screenshot_t*)handle;
+   const uint8_t *rows      = d3d12_screenshot_map(shot);
+   if (rows)
+      dxgi_screenshot_rows_hdr(rgb, rows, shot->footprint.Footprint.RowPitch,
+            shot->format, shot->dims, shot->max_nits, shot->min_nits, meta);
+   return rows != NULL;
+}
 #endif
+
+static void d3d12_screenshot_release(void *handle)
+{
+   d3d12_screenshot_t *shot = (d3d12_screenshot_t*)handle;
+   /* The list that writes the buffer has to be done with it. One that
+    * never is leaves it behind: the device is lost. */
+   if (d3d12_screenshot_reached(shot))
+   {
+      if (shot->rows)
+      {
+         D3D12_RANGE none = { 0, 0 };
+         shot->readback->lpVtbl->Unmap(shot->readback, 0, &none);
+      }
+      Release(shot->readback);
+   }
+   Release(shot->fence);
+   free(shot->converted);
+   free(shot);
+}
+
+static bool d3d12_gfx_read_viewport_begin(void *data, video_readback_t *rb,
+      bool hdr)
+{
+   d3d12_video_t *d3d12 = (d3d12_video_t*)data;
+   d3d12_screenshot_t *shot;
+   bool drawn;
+   int left, top, right, bottom;
+
+   if (!d3d12 || !(shot = (d3d12_screenshot_t*)calloc(1, sizeof(*shot))))
+      return false;
+
+   d3d12->record.shot = true;
+   video_driver_cached_frame();
+   d3d12->record.shot = false;
+   if (!d3d12->record.shot_readback)
+   {
+      free(shot);
+      return false;
+   }
+   /* A list never executed left its signal out */
+   drawn                       = !d3d12->record.pending;
+   d3d12_record_signal(d3d12);
+   shot->readback              = d3d12->record.shot_readback;
+   shot->value                 = d3d12->record.shot_fence;
+   shot->fence                 = d3d12->queue.fence;
+   AddRef(shot->fence);
+   d3d12->record.shot_readback = NULL;
+
+   /* What of the viewport it shows */
+   left   = MAX(VIDEO_POS_X(d3d12->vp.pos), 0);
+   top    = MAX(VIDEO_POS_Y(d3d12->vp.pos), 0);
+   right  = MIN(VIDEO_POS_X(d3d12->vp.pos) + (int)VIDEO_SCALE_W(d3d12->vp.dims),
+         (int)VIDEO_SCALE_W(d3d12->record.dims));
+   bottom = MIN(VIDEO_POS_Y(d3d12->vp.pos) + (int)VIDEO_SCALE_H(d3d12->vp.dims),
+         (int)VIDEO_SCALE_H(d3d12->record.dims));
+   if (!drawn || right <= left || bottom <= top)
+   {
+      d3d12_screenshot_release(shot);
+      return false;
    }
 
+   shot->footprint            = d3d12->record.footprint;
+   shot->size                 = (SIZE_T)d3d12->record.total_bytes;
+   shot->format               = d3d12->record.format;
+   shot->pos                  = VIDEO_POS_PACK(left, top);
+   shot->dims                 = VIDEO_SCALE_PACK(right - left, bottom - top);
+
+   rb->handle   = shot;
+   rb->release  = d3d12_screenshot_release;
+   rb->dims     = shot->dims;
+   rb->wait     = d3d12_screenshot_wait;
+   rb->wait_hdr = NULL;
+#ifdef HAVE_DXGI_HDR
+   shot->paper_white = d3d12->hdr.ubo_values.paper_white_nits;
+   shot->max_nits    = d3d12->hdr.max_output_nits;
+   shot->min_nits    = d3d12->hdr.min_output_nits;
+   if (     hdr
+         && (d3d12->flags & D3D12_ST_FLAG_HDR_ENABLE)
+         && dxgi_screenshot_is_hdr(shot->format))
    {
-      D3D12_RANGE empty_write = { 0, 0 };
-      readback->lpVtbl->Unmap(readback, 0, &empty_write);
+      rb->wait     = NULL;
+      rb->wait_hdr = d3d12_screenshot_wait_hdr;
    }
-   return ret;
+#else
+   (void)hdr;
+#endif
+   return true;
 }
 
 static void d3d12_gfx_viewport_info(void* data, struct video_viewport* vp)
@@ -15188,12 +15563,16 @@ static void d3d12_set_menu_texture_frame(
 
       read_range.Begin           = 0;
       read_range.End             = 0;
-      D3D12Map(d3d12->menu.vbo, 0, &read_range, (void**)&v);
-      v[0].color[3]              = alpha;
-      v[1].color[3]              = alpha;
-      v[2].color[3]              = alpha;
-      v[3].color[3]              = alpha;
-      D3D12Unmap(d3d12->menu.vbo, 0, NULL);
+      /* (a removed device maps nothing) */
+      if (     SUCCEEDED(D3D12Map(d3d12->menu.vbo, 0, &read_range, (void**)&v))
+            && v)
+      {
+         v[0].color[3]           = alpha;
+         v[1].color[3]           = alpha;
+         v[2].color[3]           = alpha;
+         v[3].color[3]           = alpha;
+         D3D12Unmap(d3d12->menu.vbo, 0, NULL);
+      }
    }
 
    d3d12->menu.texture.sampler = settings->bools.menu_linear_filter
@@ -16838,6 +17217,10 @@ static bool d3d12_get_current_software_framebuffer(
    if (!d3d12 || !fb)
       return false;
 
+   /* Nothing the GPU could copy out of the loan */
+   if (d3d12_frame_format(d3d12, d3d12->format) != d3d12->format)
+      return false;
+
    /* Ensure the lent buffers exist and are sized for the requested
     * dimensions / format. */
    if (!d3d12_sw_fb_ensure(d3d12, fb->width, fb->height, d3d12->format))
@@ -17301,6 +17684,133 @@ static bool d3d12_set_frame_format(void *data, bool rgb32,
    return true;
 }
 
+/* On the wrapper's thread: the newest of the frames it has drawn that is
+ * there. What it does not take in time is as good as never shown. */
+static bool d3d12_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   int slot;
+   record_ring_t *ring;
+   unsigned not_there   = 0;
+   d3d12_video_t *d3d12 = (d3d12_video_t*)data;
+   if (!d3d12 || !d3d12->record.enable || !d3d12->record.streaming)
+      return false;
+   *bottom_up           = !bgrx;
+   ring                 = &d3d12->record.ring;
+   ring->shown          = false;
+   while (     (slot = record_ring_newest(ring, not_there)) >= 0
+            && !d3d12_record_there(d3d12, slot))
+      not_there        |= 1u << slot;
+   if (slot < 0)
+      return false;
+   record_ring_skip(ring, slot);
+   return d3d12_record_fetch(d3d12, slot, buffer, bgrx);
+}
+
+/* Keep independent resources and one upload allocation. Each sprite
+ * records its own copy lazily, so keep a reference until it retires.
+ * The compute mip filter writes black RGB at zero coverage. A white
+ * view swizzle would change edge samples, so only unmipped masks use R8. */
+static bool d3d12_load_menu_masks(void *data, const struct texture_image *images,
+      unsigned count, enum texture_filter_type filter, uintptr_t *ids)
+{
+   d3d12_video_t *video = (d3d12_video_t*)data;
+   d3d12_texture_t *first;
+   d3d12_mask_batch_t batch = {0};
+   D3D12_RANGE read_range = {0, 0};
+   uint8_t *coverage = NULL;
+   uint8_t *dst = NULL;
+   unsigned i, size, pitch;
+   bool linear = filter == TEXTURE_FILTER_LINEAR || filter == TEXTURE_FILTER_MIPMAP_LINEAR;
+   bool mip = filter == TEXTURE_FILTER_MIPMAP_LINEAR || filter == TEXTURE_FILTER_MIPMAP_NEAREST;
+   if (!video || !video->device || (!linear && !mip && filter != TEXTURE_FILTER_NEAREST)
+         || !images || !count || (images[0].width & 1))
+      return false;
+   if (mip)
+   {
+      if (!gfx_menu_mask_size(images, count))
+         return false;
+   }
+   else if (!(coverage = gfx_menu_mask_pack(images, count)))
+      return false;
+   size = images[0].width;
+   batch.count = count;
+
+   memset(ids, 0, count * sizeof(*ids));
+   for (i = 0; i < count; i++)
+   {
+      d3d12_texture_t *t = (d3d12_texture_t*)calloc(1, sizeof(*t));
+      if (!t)
+         goto fail;
+      ids[i] = (uintptr_t)t;
+      t->desc.Width  = size;
+      t->desc.Height = size;
+      t->desc.Format = mip ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8_UNORM;
+      t->desc.MipLevels = mip ? UINT16_MAX : 1;
+      t->sampler = video->samplers[linear ? RARCH_FILTER_LINEAR
+            : RARCH_FILTER_NEAREST][RARCH_WRAP_EDGE];
+      t->srv_heap = &video->desc.srv_heap;
+      if (!mip)
+         t->srv_mapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(5, 5, 5, 0);
+      t->media_storage_only = true;
+      batch.index = i;
+      d3d12_init_texture_ex(video->device, t, &batch);
+      if (!t->handle || (!mip && t->desc.Format != DXGI_FORMAT_R8_UNORM)
+            || !t->cpu_descriptor[t->desc.MipLevels - 1].ptr)
+         goto fail;
+   }
+
+   first = (d3d12_texture_t*)ids[0];
+   d3d12_texture_upload_init_set(video->device, first, count);
+   if (!first->upload_buffer || FAILED(first->upload_buffer->lpVtbl->Map(
+               first->upload_buffer, 0, &read_range, (void**)&dst)))
+      goto fail;
+   /* Even height and the 256-byte pitch give each copy a 512-byte
+    * aligned offset. */
+   pitch = first->layout.Footprint.RowPitch;
+   for (i = 0; i < count; i++)
+   {
+      d3d12_texture_t *t = (d3d12_texture_t*)ids[i];
+      uint8_t *base = dst + i * size * pitch;
+      if (i)
+      {
+         t->upload_buffer = first->upload_buffer;
+         t->upload_buffer->lpVtbl->AddRef(t->upload_buffer);
+         t->layout = first->layout;
+         t->layout.Offset = (UINT64)i * size * pitch;
+         t->num_rows = first->num_rows;
+         t->row_size_in_bytes = first->row_size_in_bytes;
+         t->total_bytes = first->total_bytes;
+      }
+      if (coverage)
+      {
+         unsigned y;
+         for (y = 0; y < size; y++)
+            memcpy(base + y * pitch, coverage + (i * size + y) * size, size);
+      }
+      else
+         dxgi_copy(size, size, DXGI_FORMAT_B8G8R8A8_UNORM, size * 4,
+               images[i].pixels, t->desc.Format, pitch, base);
+      t->dirty = true;
+   }
+   first->upload_buffer->lpVtbl->Unmap(first->upload_buffer, 0, NULL);
+   Release(batch.heap);
+   free(coverage);
+   return true;
+
+fail:
+   /* No commands have referenced this set yet. */
+   Release(batch.heap);
+   for (i = 0; i < count; i++)
+      if (ids[i])
+      {
+         d3d12_release_texture(NULL, (d3d12_texture_t*)ids[i]);
+         free((void*)ids[i]);
+      }
+   free(coverage);
+   return false;
+}
+
 static const video_poke_interface_t d3d12_poke_interface = {
    d3d12_get_flags,
    d3d12_gfx_load_texture,
@@ -17384,7 +17894,7 @@ static const video_poke_interface_t d3d12_poke_interface = {
    NULL, /* import_texture */
 #endif
    NULL, /* get_last_present_sync */
-   NULL, /* record_read */
+   d3d12_record_read,
 #ifdef D3D12_FRAME_IMPORT
    d3d12_import_movie_frame,
 #else
@@ -17399,7 +17909,11 @@ static const video_poke_interface_t d3d12_poke_interface = {
    d3d12_driver_pacing_mark,
    NULL, /* prepare_import_texture */
    NULL, /* frame_mem_map */
-   d3d12_present_immediate
+   d3d12_present_immediate,
+   NULL, /* hw_context_destroyed */
+   NULL, /* get_last_present_frame */
+   d3d12_gfx_read_viewport_begin,
+   d3d12_load_menu_masks
 };
 
 static void d3d12_gfx_get_poke_interface(void* data, const video_poke_interface_t** iface)
@@ -17458,7 +17972,7 @@ video_driver_t video_d3d12 = {
 #ifdef HAVE_OPENXR
    NULL, /* set_vr_content_info */
 #endif
-   NULL, /* read_viewport_bgrx */
+   d3d12_gfx_read_viewport_bgrx,
    true, /* max_geometry_in_place */
    false, /* views_images */
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
@@ -17499,7 +18013,6 @@ static bool gfx_display_d3d12_media_shader_draw(void *data, uintptr_t image,
    unsigned pass_index, output_mode;
    bool copy;
    bool hdr = false;
-   unsigned i, j;
    if (!video || !texture || !video->media_shader_info
          || !video->media_shader_info->shader_active
          || !video->filter.shader_preset || !video->bloom.target.ptr)
@@ -17520,13 +18033,6 @@ static bool gfx_display_d3d12_media_shader_draw(void *data, uintptr_t image,
    if (!(chain = video->media_shader_chain))
       return false;
    output_mode = d3d12_viewer_output_mode(chain);
-   for (i = 0; i < chain->shader_preset->passes; i++)
-      for (j = 0; j < SLANG_CBUFFER_MAX; j++)
-      {
-         uniform_sem_t *u = chain->pass[i].semantics.cbuffers[j].uniforms;
-         for (; u && u->size; u++)
-            if (u->data == (void*)&video->mvp) u->data = &video->mvp_no_rot;
-      }
    memset(&view, 0, sizeof(view));
    view.width = VIDEO_SCALE_W(source_dims);
    view.height = VIDEO_SCALE_H(source_dims);

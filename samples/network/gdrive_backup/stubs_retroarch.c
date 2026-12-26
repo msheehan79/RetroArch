@@ -102,8 +102,15 @@ static void *stub_record(const char *method, const char *url,
 
    if (stub_multi_mode)
    {
+      unsigned i;
       if (stub_multi_count >= STUB_MULTI_MAX)
          return NULL;
+      /* As task_http.c does: a GET that is already being made */
+      for (i = 0; i < stub_multi_count && (!method || !strcmp(method, "GET")); i++)
+         if (     !stub_multi_requests[i].completed
+               && !strcmp(stub_multi_requests[i].method, "GET")
+               && !strcmp(stub_multi_requests[i].url, url))
+            return NULL;
       request = &stub_multi_requests[stub_multi_count++];
       memset(request, 0, sizeof(*request));
       strlcpy(request->method, method ? method : "GET",
@@ -139,10 +146,16 @@ static void *stub_record(const char *method, const char *url,
 
 /* A download to a staging file (cloud sync reads) is a GET
  * like any other here. */
+task_http_tap_t stub_tap;
+void          *stub_tap_data;
+
 void *task_push_http_download_staged_file(const char *url,
       const char *path, bool mute, const char *title, const char *headers,
+      task_http_tap_t tap, void *tap_data,
       retro_task_callback_t cb, void *user_data)
 {
+   stub_tap      = tap;
+   stub_tap_data = tap_data;
    (void)mute; (void)path; (void)title;
    return stub_record("GET", url, headers, 0, cb, user_data);
 }
@@ -160,8 +173,18 @@ void *task_push_http_transfer_with_content(const char *url,
       const char *content_type, bool mute, bool headers_accept_err,
       const char *headers, retro_task_callback_t cb, void *user_data)
 {
-   (void)content; (void)content_type; (void)mute; (void)headers_accept_err;
-   return stub_record(method, url, headers, content_len, cb, user_data);
+   stub_request_t *req = (stub_request_t*)stub_record(method, url, headers,
+         content_len, cb, user_data);
+   (void)mute; (void)headers_accept_err;
+   if (req)
+   {
+      size_t n = content_len < sizeof(req->body) - 1 ? content_len : sizeof(req->body) - 1;
+      strlcpy(req->type, content_type ? content_type : "", sizeof(req->type));
+      if (content)
+         memcpy(req->body, content, n);
+      req->body[content ? n : 0] = '\0';
+   }
+   return req;
 }
 
 /* Plays the socket: takes the body from the source a few bytes at a
@@ -174,11 +197,12 @@ void *task_push_http_transfer_with_source(const char *url,
 {
    stub_request_t *req;
    size_t got = 0;
-   (void)content_type; (void)mute; (void)headers_accept_err;
+   (void)mute; (void)headers_accept_err;
    req = (stub_request_t*)stub_record(method, url, headers, len,
          cb, user_data);
    if (!req)
       return NULL;
+   strlcpy(req->type, content_type ? content_type : "", sizeof(req->type));
    while (got + 1 < sizeof(req->body))
    {
       size_t  ask = sizeof(req->body) - 1 - got;
@@ -259,4 +283,11 @@ bool task_queue_push(retro_task_t *task)
    (void)task;
    unreachable("task_queue_push");
    return false;
+}
+
+/* The server is gone, by the driver's word */
+unsigned stub_silences;
+void cloud_sync_silent(void)
+{
+   stub_silences++;
 }

@@ -69,6 +69,7 @@ bool video_driver_get_video_output_size(unsigned *dims, char *d, size_t l)
 bool video_driver_get_viewport_info(void *vp) { (void)vp; return false; }
 void *video_state_get_ptr(void) { static char b[4096]; return b; }
 unsigned gfx_display_texture_filter(void) { return 0; }
+void gfx_display_flush_batch(void *p_disp) { (void)p_disp; }
 /* gfx_thumbnail_draw() reaches the display driver through this rather
  * than through one of the helpers, so it needs its own stub even
  * though nothing here draws.
@@ -574,6 +575,7 @@ uint32_t *rpdf_render_view(const rpdf_t *pdf, unsigned page,
       unsigned zoom, int *w, int *h)
 { (void)pdf; (void)page; (void)zoom; (void)w; (void)h; return NULL; }
 void *task_init(void) { return NULL; }
+void *task_init_with_state(size_t size) { (void)size; return NULL; }
 bool task_queue_push(void *t) { (void)t; return false; }
 uint8_t task_get_flags(void *t) { (void)t; return 0; }
 size_t task_image_source_size(void *t) { (void)t; return 0; }

@@ -497,8 +497,8 @@ d3d_fixture = d3d_fixture.replace("\nUPLOAD\n", function(d3d, "static void d3d12
 d3d_fixture = d3d_fixture.replace("\nFRAME\n", function(d3d, "static int d3d12_chain_history(") + function(d3d, "static bool d3d12_views_chain_frame("))
 
 metal = (root / "gfx/drivers/metal.m").read_text(encoding="utf-8")
-method = function(metal[metal.index("@implementation FrameView"):],
-    "- (void)renderExternalViewChain:")
+method = function(metal[metal.index("#pragma mark - the main view"):],
+    "static void metal_main_view_chain_render_external(")
 method = method[method.index("\n{"):]
 method = "static void metal_frame(FrameView *self,metal_view_chain_t *c,gpu *external,\n" \
     "      const struct retro_video_view *v,unsigned vp_dims,bool fresh)" + method
@@ -515,41 +515,37 @@ def replace_once(pattern, replacement):
 replace_once(r'\[MTLTextureDescriptor\s+texture2DDescriptorWithPixelFormat:src.pixelFormat\s+'
     r'width:v->width height:v->height mipmapped:NO\]',
     "new_descriptor(src->pixelFormat,v->width,v->height)")
-replace_once(r'\[MTLTextureDescriptor\s+texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Uint\s+'
-    r'width:v->width height:v->height mipmapped:NO\]',
-    "new_descriptor(MTLPixelFormatR16Uint,v->width,v->height)")
-method, count = re.subn(r'\[self _initTexture:([^\n]+?) withDescriptor:td\]', r'init_texture(\1,td)', method)
-assert count == 2
-replace_once(r'\[bce copyFromBuffer:_mem\[_pendingMem\].*?destinationOrigin:MTLOriginMake\(0, 0, 0\)\]',
-    "copy_buffer(bce,self->mem[self->pendingMem],dst)")
-replace_once(r'\[dst replaceRegion:MTLRegionMake2D\(0, 0, v->width, v->height\).*?bytesPerRow:_pendingPitch\]',
-    "replace_texture(dst,(const uint8_t*)self->pendingSrc + at)")
-replace_once(r'\[_context convertFormat:_format from:dst\s+to:(destination->view|c->engine.frame.texture\[0\].view)\]',
-    lambda m: 'convert_format(self->context,self->format,dst,' + m[1] + ')')
+method, count = re.subn(r'metal_main_view_init_texture\(view, ([^\n]+?), td\)', r'init_texture(\1,td)', method)
+assert count == 1
+replace_once(r'metal_main_view_write\(view, \(const uint8_t\*\)view->pending_src \+ at,\s+'
+    r'view->pending_pitch, dims, view->pending_mem,\s*view->pending_off \+ at,\s*destination->view\)',
+    "write_pixels(self->pendingMem >= 0 ? self->mem[self->pendingMem]\n"
+    "               : (const uint8_t*)self->pendingSrc + at,destination->view)")
 replace_once(r'\[bce copyFromTexture:src.*?toTexture:(destination->view|c->engine.frame.texture\[0\].view).*?destinationOrigin:MTLOriginMake\(0, 0, 0\)\]',
     lambda m: 'copy_texture(bce,src,' + m[1] + ')')
-replace_once(r'\[self _chainTargets:&c->engine width:v->width height:v->height\s+'
-    r'viewport:vp_dims hdr:\(external && _context.hdrEnabled\)\]',
-    "targets(&c->engine,v->width,v->height,vp_dims,external && self->context->hdrEnabled)")
-replace_once(r'\[self _chainFeedback:&c->engine\]', "chain_feedback(&c->engine)")
-replace_once(r'\[self _chainRender:&c->engine context:_context backBuffer:NO\]',
+replace_once(r'metal_main_view_chain_targets\(view, &c->engine, v->width,\s*v->height,\s*vp_dims,\s*'
+    r'\(external && view->context->hdr_enabled\)\)',
+    "targets(&c->engine,v->width,v->height,vp_dims,external && self->context->hdr_enabled)")
+replace_once(r'metal_engine_feedback_swap\(&c->engine\)', "chain_feedback(&c->engine)")
+replace_once(r'metal_main_view_chain_render\(view, &c->engine, NO\)',
     "chain_render(&c->engine,self->context,false)")
 method = method.replace("[cb blitCommandEncoder]", "encoder(cb)").replace(
-    "[_context.blitCommandBuffer blitCommandEncoder]", "encoder(self->context->blitCommandBuffer)")
+    "[metal_context_blit_command_buffer(view->context) blitCommandEncoder]", "encoder(self->context->blitCommandBuffer)")
 method = method.replace("[bce endEncoding]", "end_encoding(bce)").replace(
-    "[_context hdrMenuNits]", "self->context->menuNits")
+    "metal_context_hdr_menu_nits(view->context)", "self->context->menuNits")
 for field in ("engine", "shader", "context", "shaderEmitsHDR10", "shaderEmitsHDR16",
               "hdrPaperWhiteNits", "hdrExpandGamut", "pendingSrc", "pendingPitch", "pendingMem",
               "pendingOff", "format", "bpp", "memReader", "mem", "writtenSeen"):
-    method = re.sub(r'\b_' + field + r'\b', "self->" + field, method)
+    name = re.sub(r'(?<=[a-z0-9])([A-Z])', r'_\1', field).lower()
+    method = re.sub(r'\bview->' + name + r'\b', "self->" + field, method)
 method = method.replace("id<MTLTexture>", "gpu *")
-method = method.replace("self->context.", "self->context->").replace("td.usage", "td->usage")
+method = method.replace("self->context.", "self->context->").replace("td.usage", "td->usage").replace("td.storageMode", "td->storageMode")
 for name in ("front", "src", "external", "dst"):
     method = re.sub(r'\b' + name + r'\.(width|height|pixelFormat)\b', name + r'->\1', method)
 method = method.replace(".view.width", ".view->width").replace(".view.height", ".view->height")
 method = method.replace("id<MTLTexture>", "gpu *").replace("id<MTLBlitCommandEncoder>", "Encoder *")
 method = method.replace("id<MTLCommandBuffer>", "Command *").replace("MTLTextureDescriptor", "Descriptor")
-assert "[self " not in method and "[bce " not in method
+assert "view->context" not in method and "metal_main_view" not in method and "[bce " not in method
 
 planar = function(metal[metal.index("static enum video_texture_update metal_planar_encode("):],
     "static enum video_texture_update metal_planar_update(")
@@ -561,7 +557,7 @@ update = update.replace("(__bridge MetalDriver *)", "(MetalDriver *)").replace(
     "(__bridge Texture *)", "(Texture *)").replace("@autoreleasepool", "")
 update = update.replace("md.context", "md->context").replace("t.texture", "t->texture").replace(
     "t.staging.contents", "t->staging->contents").replace("t.staging.storageMode", "t->staging->storageMode")
-update = update.replace("md->context.blitCommandBuffer", "md->context->blitCommandBuffer")
+update = update.replace("metal_context_blit_command_buffer(md->context)", "md->context->blitCommandBuffer")
 update = re.sub(r'\[bce copyFromBuffer:t.staging.*?destinationOrigin:MTLOriginMake\(0, 0, 0\)\]',
     "copy_staging(bce,t->staging,off,tex)", update, flags=re.S)
 update = re.sub(r'\{\s*/\* The slot is free again.*?\[cb addCompletedHandler:.*?\}\];\s*\}',
@@ -593,7 +589,8 @@ typedef struct Texture Texture;
 typedef unsigned NSUInteger;
 typedef struct Command { int unused; } Command;
 typedef struct Encoder { int unused; } Encoder;
-typedef struct { unsigned format,width,height,usage; } Descriptor;
+typedef struct { unsigned format,width,height,usage,storageMode; } Descriptor;
+#define MTLStorageModePrivate 2
 #define MTLTextureUsageShaderRead 1
 #define MTLTextureUsageShaderWrite 2
 typedef struct { gpu *view;float4 size_data; } texture_t;
@@ -609,7 +606,6 @@ typedef struct {
 } engine_t;
 typedef struct {
    engine_t engine;
-   texture_t src16;
    gfx_media_history_t *media_history;
    Texture *media_owner;
    bool history_borrowed;
@@ -618,11 +614,11 @@ typedef struct {
    bool history_made;
    unsigned rt_frame_dims,rt_vp_dims;
 } metal_view_chain_t;
-typedef struct { bool hdrEnabled;float menuNits;Command *blitCommandBuffer; } Context;
+typedef struct { bool hdr_enabled;float menuNits;Command *blitCommandBuffer; } metal_context_t;
 typedef struct {
    engine_t engine;
    preset *shader;
-   Context *context;
+   metal_context_t *context;
    bool shaderEmitsHDR10,shaderEmitsHDR16,writtenSeen;
    float hdrPaperWhiteNits,hdrExpandGamut;
    const void *pendingSrc;
@@ -640,16 +636,12 @@ static Encoder *encoder(Command *cb)
 { static Encoder e;return cb && encoder_available ? &e : NULL; }
 static void copy_texture(Encoder *e,gpu *src,gpu *dst)
 { if(e) { dst->value=src->value;copies++; } }
-static void copy_buffer(Encoder *e,void *src,gpu *dst)
-{ if(e)dst->value=*(unsigned*)src; }
-static void replace_texture(gpu *dst,const void *src) { dst->value=*(const unsigned*)src; }
-static void convert_format(Context *ctx,unsigned format,gpu *src,gpu *dst)
-{ (void)ctx;(void)format;dst->value=src->value; }
+static void write_pixels(const void *src,gpu *dst) { dst->value=*(const unsigned*)src; }
 static void end_encoding(Encoder *e) { (void)e; }
 static void targets(engine_t *e,unsigned w,unsigned h,unsigned dims,bool hdr)
 { (void)e;(void)w;(void)h;(void)dims;(void)hdr; }
 static void chain_feedback(engine_t *e) { (void)e;feedbacks++; }
-static void chain_render(engine_t *e,Context *ctx,bool backbuffer)
+static void chain_render(engine_t *e,metal_context_t *ctx,bool backbuffer)
 { (void)ctx;(void)backbuffer;e->frame.valid=true;renders++; }
 typedef struct Staging { void *contents;unsigned storageMode; } Staging;
 #define TARGET_OS_OSX 1
@@ -667,10 +659,10 @@ struct Texture {
    int _stagingBusy[METAL_STAGING_SLOTS];
 };
 typedef struct { metal_view_chain_t *media_chain; } Views;
-typedef struct { Context *context; Views *views; } MetalDriver;
+typedef struct { metal_context_t *context; Views *views; } MetalDriver;
 enum video_texture_update { VIDEO_TEXTURE_UPDATE_DONE,VIDEO_TEXTURE_UPDATE_DROPPED,VIDEO_TEXTURE_UPDATE_REFUSED };
 static enum video_texture_update encode_result=VIDEO_TEXTURE_UPDATE_DONE;
-static enum video_texture_update metal_planar_encode(Context *ctx,Texture *t,gpu *dst,const void *image)
+static enum video_texture_update metal_planar_encode(metal_context_t *ctx,Texture *t,gpu *dst,const void *image)
 { (void)ctx;(void)t;(void)dst;(void)image;return encode_result; }
 struct texture_image { unsigned width,height;const void *pixels,*planar; };
 static gpu *metal_media_new_texture(gpu *src)
@@ -713,7 +705,7 @@ static void test_borrowed_pool(void)
    metal_view_chain_t c;
    Texture t,other;
    Command cb;
-   Context ctx={true,203,&cb};
+   metal_context_t ctx={true,203,&cb};
    Views views={&c};
    MetalDriver md={&ctx,&views};
    preset p={1,2};
@@ -800,7 +792,7 @@ int main(void)
    metal_view_chain_t c;
    Texture t,other;
    Command cb;
-   Context ctx={false,80,&cb};
+   metal_context_t ctx={false,80,&cb};
    MetalDriver md={&ctx,NULL};
    preset p={1,2};
    struct texture_image image;
@@ -840,7 +832,7 @@ int main(void)
    assert(draw(&self,&c,&t)); /* same handle address, newly created owner */
    t._mediaHistory.managed=false;
    for(i=0;i<6;i++)assert(draw(&self,&c,&t));
-   t._mediaHistory.managed=true;t.texture->width=160;t.texture->pixelFormat=2;ctx.hdrEnabled=true;
+   t._mediaHistory.managed=true;t.texture->width=160;t.texture->pixelFormat=2;ctx.hdr_enabled=true;
    for(i=0;i<5;i++)assert(draw(&self,&c,&t)==(i==0));
    assert(c.engine.frame.texture[0].view->width==160);
    assert(c.engine.frame.texture[0].view->pixelFormat==2);

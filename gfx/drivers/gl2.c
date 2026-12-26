@@ -43,7 +43,9 @@
 #include <encodings/utf.h>
 #include <compat/strl.h>
 #include <gfx/scaler/scaler.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
+#include "../common/hdr_readback.h"
+#include "../common/video_views_mvp.h"
 #include <formats/image.h>
 #include <streams/image_texture_file.h>
 #include <retro_inline.h>
@@ -55,6 +57,7 @@
 #include <gfx/gl_capabilities.h>
 #include <gfx/video_frame.h>
 #include <glsym/glsym.h>
+#include "../common/gl_capture.h"
 
 #include "../../configuration.h"
 #include "../../dynamic.h"
@@ -410,15 +413,27 @@ typedef struct __GLsync *GLsync;
 #endif
 #endif
 
-#if (!defined(HAVE_OPENGLES) || defined(HAVE_OPENGLES3))
-#ifdef GL_PIXEL_PACK_BUFFER
-#define HAVE_GL_ASYNC_READBACK
+#ifdef GL_RECORD_ASYNC
+/* A GLES 3 build may be given a GLES 2 context */
+static bool gl2_record_supported(const gl2_t *gl)
+{
+#ifdef HAVE_OPENGLES
+   return (gl->flags & GL2_FLAG_HAVE_SYNC) ? true : false;
+#else
+   (void)gl;
+   return true;
 #endif
-#endif
+}
 
-/* Forward declaration for lazy init in read_viewport */
-static bool gl2_init_pbo_readback(gl2_t *gl);
-static void gl2_free_pbo_readback(gl2_t *gl);
+/* The frames from here on are read into buffers for a recording */
+static void gl2_record_start(gl2_t *gl)
+{
+   if ((gl->flags & GL2_FLAG_PBO_READBACK_ENABLE) || !gl2_record_supported(gl))
+      return;
+   gl_record_start(&gl->record);
+   gl->flags |= GL2_FLAG_PBO_READBACK_ENABLE;
+}
+#endif
 
 #if defined(HAVE_PSGL)
 #define gl2_fb_texture_2d(a, b, c, d, e) glFramebufferTexture2DOES(a, b, c, d, e)
@@ -633,8 +648,6 @@ static const shader_backend_t *gl2_shader_ctx_drivers[] = {
 #endif
    NULL
 };
-
-static struct video_ortho default_ortho = {0, 1, 0, 1, -1, 1};
 
 /* Used for the last pass when rendering to the back buffer. */
 static const GLfloat vertexes_flipped[8] = {
@@ -1156,8 +1169,6 @@ static void gl2_draw_effect(gl2_t *gl, const struct gl2_effect *fx,
    if (prg->vertex_coord < 0)
       return;
    glUseProgram(prg->prog);
-   if (prg->mvp >= 0)
-      glUniformMatrix4fv(prg->mvp, 1, GL_FALSE, gl->mvp_no_rot.data);
    if (prg->time >= 0)
       glUniform1f(prg->time, p_disp->effect_time);
    if (prg->ribbon >= 0 && (fx->flags & GFX_EFFECT_RIBBON))
@@ -1216,7 +1227,7 @@ static void *gfx_display_gl2_effect_install(void *data,
    fx->flags = desc->flags;
    fx->is_cg = false;
 #ifdef HAVE_GLSL
-   if (gl_glsl_effect_compile(&fx->glsl, desc))
+   if (gl_glsl_effect_compile(&fx->glsl, desc, gl->mvp_no_rot.data))
    {
       gl->effect_count++;
       return fx;
@@ -1329,8 +1340,6 @@ static bool gfx_display_gl2_mesh_draw_static(void *data, unsigned video_dims,
       const gfx_display_mesh_t *mesh, const float *mvp,
       uintptr_t texture, const float *tint)
 {
-   /* The caller's MVP, read in place */
-   struct { const float *data; } user;
    math_matrix_4x4 out;
    gl2_t *gl = (gl2_t*)data;
    GLboolean blend;
@@ -1354,8 +1363,7 @@ static bool gfx_display_gl2_mesh_draw_static(void *data, unsigned video_dims,
       ibo = gl->meshes[slot].ibo;
    }
 
-   user.data = mvp;
-   matrix_4x4_multiply(out, gl->mvp_no_rot, user);
+   video_mvp_unit_mesh(out.data, mvp, 0);
 
    /* The whole display, as draw() sets it for a strip at the origin */
    glViewport(0, 0, VIDEO_SCALE_W(video_dims), VIDEO_SCALE_H(video_dims));
@@ -2149,35 +2157,14 @@ static bool gl2_recreate_fbo(
    return false;
 }
 
-static void gl2_set_projection(gl2_t *gl,
-      struct video_ortho *ortho, bool allow_rotate)
+/* The unit projection is independent of viewport dimensions. */
+static void gl2_update_rotation(gl2_t *gl)
 {
-   static math_matrix_4x4 rot     = {
-      { 0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   float radians, cosine, sine;
-
-   /* Calculate projection. */
-   matrix_4x4_ortho(gl->mvp_no_rot, ortho->left, ortho->right,
-         ortho->bottom, ortho->top, ortho->znear, ortho->zfar);
-
-   if (!allow_rotate)
-   {
-      gl->mvp = gl->mvp_no_rot;
-      return;
-   }
-
-   radians                 = M_PI * gl->rotation / 180.0f;
-   cosine                  = cosf(radians);
-   sine                    = sinf(radians);
-   MAT_ELEM_4X4(rot, 0, 0) = cosine;
-   MAT_ELEM_4X4(rot, 0, 1) = -sine;
-   MAT_ELEM_4X4(rot, 1, 0) = sine;
-   MAT_ELEM_4X4(rot, 1, 1) = cosine;
-   matrix_4x4_multiply(gl->mvp, rot, gl->mvp_no_rot);
+   float cosine, sine;
+   video_mvp_quarter_turn(gl->rotation / 90, &cosine, &sine);
+   video_mvp_affine(gl->mvp_rotated.data, gl->mvp_no_rot.data,
+         cosine, -sine, sine, cosine, 0, 0, 0);
+   gl->mvp = &gl->mvp_rotated;
 }
 
 static void gl2_set_viewport(gl2_t *gl,
@@ -2191,7 +2178,7 @@ static void gl2_set_viewport(gl2_t *gl,
          (gl->flags & GL2_FLAG_KEEP_ASPECT) ? true : false, false);
 
    glViewport(VIDEO_POS_X(gl->vp.pos), VIDEO_POS_Y(gl->vp.pos), VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_H(gl->vp.dims));
-   gl2_set_projection(gl, &default_ortho, allow_rotate);
+   gl->mvp = allow_rotate ? &gl->mvp_rotated : &gl->mvp_no_rot;
 
    /* Set last backbuffer viewport. */
    if (!force_full)
@@ -2287,7 +2274,7 @@ static GL2_NOINLINE void gl2_renderchain_render(
       gl->coords.vertices = 4;
 
       gl->shader->set_coords(gl->shader_data, &gl->coords);
-      gl->shader->set_mvp(gl->shader_data, &gl->mvp);
+      gl->shader->set_mvp(gl->shader_data, gl->mvp);
 
       glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
    }
@@ -2361,7 +2348,7 @@ static GL2_NOINLINE void gl2_renderchain_render(
    gl->coords.vertices  = 4;
 
    gl->shader->set_coords(gl->shader_data, &gl->coords);
-   gl->shader->set_mvp(gl->shader_data, &gl->mvp);
+   gl->shader->set_mvp(gl->shader_data, gl->mvp);
 
    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
@@ -3113,185 +3100,46 @@ static void gl2_renderchain_bind_prev_texture(
    }
 }
 
-#ifdef HAVE_GL_ASYNC_READBACK
-/* bgrx: write 32-bit BGRX (read_viewport_bgrx) instead of BGR24. */
-static bool gl2_read_pbo(gl2_t *gl, uint8_t *buffer, bool bgrx)
-{
-   const uint8_t *ptr = NULL;
-#ifdef HAVE_OPENGLES3
-   size_t num_pixels = VIDEO_SCALE_AREA(gl->vp.dims);
-#endif
-
-   /* Don't readback if we're in menu mode.
-    * We haven't buffered up enough frames yet, come back later. */
-   if (!gl->pbo_readback_valid[gl->pbo_readback_index])
-      return false;
-
-#ifdef GL2_HW_RING_SYNC
-   /* Four frames behind is usually done; when the GPU is further back
-    * than that the frame is left for the next readback rather than
-    * waited on in the map. */
-   if (gl->pbo_readback_sync[gl->pbo_readback_index])
-   {
-      GLsync sync = (GLsync)gl->pbo_readback_sync[gl->pbo_readback_index];
-      GLenum status = glClientWaitSync(sync, 0, 0);
-      if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
-         return false;
-      glDeleteSync(sync);
-      gl->pbo_readback_sync[gl->pbo_readback_index] = NULL;
-   }
-#endif
-
-   gl->pbo_readback_valid[gl->pbo_readback_index] = false;
-   glBindBuffer(GL_PIXEL_PACK_BUFFER,
-         gl->pbo_readback[gl->pbo_readback_index]);
-
-#ifdef HAVE_OPENGLES3
-   /* Slower path, but should work on all implementations at least. */
-   ptr        = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER,
-         0, num_pixels * sizeof(uint32_t), GL_MAP_READ_BIT);
-
-   if (ptr)
-   {
-      /* Clamp to the region glReadPixels actually wrote
-       * (see gl2_renderchain_readback). */
-      unsigned rb_w = MIN(VIDEO_SCALE_W(gl->vp.dims),
-            VIDEO_SCALE_W(gl->video_dims));
-      unsigned rb_h = MIN(VIDEO_SCALE_H(gl->vp.dims),
-            VIDEO_SCALE_H(gl->video_dims));
-      if (bgrx)
-         video_frame_copy_to_bgrx(buffer, VIDEO_SCALE_W(gl->vp.dims),
-               VIDEO_SCALE_H(gl->vp.dims), ptr, rb_w * 4, rb_w, rb_h, true);
-      else
-         video_frame_convert_rgba_to_bgr(
-               (const void*)ptr,
-               buffer,
-               rb_w * sizeof(uint32_t),
-               rb_w * 3,
-               rb_w,
-               rb_h);
-   }
-#else
-   ptr = (const uint8_t*)glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
-   if (ptr && bgrx)
-   {
-      /* Already BGRA (GL_BGRA readback): rows are copied as-is. */
-      unsigned rb_w = MIN(VIDEO_SCALE_W(gl->vp.dims),
-            VIDEO_SCALE_W(gl->video_dims));
-      unsigned rb_h = MIN(VIDEO_SCALE_H(gl->vp.dims),
-            VIDEO_SCALE_H(gl->video_dims));
-      video_frame_copy_to_bgrx(buffer, VIDEO_SCALE_W(gl->vp.dims),
-            VIDEO_SCALE_H(gl->vp.dims), ptr, rb_w * 4, rb_w, rb_h, false);
-   }
-   else if (ptr)
-   {
-      struct scaler_ctx *ctx = &gl->pbo_readback_scaler;
-      scaler_ctx_scale_direct(ctx, buffer, ptr);
-   }
-#endif
-
-   if (!ptr)
-   {
-      RARCH_ERR("[GL] Failed to map pixel unpack buffer.\n");
-      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-      return false;
-   }
-
-   if (!glUnmapBuffer(GL_PIXEL_PACK_BUFFER))
-   {
-      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-      return false;
-   }
-   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-   return true;
-}
-#endif
+static void gl2_capture_viewport(gl2_t *gl);
 
 static bool gl2_renderchain_read_viewport(
       gl2_t *gl,
       uint8_t *buffer, bool is_idle, bool bgrx)
 {
-   size_t num_pixels      = 0;
-
    if (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
       gl->ctx_driver->bind_hw_render(gl->ctx_data, false);
 
-#ifdef HAVE_GL_ASYNC_READBACK
-   /* Lazy init / reinit: (re)initialize PBO readback when recording
-    * starts after driver init, or when viewport dimensions change. */
-   if (  !(gl->flags & GL2_FLAG_PBO_READBACK_ENABLE)
-       || (unsigned)gl->pbo_readback_scaler.in_width  != VIDEO_SCALE_W(gl->vp.dims)
-       || (unsigned)gl->pbo_readback_scaler.in_height != VIDEO_SCALE_H(gl->vp.dims))
-   {
-      if (gl->flags & GL2_FLAG_GPU_RECORDING)
-      {
-         /* Tear down old PBO resources before reinitializing */
-         if (gl->flags & GL2_FLAG_PBO_READBACK_ENABLE)
-         {
-            gl2_free_pbo_readback(gl);
-         }
-         gl->flags |= GL2_FLAG_PBO_READBACK_ENABLE;
-         if (gl2_init_pbo_readback(gl))
-            RARCH_LOG("[GL] (Re)initialized async PBO readback for recording.\n");
-      }
-   }
-#endif
-
-   num_pixels             = VIDEO_SCALE_AREA(gl->vp.dims);
-
-#ifdef HAVE_GL_ASYNC_READBACK
+#ifdef GL_RECORD_ASYNC
+   if (gl->flags & GL2_FLAG_GPU_RECORDING)
+      gl2_record_start(gl);
    if (gl->flags & GL2_FLAG_PBO_READBACK_ENABLE)
    {
-      if (!gl2_read_pbo(gl, buffer, bgrx))
+      if (!gl_record_next(&gl->record, gl->vp.dims, buffer, bgrx))
          goto error;
    }
    else
 #endif
    {
-      /* Use slow synchronous readbacks. Use this with plain screenshots
-         as we don't really care about performance in this case. */
-
-      /* GLES2 only guarantees GL_RGBA/GL_UNSIGNED_BYTE
-       * readbacks so do just that.
-       * GLES2 also doesn't support reading back data
-       * from front buffer, so render a cached frame
-       * and have gl_frame() do the readback while it's
-       * in the back buffer.
-       *
-       * Keep codepath similar for GLES and desktop GL.
-       */
-      gl->readback_buffer_screenshot = malloc(num_pixels * sizeof(uint32_t));
-
-      if (!gl->readback_buffer_screenshot)
+      struct gl_capture shot;
+      if (!buffer || gl->capture)
          goto error;
-
-      if (!is_idle)
+      shot.buffer = buffer;
+      shot.dims   = gl->vp.dims;
+      shot.bgrx   = bgrx;
+      shot.done   = false;
+      shot.hdr    = NULL;
+      shot.light  = NULL;
+#ifdef GL_CAPTURE_LATER
+      shot.later  = NULL;
+#endif
+      gl->capture = &shot;
+      if (is_idle)
+         gl2_capture_viewport(gl);
+      else
          video_driver_cached_frame();
-
-      {
-         /* Clamp to the region glReadPixels actually wrote
-          * (see gl2_renderchain_readback). */
-         unsigned rb_w = MIN(VIDEO_SCALE_W(gl->vp.dims),
-               VIDEO_SCALE_W(gl->video_dims));
-         unsigned rb_h = MIN(VIDEO_SCALE_H(gl->vp.dims),
-               VIDEO_SCALE_H(gl->video_dims));
-         if (bgrx)
-            video_frame_copy_to_bgrx(buffer, VIDEO_SCALE_W(gl->vp.dims),
-                  VIDEO_SCALE_H(gl->vp.dims),
-                  (const uint8_t*)gl->readback_buffer_screenshot,
-                  rb_w * 4, rb_w, rb_h, true);
-         else
-            video_frame_convert_rgba_to_bgr(
-                  (const void*)gl->readback_buffer_screenshot,
-                  buffer,
-                  rb_w * sizeof(uint32_t),
-                  rb_w * 3,
-                  rb_w,
-                  rb_h);
-      }
-
-      free(gl->readback_buffer_screenshot);
-      gl->readback_buffer_screenshot = NULL;
+      gl->capture = NULL;
+      if (!shot.done)
+         goto error;
    }
 
    if (     (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
@@ -3547,23 +3395,24 @@ static void gl2_renderchain_copy_frame(
 }
 
 #if !defined(HAVE_OPENGLES2) && !defined(HAVE_PSGL)
-#define gl2_renderchain_bind_pbo(idx) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)idx)
 #define gl2_renderchain_unbind_pbo()  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
-#define gl2_renderchain_init_pbo(size, data) glBufferData(GL_PIXEL_PACK_BUFFER, size, (const GLvoid*)data, GL_STREAM_READ)
 #else
-#define gl2_renderchain_bind_pbo(idx)
 #define gl2_renderchain_unbind_pbo()
-#define gl2_renderchain_init_pbo(size, data)
 #endif
 
 static void gl2_renderchain_readback(
       gl2_t *gl,
-      void *chain_data,
-      unsigned alignment,
-      unsigned fmt, unsigned type,
-      void *src)
+      unsigned alignment, unsigned fmt, unsigned type,
+      struct gl_capture *shot)
 {
-   glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+   bool offscreen = gl->scrgb.active && gl->scrgb.fbo
+         && !gl->video_info.source_hdr10;
+#ifdef GL_CAPTURE_LATER
+   if (shot && shot->later && shot->later->hdr)
+      offscreen   = false;
+#endif
+   if (!shot)
+      glPixelStorei(GL_PACK_ALIGNMENT, alignment);
 #ifndef HAVE_OPENGLES
    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 #endif
@@ -3571,8 +3420,7 @@ static void gl2_renderchain_readback(
     * SDR capture, same as the glcore driver. Not under PQ content:
     * the offscreen then holds PQ, not a displayable SDR image, so
     * fall through to the backbuffer. */
-   if (gl->scrgb.active && gl->scrgb.fbo
-         && !gl->video_info.source_hdr10)
+   if (offscreen)
    {
       gl2_bind_fb(gl->scrgb.fbo);
 #ifndef HAVE_OPENGLES
@@ -3584,16 +3432,31 @@ static void gl2_renderchain_readback(
       glReadBuffer(GL_BACK);
 #endif
 
-   glReadPixels(
+   if (shot)
+      gl_capture_pixels(shot, gl->vp.pos, gl->vp.dims, gl->video_dims);
+   else
+      glReadPixels(
          (VIDEO_POS_X(gl->vp.pos) > 0) ? VIDEO_POS_X(gl->vp.pos) : 0,
          (VIDEO_POS_Y(gl->vp.pos) > 0) ? VIDEO_POS_Y(gl->vp.pos) : 0,
          MIN(VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_W(gl->video_dims)),
          MIN(VIDEO_SCALE_H(gl->vp.dims), VIDEO_SCALE_H(gl->video_dims)),
-         (GLenum)fmt, (GLenum)type, (GLvoid*)src);
+         (GLenum)fmt, (GLenum)type, NULL);
 
-   if (gl->scrgb.active && gl->scrgb.fbo
-         && !gl->video_info.source_hdr10)
+   if (offscreen)
       gl2_bind_fb(0);
+}
+
+static void gl2_capture_viewport(gl2_t *gl)
+{
+   gl2_renderchain_unbind_pbo();
+   if (gl->capture->hdr)
+   {
+      gl2_bind_fb(0);
+      gl_capture_hdr(gl->capture, gl->ctx_driver, gl->version_major,
+            gl->vp.pos, gl->vp.dims, gl->video_dims);
+      return;
+   }
+   gl2_renderchain_readback(gl, 0, 0, 0, gl->capture);
 }
 
 static void gl2_renderchain_fence_iterate(
@@ -3873,6 +3736,20 @@ static void gl2_free_overlay(gl2_t *gl)
    gl->overlay_tex_coord    = NULL;
    gl->overlay_color_coord  = NULL;
    gl->overlays             = 0;
+}
+
+#include "../overlay_rotation.h"
+
+static void gl2_overlay_vertex_rotate(void *data, unsigned image,
+      float x, float y, float w, float h, float radians)
+{
+   gl2_t *gl = (gl2_t*)data;
+   GLfloat *v;
+   if (!gl || !gl->overlay_vertex_coord || image >= gl->overlays)
+      return;
+   v = &gl->overlay_vertex_coord[image * 8];
+   overlay_rotate_quad(x, 1.0f - y, w, -h, radians,
+         v, v+1, v+2, v+3, v+4, v+5, v+6, v+7);
 }
 
 static void gl2_overlay_vertex_geom(void *data,
@@ -4413,7 +4290,7 @@ static void gl2_set_rotation(void *data, unsigned rotation)
       return;
 
    gl->rotation = 90 * rotation;
-   gl2_set_projection(gl, &default_ortho, true);
+   gl2_update_rotation(gl);
 }
 
 static void gl2_set_video_mode(void *data, unsigned dims,
@@ -4546,6 +4423,7 @@ static void gl2_init_textures(gl2_t *gl)
    GLenum texture_type = gl->texture_type;
    GLenum texture_fmt  = gl->texture_fmt;
 
+   gl->frame_held.held_src = NULL;
 #ifdef HAVE_PSGL
    if (!gl->pbo)
       glGenBuffers(1, &gl->pbo);
@@ -4777,72 +4655,35 @@ static INLINE void gl2_draw_texture(gl2_t *gl)
 }
 #endif
 
-static void gl2_pbo_async_readback(gl2_t *gl);
-
-/* The recording's per-frame async readback, or its teardown once
- * recording has stopped. skip_in_menu: don't read back while the menu
- * is drawn. */
+/* The frame drawn, for the recording, whose buffers go once it has
+ * stopped. skip_in_menu: not while the menu is drawn, for which the
+ * recording has the frame before it again. */
 static void gl2_record_readback(gl2_t *gl, bool skip_in_menu)
 {
+#ifdef GL_RECORD_ASYNC
+   int slot;
    if (!(gl->flags & GL2_FLAG_PBO_READBACK_ENABLE))
       return;
-
    if (!(gl->flags & GL2_FLAG_GPU_RECORDING))
    {
-      gl2_free_pbo_readback(gl);
+      gl_record_free(&gl->record);
       gl->flags &= ~GL2_FLAG_PBO_READBACK_ENABLE;
+      return;
    }
 #ifdef HAVE_MENU
-   else if (skip_in_menu && (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE))
-      ;
+   if (skip_in_menu && (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE))
+      return;
 #endif
-   else
-      gl2_pbo_async_readback(gl);
-}
-
-static void gl2_pbo_async_readback(gl2_t *gl)
-{
-#ifdef HAVE_OPENGLES
-   GLenum fmt  = GL_RGBA;
-   GLenum type = GL_UNSIGNED_BYTE;
-#else
-   GLenum fmt  = GL_BGRA;
-   GLenum type = GL_UNSIGNED_INT_8_8_8_8_REV;
+   /* What gl2_renderchain_readback() reads */
+   slot = gl_record_bind(&gl->record, VIDEO_SCALE_PACK(
+            MIN(VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_W(gl->video_dims)),
+            MIN(VIDEO_SCALE_H(gl->vp.dims), VIDEO_SCALE_H(gl->video_dims))));
+   if (slot < 0)
+      return;
+   gl2_renderchain_readback(gl, 4, GL_RECORD_FMT, GL_RECORD_TYPE, NULL);
+   gl_record_put(&gl->record, slot, gl->vp.dims,
+         (gl->flags & GL2_FLAG_HAVE_SYNC) ? true : false);
 #endif
-
-#if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
-   /* Resize the destination before issuing a copy at the new extent. */
-   if ((unsigned)gl->pbo_readback_scaler.in_width != VIDEO_SCALE_W(gl->vp.dims)
-         || (unsigned)gl->pbo_readback_scaler.in_height != VIDEO_SCALE_H(gl->vp.dims))
-   {
-      gl2_free_pbo_readback(gl);
-      if (!gl2_init_pbo_readback(gl))
-      {
-         gl->flags &= ~GL2_FLAG_PBO_READBACK_ENABLE;
-         return;
-      }
-   }
-#endif
-
-   gl2_renderchain_bind_pbo(
-         gl->pbo_readback[gl->pbo_readback_index]);
-   gl->pbo_readback_valid[gl->pbo_readback_index] = true;
-
-   gl2_renderchain_readback(gl, gl->renderchain_data,
-         gl2_get_alignment(VIDEO_SCALE_W(gl->vp.dims) * sizeof(uint32_t)),
-         fmt, type, NULL);
-   gl2_renderchain_unbind_pbo();
-
-#ifdef GL2_HW_RING_SYNC
-   if (gl->flags & GL2_FLAG_HAVE_SYNC)
-   {
-      if (gl->pbo_readback_sync[gl->pbo_readback_index])
-         glDeleteSync((GLsync)gl->pbo_readback_sync[gl->pbo_readback_index]);
-      gl->pbo_readback_sync[gl->pbo_readback_index] =
-            (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-   }
-#endif
-   gl->pbo_readback_index = (gl->pbo_readback_index + 1) & 3;
 }
 
 /* GLSL 1.20 scRGB encode: mirror of the glcore / hdr_sm5 SDR branch
@@ -6152,7 +5993,7 @@ static void *gl2_views_image_create(gl2_t *gl, unsigned s);
 #define VV_DRAW                         struct gl2_views_draw
 #define VV_DIRECT(p, d, v, r, c, n)     gl2_views_draw_direct(p, d, v, r, c, n)
 #define VV_PASS(p, d, f, r, c, a)       gl2_views_draw_pass(p, d, r, c, \
-      &(p)->mvp)
+      (p)->mvp)
 #define VV_COMPOSE(p, d, pl, r, c, ch, n, a) \
    gl2_views_compose(p, d, pl, r, c, ch, n, a)
 #define VV_ALPHA(p, d, a)               gl2_views_alpha(p, a)
@@ -6483,15 +6324,24 @@ static unsigned gl2_views_windows_images_wanted(const gl2_t *gl,
  * anaglyph is Dubois' least-squares red/cyan, interlaced takes even rows
  * from the left half, odd from the right. The UI layer is
  * premultiplied. */
+static const GLfloat gl2_views_uv[4]      = {0, 0, 1, 1};
+static const GLfloat gl2_views_uv_flip[4] = {0, 1, 1, 0};
+
 static const char gl2_views_vert_src[] =
    "attribute vec2 Pos;\n"
-   "attribute vec2 Tex;\n"
+   "uniform vec4 uUV;\n"
+   "#ifndef UPRIGHT\n"
    "uniform mat4 uMVP;\n"
+   "#endif\n"
    "varying vec2 vTex;\n"
    "void main()\n"
    "{\n"
+   "#ifdef UPRIGHT\n"
+   "   gl_Position = vec4(Pos * 2.0 - 1.0, 0.0, 1.0);\n"
+   "#else\n"
    "   gl_Position = uMVP * vec4(Pos, 0.0, 1.0);\n"
-   "   vTex = Tex;\n"
+   "#endif\n"
+   "   vTex = mix(uUV.xy, uUV.zw, Pos);\n"
    "}\n";
 
 static const char gl2_views_frag_head[] =
@@ -6619,8 +6469,11 @@ static bool gl2_views_program(gl2_t *gl, struct gl2_views_prog *p,
    bool core = (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE) ? true : false;
 
    src[0] = core ? gl2_views_vert_core : "";
-   src[1] = gl2_views_vert_src;
-   if (!(vs = gl2_scrgb_compile_stage(GL_VERTEX_SHADER, src, 2)))
+   /* Only rectangle and composition passes rotate or crop. */
+   src[1] = (p == &gl->views.rect || p == &gl->views.compose)
+      ? "" : "#define UPRIGHT\n";
+   src[2] = gl2_views_vert_src;
+   if (!(vs = gl2_scrgb_compile_stage(GL_VERTEX_SHADER, src, 3)))
       return false;
    src[0] = core ? gl2_views_frag_core : "";
    src[1] = gl2_views_frag_head;
@@ -6636,7 +6489,6 @@ static bool gl2_views_program(gl2_t *gl, struct gl2_views_prog *p,
    glAttachShader(p->prog, vs);
    glAttachShader(p->prog, fs);
    glBindAttribLocation(p->prog, 0, "Pos");
-   glBindAttribLocation(p->prog, 1, "Tex");
    glLinkProgram(p->prog);
    glDeleteShader(vs);
    glDeleteShader(fs);
@@ -6648,7 +6500,8 @@ static bool gl2_views_program(gl2_t *gl, struct gl2_views_prog *p,
       return false;
    }
    p->loc_mvp      = glGetUniformLocation(p->prog, "uMVP");
-   p->loc_tex      = glGetUniformLocation(p->prog, "uTex");
+   /* The sole sampler defaults to texture unit zero at link time. */
+   p->loc_uv       = glGetUniformLocation(p->prog, "uUV");
    p->loc_clamp    = glGetUniformLocation(p->prog, "uClamp");
    p->loc_height   = glGetUniformLocation(p->prog, "uHeight");
    p->loc_tex_size = glGetUniformLocation(p->prog, "uTexSize");
@@ -6782,6 +6635,9 @@ static void gl2_views_init(gl2_t *gl)
          && gl2_views_program(gl, &gl->views.anaglyph, anaglyph_f, 2)
          && gl2_views_program(gl, &gl->views.interlaced, interlaced_f, 1))
    {
+      glBindBuffer(GL_ARRAY_BUFFER, gl->views.vbo);
+      glBufferData(GL_ARRAY_BUFFER, sizeof(vertexes), vertexes, GL_STATIC_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER, 0);
       if (!gl2_views_program(gl, &gl->views.compose, compose_f, 4))
          RARCH_WARN("[GL] Views compose shader failed; blending disabled.\n");
       return;
@@ -6853,36 +6709,31 @@ static void gl2_views_gl_rect(const video_views_rect_t *r,
    out[3] = (GLint)VIDEO_SCALE_H(r->dims);
 }
 
-/* Draws the unit quad with p and mvp, sampling tex over tex_coords */
-static void gl2_views_quad(gl2_t *gl, const struct gl2_views_prog *p,
-      const math_matrix_4x4 *mvp, const GLfloat *tex_coords)
+/* The caller binds the program before setting any per-view uniforms.
+ * Only the two opposite texture corners vary between unit quads. */
+static void gl2_views_quad_begin(gl2_t *gl, const struct gl2_views_prog *p,
+      const math_matrix_4x4 *mvp, const GLfloat *uv)
 {
-   unsigned k;
-   GLfloat data[16];
-   for (k = 0; k < 4; k++)
-   {
-      data[k * 4 + 0] = vertexes[k * 2 + 0];
-      data[k * 4 + 1] = vertexes[k * 2 + 1];
-      data[k * 4 + 2] = tex_coords[k * 2 + 0];
-      data[k * 4 + 3] = tex_coords[k * 2 + 1];
-   }
-   glUseProgram(p->prog);
    if (p->loc_mvp >= 0)
       glUniformMatrix4fv(p->loc_mvp, 1, GL_FALSE, mvp->data);
-   if (p->loc_tex >= 0)
-      glUniform1i(p->loc_tex, 0);
+   glUniform4fv(p->loc_uv, 1, uv);
    glBindBuffer(GL_ARRAY_BUFFER, gl->views.vbo);
-   glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_STREAM_DRAW);
    glEnableVertexAttribArray(0);
-   glEnableVertexAttribArray(1);
-   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
-         (const GLvoid*)0);
-   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
-         (const GLvoid*)(2 * sizeof(GLfloat)));
-   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const GLvoid*)0);
+}
+
+static void gl2_views_quad_end(void)
+{
    glDisableVertexAttribArray(0);
-   glDisableVertexAttribArray(1);
    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+static void gl2_views_quad(gl2_t *gl, const struct gl2_views_prog *p,
+      const math_matrix_4x4 *mvp, const GLfloat *uv)
+{
+   gl2_views_quad_begin(gl, p, mvp, uv);
+   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   gl2_views_quad_end();
 }
 
 /* View @view of the frame over @dst, cut to @cut, as the stock shader
@@ -6895,7 +6746,7 @@ static void gl2_views_draw_direct(gl2_t *gl,
       bool nearest)
 {
    GLint vp[4], sc[4];
-   GLfloat coords[8];
+   GLfloat coords[4];
    GLint filter                     = nearest ? GL_NEAREST : GL_LINEAR;
    GLint min_filter                 = gl->tex_min_filter;
    GLint mag_filter                 = gl->tex_mag_filter;
@@ -6921,11 +6772,7 @@ static void gl2_views_draw_direct(gl2_t *gl,
    coords[0] = s0;
    coords[1] = t0;
    coords[2] = s1;
-   coords[3] = t0;
-   coords[4] = s0;
-   coords[5] = t1;
-   coords[6] = s1;
-   coords[7] = t1;
+   coords[3] = t1;
 
 #ifdef HAVE_GL_PLANAR
    /* gl_planar_load's */
@@ -6951,7 +6798,7 @@ static void gl2_views_draw_direct(gl2_t *gl,
       glUniform4f(gl->views.rect.loc_clamp,
             s0 + 0.5f / tw, MIN(t0, t1) + 0.5f / th,
             s1 - 0.5f / tw, MAX(t0, t1) - 0.5f / th);
-   gl2_views_quad(gl, &gl->views.rect, &gl->mvp, coords);
+   gl2_views_quad(gl, &gl->views.rect, gl->mvp, coords);
    glDisable(GL_SCISSOR_TEST);
    /* The frame's own, which a preset's first pass reads */
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
@@ -6997,7 +6844,7 @@ static void gl2_views_draw_image(gl2_t *gl,
    if (gl->views.rect.loc_clamp >= 0)
       glUniform4f(gl->views.rect.loc_clamp, 0.5f / w, 0.5f / h,
             1.0f - 0.5f / w, 1.0f - 0.5f / h);
-   gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, gl2_tex_coords);
+   gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, gl2_views_uv_flip);
    glDisable(GL_SCISSOR_TEST);
    glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
 }
@@ -7025,7 +6872,8 @@ static void gl2_views_fill(gl2_t *gl, const struct gl2_views_draw *d,
    {
       glViewport(sc[0], sc[1], sc[2], sc[3]);
       glBlendFunc(GL_ZERO, GL_ONE_MINUS_CONSTANT_ALPHA);
-      gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, tex_coords);
+      glUseProgram(gl->views.rect.prog);
+      gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, gl2_views_uv);
       glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
    }
    glDisable(GL_SCISSOR_TEST);
@@ -7209,7 +7057,7 @@ static bool gl2_views_copy_into(gl2_t *gl, GLuint tex,
 static bool gl2_views_copy(gl2_t *gl, unsigned i,
       const struct retro_video_view *v, unsigned depth, bool fresh)
 {
-   GLfloat coords[8];
+   GLfloat coords[4];
    float top, bottom;
    float tw   = gl->tex_info.tex_size[0];
    float s0   = (float)v->x / tw;
@@ -7220,11 +7068,7 @@ static bool gl2_views_copy(gl2_t *gl, unsigned i,
    coords[0] = s0;
    coords[1] = top;
    coords[2] = s1;
-   coords[3] = top;
-   coords[4] = s0;
-   coords[5] = bottom;
-   coords[6] = s1;
-   coords[7] = bottom;
+   coords[3] = bottom;
    return gl2_views_copy_into(gl, tex, v, gl->tex_info.tex, coords, false);
 }
 
@@ -7417,42 +7261,6 @@ static GL2_NOINLINE void gl2_views_draw_pass(gl2_t *gl,
    glDisable(GL_SCISSOR_TEST);
 }
 
-/* The cut describes a rectangle after the turn, in normalized units. */
-static void gl2_views_member_mvp(const gl2_t *gl,
-      const video_views_placement_t *p, math_matrix_4x4 *mvp)
-{
-   static const float turn_xy[4][2] = {
-      { 1.0f, 0.0f }, { 0.0f, 1.0f }, { -1.0f, 0.0f }, { 0.0f, -1.0f }
-   };
-   unsigned turn = VIDEO_VIEWS_PLACEMENT_TURN(p->flags);
-   float t00     = turn_xy[turn][0];
-   float t01     = -turn_xy[turn][1];
-   float t03     = 0.0f;
-   float t10     = turn_xy[turn][1];
-   float t11     = turn_xy[turn][0];
-   float t13     = 0.0f;
-   unsigned col;
-
-   if (p->flags & VIDEO_VIEWS_PLACEMENT_CUT)
-   {
-      t00 /= p->src.width;
-      t01 /= p->src.width;
-      t10 /= p->src.height;
-      t11 /= p->src.height;
-      t03  = (1.0f - 2.0f * p->src.x) / p->src.width - 1.0f;
-      t13  = (2.0f * p->src.y - 1.0f) / p->src.height + 1.0f;
-   }
-   *mvp = gl->mvp_no_rot;
-   for (col = 0; col < 4; col++)
-   {
-      float x = MAT_ELEM_4X4(gl->mvp_no_rot, 0, col);
-      float y = MAT_ELEM_4X4(gl->mvp_no_rot, 1, col);
-      float w = MAT_ELEM_4X4(gl->mvp_no_rot, 3, col);
-      MAT_ELEM_4X4(*mvp, 0, col) = t00 * x + t01 * y + t03 * w;
-      MAT_ELEM_4X4(*mvp, 1, col) = t10 * x + t11 * y + t13 * w;
-   }
-}
-
 static GL2_NOINLINE void gl2_views_compose_draw(gl2_t *gl, GLuint target,
       GLuint src_tex, const GLfloat *coords, const float *clamp_v,
       const float *tex_size, const GLint *vp, const GLint *sc,
@@ -7554,9 +7362,11 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
    unsigned style               = layer ? VIDEO_VIEWS_PLACEMENT_BLEND(flags)
       : RETRO_VIDEO_SCREEN_BLEND_NONE;
    GLint vp[4], sc[4];
-   GLfloat coords[8];
+   GLfloat coords[4];
+   const GLfloat *uv = coords;
    float clamp_v[4], tex_size[4], opts[4];
-   math_matrix_4x4 mvp;
+   math_matrix_4x4 scratch;
+   const math_matrix_4x4 *mvp;
    GLuint src_tex;
    bool restore_frame_filter    = false;
 
@@ -7572,7 +7382,7 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
 
    gl2_views_gl_rect(dst, d->target_height, vp);
    gl2_views_gl_rect(cut, d->target_height, sc);
-   gl2_views_member_mvp(gl, p, &mvp);
+   mvp = video_views_member_mvp(&gl->mvp_no_rot, p, &scratch);
 
    if (chain)
    {
@@ -7587,7 +7397,7 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
 #endif
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
          }
-         gl2_views_draw_pass(gl, d, dst, cut, &mvp);
+         gl2_views_draw_pass(gl, d, dst, cut, mvp);
          if (member)
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
          return;
@@ -7616,16 +7426,12 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
          glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
          glClear(GL_COLOR_BUFFER_BIT);
          glDisable(GL_SCISSOR_TEST);
-         gl2_views_draw_pass(gl, &md, &mv, &mv, &mvp);
+         gl2_views_draw_pass(gl, &md, &mv, &mv, mvp);
 
          coords[0]   = 0.0f;
          coords[1]   = 0.0f;
          coords[2]   = u1;
-         coords[3]   = 0.0f;
-         coords[4]   = 0.0f;
-         coords[5]   = v1;
-         coords[6]   = u1;
-         coords[7]   = v1;
+         coords[3]   = v1;
          clamp_v[0]  = 0.5f / mw;
          clamp_v[1]  = 0.5f / mh;
          clamp_v[2]  = u1 - 0.5f / mw;
@@ -7649,7 +7455,7 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
    {
       src_tex              = gl->white_texture ? gl->white_texture : gl->tex_info.tex;
       restore_frame_filter = !gl->white_texture;
-      memcpy(coords, tex_coords, sizeof(coords));
+      uv = gl2_views_uv;
       clamp_v[0]  = 0.5f;
       clamp_v[1]  = 0.5f;
       clamp_v[2]  = 0.5f;
@@ -7664,7 +7470,7 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
       float tw = (float)VIDEO_SCALE_W(map->image_dims[p->view]);
       float th = (float)VIDEO_SCALE_H(map->image_dims[p->view]);
       src_tex  = (GLuint)map->image_tex[p->view];
-      memcpy(coords, gl2_tex_coords, sizeof(coords));
+      uv = gl2_views_uv_flip;
       clamp_v[0]  = 0.5f / tw;
       clamp_v[1]  = 0.5f / th;
       clamp_v[2]  = 1.0f - 0.5f / tw;
@@ -7698,11 +7504,7 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
       coords[0]   = s0;
       coords[1]   = t0;
       coords[2]   = s1;
-      coords[3]   = t0;
-      coords[4]   = s0;
-      coords[5]   = t1;
-      coords[6]   = s1;
-      coords[7]   = t1;
+      coords[3]   = t1;
       clamp_v[0]  = s0 + 0.5f / tw;
       clamp_v[1]  = MIN(t0, t1) + 0.5f / th;
       clamp_v[2]  = s1 - 0.5f / tw;
@@ -7721,8 +7523,8 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
       opts[2] = blank ? -1.0f
          : (float)(image && (map->image_argb & (1u << p->view)));
       opts[3] = (float)(!nearest);
-      gl2_views_compose_draw(gl, d->target, src_tex, coords, clamp_v,
-            tex_size, vp, sc, &mvp, !nearest, opts, restore_frame_filter);
+      gl2_views_compose_draw(gl, d->target, src_tex, uv, clamp_v,
+            tex_size, vp, sc, mvp, !nearest, opts, restore_frame_filter);
       return;
    }
 
@@ -7750,7 +7552,7 @@ static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
       glUseProgram(gl->views.rect.prog);
       if (gl->views.rect.loc_clamp >= 0)
          glUniform4fv(gl->views.rect.loc_clamp, 1, clamp_v);
-      gl2_views_quad(gl, &gl->views.rect, &mvp, coords);
+      gl2_views_quad(gl, &gl->views.rect, mvp, uv);
       glUseProgram(0);
       glDisable(GL_SCISSOR_TEST);
       if (restore_frame_filter)
@@ -8166,7 +7968,7 @@ static void gl2_views_image_draw(gl2_t *gl, struct gl2_views_draw *d,
       ready      = (!fresh && gl2_views_kept(gl, i, &v, depth))
          || gl2_views_copy_into(gl,
                gl2_views_slot(gl, i, &v, depth, fresh, false), &v,
-               picture, tex_coords, (map->image_argb & (1u << s)) != 0);
+               picture, gl2_views_uv, (map->image_argb & (1u << s)) != 0);
       gl->views.image_copied[s]     = ready ? map->image_gen[s] : 0;
       gl->views.image_copied_tex[s] = ready ? picture : 0;
       /* Kept for many draws: each copy sampled as this one asks */
@@ -8577,7 +8379,7 @@ static void gl2_views_render(gl2_t *gl,
       if (p->loc_height >= 0)
          glUniform1f(p->loc_height,
                (float)VIDEO_SCALE_H(layout->canvas_dims));
-      gl2_views_quad(gl, p, &gl->mvp_no_rot, tex_coords);
+      gl2_views_quad(gl, p, &gl->mvp_no_rot, gl2_views_uv);
    }
    else if (views_unorm)
    {
@@ -8587,7 +8389,8 @@ static void gl2_views_render(gl2_t *gl,
       glDisable(GL_BLEND);
       glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
       glBindTexture(GL_TEXTURE_2D, gl->views.stack_canvas.tex);
-      gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, tex_coords);
+      glUseProgram(gl->views.layer.prog);
+      gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, gl2_views_uv);
    }
 
    /* The frame's program, as the frame's own draw leaves it */
@@ -8648,14 +8451,17 @@ static void gl2_views_ui_end(gl2_t *gl, video_frame_info_t *video_info)
    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
    glBlendEquation(GL_FUNC_ADD);
    glBindTexture(GL_TEXTURE_2D, gl->views.ui.tex);
+   glUseProgram(gl->views.layer.prog);
+   gl2_views_quad_begin(gl, &gl->views.layer, &gl->mvp_no_rot, gl2_views_uv);
    for (a = 0; a < layout->num_areas; a++)
    {
       GLint vp[4];
       gl2_views_gl_rect(&layout->areas[a],
             VIDEO_SCALE_H(video_info->dims), vp);
       glViewport(vp[0], vp[1], vp[2], vp[3]);
-      gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, tex_coords);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
    }
+   gl2_views_quad_end();
    glUseProgram(0);
    glDisable(GL_BLEND);
    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -8717,7 +8523,8 @@ static void gl2_window_ui_quad(gl2_t *gl, unsigned dims)
    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
    glBlendEquation(GL_FUNC_ADD);
    glBindTexture(GL_TEXTURE_2D, gl->windows.ui.tex);
-   gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, tex_coords);
+   glUseProgram(gl->views.layer.prog);
+   gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, gl2_views_uv);
    glUseProgram(0);
    glDisable(GL_BLEND);
    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -8867,8 +8674,7 @@ static void gl2_window_ui_direct(gl2_t *gl, video_frame_info_t *video_info,
 {
    video_views_ui_dims_t saved;
    struct video_viewport vp    = gl->vp;
-   math_matrix_4x4 mvp         = gl->mvp;
-   math_matrix_4x4 mvp_no_rot  = gl->mvp_no_rot;
+   const math_matrix_4x4 *mvp  = gl->mvp;
    unsigned out_vp_dims        = gl->out_vp_dims;
    glDisable(GL_SCISSOR_TEST);
    video_views_ui_enter(&saved, &video_info->dims, &gl->video_dims, dims);
@@ -8878,7 +8684,6 @@ static void gl2_window_ui_direct(gl2_t *gl, video_frame_info_t *video_info,
    video_views_ui_leave(&saved, &video_info->dims, &gl->video_dims);
    gl->vp          = vp;
    gl->mvp         = mvp;
-   gl->mvp_no_rot  = mvp_no_rot;
    gl->out_vp_dims = out_vp_dims;
    glViewport(VIDEO_POS_X(gl->vp.pos), VIDEO_POS_Y(gl->vp.pos),
          VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_H(gl->vp.dims));
@@ -8990,7 +8795,7 @@ static void gl2_window_attach(gl2_t *gl, const video_windows_frame_t *f,
    {
       if (f)
       {
-         video_driver_close_windows(f, f->window_screens[w]);
+         video_driver_close_windows(f, f->window_places[w]);
          gl->windows.held.closed_edit[w] = f->settings[w].edit;
       }
       gl->windows.held.closed |= 1u << w;
@@ -8998,7 +8803,7 @@ static void gl2_window_attach(gl2_t *gl, const video_windows_frame_t *f,
    else
    {
       if (f)
-         video_driver_attach_windows(f->window_screens[w], f->retry);
+         video_driver_attach_windows(f->window_places[w], f->retry);
       gl->windows.held.failed |= 1u << w;
    }
    if (gl->windows.held.live & (1u << w))
@@ -9011,7 +8816,7 @@ static void gl2_window_request(gl2_t *gl, const video_windows_frame_t *f,
 {
    memset(out, 0, sizeof(*out));
    out->screen     = w;
-   out->screens    = f->window_screens[w] & ~(f->core.over | f->core.layer);
+   out->screens    = f->window_places[w] & ~(f->core.over | f->core.layer);
    out->generation = gl->windows.win[w].native.generation;
    out->settings   = f->settings[w];
    out->display    = f->display;
@@ -9460,6 +9265,7 @@ static bool gl2_frame(void *data, const void *frame,
    bool overlay_here                   = true;
 #endif
    bool movie_frame                    = false;
+   bool kept;
 #if defined(GL2_VIEWS) && defined(HAVE_VIDEO_WINDOWS)
    video_views_ui_dims_t window_ui_saved;
    unsigned window_ui_away             = 0;
@@ -9633,13 +9439,25 @@ static bool gl2_frame(void *data, const void *frame,
          gl2_set_viewport(gl, VIDEO_SCALE_PACK(width, height), false, true);
    }
 
-   if (frame)
-      gl->tex_index = ((gl->tex_index + 1) % gl->textures);
+   /* The cached frame redrawn: its texture still holds it. Not where
+    * the preset reads earlier frames, which a redraw moves on. */
+   kept = !video_info->views.num_views
+      && !(gl->flags & GL2_FLAG_HW_RENDER_FBO_INIT)
+      && !gl->shader->get_prev_textures(gl->shader_data)
+      && video_frame_held_is(&gl->frame_held, frame, dims, pitch,
+            video_info);
+   if (frame && !kept)
+   {
+      gl->tex_index  = ((gl->tex_index + 1) % gl->textures);
+      gl->frame_held.held_src = NULL;
+   }
 
    glBindTexture(GL_TEXTURE_2D, gl->texture[gl->tex_index]);
 
    /* Can be NULL for frame dupe / NULL render. */
-   if (frame)
+   if (kept)
+      gl2_update_input_size(gl, frame_width, frame_height, pitch, true);
+   else if (frame)
    {
       if (!(gl->flags & GL2_FLAG_HW_RENDER_FBO_INIT))
       {
@@ -9650,8 +9468,16 @@ static bool gl2_frame(void *data, const void *frame,
             views_sw = frame;
          else
 #endif
-         gl2_renderchain_copy_frame(gl, chain, use_rgba,
-               frame, frame_width, frame_height, pitch);
+         {
+            gl2_renderchain_copy_frame(gl, chain, use_rgba,
+                  frame, frame_width, frame_height, pitch);
+            /* A frame lent by kms_frames is attached, not copied */
+#ifdef GL2_KMS_FRAMES
+            if (!gl->kms_frames)
+#endif
+               video_frame_held_set(&gl->frame_held, frame, dims, pitch,
+                     video_info);
+         }
       }
 
       /* No point regenerating mipmaps
@@ -9827,7 +9653,7 @@ pick_views:
    gl->coords.vertices  = 4;
 
    gl->shader->set_coords(gl->shader_data, &gl->coords);
-   gl->shader->set_mvp(gl->shader_data, &gl->mvp);
+   gl->shader->set_mvp(gl->shader_data, gl->mvp);
 
    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
@@ -10086,12 +9912,8 @@ pick_views:
    }
 
    /* Screenshots. */
-   if (gl->readback_buffer_screenshot)
-      gl2_renderchain_readback(gl,
-            chain,
-            4, GL_RGBA, GL_UNSIGNED_BYTE,
-            gl->readback_buffer_screenshot);
-
+   if (gl->capture)
+      gl2_capture_viewport(gl);
    else if (!video_info->record_game_only || gl->scrgb.active)
       gl2_record_readback(gl, !video_info->record_game_only);
 
@@ -10425,10 +10247,10 @@ static void gl2_free(void *data)
 
    scaler_ctx_gen_reset(&gl->scaler);
 
+#ifdef GL_RECORD_ASYNC
    if (gl->flags & GL2_FLAG_PBO_READBACK_ENABLE)
-   {
-      gl2_free_pbo_readback(gl);
-   }
+      gl_record_free(&gl->record);
+#endif
 
 #ifndef HAVE_OPENGLES
    if (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE)
@@ -10653,77 +10475,6 @@ static INLINE void gl2_set_texture_fmts(gl2_t *gl, bool rgb32)
 #endif
 }
 
-static void gl2_pbo_readback_free_syncs(gl2_t *gl)
-{
-#ifdef GL2_HW_RING_SYNC
-   int i;
-   for (i = 0; i < 4; i++)
-   {
-      if (gl->pbo_readback_sync[i])
-         glDeleteSync((GLsync)gl->pbo_readback_sync[i]);
-      gl->pbo_readback_sync[i] = NULL;
-   }
-#endif
-}
-
-static void gl2_free_pbo_readback(gl2_t *gl)
-{
-   gl2_pbo_readback_free_syncs(gl);
-   glDeleteBuffers(4, gl->pbo_readback);
-   scaler_ctx_gen_reset(&gl->pbo_readback_scaler);
-}
-
-static bool gl2_init_pbo_readback(gl2_t *gl)
-{
-#if !defined(HAVE_OPENGLES2) && !defined(HAVE_PSGL)
-   int i;
-
-   gl->pbo_readback_index = 0;
-   memset(gl->pbo_readback_valid, 0, sizeof(gl->pbo_readback_valid));
-   gl2_pbo_readback_free_syncs(gl);
-   glGenBuffers(4, gl->pbo_readback);
-
-   for (i = 0; i < 4; i++)
-   {
-      gl2_renderchain_bind_pbo(gl->pbo_readback[i]);
-      gl2_renderchain_init_pbo(VIDEO_SCALE_AREA(gl->vp.dims) * sizeof(uint32_t), NULL);
-   }
-   gl2_renderchain_unbind_pbo();
-
-   gl->pbo_readback_scaler.in_width  = VIDEO_SCALE_W(gl->vp.dims);
-   gl->pbo_readback_scaler.in_height = VIDEO_SCALE_H(gl->vp.dims);
-
-#ifndef HAVE_OPENGLES3
-   {
-      struct scaler_ctx *scaler = &gl->pbo_readback_scaler;
-      scaler->in_width          = VIDEO_SCALE_W(gl->vp.dims);
-      scaler->in_height         = VIDEO_SCALE_H(gl->vp.dims);
-      scaler->out_width         = VIDEO_SCALE_W(gl->vp.dims);
-      scaler->out_height        = VIDEO_SCALE_H(gl->vp.dims);
-      scaler->in_stride         = VIDEO_SCALE_W(gl->vp.dims) * sizeof(uint32_t);
-      scaler->out_stride        = VIDEO_SCALE_W(gl->vp.dims) * 3;
-      scaler->in_fmt            = SCALER_FMT_ARGB8888;
-      scaler->out_fmt           = SCALER_FMT_BGR24;
-      scaler->scaler_type       = SCALER_TYPE_POINT;
-
-      if (!scaler_ctx_gen_filter(scaler))
-      {
-         gl->flags             &= ~GL2_FLAG_PBO_READBACK_ENABLE;
-         RARCH_ERR("[GL] Failed to initialize pixel conversion for PBO.\n");
-         glDeleteBuffers(4, gl->pbo_readback);
-         return false;
-      }
-   }
-#endif
-
-   return true;
-#else
-   /* If none of these are bound, we have to assume
-    * we are not going to use PBOs */
-   return false;
-#endif
-}
-
 static const gfx_ctx_driver_t *gl2_get_context(gl2_t *gl)
 {
    const gfx_ctx_driver_t *gfx_ctx      = NULL;
@@ -10945,7 +10696,6 @@ static void *gl2_init(const video_info_t *video)
    unsigned full_x, full_y;
    unsigned shader_info_num;
    settings_t *settings                 = config_get_ptr();
-   bool video_gpu_record                = settings->bools.video_gpu_record;
    bool video_scale_integer             = settings->bools.video_scale_integer;
    int interval                         = 0;
    unsigned mip_level                   = 0;
@@ -10959,13 +10709,14 @@ static void *gl2_init(const video_info_t *video)
    const char *version                  = NULL;
    struct retro_hw_render_callback *hwr = NULL;
    char *error_string                   = NULL;
-   recording_state_t *recording_st      = recording_state_get_ptr();
    gl2_t *gl                            = (gl2_t*)calloc(1, sizeof(gl2_t));
    const gfx_ctx_driver_t *ctx_driver   = NULL;
 
    /* gl must exist before the context lookup writes its flags. */
    if (!gl)
       goto error;
+   video_mvp_unit(gl->mvp_no_rot.data, 0);
+   gl2_update_rotation(gl);
    retro_atomic_int_init(&gl->hw_ring, 0);
    if (!(ctx_driver = gl2_get_context(gl)))
       goto error;
@@ -11182,6 +10933,8 @@ static void *gl2_init(const video_info_t *video)
       }
    }
 
+   video_state_get_ptr()->local_memory_mb = gl_local_memory_mb();
+
    /* Block-compressed upload support, asked of the extension list once
     * here rather than walked again for every DDS image loaded */
    if (gl_check_capability(GL_CAPS_TEX_BC1))
@@ -11226,6 +10979,7 @@ static void *gl2_init(const video_info_t *video)
    }
    else
       gl->flags           &= ~GL2_FLAG_HAVE_FBO;
+   gl->planar_target       = (gl->flags & GL2_FLAG_HAVE_FBO) != 0;
 
    if (!gl2_resolve_extensions(gl, ctx_driver->ident, video))
       goto error;
@@ -11440,22 +11194,12 @@ static void *gl2_init(const video_info_t *video)
    }
 
 
-   /* Only bother with PBO readback if we're doing GPU recording.
-    * Check recording_st->enable and not
-    * driver.recording_data, because recording is
-    * not initialized yet.
-    */
-   if (  video_gpu_record
-      && recording_st->enable)
-   {
-      gl->flags |=  GL2_FLAG_PBO_READBACK_ENABLE;
-      if (gl2_init_pbo_readback(gl))
-      {
-         RARCH_LOG("[GL] Async PBO readback enabled.\n");
-      }
-   }
-   else
-      gl->flags &= ~GL2_FLAG_PBO_READBACK_ENABLE;
+#ifdef GL_RECORD_ASYNC
+   /* Enabled is what to ask for: the recording is not initialized yet */
+   if (     settings->bools.video_gpu_record
+         && recording_state_get_ptr()->enable)
+      gl2_record_start(gl);
+#endif
 
    if (!gl_check_error(&error_string))
    {
@@ -11516,8 +11260,7 @@ static bool gl2_alive(void *data)
    if (is_running_on_xbox())
    {
       /* Match the output res to the display resolution */
-      temp_dims  = VIDEO_SCALE_PACK(uwp_get_width(),
-            uwp_get_height());
+      temp_dims  = uwp_get_dims();
    }
 #endif
    if (quit)
@@ -11556,6 +11299,9 @@ static void gl2_update_tex_filter_frame(gl2_t *gl, bool video_smooth)
 
    if (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
       gl->ctx_driver->bind_hw_render(gl->ctx_data, false);
+
+   /* The mipmaps a preset asks for are made as a frame goes up */
+   gl->frame_held.held_src = NULL;
 
    if (!gl->shader->filter_type(gl->shader_data,
             1, &smooth))
@@ -11808,6 +11554,30 @@ static void gl2_viewport_info(void *data, struct video_viewport *vp)
    VIDEO_POS_PUT_Y(vp->pos, top_dist);
 }
 
+#ifdef GL_CAPTURE_LATER
+static void gl2_screenshot_bind(void *data, bool ours)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (     (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
+         && (ours || !gl2_core_context_is_mains(gl)))
+      gl->ctx_driver->bind_hw_render(gl->ctx_data, !ours);
+}
+
+static bool gl2_read_viewport_begin(void *data, video_readback_t *rb,
+      bool hdr)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl || !(gl->flags & GL2_FLAG_HAVE_SYNC))
+      return false;
+   /* What read_viewport_hdr has */
+   hdr = hdr && gl->scrgb.active && !gl->scrgb.pq_out;
+   if (hdr && gl->version_major < 3)
+      return false;
+   return gl_screenshot_begin(gl, gl->vp.dims, hdr, &gl->capture,
+         gl2_screenshot_bind, rb);
+}
+#endif
+
 static bool gl2_read_viewport(void *data, uint8_t *buffer, bool is_idle)
 {
    gl2_t *gl             = (gl2_t*)data;
@@ -11831,29 +11601,19 @@ static bool gl2_read_viewport_bgrx(void *data, uint8_t *buffer,
    return gl2_renderchain_read_viewport(gl, buffer, is_idle, true);
 }
 
-#if defined(HAVE_GL_ASYNC_READBACK) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+#ifdef GL_RECORD_ASYNC
+/* On the wrapper's thread, of the frames it has drawn */
 static bool gl2_record_read(void *data, uint8_t *buffer, bool bgrx,
       bool *bottom_up)
 {
    gl2_t *gl = (gl2_t*)data;
-   if (!gl || !VIDEO_SCALE_W(gl->vp.dims) || !VIDEO_SCALE_H(gl->vp.dims))
+   if (     !gl || !(gl->flags & GL2_FLAG_GPU_RECORDING)
+         || !VIDEO_SCALE_W(gl->vp.dims) || !VIDEO_SCALE_H(gl->vp.dims))
       return false;
-   if (     !(gl->flags & GL2_FLAG_PBO_READBACK_ENABLE)
-         || (unsigned)gl->pbo_readback_scaler.in_width != VIDEO_SCALE_W(gl->vp.dims)
-         || (unsigned)gl->pbo_readback_scaler.in_height != VIDEO_SCALE_H(gl->vp.dims))
-   {
-      if (gl->flags & GL2_FLAG_PBO_READBACK_ENABLE)
-      {
-         gl2_free_pbo_readback(gl);
-      }
-      gl->flags |= GL2_FLAG_PBO_READBACK_ENABLE;
-      if (!gl2_init_pbo_readback(gl))
-         gl->flags &= ~GL2_FLAG_PBO_READBACK_ENABLE;
-      return false;
-   }
    /* glReadPixels returns the bottom row first, in either format. */
    *bottom_up = true;
-   return gl2_read_pbo(gl, buffer, bgrx);
+   gl2_record_start(gl);
+   return gl_record_newest(&gl->record, gl->vp.dims, buffer, bgrx);
 }
 #endif
 
@@ -12004,6 +11764,8 @@ static const video_overlay_interface_t gl2_overlay_interface = {
    gl2_overlay_vertex_geom,
    gl2_overlay_full_screen,
    gl2_overlay_set_alpha,
+   NULL,
+   gl2_overlay_vertex_rotate,
 };
 
 static void gl2_get_overlay_interface(void *data,
@@ -12763,7 +12525,7 @@ static uint32_t gl2_get_flags(void *data)
    BIT32_SET(flags, GFX_CTX_FLAGS_OVERLAY_BEHIND_MENU_SUPPORTED);
    /* The PBO readback, issued before the UI; under scRGB the image
     * only lands at the final composite */
-#ifdef HAVE_GL_ASYNC_READBACK
+#ifdef GL_RECORD_ASYNC
 #if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
    if (gl && !gl->scrgb.active)
 #endif
@@ -12821,8 +12583,7 @@ static bool gl2_supports_texture_format(void *data,
 #endif
       case TEXTURE_GPU_FORMAT_YUV420:
 #ifdef HAVE_GL_PLANAR
-         return gl && (gl->flags & GL2_FLAG_HAVE_FBO)
-            && GL_PLANAR_OK(&gl->planar);
+         return gl && gl->planar_target && GL_PLANAR_OK(&gl->planar);
 #else
          return false;
 #endif
@@ -13149,7 +12910,7 @@ static const video_poke_interface_t gl2_poke_interface = {
    NULL, /* import_texture */
 #endif
    NULL, /* get_last_present_sync */
-#if defined(HAVE_GL_ASYNC_READBACK) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+#ifdef GL_RECORD_ASYNC
    gl2_record_read,
 #else
    NULL, /* record_read */
@@ -13169,11 +12930,34 @@ static const video_poke_interface_t gl2_poke_interface = {
    false, /* texture_lend_per_write */
    NULL, /* driver_pacing_set */
    NULL, /* driver_pacing_wait */
-   NULL  /* driver_pacing_mark */
+   NULL, /* driver_pacing_mark */
+   NULL, /* prepare_import_texture */
+   NULL, /* frame_mem_map */
+   NULL, /* present_immediate */
+   NULL, /* hw_context_destroyed */
+   NULL, /* get_last_present_frame */
+#ifdef GL_CAPTURE_LATER
+   gl2_read_viewport_begin
+#else
+   NULL  /* read_viewport_begin */
+#endif
 };
 
 static void gl2_get_poke_interface(void *data,
-      const video_poke_interface_t **iface)     { *iface = &gl2_poke_interface; }
+      const video_poke_interface_t **iface)
+{
+#if defined(GL_RECORD_ASYNC) && defined(HAVE_OPENGLES)
+   if (data && !gl2_record_supported((const gl2_t*)data))
+   {
+      static video_poke_interface_t gles2_poke;
+      gles2_poke             = gl2_poke_interface;
+      gles2_poke.record_read = NULL;
+      *iface                 = &gles2_poke;
+      return;
+   }
+#endif
+   *iface = &gl2_poke_interface;
+}
 #ifdef HAVE_GFX_WIDGETS
 static bool gl2_gfx_widgets_enabled(void *data) { return true; }
 #endif
@@ -13194,33 +12978,8 @@ static bool gl2_focus(void *data)
    return true;
 }
 
-/* CPU-side scRGB -> PQ helpers; same (vulkan-verbatim) math as the
- * other drivers' native HDR read-backs. */
-static float gl2_hdr_pq_encode(float v)
-{
-   const float m1 = 0.1593017578125f, m2 = 78.84375f;
-   const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-   float yp;
-   if (v < 0.0f) v = 0.0f;
-   else if (v > 1.0f) v = 1.0f;
-   yp = powf(v, m1);
-   return powf((c1 + c2 * yp) / (1.0f + c3 * yp), m2);
-}
-
-static uint16_t gl2_hdr_scrgb_to_pq16(float scrgb)
-{
-   float nits = scrgb * 80.0f;
-   float pq;
-   if (nits < 0.0f) nits = 0.0f;
-   else if (nits > 10000.0f) nits = 10000.0f;
-   pq = gl2_hdr_pq_encode(nits / 10000.0f);
-   if (pq < 0.0f) pq = 0.0f;
-   else if (pq > 1.0f) pq = 1.0f;
-   return (uint16_t)(pq * 65535.0f + 0.5f);
-}
-
 /* Native (no tone-map) HDR read-back of the encoded FP16 scRGB
- * backbuffer, row by row as floats; GL rows arrive bottom-up matching
+ * backbuffer, in batches; GL rows arrive bottom-up matching
  * the 48-bit buffer convention. Metadata matches the shared scRGB
  * tagging (PQ transfer, BT.709 primaries, D65, measured cLLI,
  * 1000 / 0.001 nit mastering defaults). */
@@ -13228,91 +12987,38 @@ static bool gl2_read_viewport_hdr(void *data, uint16_t *buffer,
       bool is_idle, struct rpng_hdr_metadata *out_meta)
 {
    gl2_t *gl = (gl2_t*)data;
-   int      vp_x, vp_y;
-   unsigned w, h, x;
-   size_t   y;
-   float   *row;
-   float    max_cll  = 0.0f;
-   double   sum_fall = 0.0;
+   struct gl_capture shot;
+   hdr_readback_light_t light = {0};
 
    /* Reads the backbuffer as FP16 scRGB; a PQ one is not */
-   if (!gl || !(gl->scrgb.active) || gl->scrgb.pq_out || !buffer)
+   if (!gl || !(gl->scrgb.active) || gl->scrgb.pq_out)
+      return false;
+   if (!buffer)
+      return true;
+   if (gl->capture)
       return false;
 
-   if (!is_idle)
-      video_driver_cached_frame();
-
-   vp_x = (VIDEO_POS_X(gl->vp.pos) > 0) ? VIDEO_POS_X(gl->vp.pos) : 0;
-   vp_y = (VIDEO_POS_Y(gl->vp.pos) > 0) ? VIDEO_POS_Y(gl->vp.pos) : 0;
-   w    = MIN(VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_W(gl->video_dims));
-   h    = MIN(VIDEO_SCALE_H(gl->vp.dims), VIDEO_SCALE_H(gl->video_dims));
-   if (!w || !h)
-      return false;
-
-   row = (float*)malloc((size_t)w * 4 * sizeof(float));
-   if (!row)
-      return false;
-
-   gl2_bind_fb(0);
-   glPixelStorei(GL_PACK_ALIGNMENT, 4);
-#ifndef HAVE_OPENGLES
-   glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-   glReadBuffer(GL_BACK);
+   shot.buffer = NULL;
+   shot.dims   = gl->vp.dims;
+   shot.bgrx   = false;
+   shot.done   = false;
+   shot.hdr    = buffer;
+   shot.light  = &light;
+#ifdef GL_CAPTURE_LATER
+   shot.later  = NULL;
 #endif
-
-   for (y = 0; y < h; y++)
-   {
-      uint16_t *dst = buffer + y * (size_t)w * 3;
-      glReadPixels(vp_x, vp_y + (int)y, w, 1, GL_RGBA, GL_FLOAT, row);
-      for (x = 0; x < w; x++)
-      {
-         float r        = row[4 * x + 0];
-         float g        = row[4 * x + 1];
-         float b        = row[4 * x + 2];
-         float lvl;
-         dst[3 * x + 0] = gl2_hdr_scrgb_to_pq16(r);
-         dst[3 * x + 1] = gl2_hdr_scrgb_to_pq16(g);
-         dst[3 * x + 2] = gl2_hdr_scrgb_to_pq16(b);
-         lvl = r;
-         if (g > lvl)
-            lvl = g;
-         if (b > lvl)
-            lvl = b;
-         lvl *= 80.0f;
-         if (lvl < 0.0f)
-            lvl = 0.0f;
-         else if (lvl > 10000.0f)
-            lvl = 10000.0f;
-         if (lvl > max_cll)
-            max_cll = lvl;
-         sum_fall += lvl;
-      }
-   }
-
-   free(row);
+   gl->capture = &shot;
+   if (is_idle)
+      gl2_capture_viewport(gl);
+   else
+      video_driver_cached_frame();
+   gl->capture = NULL;
+   if (!shot.done)
+      return false;
 
    if (out_meta)
-   {
-      memset(out_meta, 0, sizeof(*out_meta));
-      out_meta->colour_primaries      = 1;  /* BT.709 (scRGB) */
-      out_meta->transfer_function     = 16; /* SMPTE ST 2084 (PQ) */
-      out_meta->matrix_coefficients   = 0;  /* RGB */
-      out_meta->video_full_range_flag = 1;
-      out_meta->max_cll               = max_cll;
-      out_meta->max_fall              = (float)(sum_fall
-            / ((double)w * (double)h));
-      out_meta->write_mdcv            = 1;
-      out_meta->primary_chromaticity[0][0] = 0.640f;
-      out_meta->primary_chromaticity[0][1] = 0.330f;
-      out_meta->primary_chromaticity[1][0] = 0.300f;
-      out_meta->primary_chromaticity[1][1] = 0.600f;
-      out_meta->primary_chromaticity[2][0] = 0.150f;
-      out_meta->primary_chromaticity[2][1] = 0.060f;
-      out_meta->white_point[0] = 0.3127f;
-      out_meta->white_point[1] = 0.3290f; /* D65 */
-      out_meta->max_luminance  = 1000.0f;
-      out_meta->min_luminance  = 0.001f;
-   }
+      hdr_readback_meta_scrgb(out_meta, &light, VIDEO_SCALE_W(shot.dims),
+            VIDEO_SCALE_H(shot.dims));
    return true;
 }
 

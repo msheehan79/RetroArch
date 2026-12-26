@@ -61,6 +61,221 @@ int main(int argc, char **argv)
    CHECK(rnfs_rename(c, "rnfs_repl.bin", "rnfs_old.bin") == 0, "rename over a file");
    CHECK(rnfs_stat(c, "rnfs_old.bin", &st) == 0 && st.size == 10, "rename replaced the target");
    CHECK(rnfs_stat(c, "rnfs_repl.bin", &st) != 0, "rename source gone");
+   /* A file in one request, where the server takes that, and what it is
+    * then: as a look says it is. In pieces it says so, too. */
+   {
+      static const size_t sizes[] = { 0, 1, 8191, RNFS_PUT_MAX };
+      static uint8_t data[RNFS_PUT_MAX];
+      struct rnfs_stat put;
+      size_t   k;
+      int      yes = 0;
+      for (i = 0; i < 4; i++)
+      {
+         uint8_t *to = rnfs_put_begin(c, "rnfs_put.bin", sizes[i]);
+         if (to)
+         {
+            uint32_t before = rnfs_get_call_count(c);
+            for (k = 0; k < sizes[i]; k++)
+               to[k] = (uint8_t)(k * 7 + i);
+            if (rnfs_put_end(c, &put) == 0)
+            {
+               yes++;
+               CHECK(rnfs_get_call_count(c) - before <= 1, "in one request");
+               CHECK(put.size == sizes[i] && !put.is_dir, "written");
+               CHECK(rnfs_stat(c, "rnfs_put.bin", &st) == 0 && st.size == sizes[i]
+                     && st.mtime == put.mtime && st.mtime_nsec == put.mtime_nsec, "as it is found to be");
+               f = rnfs_open(c, "rnfs_put.bin", RNFS_O_RDONLY);
+               CHECK(f && rnfs_read(c, f, data, sizeof(data)) == (int64_t)sizes[i]
+                     && rnfs_close(c, f) == 0, "read back");
+               for (k = 0; k < sizes[i]; k++)
+                  CHECK(data[k] == (uint8_t)(k * 7 + i), "its content");
+            }
+         }
+         f = rnfs_open(c, "rnfs_put.bin", RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC);
+         CHECK(f && (!sizes[i] || rnfs_write(c, f, big, 5) == 5), "written in pieces");
+         switch (rnfs_close_stat(c, f, &put))
+         {
+            case 0:
+               CHECK(rnfs_stat(c, "rnfs_put.bin", &st) == 0 && put.size == (sizes[i] ? 5u : 0u)
+                     && st.size == put.size && st.mtime == put.mtime
+                     && st.mtime_nsec == put.mtime_nsec, "closed, and as it is found to be");
+               break;
+            case 1:
+               printf("does not say what a closed file is\n");
+               break;
+            default:
+               CHECK(0, "close");
+         }
+      }
+      printf("files in one request: %d of 4\n", yes);
+      if (rnfs_put_begin(c, "no_such_dir/rnfs_put.bin", 1))
+         CHECK(rnfs_put_end(c, &put) == -1 && rnfs_get_status(c) == RNFS_STATUS_NOENT, "no directory for it");
+      if (rnfs_put_begin(c, "rnfs_put.bin", 7))
+         CHECK(rnfs_stat(c, "rnfs_put.bin", &st) == 0 && st.size == 5, "one that is not sent changes nothing");
+      CHECK(!rnfs_put_begin(c, "rnfs_put.bin", RNFS_PUT_MAX + 1), "nor does a large one go");
+      CHECK(rnfs_unlink(c, "rnfs_put.bin") == 0, "remove it");
+      /* deeper than the lookups that go with a request */
+      {
+         char deep[64] = "rnfs_deep", other[80];
+         for (i = 0; i < 7; i++)
+         {
+            CHECK(rnfs_mkdir(c, deep) == 0, "mkdir on the way down");
+            strcat(deep, "/d");
+         }
+         snprintf(other, sizeof(other), "%s2", deep);
+         f = rnfs_open(c, deep, RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC);
+         CHECK(f && rnfs_write(c, f, big, 9) == 9 && rnfs_close(c, f) == 0, "a file down there");
+         CHECK(rnfs_rename(c, deep, other) == 0 && rnfs_stat(c, other, &st) == 0 && st.size == 9
+               && rnfs_stat(c, deep, &st) != 0, "renamed");
+         CHECK(rnfs_rename(c, other, "rnfs_deep/up") == 0 && rnfs_stat(c, "rnfs_deep/up", &st) == 0, "and moved up");
+         CHECK(rnfs_unlink(c, "rnfs_deep/up") == 0, "and removed");
+      }
+   }
+
+   /* a file opened with what it has: none, some, and more than comes */
+   {
+      static const size_t sizes[] = { 0, 1, 65536, 65537, 3000001 };
+      uint8_t *want = (uint8_t*)malloc(2 * 3000002);
+      uint8_t *have = want + 3000002;
+      size_t   k, at;
+      CHECK(want, "memory");
+      for (k = 0; k < sizes[4]; k++)
+         want[k] = (uint8_t)((k * 2654435761u) >> 9);
+      for (i = 0; i < 5; i++)
+      {
+         struct rnfs_stat was;
+         const uint8_t   *data;
+         size_t           len;
+         f = rnfs_open(c, "rnfs_get.bin", RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC);
+         CHECK(f && (!sizes[i] || rnfs_write(c, f, want, sizes[i]) == (int64_t)sizes[i])
+               && rnfs_close(c, f) == 0 && rnfs_stat(c, "rnfs_get.bin", &was) == 0, "written");
+         /* and again, without waiting for each piece */
+         f = rnfs_open(c, "rnfs_get.bin", RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC);
+         CHECK(f, "create");
+         for (at = 0; at < sizes[i]; at += k)
+         {
+            uint8_t *to;
+            k = i == 3 ? 7001 : sizes[i] - at;
+            if (k > sizes[i] - at)
+               k = sizes[i] - at;
+            to = rnfs_write_place(c, f, &k);
+            CHECK(to && k, "a place for it");
+            memcpy(to, want + at, k);
+            CHECK(rnfs_write_send(c, f, k) == 0, "sent");
+         }
+         if (i & 1)
+            CHECK(rnfs_write_wait(c, f) == 0, "and written");
+         k = (size_t)rnfs_close_stat(c, f, &st);
+         CHECK((int)k >= 0 && rnfs_stat(c, "rnfs_get.bin", &was) == 0 && was.size == sizes[i], "closed");
+         CHECK((int)k == 1 || (st.size == was.size && st.mtime == was.mtime
+                  && st.mtime_nsec == was.mtime_nsec), "and as it is found to be");
+         f = rnfs_open_read(c, "rnfs_get.bin", &st, &data, &len);
+         CHECK(f && st.size == sizes[i] && st.mtime == was.mtime
+               && st.mtime_nsec == was.mtime_nsec && !st.is_dir, "opened, and what it is");
+         CHECK(len <= sizes[i], "with content");
+         if (len)
+            memcpy(have, data, len);
+         at = len;
+         while (at < sizes[i])
+         {
+            int64_t got = rnfs_read(c, f, have + at, sizes[i] - at);
+            CHECK(got > 0, "and the rest");
+            at += (size_t)got;
+         }
+         CHECK(!memcmp(want, have, sizes[i]) && rnfs_close(c, f) == 0, "its content");
+      }
+      free(want);
+      {
+         const uint8_t *data;
+         size_t         len;
+         CHECK(!rnfs_open_read(c, "no_such", &st, &data, &len)
+               && rnfs_get_status(c) == RNFS_STATUS_NOENT, "missing");
+         CHECK(!rnfs_open_read(c, "/", &st, &data, &len), "a directory");
+      }
+      CHECK(rnfs_unlink(c, "rnfs_get.bin") == 0, "remove it");
+   }
+
+   /* LINK gives a file a second name, and takes no other's */
+   CHECK(rnfs_stat(c, "rnfs_link.bin", &st) != 0, "no such name yet");
+   if (rnfs_link(c, "rnfs_old.bin", "rnfs_link.bin") == 0)
+   {
+      CHECK(rnfs_stat(c, "rnfs_link.bin", &st) == 0 && st.size == 10
+            && rnfs_stat(c, "rnfs_old.bin", &st) == 0 && st.size == 10, "both names");
+      CHECK(rnfs_link(c, "rnfs_test.bin", "rnfs_link.bin") != 0
+            && rnfs_get_status(c) == RNFS_STATUS_EXIST, "link onto a taken name is EXIST");
+      CHECK(rnfs_rename(c, "rnfs_test.bin", "rnfs_old.bin") == 0, "rename over one of the names");
+      CHECK(rnfs_stat(c, "rnfs_link.bin", &st) == 0 && st.size == 10, "the other name keeps the file");
+      CHECK(rnfs_rename(c, "rnfs_old.bin", "rnfs_test.bin") == 0
+            && rnfs_rename(c, "rnfs_link.bin", "rnfs_old.bin") == 0, "names as they were");
+      CHECK(rnfs_link(c, "no_such", "rnfs_link.bin") != 0
+            && rnfs_get_status(c) == RNFS_STATUS_NOENT, "link of a missing file is NOENT");
+      printf("hard links: yes\n");
+   }
+   else
+   {
+      CHECK(rnfs_get_status(c) != RNFS_STATUS_NONE, "a refused link has an answer");
+      printf("hard links: no (%u)\n", (unsigned)rnfs_get_status(c));
+   }
+   /* replaced, kept and removed only as it is known */
+   {
+      struct rnfs_stat was, other;
+      int i2, rc;
+      CHECK(rnfs_mkdir(c, "rnfs_s") == 0 && rnfs_mkdir(c, "rnfs_s/lock") == 0
+            && rnfs_mkdir(c, "rnfs_s/lock") != 0 && rnfs_get_status(c) == RNFS_STATUS_EXIST, "a lock");
+      CHECK(rnfs_rmdir(c, "rnfs_s/lock") == 0 && rnfs_stat(c, "rnfs_s/lock", &st) != 0, "and no more");
+      for (i2 = 0; i2 < 2; i2++)
+      {
+         f = rnfs_open(c, i2 ? "rnfs_s/new" : "rnfs_s/a", RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC);
+         CHECK(f && rnfs_write(c, f, big, 10 + i2) == 10 + i2 && rnfs_close(c, f) == 0, "a file");
+      }
+      CHECK(rnfs_stat(c, "rnfs_s/a", &was) == 0, "what it is");
+      other = was;
+      other.mtime_nsec ^= 1;
+      rc = rnfs_replace_same(c, "rnfs_s/new", "rnfs_s/a", "rnfs_s/kept", "rnfs_s/lock", &other);
+      if (rc > 0)
+         printf("replaces what is known: no\n");
+      else
+      {
+         CHECK(rc < 0 && rnfs_get_status(c) == RNFS_STATUS_NOT_SAME, "another by its date");
+         other = was;
+         other.size++;
+         CHECK(rnfs_replace_same(c, "rnfs_s/new", "rnfs_s/a", NULL, "rnfs_s/lock", &other) < 0
+               && rnfs_get_status(c) == RNFS_STATUS_NOT_SAME, "another by its size");
+         CHECK(rnfs_remove_same(c, "rnfs_s/a", NULL, "rnfs_s/lock", &other) < 0
+               && rnfs_get_status(c) == RNFS_STATUS_NOT_SAME, "nor is it removed");
+         CHECK(rnfs_replace_same(c, "rnfs_s/new", "rnfs_s/b", NULL, "rnfs_s/lock", &was) < 0
+               && rnfs_get_status(c) == RNFS_STATUS_NOENT, "none");
+         CHECK(rnfs_mkdir(c, "rnfs_s/lock") == 0
+               && rnfs_replace_same(c, "rnfs_s/new", "rnfs_s/a", NULL, "rnfs_s/lock", &was) < 0
+               && rnfs_get_status(c) == RNFS_STATUS_LOCKED
+               && rnfs_rmdir(c, "rnfs_s/lock") == 0, "locked, and the lock is left alone");
+         CHECK(rnfs_stat(c, "rnfs_s/a", &st) == 0 && st.size == 10 && rnfs_stat(c, "rnfs_s/new", &st) == 0
+               && rnfs_stat(c, "rnfs_s/kept", &st) != 0 && rnfs_stat(c, "rnfs_s/lock", &st) != 0, "all as it was");
+         CHECK(rnfs_replace_same(c, "rnfs_s/no", "rnfs_s/a", "rnfs_s/kept", "rnfs_s/lock", &was) < 0
+               && rnfs_get_status(c) != RNFS_STATUS_NOENT
+               && rnfs_stat(c, "rnfs_s/kept", &st) != 0 && rnfs_stat(c, "rnfs_s/lock", &st) != 0
+               && rnfs_stat(c, "rnfs_s/a", &st) == 0, "nothing to replace it with, and nothing left of that");
+         CHECK(rnfs_replace_same(c, "rnfs_s/new", "rnfs_s/a", "rnfs_s/kept", "rnfs_s/lock", &was) == 0
+               && rnfs_stat(c, "rnfs_s/a", &st) == 0 && st.size == 11
+               && rnfs_stat(c, "rnfs_s/kept", &other) == 0 && other.size == 10
+               && rnfs_stat(c, "rnfs_s/new", &other) != 0 && rnfs_stat(c, "rnfs_s/lock", &other) != 0, "replaced, and kept");
+         was = st;
+         f = rnfs_open(c, "rnfs_s/new", RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC);
+         CHECK(f && rnfs_close(c, f) == 0, "another");
+         CHECK(rnfs_replace_same(c, "rnfs_s/new", "rnfs_s/a", "rnfs_s/kept", "rnfs_s/lock", &was) < 0
+               && rnfs_get_status(c) == RNFS_STATUS_EXIST && rnfs_stat(c, "rnfs_s/lock", &st) != 0
+               && rnfs_stat(c, "rnfs_s/kept", &st) == 0 && st.size == 10, "a name that is taken");
+         CHECK(rnfs_remove_same(c, "rnfs_s/a", "rnfs_s/aside", "rnfs_s/lock", &was) == 0
+               && rnfs_stat(c, "rnfs_s/a", &st) != 0 && rnfs_stat(c, "rnfs_s/aside", &was) == 0, "set aside");
+         CHECK(rnfs_remove_same(c, "rnfs_s/aside", NULL, "rnfs_s/lock", &was) == 0
+               && rnfs_stat(c, "rnfs_s/aside", &st) != 0 && rnfs_stat(c, "rnfs_s/lock", &st) != 0, "removed");
+         CHECK(rnfs_unlink(c, "rnfs_s/kept") == 0, "tidy");
+         printf("replaces what is known: yes\n");
+      }
+      rnfs_unlink(c, "rnfs_s/new");
+      rnfs_unlink(c, "rnfs_s/a");
+      CHECK(rnfs_rmdir(c, "rnfs_s") == 0, "nothing is left in there");
+   }
    CHECK(rnfs_unlink(c, "rnfs_old.bin") == 0, "unlink replaced");
    /* A call that gets no answer must not report the status of the one
     * before it: callers read NOENT as \"the file is not there\". First

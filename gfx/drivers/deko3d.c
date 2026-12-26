@@ -33,7 +33,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __SWITCH2__
+#include <drako3d.h>
+#else
 #include <deko3d.h>
+#endif
+
 #include <switch.h>
 
 #ifdef HAVE_CONFIG_H
@@ -41,7 +46,9 @@
 #endif
 
 #include <encodings/utf.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
+#include "../common/switch_defines.h"
+#include "../common/video_mvp.h"
 #include <libretro_deko3d.h>
 
 #ifdef HAVE_MENU
@@ -50,6 +57,7 @@
 
 #include "../font_driver.h"
 #include "../video_driver.h"
+#include "../video_frame_held.h"
 #include "../gfx_display.h"
 #ifdef HAVE_GFX_WIDGETS
 #include "../gfx_widgets.h"
@@ -65,6 +73,11 @@
 #define DK3D_SW_SLOTS       (DK3D_MAX_FRAMES + 2)
 #define DK3D_FRAME_MEM_MAX  8
 #define DK3D_CMDMEM_SIZE    (256 * 1024)
+/* The scratch memory a warp has. The menu's music pipeline keeps arrays
+ * there, 5 KB on the Switch and 3.5 KB on the Switch 2, of which the
+ * library gives 2 KB unasked: warps wrote over each other's. In steps
+ * of 2 KB, as drako3d rounds what is between down. */
+#define DK3D_WARP_SCRATCH   (6 * 1024)
 #define DK3D_VBO_SIZE       (1024 * 1024)
 #define DK3D_HEAP_BLOCK     (16 * 1024 * 1024)
 #define DK3D_HEAP_BLOCKS    16
@@ -87,8 +100,12 @@
 #ifdef HAVE_SHADERPIPELINE
 #define DK3D_FX_MAX         16
 #define DK3D_FX_CODE        0x10000
-#define DK3D_FX_MESHES      4
 #endif
+
+/* Meshes kept on the GPU, and as many of the effects' positions */
+#define DK3D_MESHES         4
+/* The music visualizer's spectra: a row a frame of audio, in a ring */
+#define DK3D_MUSIC_DIMS     VIDEO_SCALE_PACK(484, 256)
 
 enum dk3d_blend
 {
@@ -136,6 +153,8 @@ typedef struct dk3d_tex
    uint16_t   desc;
    uint8_t    sampler;
    uint8_t    bpp;
+   uint8_t    music_head; /* a spectrum's row last drawn as the newest */
+   bool       bgra;
    bool       lent;
 } dk3d_tex_t;
 
@@ -154,15 +173,34 @@ typedef struct dk3d_fx
    DkShader fsh;
    unsigned flags;
 } dk3d_fx_t;
+#endif
 
-/* An effect mesh's positions where the GPU reads them */
+/* A mesh, or an effect mesh's positions, where the GPU reads it */
 typedef struct dk3d_mesh
 {
    DkMemBlock mem;
    uint32_t   id;
    unsigned   count;
 } dk3d_mesh_t;
-#endif
+
+/* The menu's programs, built with the driver */
+enum dk3d_shader
+{
+   DK3D_SHADER_MENU_V = 0,
+   DK3D_SHADER_MENU_F,
+   DK3D_SHADER_MESH_V,
+   DK3D_SHADER_MUSIC_V,
+   DK3D_SHADER_MUSIC_F,
+   DK3D_SHADER_LAST
+};
+
+/* The mesh programs' uniforms, std140 */
+typedef struct dk3d_mesh_ubo
+{
+   math_matrix_4x4 mvp;
+   float tint[4];
+   float music[8];
+} dk3d_mesh_ubo_t;
 
 typedef struct dk3d_frame
 {
@@ -171,12 +209,15 @@ typedef struct dk3d_frame
    DkCmdBuf       cmdbuf;
    DkMemBlock     cmd_mem;
    DkMemBlock     vbo_mem;
+   DkMemBlock     spill_mem;  /* vertices past vbo_mem, grown to fit */
    DkMemBlock     ubo_mem;
    dk3d_retire_t *retire;
    uint8_t       *vbo_cpu;
    DkGpuAddr      vbo_gpu;
    DkGpuAddr      ubo_gpu;
    uint32_t       vbo_off;
+   uint32_t       spill_off;
+   uint32_t       spill_size;
    unsigned       retire_count;
    unsigned       retire_cap;
    bool           done_valid;
@@ -210,6 +251,9 @@ typedef struct dk3d_src
 typedef struct dk3d
 {
    dk3d_frame_t      frames[DK3D_MAX_FRAMES];
+   /* Done with the last frame that read the image a core set under each
+    * sync index */
+   DkFence           hw_done[DK3D_MAX_FRAMES];
    dk3d_linear_t     sw[DK3D_SW_SLOTS];
    dk3d_linear_t     rgui[DK3D_SW_SLOTS];
    dk3d_linear_t     frame_mem[DK3D_FRAME_MEM_MAX];
@@ -220,13 +264,15 @@ typedef struct dk3d
    DkFence           hw_acquire;
    DkFence           last_done;
    DkImage           hw_img;
-   DkShader          vsh;
-   DkShader          fsh;
+   DkShader          shaders[DK3D_SHADER_LAST];
+   dk3d_mesh_t       meshes[DK3D_MESHES];
    struct retro_hw_render_interface_deko3d hw_iface;
    struct video_viewport vp;
    math_matrix_4x4   mvp_default;
    float             last_mvp[16];
    dk3d_src_t        last_src;
+   /* The frame it holds, for its redraws */
+   video_frame_held_t frame_held;
    dk3d_tex_t        blank;
    uint16_t          desc_free[DK3D_DESC_COUNT];
    NWindow          *win;
@@ -236,11 +282,11 @@ typedef struct dk3d
    DkMemBlock        shader_mem;
 #ifdef HAVE_SHADERPIPELINE
    dk3d_fx_t         fx[DK3D_FX_MAX];
-   dk3d_mesh_t       meshes[DK3D_FX_MESHES];
+   dk3d_mesh_t       fx_meshes[DK3D_MESHES];
    DkMemBlock        fx_mem;
    uint32_t          fx_used;
    unsigned          fx_count;
-   unsigned          mesh_next;
+   unsigned          fx_mesh_next;
 #endif
    DkMemBlock        desc_mem;
    DkMemBlock        sampler_mem;
@@ -258,9 +304,11 @@ typedef struct dk3d
    unsigned          scissor_dims;
    unsigned          hw_pos;
    unsigned          hw_dims;
+   unsigned          hw_index; /* the sync index a core is given */
    unsigned          num_swapchain;
    unsigned          num_frames;
    unsigned          cur;
+   unsigned          mesh_next;
    unsigned          swap_interval;
    unsigned          hard_sync_frames;
    unsigned          desc_free_count;
@@ -274,6 +322,7 @@ typedef struct dk3d
    dk3d_linear_t    *rgui_owner;
    int               blend;
    int               src_kind;
+   int               hw_slot;  /* the one hw_img was set under, or -1 */
    float             menu_alpha;
    bool              vsync;
    bool              smooth;
@@ -283,11 +332,13 @@ typedef struct dk3d
    bool              hard_sync;
    bool              hw_bottom_left;
    bool              hw_has_image;
+   bool              hw_new;   /* and no frame has shown it yet */
    bool              hw_has_acquire;
    bool              menu_enable;
    bool              menu_full_screen;
    bool              scissor_on;
    bool              draw_bound;
+   bool              menu_blend; /* between blend_begin and blend_end */
    bool              mvp_valid;
    bool              pending_barrier;
    bool              recording;
@@ -303,15 +354,36 @@ typedef struct dk3d_font
    unsigned                      tex_dims;
 } dk3d_font_t;
 
-/* The menu shaders: the GLSL beside it, compiled by uam into DKSH
- * (tools/gen_deko3d_shaders.sh) */
+/* The menu shaders: deko3d_shaders' GLSL, compiled by uam, or by uam2
+ * for the Switch 2, into DKSH (tools/gen_deko3d_shaders.sh) */
+#ifdef __SWITCH2__
+#include "drako3d_shaders/menu_dksh.h"
+#define DK3D_MENU_VSH  drako3d_menu_vsh_dksh
+#define DK3D_MENU_FSH  drako3d_menu_fsh_dksh
+#define DK3D_MESH_VSH  drako3d_mesh_vsh_dksh
+#define DK3D_MUSIC_VSH drako3d_music_vsh_dksh
+#define DK3D_MUSIC_FSH drako3d_music_fsh_dksh
+#else
 #include "deko3d_shaders/menu_dksh.h"
+#define DK3D_MENU_VSH  deko3d_menu_vsh_dksh
+#define DK3D_MENU_FSH  deko3d_menu_fsh_dksh
+#define DK3D_MESH_VSH  deko3d_mesh_vsh_dksh
+#define DK3D_MUSIC_VSH deko3d_music_vsh_dksh
+#define DK3D_MUSIC_FSH deko3d_music_fsh_dksh
+#endif
 
 /* (pos, uv, color) as the menu vertex shader reads them */
 static const DkVtxAttribState dk3d_menu_attribs[3] = {
    { 0, 0,  0, DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0 },
    { 0, 0,  8, DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0 },
    { 0, 0, 16, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0 }
+};
+
+/* gfx_display_mesh_vertex_t: position, 1/65535ths, colour bytes */
+static const DkVtxAttribState dk3d_mesh_attribs[3] = {
+   { 0, 0,  0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 },
+   { 0, 0, 12, DkVtxAttribSize_2x16, DkVtxAttribType_Unorm, 0 },
+   { 0, 0, 16, DkVtxAttribSize_4x8,  DkVtxAttribType_Unorm, 0 }
 };
 
 static const float dk3d_default_vertices[8] = {
@@ -326,6 +398,20 @@ static const float dk3d_default_colors[16] = {
 };
 
 static gfx_ctx_driver_t dk3d_gfx_ctx;
+
+#ifdef __SWITCH2__
+/* What drako3d has the exit call, the devices there are, whether it may
+ * have the GPU open, and, on the thread that is in dkDeviceCreate, that
+ * it is: deko3d_library_release */
+static void (*dk3d_lib_exit)(void);
+static unsigned dk3d_lib_devices;
+static bool dk3d_lib_used;
+static __thread bool dk3d_lib_opening;
+#endif
+
+/* platform_switch.c */
+extern bool switch_ctx_get_metrics(void *data,
+      enum display_metric_types type, float *value);
 static font_renderer_t  deko3d_font;
 
 /* ---- memory ----------------------------------------------------------- */
@@ -333,9 +419,33 @@ static font_renderer_t  deko3d_font;
 static void dk3d_debug_cb(void *user, const char *context,
       DkResult result, const char *message)
 {
+   const char *result_str;
    (void)user;
-   RARCH_ERR("[deko3d] %s: %d %s\n", context ? context : "",
-         (int)result, message ? message : "");
+
+   switch (result)
+   {
+      case DkResult_Success:
+         result_str = "Success";
+         RARCH_LOG("[deko3d] %s: %s %s\n",
+               context ? context : "", result_str,
+               message ? message : "");
+         break;
+
+      case DkResult_Timeout:
+         result_str = "Timeout";
+         RARCH_WARN("[deko3d] %s: %s %s\n",
+               context ? context : "", result_str,
+               message ? message : "");
+         break;
+
+      case DkResult_Fail:
+      default:
+         result_str = "Fail";
+         RARCH_ERR("[deko3d] %s: %s (%d) %s\n",
+               context ? context : "", result_str,
+               (int)result, message ? message : "");
+         break;
+   }
 }
 
 static DkMemBlock dk3d_mem_new(DkDevice device, uint32_t size,
@@ -519,6 +629,7 @@ static void dk3d_slot_recycle(dk3d_t *dk, unsigned i)
    f->retire_count = 0;
    dkCmdBufClear(f->cmdbuf);
    f->vbo_off      = 0;
+   f->spill_off    = 0;
 }
 
 static bool dk3d_frames_init(dk3d_t *dk)
@@ -568,6 +679,8 @@ static void dk3d_frames_free(dk3d_t *dk)
          dkMemBlockDestroy(f->ubo_mem);
       if (f->vbo_mem)
          dkMemBlockDestroy(f->vbo_mem);
+      if (f->spill_mem)
+         dkMemBlockDestroy(f->spill_mem);
       if (f->cmd_mem)
          dkMemBlockDestroy(f->cmd_mem);
    }
@@ -577,8 +690,13 @@ static void dk3d_frames_free(dk3d_t *dk)
 
 static unsigned dk3d_mode_dims(int op_mode)
 {
+#ifdef __SWITCH2__
+   (void)op_mode;
+   return VIDEO_SCALE_PACK(1920, 1080);
+#else
    return op_mode == AppletOperationMode_Console
       ? VIDEO_SCALE_PACK(1920, 1080) : VIDEO_SCALE_PACK(1280, 720);
+#endif
 }
 
 static void dk3d_swapchain_free(dk3d_t *dk)
@@ -703,6 +821,8 @@ static void dk3d_linear_free(dk3d_linear_t *ring, unsigned n)
       }
 }
 
+/* Sampled, the image is as wide as its content; the 2D engine's reach
+ * the row's end, as a source rectangle may start past its first column */
 static void dk3d_linear_image(DkDevice device, DkImage *img,
       DkMemBlock mem, uint32_t offset, uint32_t pitch, unsigned dims,
       DkImageFormat fmt, unsigned bpp, uint32_t flags)
@@ -712,7 +832,8 @@ static void dk3d_linear_image(DkDevice device, DkImage *img,
    dkImageLayoutMakerDefaults(&lm, device);
    lm.flags         = DkImageFlags_PitchLinear | flags;
    lm.format        = fmt;
-   lm.dimensions[0] = pitch / bpp;
+   lm.dimensions[0] = (flags & DkImageFlags_Usage2DEngine)
+      ? pitch / bpp : VIDEO_SCALE_W(dims);
    lm.dimensions[1] = VIDEO_SCALE_H(dims);
    lm.pitchStride   = pitch;
    dkImageLayoutInitialize(&layout, &lm);
@@ -949,8 +1070,8 @@ static void dk3d_draw_bind(dk3d_t *dk)
    dk3d_barrier(dk);
    if (dk->draw_bound)
       return;
-   shaders[0] = &dk->vsh;
-   shaders[1] = &dk->fsh;
+   shaders[0] = &dk->shaders[DK3D_SHADER_MENU_V];
+   shaders[1] = &dk->shaders[DK3D_SHADER_MENU_F];
    dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
    dkCmdBufBindVtxAttribState(cmd, dk3d_menu_attribs, 3);
    vb.stride  = DK3D_VTX_FLOATS * sizeof(float);
@@ -1015,6 +1136,12 @@ static void dk3d_draw_mvp(dk3d_t *dk, const float *mvp)
    dk->mvp_valid = true;
 }
 
+/* The image row a span of @h rows starts at, @y up from the bottom */
+static int dk3d_row(const dk3d_t *dk, int y, unsigned h)
+{
+   return (int)VIDEO_SCALE_H(dk->surface_dims) - y - (int)h;
+}
+
 /* Viewport @pos/@dims bottom-up, and the scissor when one is set */
 static void dk3d_draw_rect(dk3d_t *dk, unsigned pos, unsigned dims)
 {
@@ -1026,7 +1153,8 @@ static void dk3d_draw_rect(dk3d_t *dk, unsigned pos, unsigned dims)
    {
       DkViewport vp;
       vp.x      = (float)VIDEO_POS_X(pos);
-      vp.y      = (float)VIDEO_POS_Y(pos);
+      vp.y      = (float)dk3d_row(dk, VIDEO_POS_Y(pos),
+            VIDEO_SCALE_H(dims));
       vp.width  = (float)VIDEO_SCALE_W(dims);
       vp.height = (float)VIDEO_SCALE_H(dims);
       vp.near   = 0.0f;
@@ -1054,7 +1182,7 @@ static void dk3d_draw_rect(dk3d_t *dk, unsigned pos, unsigned dims)
          x1 = x;
       if (y1 < y)
          y1 = y;
-      spos  = VIDEO_POS_PACK(x, (int)sh - y1);
+      spos  = VIDEO_POS_PACK(x, dk3d_row(dk, (int)sh - y1, y1 - y));
       sdims = VIDEO_SCALE_PACK(x1 - x, y1 - y);
    }
    else
@@ -1075,19 +1203,44 @@ static void dk3d_draw_rect(dk3d_t *dk, unsigned pos, unsigned dims)
    }
 }
 
-/* Room for @n vertices in the frame's vertex memory */
+/* @size bytes of the frame's vertex memory; what does not fit goes to a
+ * block that keeps the size the largest frame has needed */
+static uint8_t *dk3d_vbo_alloc(dk3d_t *dk, uint32_t size, DkGpuAddr *gpu)
+{
+   dk3d_frame_t *f = &dk->frames[dk->cur];
+   uint32_t off    = DK3D_ALIGN(f->vbo_off, 16);
+   if (off + size <= DK3D_VBO_SIZE)
+   {
+      f->vbo_off = off + size;
+      *gpu       = f->vbo_gpu + off;
+      return f->vbo_cpu + off;
+   }
+   off = DK3D_ALIGN(f->spill_off, 16);
+   if (off + size > f->spill_size)
+   {
+      uint32_t   grown = DK3D_ALIGN(off + size, DK3D_VBO_SIZE);
+      DkMemBlock mem   = dk3d_mem_new(dk->device, grown,
+            DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+      if (!mem)
+         return NULL;
+      /* This frame's draws may read the old one */
+      if (f->spill_mem)
+         dk3d_retire(dk, f->spill_mem, NULL);
+      f->spill_mem  = mem;
+      f->spill_size = grown;
+      off           = 0;
+   }
+   f->spill_off = off + size;
+   *gpu         = dkMemBlockGetGpuAddr(f->spill_mem) + off;
+   return (uint8_t*)dkMemBlockGetCpuAddr(f->spill_mem) + off;
+}
+
+/* Room for @n vertices */
 static float *dk3d_vtx_alloc(dk3d_t *dk, unsigned n, DkGpuAddr *gpu,
       uint32_t *bytes)
 {
-   dk3d_frame_t *f = &dk->frames[dk->cur];
-   uint32_t size   = n * DK3D_VTX_FLOATS * sizeof(float);
-   uint32_t off    = DK3D_ALIGN(f->vbo_off, 16);
-   if (off + size > DK3D_VBO_SIZE)
-      return NULL;
-   f->vbo_off = off + size;
-   *gpu       = f->vbo_gpu + off;
-   *bytes     = size;
-   return (float*)(f->vbo_cpu + off);
+   *bytes = n * DK3D_VTX_FLOATS * sizeof(float);
+   return (float*)dk3d_vbo_alloc(dk, *bytes, gpu);
 }
 
 static void dk3d_draw_vertices(dk3d_t *dk, DkPrimitive prim,
@@ -1217,6 +1370,7 @@ static uintptr_t dk3d_load_texture(void *video_data, void *data,
       dk->desc_free[dk->desc_free_count++] = (uint16_t)desc;
       return 0;
    }
+   t->bgra    = !img->supports_rgba;
    t->sampler = (     filter_type == TEXTURE_FILTER_NEAREST
                    || filter_type == TEXTURE_FILTER_MIPMAP_NEAREST)
       ? DK3D_SAMPLER_NEAREST : DK3D_SAMPLER_LINEAR;
@@ -1309,21 +1463,15 @@ static const float *gfx_display_dk3d_get_default_tex_coords(void)
 static void gfx_display_dk3d_blend_begin(void *data)
 {
    dk3d_t *dk = (dk3d_t*)data;
-   if (dk && dk->recording)
-   {
-      dk3d_draw_bind(dk);
-      dk3d_draw_blend(dk, DK3D_BLEND_ALPHA);
-   }
+   if (dk)
+      dk->menu_blend = true;
 }
 
 static void gfx_display_dk3d_blend_end(void *data)
 {
    dk3d_t *dk = (dk3d_t*)data;
-   if (dk && dk->recording)
-   {
-      dk3d_draw_bind(dk);
-      dk3d_draw_blend(dk, DK3D_BLEND_OFF);
-   }
+   if (dk)
+      dk->menu_blend = false;
 }
 
 static void gfx_display_dk3d_scissor_begin(void *data, unsigned video_dims,
@@ -1391,14 +1539,152 @@ static void gfx_display_dk3d_draw(gfx_display_ctx_draw_t *draw,
    if (t)
       t->use_serial = dk->serial + 1;
    dk3d_draw_bind(dk);
-   if (dk->blend == DK3D_BLEND_UNSET)
-      dk3d_draw_blend(dk, DK3D_BLEND_OFF);
+   dk3d_draw_blend(dk, dk->menu_blend ? DK3D_BLEND_ALPHA : DK3D_BLEND_OFF);
    dk3d_draw_mvp(dk, draw->matrix_data
          ? (const float*)draw->matrix_data : dk->mvp_default.data);
    dk3d_draw_rect(dk, draw->pos, draw->dims);
    dk3d_draw_vertices(dk, DkPrimitive_TriangleStrip, gpu, bytes, n,
          t ? t->desc : DK3D_DESC_BLANK,
          t ? t->sampler : DK3D_SAMPLER_LINEAR);
+}
+
+/* ---- meshes ------------------------------------------------------------ */
+
+/* @mesh in one of @slots, made once: its vertices and then its indices,
+ * or only its positions. The oldest is let go of with the frame. */
+static const dk3d_mesh_t *dk3d_mesh_get(dk3d_t *dk, dk3d_mesh_t *slots,
+      unsigned *next, const gfx_display_mesh_t *mesh, bool positions)
+{
+   dk3d_mesh_t *m;
+   uint8_t *p;
+   unsigned i;
+   uint32_t vbytes = mesh->vertex_count * (positions
+         ? 2 * sizeof(float) : sizeof(gfx_display_mesh_vertex_t));
+   uint32_t ibytes = (!positions && mesh->indices)
+      ? mesh->index_count * sizeof(uint16_t) : 0;
+   for (i = 0; i < DK3D_MESHES; i++)
+      if (     slots[i].mem && slots[i].id == mesh->id
+            && slots[i].count == mesh->vertex_count)
+         return &slots[i];
+   m     = &slots[*next];
+   *next = (*next + 1) % DK3D_MESHES;
+   if (m->mem)
+      dk3d_retire(dk, m->mem, NULL);
+   if (!(m->mem = dk3d_mem_new(dk->device, vbytes + ibytes,
+               DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)))
+      return NULL;
+   p = (uint8_t*)dkMemBlockGetCpuAddr(m->mem);
+   memcpy(p, positions ? (const void*)mesh->positions
+         : (const void*)mesh->vertices, vbytes);
+   if (ibytes)
+      memcpy(p + vbytes, mesh->indices, ibytes);
+   m->id    = mesh->id;
+   m->count = mesh->vertex_count;
+   return m;
+}
+
+static bool gfx_display_dk3d_mesh_draw(void *data, unsigned video_dims,
+      const gfx_display_mesh_t *mesh, const float *mvp,
+      uintptr_t texture, const float *tint)
+{
+   dk3d_t *dk    = (dk3d_t*)data;
+   dk3d_tex_t *t = (dk3d_tex_t*)texture;
+   dk3d_mesh_ubo_t ubo;
+   DkShader const *shaders[2];
+   DkVtxBufferState vb;
+   DkPrimitive prim;
+   DkGpuAddr gpu;
+   DkResHandle handle;
+   DkCmdBuf cmd;
+   uint32_t vbytes;
+
+   if (!dk || !dk->recording || !mesh || !mesh->vertex_count)
+      return false;
+   if (mesh->music && (!t || t->dims != DK3D_MUSIC_DIMS))
+      return false;
+   vbytes = mesh->vertex_count * sizeof(gfx_display_mesh_vertex_t);
+   if (mesh->id)
+   {
+      const dk3d_mesh_t *m = dk3d_mesh_get(dk, dk->meshes,
+            &dk->mesh_next, mesh, false);
+      if (!m)
+         return false;
+      gpu = dkMemBlockGetGpuAddr(m->mem);
+   }
+   else
+   {
+      /* Streamed: written straight into the frame's vertex memory */
+      uint8_t *p = dk3d_vbo_alloc(dk, vbytes, &gpu);
+      if (!p || !gfx_display_mesh_stream_fill(
+               (const gfx_display_mesh_stream_t*)mesh->vertices,
+               mesh->vertex_count, (gfx_display_mesh_vertex_t*)p))
+         return false;
+   }
+
+   video_mvp_unit_mesh(ubo.mvp.data, mvp, 0);
+   memcpy(ubo.tint, tint, sizeof(ubo.tint));
+   if (mesh->music)
+   {
+      memcpy(ubo.music, mesh->music, sizeof(ubo.music));
+      ubo.music[7]  = t->bgra ? 1.0f : 0.0f;
+      t->music_head = (uint8_t)mesh->music[0];
+   }
+   if (t)
+      t->use_serial = dk->serial + 1;
+
+   dk3d_draw_bind(dk);
+   dk3d_draw_blend(dk, dk->menu_blend ? DK3D_BLEND_ALPHA : DK3D_BLEND_OFF);
+   cmd        = dk->frames[dk->cur].cmdbuf;
+   shaders[0] = &dk->shaders[mesh->music
+      ? DK3D_SHADER_MUSIC_V : DK3D_SHADER_MESH_V];
+   shaders[1] = &dk->shaders[mesh->music
+      ? DK3D_SHADER_MUSIC_F : DK3D_SHADER_MENU_F];
+   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+   dkCmdBufBindVtxAttribState(cmd, dk3d_mesh_attribs, 3);
+   vb.stride  = sizeof(gfx_display_mesh_vertex_t);
+   vb.divisor = 0;
+   dkCmdBufBindVtxBufferState(cmd, &vb, 1);
+   dkCmdBufBindVtxBuffer(cmd, 0, gpu, vbytes);
+   dkCmdBufPushConstants(cmd, dk->frames[dk->cur].ubo_gpu, DK3D_UBO_SIZE,
+         0, mesh->music ? sizeof(ubo) : sizeof(ubo.mvp) + sizeof(ubo.tint), &ubo);
+   handle = dkMakeTextureHandle(t ? t->desc : DK3D_DESC_BLANK,
+         t ? t->sampler : DK3D_SAMPLER_LINEAR);
+   dkCmdBufBindTexture(cmd, mesh->music ? DkStage_Vertex : DkStage_Fragment,
+         0, handle);
+   dk3d_draw_rect(dk, VIDEO_POS_PACK(0, 0), video_dims);
+   prim = (mesh->topology == GFX_MESH_TRIANGLE_STRIP)
+      ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles;
+   if (mesh->id && mesh->indices)
+   {
+      dkCmdBufBindIdxBuffer(cmd, DkIdxFormat_Uint16, gpu + vbytes);
+      dkCmdBufDrawIndexed(cmd, prim, mesh->index_count, 1, 0, 0, 0);
+   }
+   else
+      dkCmdBufDraw(cmd, prim, mesh->vertex_count, 1, 0, 0);
+   /* The menu's next draw binds its own pipeline and matrix */
+   dk->draw_bound = false;
+   return true;
+}
+
+/* A spectrum's row, written where it is sampled. The frames in flight
+ * read the 200 rows behind the head last drawn and the one after it; the
+ * new ones land up to 32 ahead, on rows no frame reads any more. Nearer
+ * than that, it waits for another frame. */
+static enum video_texture_update gfx_display_dk3d_music_upload(void *data,
+      uintptr_t texture, unsigned row, const void *pixels)
+{
+   dk3d_t *dk    = (dk3d_t*)data;
+   dk3d_tex_t *t = (dk3d_tex_t*)texture;
+   unsigned ahead;
+   if (     !dk || !t || !pixels || t->bpp != 4
+         || t->dims != DK3D_MUSIC_DIMS || row >= 256)
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   ahead = (row - t->music_head) & 255;
+   if ((ahead < 2 || ahead > 40) && !dk3d_tex_idle(dk, t))
+      return VIDEO_TEXTURE_UPDATE_DROPPED;
+   memcpy(t->cpu + row * t->pitch, pixels, VIDEO_SCALE_W(t->dims) * 4);
+   dk3d_tex_flush(dk, t, row, 1);
+   return VIDEO_TEXTURE_UPDATE_DONE;
 }
 
 #ifdef HAVE_SHADERPIPELINE
@@ -1408,8 +1694,7 @@ static void gfx_display_dk3d_draw(gfx_display_ctx_draw_t *draw,
  * header the Switch driver draws them from): programs appended to a
  * code block of their own, drawn over the effect mesh's positions -
  * kept on the GPU once per mesh - with the uniforms and blends the
- * other drivers give them. The origin is lower left, as GL's: GL's y
- * flips. */
+ * other drivers give them. The y flips are Vulkan's. */
 
 static uint32_t dk3d_le32(const uint8_t *p)
 {
@@ -1468,31 +1753,6 @@ static void *gfx_display_dk3d_effect_install(void *data,
    return fx;
 }
 
-/* @mesh's positions where the GPU reads them: made once per mesh, the
- * oldest let go of with the frame */
-static const dk3d_mesh_t *dk3d_fx_mesh(dk3d_t *dk,
-      const gfx_display_mesh_t *mesh)
-{
-   dk3d_mesh_t *m;
-   unsigned i;
-   for (i = 0; i < DK3D_FX_MESHES; i++)
-      if (     dk->meshes[i].mem && dk->meshes[i].id == mesh->id
-            && dk->meshes[i].count == mesh->vertex_count)
-         return &dk->meshes[i];
-   m             = &dk->meshes[dk->mesh_next];
-   dk->mesh_next = (dk->mesh_next + 1) % DK3D_FX_MESHES;
-   if (m->mem)
-      dk3d_retire(dk, m->mem, NULL);
-   if (!(m->mem = dk3d_mem_new(dk->device, mesh->vertex_count * 8,
-               DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)))
-      return NULL;
-   memcpy(dkMemBlockGetCpuAddr(m->mem), mesh->positions,
-         mesh->vertex_count * 8);
-   m->id    = mesh->id;
-   m->count = mesh->vertex_count;
-   return m;
-}
-
 static void gfx_display_dk3d_draw_pipeline(gfx_display_ctx_draw_t *draw,
       gfx_display_t *p_disp, void *data, unsigned video_dims)
 {
@@ -1541,12 +1801,13 @@ static void gfx_display_dk3d_draw_pipeline(gfx_display_ctx_draw_t *draw,
       u[0] = (float)VIDEO_SCALE_W(video_dims);
       u[1] = (float)VIDEO_SCALE_H(video_dims);
       u[2] = p_disp->effect_time;
-      u[3] = (fx->flags & GFX_EFFECT_YFLIP) ? 1.0f : 0.0f;
+      u[3] = (fx->flags & GFX_EFFECT_YFLIP) ? -1.0f : 1.0f;
       ubo  = u;
       nubo = 4;
       off  = 64;
    }
-   if (!(m = dk3d_fx_mesh(dk, mesh)))
+   if (!(m = dk3d_mesh_get(dk, dk->fx_meshes, &dk->fx_mesh_next, mesh,
+               true)))
       return;
    /* The frame's state, then the effect's over the menu's */
    dk3d_draw_bind(dk);
@@ -1618,16 +1879,18 @@ gfx_display_ctx_driver_t gfx_display_ctx_deko3d = {
    true,
    gfx_display_dk3d_scissor_begin,
    gfx_display_dk3d_scissor_end,
-   NULL, /* mesh_draw */
+   gfx_display_dk3d_mesh_draw,
    NULL, /* bloom_begin: no glow */
    NULL, /* bloom_end */
    NULL, /* bloom_composite */
 #ifdef HAVE_SHADERPIPELINE
    gfx_display_dk3d_effect_install,
 #else
-   NULL  /* effect_install */,
+   NULL, /* effect_install */
 #endif
-   NULL /* music_upload_row */,
+   NULL, /* media_shader_draw */
+   NULL, /* blur_rect */
+   gfx_display_dk3d_music_upload
 };
 
 /* ---- RGUI ------------------------------------------------------------- */
@@ -1755,7 +2018,6 @@ static void dk3d_draw_rgui(dk3d_t *dk)
    unsigned mw      = VIDEO_SCALE_W(l->dims);
    unsigned mh      = VIDEO_SCALE_H(l->dims);
    float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
-   float u1;
    DkGpuAddr gpu;
    uint32_t bytes;
    float *v;
@@ -1777,14 +2039,12 @@ static void dk3d_draw_rgui(dk3d_t *dk)
    }
    if (!(v = dk3d_vtx_alloc(dk, 4, &gpu, &bytes)))
       return;
-   /* The image is the pitch wide, the menu its width */
-   u1 = (float)mw / (float)(l->pitch / l->bpp);
    for (i = 0; i < 4; i++)
    {
       float *p = v + i * DK3D_VTX_FLOATS;
       p[0] = (i & 1) ? x1 : x0;
       p[1] = (i & 2) ? y1 : y0;
-      p[2] = (i & 1) ? u1 : 0.0f;
+      p[2] = (i & 1) ? 1.0f : 0.0f;
       p[3] = (i & 2) ? 0.0f : 1.0f;
       p[4] = 1.0f;
       p[5] = 1.0f;
@@ -1863,6 +2123,7 @@ static bool dk3d_font_upload(dk3d_font_t *f)
          dk3d_retire(dk, NULL, f->tex);
       if (!(t = dk3d_tex_new(dk, dims, DkImageFormat_R8_Unorm, 1, desc)))
       {
+         dk->desc_free[dk->desc_free_count++] = (uint16_t)desc;
          f->tex = NULL;
          return false;
       }
@@ -2107,6 +2368,9 @@ static void dk3d_hw_take(dk3d_t *dk, const struct retro_deko3d_image *img,
    {
       dk->hw_has_image   = false;
       dk->hw_has_acquire = false;
+      /* A repeated frame has nothing to show either */
+      if (dk->src_kind == DK3D_SRC_HW)
+         dk->src_kind    = DK3D_SRC_NONE;
       return;
    }
    dk->hw_img       = *img->image;
@@ -2123,14 +2387,34 @@ static void dk3d_hw_take(dk3d_t *dk, const struct retro_deko3d_image *img,
 static void dk3d_hw_set_image(void *handle,
       const struct retro_deko3d_image *image, const DkFence *acquire)
 {
-   if (handle)
-      dk3d_hw_take((dk3d_t*)handle, image, acquire);
+   dk3d_t *dk = (dk3d_t*)handle;
+   if (!dk)
+      return;
+   dk3d_hw_take(dk, image, acquire);
+   dk->hw_slot = dk->hw_has_image ? (int)dk->hw_index : -1;
+   dk->hw_new  = dk->hw_has_image;
+}
+
+/* After the submit of a frame whose fence is @done. The core's index
+ * moves on with its images, not with the frames: one that is shown
+ * again and again is read under none that the core is given. */
+static void dk3d_hw_advance(dk3d_t *dk, const DkFence *done)
+{
+   if (dk->src_kind != DK3D_SRC_HW || dk->hw_slot < 0)
+      return;
+   dk->hw_done[dk->hw_slot] = *done;
+   if (dk->hw_new)
+      dk->hw_index = (dk->hw_index + 1) % dk->num_frames;
+   /* Waited before retro_run renders into what the index names */
+   if (dk->hw_new || dk->hw_slot == (int)dk->hw_index)
+      dkFenceWait(&dk->hw_done[dk->hw_index], -1);
+   dk->hw_new = false;
 }
 
 static uint32_t dk3d_hw_get_sync_index(void *handle)
 {
    dk3d_t *dk = (dk3d_t*)handle;
-   return dk ? dk->cur : 0;
+   return dk ? dk->hw_index : 0;
 }
 
 static uint32_t dk3d_hw_get_sync_index_mask(void *handle)
@@ -2139,16 +2423,12 @@ static uint32_t dk3d_hw_get_sync_index_mask(void *handle)
    return dk ? (1u << dk->num_frames) - 1 : 0;
 }
 
-/* The slot being recorded was waited before retro_run: nothing left */
+/* It was waited before retro_run: nothing left */
 static void dk3d_hw_wait_sync_index(void *handle)
 {
    dk3d_t *dk = (dk3d_t*)handle;
-   dk3d_frame_t *f;
-   if (!dk)
-      return;
-   f = &dk->frames[dk->cur];
-   if (f->done_valid)
-      dkFenceWait(&f->done, -1);
+   if (dk)
+      dkFenceWait(&dk->hw_done[dk->hw_index], -1);
 }
 
 static bool dk3d_get_hw_render_interface(void *data,
@@ -2159,6 +2439,18 @@ static bool dk3d_get_hw_render_interface(void *data,
       return false;
    *iface = (const struct retro_hw_render_interface*)&dk->hw_iface;
    return true;
+}
+
+/* The core frees its images next, those of the frames still being drawn
+ * included: wait_sync_index() covers the current slot's alone */
+static void dk3d_hw_context_destroying(void *data)
+{
+   dk3d_t *dk = (dk3d_t*)data;
+   if (!dk)
+      return;
+   dk3d_hw_take(dk, NULL, NULL);
+   if (dk->queue)
+      dkQueueWaitIdle(dk->queue);
 }
 
 /* The threaded wrapper's ring: a slot's image and acquire fence copied
@@ -2222,7 +2514,7 @@ static void dk3d_set_viewport(void *data, unsigned dims,
    if (!dk)
       return;
    dk->vp.full_dims = dims;
-   /* The swapchain is shown flipped: blits land bottom-up */
+   /* Bottom-up: dk3d_row() has the image's rows */
    video_driver_update_viewport(&dk->vp, force_full, dk->keep_aspect,
          false);
    if (VIDEO_POS_X(dk->vp.pos) < 0)
@@ -2239,6 +2531,8 @@ static void dk3d_blit_content(dk3d_t *dk, const DkImage *dst,
    DkImageView sv, dv;
    DkImageRect sr, dr;
    DkImage img;
+   bool bottom_up = false;
+   int row;
    uint32_t flags = dk->smooth ? DkBlitFlag_FilterLinear
                                : DkBlitFlag_FilterNearest;
 
@@ -2249,8 +2543,7 @@ static void dk3d_blit_content(dk3d_t *dk, const DkImage *dst,
       sr.y      = VIDEO_SCALE_H(dk->hw_pos);
       sr.width  = VIDEO_SCALE_W(dk->hw_dims);
       sr.height = VIDEO_SCALE_H(dk->hw_dims);
-      if (!dk->hw_bottom_left)
-         flags |= DkBlitFlag_FlipY;
+      bottom_up = dk->hw_bottom_left;
    }
    else
    {
@@ -2262,13 +2555,16 @@ static void dk3d_blit_content(dk3d_t *dk, const DkImage *dst,
       sr.y      = 0;
       sr.width  = VIDEO_SCALE_W(src->dims);
       sr.height = VIDEO_SCALE_H(src->dims);
-      flags    |= DkBlitFlag_FlipY;
    }
+   if (bottom_up)
+      flags |= DkBlitFlag_FlipY;
    sr.z      = 0;
    sr.depth  = 1;
    dkImageViewDefaults(&dv, dst);
    dr.x      = (uint32_t)VIDEO_POS_X(dk->vp.pos);
-   dr.y      = (uint32_t)VIDEO_POS_Y(dk->vp.pos);
+   row       = dk3d_row(dk, VIDEO_POS_Y(dk->vp.pos),
+         VIDEO_SCALE_H(dk->vp.dims));
+   dr.y      = row > 0 ? (uint32_t)row : 0;
    dr.z      = 0;
    dr.width  = VIDEO_SCALE_W(dk->vp.dims);
    dr.height = VIDEO_SCALE_H(dk->vp.dims);
@@ -2315,12 +2611,16 @@ static bool dk3d_frame(void *data, const void *frame, unsigned dims,
     * a dupe shows the last again */
    if (frame == RETRO_HW_FRAME_BUFFER_VALID)
       dk->src_kind = dk->hw_has_image ? DK3D_SRC_HW : DK3D_SRC_NONE;
-   else if (frame && dims)
+   else if (frame && dims
+         && !(dk->src_kind == DK3D_SRC_LINEAR
+            && video_frame_held_is(&dk->frame_held, frame, dims, pitch,
+               video_info)))
    {
       if (dk3d_sw_source(dk, frame, dims, pitch, &src, &owner))
       {
          dk->src_kind = DK3D_SRC_LINEAR;
          dk->last_src = src;
+         video_frame_held_set(&dk->frame_held, frame, dims, pitch, video_info);
       }
    }
    src = dk->last_src;
@@ -2359,17 +2659,20 @@ static bool dk3d_frame(void *data, const void *frame, unsigned dims,
       dkCmdBufClearColorFloat(f->cmdbuf, 0, DkColorMask_RGBA,
             0.0f, 0.0f, 0.0f, 1.0f);
       if (dk->src_kind != DK3D_SRC_NONE)
-         dkCmdBufBarrier(f->cmdbuf, DkBarrier_Fragments,
+         dkCmdBufBarrier(f->cmdbuf, DkBarrier_Full,
                DkInvalidateFlags_Image);
    }
    if (dk->src_kind != DK3D_SRC_NONE)
    {
       dk3d_blit_content(dk, &dk->sc_images[slot], &src);
-      /* The 3D engine draws over what the 2D one wrote */
-      dkCmdBufBarrier(f->cmdbuf, DkBarrier_Fragments,
+      /* The 3D engine draws over what the 2D one wrote, and signals
+       * the frame's fence behind it: a full barrier is the one that
+       * has it wait for another engine */
+      dkCmdBufBarrier(f->cmdbuf, DkBarrier_Full,
             DkInvalidateFlags_Image);
    }
    dk->draw_bound = false;
+   dk->menu_blend = false;
 
 #ifdef HAVE_MENU
    if (dk->menu_enable && dk->rgui_last >= 0)
@@ -2424,8 +2727,8 @@ static bool dk3d_frame(void *data, const void *frame, unsigned dims,
          dkFenceWait(&w->done, -1);
    }
 
-   /* The next slot is waited now, before retro_run renders into what
-    * its sync index names */
+   dk3d_hw_advance(dk, &f->done);
+
    dk->cur = (dk->cur + 1) % dk->num_frames;
    dk3d_slot_recycle(dk, dk->cur);
    return true;
@@ -2433,40 +2736,31 @@ static bool dk3d_frame(void *data, const void *frame, unsigned dims,
 
 /* ---- driver ----------------------------------------------------------- */
 
-static bool dk3d_get_metrics(void *data, enum display_metric_types type,
-      float *value)
-{
-   (void)data;
-   if (type != DISPLAY_METRIC_DPI)
-      return false;
-   /* Docked: 1080p over an assumed 39" TV; handheld: the 6.2" 720p panel */
-   *value = (appletGetOperationMode() == AppletOperationMode_Console)
-      ? 56.48480f : 236.8717f;
-   return true;
-}
-
 static bool dk3d_shaders_init(dk3d_t *dk)
 {
-   const uint8_t *blobs[2];
-   uint32_t sizes[2];
+   const uint8_t *blobs[DK3D_SHADER_LAST];
+   uint32_t sizes[DK3D_SHADER_LAST];
    uint32_t total = DK_SHADER_CODE_UNUSABLE_SIZE;
    uint32_t off   = 0;
-   DkShader *out[2];
    unsigned i;
 
-   blobs[0] = deko3d_menu_vsh_dksh;
-   blobs[1] = deko3d_menu_fsh_dksh;
-   sizes[0] = (uint32_t)sizeof(deko3d_menu_vsh_dksh);
-   sizes[1] = (uint32_t)sizeof(deko3d_menu_fsh_dksh);
-   out[0]   = &dk->vsh;
-   out[1]   = &dk->fsh;
-   for (i = 0; i < 2; i++)
+   blobs[DK3D_SHADER_MENU_V]  = DK3D_MENU_VSH;
+   sizes[DK3D_SHADER_MENU_V]  = (uint32_t)sizeof(DK3D_MENU_VSH);
+   blobs[DK3D_SHADER_MENU_F]  = DK3D_MENU_FSH;
+   sizes[DK3D_SHADER_MENU_F]  = (uint32_t)sizeof(DK3D_MENU_FSH);
+   blobs[DK3D_SHADER_MESH_V]  = DK3D_MESH_VSH;
+   sizes[DK3D_SHADER_MESH_V]  = (uint32_t)sizeof(DK3D_MESH_VSH);
+   blobs[DK3D_SHADER_MUSIC_V] = DK3D_MUSIC_VSH;
+   sizes[DK3D_SHADER_MUSIC_V] = (uint32_t)sizeof(DK3D_MUSIC_VSH);
+   blobs[DK3D_SHADER_MUSIC_F] = DK3D_MUSIC_FSH;
+   sizes[DK3D_SHADER_MUSIC_F] = (uint32_t)sizeof(DK3D_MUSIC_FSH);
+   for (i = 0; i < DK3D_SHADER_LAST; i++)
       total += DK3D_ALIGN(sizes[i], DK_SHADER_CODE_ALIGNMENT);
    if (!(dk->shader_mem = dk3d_mem_new(dk->device, total,
                DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached
                | DkMemBlockFlags_Code)))
       return false;
-   for (i = 0; i < 2; i++)
+   for (i = 0; i < DK3D_SHADER_LAST; i++)
    {
       /* DKSH: a header of four words (magic, header, control, code
        * sizes), the control section, then the code */
@@ -2479,7 +2773,7 @@ static bool dk3d_shaders_init(dk3d_t *dk)
             blobs[i] + hdr[2], hdr[3]);
       dkShaderMakerDefaults(&sm, dk->shader_mem, off);
       sm.control = blobs[i];
-      dkShaderInitialize(out[i], &sm);
+      dkShaderInitialize(&dk->shaders[i], &sm);
       off += DK3D_ALIGN(hdr[3], DK_SHADER_CODE_ALIGNMENT);
    }
    return true;
@@ -2531,6 +2825,58 @@ static bool dk3d_blank_init(dk3d_t *dk)
    return true;
 }
 
+#ifdef __SWITCH2__
+/* A process has the GPU by a root session, which gives out one session of
+ * the GPU's service and takes one registration for frames. drako3d keeps
+ * its own until the process exits, and the window's layer holds the root,
+ * so OunceVK, or the software driver, could not open the GPU. What
+ * drako3d leaves to atexit lets go of everything it has while there is no
+ * device, and the next device opens it anew: the library is linked with
+ * atexit wrapped, which tells what that is. */
+#ifdef HAVE_DRAKO3D_STATIC
+int __real_atexit(void (*func)(void));
+int __wrap_atexit(void (*func)(void));
+
+int __wrap_atexit(void (*func)(void))
+{
+   if (dk3d_lib_opening)
+   {
+      /* It asks again each time it opens the GPU */
+      if (func == dk3d_lib_exit)
+         return 0;
+      dk3d_lib_exit = func;
+   }
+   return __real_atexit(func);
+}
+#endif
+
+void deko3d_library_release(void)
+{
+   if (dk3d_lib_devices || !dk3d_lib_exit || !dk3d_lib_used)
+      return;
+   dk3d_lib_exit();
+   dk3d_lib_used = false;
+   if (R_FAILED(nwindowReleaseVi2Layer(nwindowGetDefault())))
+      RARCH_WARN("[deko3d] The window's layer stays open: another video driver may not start.\n");
+}
+#endif
+
+static DkDevice dk3d_device_create(const DkDeviceMaker *dm)
+{
+#ifdef __SWITCH2__
+   DkDevice device;
+   dk3d_lib_opening = true;
+   device           = dkDeviceCreate(dm);
+   dk3d_lib_opening = false;
+   dk3d_lib_used    = true;
+   if (device)
+      dk3d_lib_devices++;
+   return device;
+#else
+   return dkDeviceCreate(dm);
+#endif
+}
+
 static void dk3d_free(void *data)
 {
    dk3d_t *dk = (dk3d_t*)data;
@@ -2563,15 +2909,23 @@ static void dk3d_free(void *data)
 #ifdef HAVE_SHADERPIPELINE
    if (dk->fx_mem)
       dkMemBlockDestroy(dk->fx_mem);
-   for (i = 0; i < DK3D_FX_MESHES; i++)
+   for (i = 0; i < DK3D_MESHES; i++)
+      if (dk->fx_meshes[i].mem)
+         dkMemBlockDestroy(dk->fx_meshes[i].mem);
+#endif
+   for (i = 0; i < DK3D_MESHES; i++)
       if (dk->meshes[i].mem)
          dkMemBlockDestroy(dk->meshes[i].mem);
-#endif
    dk3d_swapchain_free(dk);
    if (dk->queue)
       dkQueueDestroy(dk->queue);
    if (dk->device)
+   {
       dkDeviceDestroy(dk->device);
+#ifdef __SWITCH2__
+      dk3d_lib_devices--;
+#endif
+   }
    free(dk);
 }
 
@@ -2615,16 +2969,19 @@ static void *dk3d_init(const video_info_t *video)
    dk->vp.pos           = VIDEO_POS_PACK(0, 0);
    dk->vp.full_dims     = dk->surface_dims;
    dk->vp.dims          = dk->surface_dims;
-   /* ortho over the unit square, bottom-up as the device's origin is */
-   matrix_4x4_ortho(dk->mvp_default, 0.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f);
+   /* ortho over the unit square, bottom-up */
+   video_mvp_unit(dk->mvp_default.data, 0);
 
    dkDeviceMakerDefaults(&dm);
-   dm.flags   = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginLowerLeft;
+   /* Row 0 is the top one: drako3d has no way to show an image flipped,
+    * and deko3d would have the compositor do it */
+   dm.flags   = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginUpperLeft;
    dm.cbDebug = dk3d_debug_cb;
-   if (!(dk->device = dkDeviceCreate(&dm)))
+   if (!(dk->device = dk3d_device_create(&dm)))
       goto error;
    dkQueueMakerDefaults(&qm, dk->device);
-   qm.flags = DkQueueFlags_Graphics;
+   qm.flags                    = DkQueueFlags_Graphics;
+   qm.perWarpScratchMemorySize = DK3D_WARP_SCRATCH;
    if (!(dk->queue = dkQueueCreate(&qm)))
       goto error;
    if (     !dk3d_swapchain_init(dk)
@@ -2632,6 +2989,7 @@ static void *dk3d_init(const video_info_t *video)
          || !dk3d_shaders_init(dk)
          || !dk3d_descriptors_init(dk))
       goto error;
+   dk->hw_slot = -1;
    dk3d_slot_recycle(dk, 0);
    if (!dk3d_blank_init(dk))
       goto error;
@@ -2646,7 +3004,7 @@ static void *dk3d_init(const video_info_t *video)
    dk->hw_iface.wait_sync_index     = dk3d_hw_wait_sync_index;
 
    video_driver_set_output_dims(dk->surface_dims);
-   dk3d_gfx_ctx.get_metrics = dk3d_get_metrics;
+   dk3d_gfx_ctx.get_metrics = switch_ctx_get_metrics;
    video_context_driver_set(&dk3d_gfx_ctx);
    /* no input driver of this driver's own: the frontend starts the
     * platform's */
@@ -2778,7 +3136,7 @@ static const video_poke_interface_t dk3d_poke_interface = {
    dk3d_texture_lend_ready,
    NULL, /* get_last_present_wait */
    NULL, /* set_view_count */
-   NULL, /* hw_context_destroying */
+   dk3d_hw_context_destroying,
    NULL, /* get_headset_refresh */
    NULL, /* set_frame_format */
    dk3d_frame_mem_alloc,

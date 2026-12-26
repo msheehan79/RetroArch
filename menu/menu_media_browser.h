@@ -4,6 +4,30 @@
 #include "../gfx/gfx_thumbnail.h"
 RETRO_BEGIN_DECLS
 
+/* Generated icons only. The driver owns the scratch pixels. */
+void menu_icon_configure(void);
+void menu_icon_layout(unsigned pixels);
+unsigned menu_icon_limit(size_t count);
+void menu_icon_reduce(struct texture_image *image, unsigned limit);
+struct gfx_surface;
+/* A NULL batch uses the single-image path. Each canvas is writable until
+ * submit, and all handles are ready when the batch ends. */
+typedef struct menu_icon_batch menu_icon_batch_t;
+/* Only plain menu sprites may use single-channel mask textures. */
+menu_icon_batch_t *menu_icon_batch_begin(unsigned canvas_pixels, bool parallel,
+      bool sprite_masks);
+uint32_t *menu_icon_batch_pixels(menu_icon_batch_t *batch, uint32_t *fallback);
+void menu_icon_batch_submit(menu_icon_batch_t *batch, struct gfx_surface *surface,
+      struct texture_image *image, unsigned limit);
+/* Renderers write only the supplied canvas and dimensions. A false
+ * return leaves the caller responsible for rendering synchronously. */
+typedef void (*menu_icon_render_t)(struct texture_image *, unsigned, unsigned);
+bool menu_icon_batch_mask(menu_icon_batch_t *batch, struct gfx_surface *surface,
+      menu_icon_render_t render, unsigned shape, unsigned limit, bool rgba);
+void menu_icon_batch_end(menu_icon_batch_t *batch);
+bool menu_icon_submit(struct gfx_surface *surface,
+      struct texture_image *image, size_t count);
+
 void menu_tiles_media_icon(const char *path, struct texture_image *image);
 
 typedef struct menu_tiles_theme
@@ -60,6 +84,9 @@ typedef struct menu_tile_icon_set
 } menu_tile_icon_set_t;
 
 void menu_tile_icons_init(menu_tile_icon_set_t *icons, bool pixel_grid);
+/* Build full-size tiles and return the 256x256 upload buffer for reuse.
+ * The caller frees it after its last synchronous upload. */
+uint32_t *menu_tile_icons_init_reuse(menu_tile_icon_set_t *icons);
 void menu_tile_icons_free(menu_tile_icon_set_t *icons);
 #endif
 

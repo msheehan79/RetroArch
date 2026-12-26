@@ -3,7 +3,8 @@
  * stream still decodes in full.  A sparse codebook with no entry in use
  * and a lookup table frees the table's scratch (LeakSanitizer).  A
  * mapping keeps all 16 submaps apart, and a residue's classbook past
- * the codebooks is refused.  The Ogg stream decodes a packet that is
+ * the codebooks is refused, and so are lookup values that would
+ * overflow; a code may take all 32 bits that are held.  The Ogg stream decodes a packet that is
  * whole in its window where it lies and gathers only one that is not,
  * with the same output however the input is cut, and passes over a
  * comment header larger than any packet it would gather.  A packet
@@ -70,6 +71,56 @@ static void test_fixture_decodes(void)
    rvorbis_close(v);
 }
 
+/* What the decoder hands out is its channels' samples frame by frame,
+ * however many frames a call takes and whatever is asked for: its own
+ * channels, fewer, or more (the rest silent). */
+static void test_drain(void)
+{
+   enum { FRAMES = 61 };
+   static float left[FRAMES], right[FRAMES], out[FRAMES * 3 + 8];
+   rvorbis *v = (rvorbis *)calloc(1, sizeof(*v));
+   int want, step, i, c;
+   CHECK(v != NULL);
+   if (!v)
+      return;
+   for (i = 0; i < FRAMES; i++)
+   {
+      left[i]  = (float)(i + 1);
+      right[i] = (float)-(i + 1) * 0.5f;
+   }
+   v->channels           = 2;
+   v->channel_buffers[0] = left;
+   v->channel_buffers[1] = right;
+   for (want = 1; want <= 3; want++)
+      for (step = 1; step <= 9; step++)
+      {
+         float *at  = out;
+         int    got = 0, n;
+         v->channel_buffer_start = 0;
+         v->channel_buffer_end   = FRAMES;
+         for (i = 0; i < FRAMES * 3 + 8; i++)
+            out[i] = 99.0f;
+         while ((n = rvorbis_drain_float(v, want, &at, step)) > 0)
+            got += n;
+         CHECK(got == FRAMES && at == out + FRAMES * want);
+         for (i = 0; i < FRAMES; i++)
+            for (c = 0; c < want; c++)
+            {
+               float expect = c == 0 ? left[i] : c == 1 ? right[i] : 0.0f;
+               if (out[i * want + c] != expect)
+               {
+                  fprintf(stderr, "FAIL drain: %d channels, %d a call, frame %d\n",
+                        want, step, i);
+                  failures++;
+                  i = FRAMES;
+                  break;
+               }
+            }
+         CHECK(out[FRAMES * want] == 99.0f);
+      }
+   free(v);
+}
+
 /* Vorbis packs header fields from the low bit up */
 struct bitw { unsigned char *p; int bit; };
 
@@ -132,7 +183,8 @@ static const unsigned char mono_id[30] = {
 /* One codebook, two floors, one residue, one mapping with the given
  * submaps (the last one on floor 1, the rest on floor 0, all on
  * residue 0) and one mode. */
-static rvorbis *open_setup(int submaps, int classbook)
+static rvorbis *open_setup_lookup(int submaps, int classbook,
+      uint32_t minimum, uint32_t delta)
 {
    unsigned char setup[256];
    struct bitw w;
@@ -150,7 +202,17 @@ static rvorbis *open_setup(int submaps, int classbook)
    put_bits(&w, 0, 1);                  /* not sparse               */
    put_bits(&w, 0, 5);                  /* both 1 bit long          */
    put_bits(&w, 0, 5);
-   put_bits(&w, 0, 4);                  /* no lookup                */
+   if (minimum || delta)
+   {
+      put_bits(&w, 1, 4);               /* lookup type 1            */
+      put_bits(&w, minimum, 32);
+      put_bits(&w, delta, 32);
+      put_bits(&w, 0, 4);               /* 1-bit values             */
+      put_bits(&w, 0, 1);               /* no sequence              */
+      put_bits(&w, 2, 2);               /* 0 and 1                  */
+   }
+   else
+      put_bits(&w, 0, 4);               /* no lookup                */
    put_bits(&w, 0, 6);                  /* one time domain entry    */
    put_bits(&w, 0, 16);
    put_bits(&w, 1, 6);                  /* two floors               */
@@ -193,6 +255,55 @@ static rvorbis *open_setup(int submaps, int classbook)
 
    return rvorbis_open_packets(mono_id, (int)sizeof(mono_id), setup,
          (w.bit + 7) >> 3, &err, NULL);
+}
+
+static rvorbis *open_setup(int submaps, int classbook)
+{
+   return open_setup_lookup(submaps, classbook, 0, 0);
+}
+
+/* Values that no encoder writes, and that overflow into infinities and
+ * NaNs on their way out, are refused; ordinary ones are read. */
+static void test_lookup_range(void)
+{
+   /* mantissa 1, exponent biased by 788 */
+   const uint32_t one  = (788u << 21) | 1;
+   const uint32_t huge = ((788u + 120) << 21) | 1;
+   const uint32_t inf  = (1023u << 21) | 0x1fffff;
+   rvorbis *v = open_setup_lookup(1, 0, one | 0x80000000u, one);
+   CHECK(v != NULL);
+   if (v)
+   {
+      CHECK(v->codebooks[0].multiplicands[0] == -1.0f);
+      CHECK(v->codebooks[0].multiplicands[1] ==  0.0f);
+      rvorbis_close(v);
+   }
+   CHECK(open_setup_lookup(1, 0, huge, one) == NULL);
+   CHECK(open_setup_lookup(1, 0, one, huge) == NULL);
+   CHECK(open_setup_lookup(1, 0, inf, one) == NULL);
+   CHECK(open_setup_lookup(1, 0, one, inf | 0x80000000u) == NULL);
+}
+
+/* A code can be as long as the bits that are held: 32. */
+static void test_longest_code(void)
+{
+   static uint8_t  lengths[2]   = { 1, 32 };
+   static uint32_t codewords[2] = { 0, 0xFFFFFFFFu };
+   static vorb     f;
+   Codebook        c;
+   memset(&c, 0, sizeof(c));
+   c.entries          = 2;
+   c.dimensions       = 1;
+   c.codeword_lengths = lengths;
+   c.codewords        = codewords;
+   f.acc              = 0xFFFFFFFFu;
+   f.valid_bits       = 32;
+   CHECK(codebook_decode_scalar_raw(&f, &c) == 1);
+   CHECK(f.acc == 0 && f.valid_bits == 0);
+   f.acc              = 0xFFFFFFFEu;
+   f.valid_bits       = 32;
+   CHECK(codebook_decode_scalar_raw(&f, &c) == 0);
+   CHECK(f.acc == 0x7FFFFFFFu && f.valid_bits == 31);
 }
 
 static void test_sixteen_submaps(void)
@@ -421,7 +532,10 @@ int main(void)
 {
    test_bounds();
    test_fixture_decodes();
+   test_drain();
    test_sparse_unused_lookup();
+   test_lookup_range();
+   test_longest_code();
    test_sixteen_submaps();
    test_classbook_bound();
    test_stream();

@@ -61,6 +61,7 @@ HAVE_NETPLAYDISCOVERY ?= 0
 
 # enables pthreads, requires special headers on the web server:
 # see https://web.dev/articles/coop-coep
+HAVE_MICROPHONE ?= 1
 HAVE_THREADS ?= 0
 
 # requires HAVE_THREADS
@@ -226,6 +227,10 @@ ifeq ($(FS_DEBUG), 1)
    LDFLAGS += -s FS_DEBUG=1
 endif
 
+ifeq ($(HAVE_MICROPHONE), 1)
+   LDFLAGS += --js-library os/emscripten/library_microphone.js
+endif
+
 ifeq ($(HAVE_RWEBAUDIO), 1)
    LDFLAGS += --js-library os/emscripten/library_rwebaudio.js
    DEFINES += -DHAVE_RWEBAUDIO
@@ -356,12 +361,16 @@ $(TARGET): $(RARCH_OBJ) $(libretro_new) mv_libretro
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	@$(if $(Q), $(shell echo echo CC $<),)
-	$(Q)$(CC) $(CFLAGS) $(DEFINES) -c -o $@ $<
+	$(Q)$(CC) $(CFLAGS) $(DEFINES) -MMD -MP -c -o $@ $<
 
 $(OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	@$(if $(Q), $(shell echo echo CXX $<),)
-	$(Q)$(CXX) $(CXXFLAGS) $(DEFINES) -c -o $@ $<
+	$(Q)$(CXX) $(CXXFLAGS) $(DEFINES) -MMD -MP -c -o $@ $<
+
+# An object is out of date when a header it reads is: enums and structs
+# laid out differently from one object to the next, otherwise
+-include $(filter %.d,$(RARCH_OBJ:.o=.d))
 
 clean:
 	rm -rf $(OBJDIR)

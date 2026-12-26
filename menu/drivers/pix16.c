@@ -446,7 +446,7 @@ struct pix16_icon_list
 {
    char *stems;
    struct retro_array_size stems_size;
-   const char **sorted;
+   char **sorted;
    size_t count;
 };
 
@@ -497,7 +497,7 @@ typedef struct pix16_media_view
 
 typedef struct
 {
-   size_t index;
+   unsigned index; /* list size is bounded by INT_MAX */
    int rank;
    unsigned char state; /* 0 tile, 1 merged away, 2 hidden */
    char label[40];
@@ -552,22 +552,25 @@ typedef struct
    unsigned background;       /* PIX16_BACKGROUND_* */
    uint16_t bg_ramp[8];       /* bg_dark .. bg_light .. near white */
    struct pix16_art *arts[PIX16_ART_BUCKETS];
+   uint32_t *art_scratch; /* shared by procedural misses in one render */
    size_t *grid_map;          /* systems grid: display order -> list index */
    size_t grid_count;
    size_t grid_cap;
    size_t *sub_idx;           /* playlists inside another tile */
    size_t *sub_host;
    size_t sub_count;
-   size_t sub_cap;
    size_t *arcade_idx;        /* arcade playlists behind one ARCADE tile */
    size_t arcade_count;
-   size_t arcade_cap;
    dir_list_iter_t *cnt_walk; /* the boot game count, a slice per frame */
    RFILE *cnt_fp;
    char *cnt_buf;
    size_t cnt_prefix;
    size_t cnt_tail;
-   menu_entry_t entry;        /* large: kept off the stack */
+   struct menu_row_view entry;
+   char action_label[MENU_LABEL_MAX_LENGTH];
+   char help_text[MENU_LABEL_MAX_LENGTH];
+   char row_title[MENU_LABEL_MAX_LENGTH];
+   struct menu_row_text row_fields;
    pix16_wiz_t wiz;           /* the Add System wizard */
    pix16_hit_t hits[PIX16_MAX_HITS];
    size_t hit_count;
@@ -674,7 +677,7 @@ typedef struct
    int order_sel;             /* highlighted row */
    size_t order_n, order_begin; /* rows and first visible row */
    size_t order_cap;
-   size_t *order_row;          /* display row -> stable slot */
+   unsigned *order_row;        /* display row -> stable slot, after order_slots */
    pix16_order_slot_t *order_slots;
    bool picker_pce;           /* ...and it is the PC Engine one */
    bool from_gear;            /* options were opened with the gear */
@@ -2744,27 +2747,29 @@ static int pix16_switch_tab(int target)
    if (size < 1)
       return -1;
 
-   menu_rows_free_label(stack, size - 1);
-
    switch (target)
    {
       case PIX16_TAB_SETUP:
-         stack->list[size - 1].label = strdup(MENU_ENUM_LABEL_SETTINGS_TAB_STR);
+         menu_rows_set_label_at_offset(stack, size - 1,
+               MENU_ENUM_LABEL_SETTINGS_TAB_STR);
          stack->list[size - 1].type  = MENU_SETTINGS_TAB;
          break;
       case PIX16_TAB_LISTS:
-         stack->list[size - 1].label = strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
+         menu_rows_set_label_at_offset(stack, size - 1,
+               MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
          stack->list[size - 1].type  = MENU_PLAYLISTS_TAB;
          break;
 #ifdef HAVE_NETWORKING
       case PIX16_TAB_NET:
-         stack->list[size - 1].label = strdup(MENU_ENUM_LABEL_NETPLAY_TAB_STR);
+         menu_rows_set_label_at_offset(stack, size - 1,
+               MENU_ENUM_LABEL_NETPLAY_TAB_STR);
          stack->list[size - 1].type  = MENU_NETPLAY_TAB;
          break;
 #endif
       case PIX16_TAB_MAIN:
       default:
-         stack->list[size - 1].label = strdup(MENU_ENUM_LABEL_MAIN_MENU_STR);
+         menu_rows_set_label_at_offset(stack, size - 1,
+               MENU_ENUM_LABEL_MAIN_MENU_STR);
          stack->list[size - 1].type  = MENU_SETTINGS;
          break;
    }
@@ -2776,32 +2781,53 @@ static int pix16_switch_tab(int target)
  * systems: put the cursor on the first system instead */
 static void pix16_grid_build(pix16_t *pix);
 
+/* Borrow unmodified names. Only a clipped or unterminated stem needs
+ * caller storage. Preserve clipping before extension removal. */
+static const char *pix16_stem(const char *name, char *scratch)
+{
+   const char *dot;
+   size_t len;
+   if (!name)
+      return "";
+   dot = path_get_extension_mutable(name);
+   len = dot ? (size_t)(dot - name) : strlen(name);
+   if (len >= NAME_MAX_LENGTH)
+   {
+      memcpy(scratch, name, NAME_MAX_LENGTH - 1);
+      scratch[NAME_MAX_LENGTH - 1] = '\0';
+      path_remove_extension(scratch);
+      return scratch;
+   }
+   if (!dot)
+      return name;
+   memcpy(scratch, name, len);
+   scratch[len] = '\0';
+   return scratch;
+}
+
+static const char *pix16_canonical_key(const char *base);
+
 /* Does a History entry's db_name ("NES.lpl", "Capcom.lpl", or the full
  * database name) refer to this playlist file? Manual scans store the
  * name the playlist had when it was scanned, which is often shorter
  * than the file's name now. */
-static void pix16_canon_name(char *base, size_t len);
-static bool pix16_same_system(const char *file, const char *db)
+static bool pix16_same_system(const char *file, const char *db,
+      const char *db_stem, const char *db_key)
 {
-   char a[NAME_MAX_LENGTH], b[NAME_MAX_LENGTH];
-   const char *tail;
+   char scratch[NAME_MAX_LENGTH];
+   const char *stem, *tail;
    if (string_is_empty(file) || string_is_empty(db))
       return false;
    if (string_is_equal(file, db))
       return true;
-   strlcpy(a, file, sizeof(a));
-   strlcpy(b, db,   sizeof(b));
-   path_remove_extension(a);
-   path_remove_extension(b);
+   stem = pix16_stem(file, scratch);
    /* "Arcade - Capcom" vs "Capcom" */
-   tail = strstr(a, " - ");
+   tail = strstr(stem, " - ");
    while (tail && strstr(tail + 3, " - "))
       tail = strstr(tail + 3, " - ");
-   if (tail && string_is_equal_noncase(tail + 3, b))
+   if (tail && string_is_equal_noncase(tail + 3, db_stem))
       return true;
-   pix16_canon_name(a, sizeof(a));
-   pix16_canon_name(b, sizeof(b));
-   return string_is_equal(a, b);
+   return string_is_equal(pix16_canonical_key(stem), db_key);
 }
 
 static bool pix16_select_first_system(pix16_t *pix)
@@ -2820,11 +2846,15 @@ static bool pix16_select_first_system(pix16_t *pix)
       playlist_get_index(g_defaults.content_history, 0, &last);
       if (last && !string_is_empty(last->db_name))
       {
+         char scratch[NAME_MAX_LENGTH];
+         const char *stem = pix16_stem(last->db_name, scratch);
+         const char *key  = pix16_canonical_key(stem);
          for (i = 0; i < list->size; i++)
          {
             const char *p = list->list[i].path;
             if (     list->list[i].type == FILE_TYPE_PLAYLIST_COLLECTION
-                  && p && pix16_same_system(path_basename(p), last->db_name))
+                  && p && pix16_same_system(path_basename(p),
+                        last->db_name, stem, key))
             {
                menu_st->selection_ptr = i;
                menu_st->entries.begin = 0;
@@ -2910,19 +2940,18 @@ static const char *pix16_canonical_key(const char *base)
    return base;
 }
 
-static void pix16_canon_name(char *base, size_t len)
+static const char *pix16_system_base(const char *name, char *scratch)
 {
-   const char *key = pix16_canonical_key(base);
-   if (key != base)
-      strlcpy(base, key, len);
+   return pix16_canonical_key(pix16_stem(name, scratch));
 }
 
-/* A playlist file name as the tables know it: no extension, canonical */
-static void pix16_system_base(const char *name, char *base, size_t len)
+static int pix16_key_rank(const char *key)
 {
-   strlcpy(base, name ? name : "", len);
-   path_remove_extension(base);
-   pix16_canon_name(base, len);
+   int i;
+   for (i = 0; pix16_systems[i].playlist; i++)
+      if (string_is_equal(key, pix16_systems[i].playlist))
+         return i;
+   return -1;
 }
 
 /* base as pix16_system_base gives it */
@@ -2954,17 +2983,15 @@ static const char *pix16_system_colors(pix16_t *pix, const char *base,
  * the last " - " ("Capcom - CP System II" -> "CP System II") */
 static void pix16_system_title(const char *playlist, char *out, size_t len)
 {
-   char base[NAME_MAX_LENGTH];
+   char scratch[NAME_MAX_LENGTH];
+   const char *base = pix16_system_base(playlist, scratch);
+   int rank = pix16_key_rank(base);
    const char *after;
-   size_t i;
-
-   pix16_system_base(playlist, base, sizeof(base));
-   for (i = 0; pix16_systems[i].playlist; i++)
-      if (string_is_equal(base, pix16_systems[i].playlist))
-      {
-         strlcpy(out, pix16_systems[i].title, len);
-         return;
-      }
+   if (rank >= 0)
+   {
+      strlcpy(out, pix16_systems[rank].title, len);
+      return;
+   }
    after = strstr(base, " - ");
    while (after && strstr(after + 3, " - "))
       after = strstr(after + 3, " - ");
@@ -2976,27 +3003,21 @@ static void pix16_get_entry(pix16_t *pix, size_t i)
    MENU_ENTRY_INITIALIZE(pix->entry);
    /* LABEL too: RetroArch's OK actions take it (a game's label is its
     * file path, which tells RetroArch which game is running) */
+   pix->entry.path_buffer = pix->row_fields.path;
+   pix->entry.value_buffer = pix->row_fields.value;
    pix->entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
                     |  MENU_ENTRY_FLAG_LABEL_ENABLED
-                    |  MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
                     |  MENU_ENTRY_FLAG_VALUE_ENABLED;
    menu_entry_get(&pix->entry, 0, (unsigned)i, NULL, true);
-}
-
-static const char *pix16_entry_label(const menu_entry_t *entry)
-{
-   return *entry->rich_label ? entry->rich_label : entry->path;
+   menu_entry_keep_label(&pix->entry, pix->action_label);
 }
 
 /* The resolver falls back to the represented path for empty titles.
  * The view lasts until the next use of pix->entry. */
 static const char *pix16_display_label(pix16_t *pix, size_t idx)
 {
-   menu_rows_t *list = pix16_selection_buf();
-   MENU_ENTRY_INITIALIZE(pix->entry);
-   pix->entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
-   menu_entry_get(&pix->entry, 0, idx, list, true);
-   return pix16_entry_label(&pix->entry);
+   return menu_entry_title(&pix->entry, idx, pix16_selection_buf(), pix->row_title,
+         pix->row_fields.path);
 }
 
 /* Resolve the selected title once with its description. Both views
@@ -3005,21 +3026,20 @@ static const char *pix16_help_label(pix16_t *pix, menu_rows_t *list, size_t i)
 {
    const char *path;
    MENU_ENTRY_INITIALIZE(pix->entry);
+   pix->entry.rich_label = pix->row_title;
+   pix->entry.path_buffer = pix->row_fields.path;
+   pix->entry.sublabel_buffer = pix->help_text;
    if (!list->browser_sortable && !list->browser_preview)
    {
       /* As in pix16_display_label(), let an empty rich title request
        * its represented path. Help needs neither the OK label nor value. */
-      pix->entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                       | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
       path = menu_entry_get_draw(&pix->entry, i, list);
       return *pix->entry.rich_label ? pix->entry.rich_label : path;
    }
    if (i < list->size && (path = menu_cbs_get_file_caption(&list->list[i])))
       return path;
 
-   pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED
-                    | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                    | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+   pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
    path = menu_entry_get_draw(&pix->entry, i, list);
    return *pix->entry.rich_label ? pix->entry.rich_label : path;
 }
@@ -3031,8 +3051,10 @@ static const char *pix16_list_row(pix16_t *pix, menu_rows_t *list,
    const struct menu_row *item = &list->list[i];
    const char *path, *badge = NULL;
    MENU_ENTRY_INITIALIZE(pix->entry);
-   pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED
-                    | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+   pix->entry.rich_label = pix->row_title;
+   pix->entry.path_buffer = pix->row_fields.path;
+   pix->entry.value_buffer = pix->row_fields.value;
+   pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
    if (!(split && menu_entry_is_filename(item->type)
             && menu_entry_has_browser_badge(list, i)))
    {
@@ -3050,8 +3072,6 @@ static const char *pix16_list_row(pix16_t *pix, menu_rows_t *list,
       *value = NULL;
    else if (badge)
       *value = badge;
-   else if (pix->entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-      *value = pix->entry.password_value;
    else
       *value = pix->entry.value;
    return *pix->entry.rich_label ? pix->entry.rich_label : path;
@@ -3133,7 +3153,7 @@ static void pix16_effect_icon(pix16_t *pix, enum msg_hash_enums id,
    }
 }
 
-static void pix16_picker_gradient(pix16_t *pix, const menu_entry_t *entry,
+static void pix16_picker_gradient(pix16_t *pix, const struct menu_row_view *entry,
       uint32_t preview, int x, int y)
 {
    unsigned i;
@@ -3163,7 +3183,7 @@ static void pix16_picker_gradient(pix16_t *pix, const menu_entry_t *entry,
 static size_t pix16_setting_indicator(pix16_t *pix, int left, int right,
       int y, size_t cols, uint16_t color, bool selected)
 {
-   const menu_entry_t *entry = &pix->entry;
+   const struct menu_row_view *entry = &pix->entry;
    unsigned i, index, count;
    int x = right - (int)cols * PIX16_GLYPH_W;
 
@@ -4037,13 +4057,14 @@ static void pix16_draw_desc(pix16_t *pix, int x, int y, int w,
 static void pix16_art_free_all(pix16_t *pix)
 {
    size_t i;
+   free(pix->art_scratch);
+   pix->art_scratch = NULL;
    for (i = 0; i < PIX16_ART_BUCKETS; i++)
    {
       struct pix16_art *art = pix->arts[i];
       while (art)
       {
          struct pix16_art *next = art->next;
-         free(art->px);       /* mask is in its block */
          free(art);
          art = next;
       }
@@ -4073,11 +4094,39 @@ static INLINE bool pix16_solid_cell(const uint32_t *src, unsigned stride, unsign
    return true;
 }
 
+/* Pack the key, aligned 16-bit pixels and byte mask into one cache
+ * entry. A miss stores only the key. Callers check the key length. */
+static struct pix16_art *pix16_art_alloc(const char *name, size_t len,
+      unsigned width, unsigned height)
+{
+   size_t key_bytes = len + 1;
+   size_t base = sizeof(struct pix16_art) + key_bytes;
+   size_t stride = sizeof(uint16_t) + 1;
+   size_t pixels;
+   struct pix16_art *art;
+
+   if (width && height)
+      base += key_bytes & 1;
+   if (height && width > ((size_t)-1 - base) / stride / height)
+      return NULL;
+   pixels = (size_t)width * height;
+   art = (struct pix16_art*)malloc(base + pixels * stride);
+   if (!art)
+      return NULL;
+   memcpy(art + 1, name, len + 1);
+   art->w = width;
+   art->h = height;
+   art->px = pixels ? (uint16_t*)((uint8_t*)art + base) : NULL;
+   art->mask = pixels ? (uint8_t*)(art->px + pixels) : NULL;
+   return art;
+}
+
 /* A blank or undersized image is a cacheable miss. Only allocation
  * failure needs a retry. */
-static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
-      struct texture_image *ti, unsigned side, bool native)
+static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art **out,
+      const char *name, size_t len, struct texture_image *ti, unsigned side)
 {
+   struct pix16_art *art;
    /* the sprite is averaged down inside the decoded image: block
     * (x, y) is stored at y * side + x, never past the first of its own
     * source pixels, so nothing still to be read is overwritten */
@@ -4092,39 +4141,31 @@ static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
    for (y = 0; y < side; y++)
       for (x = 0; x < side; x++)
       {
-         uint32_t *dst = sprite + y * side + x;
          uint32_t pixel;
-         /* Native drawings already contain transparent black or opaque
-          * ARGB at the target size. Borrow them directly for cropping. */
-         if (native)
-            pixel = *dst;
+         const uint32_t *src = ti->pixels + (size_t)y * bh * ti->width + x * bw;
+         if (bw == bh && (bw == 1
+                  || (bw == 8 && pix16_solid_cell(src, ti->width, 8))
+                  || (bw == 4 && pix16_solid_cell(src, ti->width, 4))
+                  || (bw == 2 && pix16_solid_cell(src, ti->width, 2))))
+            pixel = (*src >> 24) < 110 ? 0 : *src | 0xff000000u;
          else
          {
-            const uint32_t *src = ti->pixels + (size_t)y * bh * ti->width + x * bw;
-            if (bw == bh && (bw == 1
-                     || (bw == 8 && pix16_solid_cell(src, ti->width, 8))
-                     || (bw == 4 && pix16_solid_cell(src, ti->width, 4))
-                     || (bw == 2 && pix16_solid_cell(src, ti->width, 2))))
-               pixel = (*src >> 24) < 110 ? 0 : *src | 0xff000000u;
-            else
-            {
-               unsigned i, j;
-               uint32_t r = 0, g = 0, b = 0, a = 0;
-               for (j = 0; j < bh; j++)
-                  for (i = 0; i < bw; i++)
-                  {
-                     uint32_t c = src[j * ti->width + i];
-                     unsigned alpha = c >> 24;
-                     a += alpha;
-                     r += ((c >> 16) & 0xff) * alpha;
-                     g += ((c >>  8) & 0xff) * alpha;
-                     b += ( c        & 0xff) * alpha;
-                  }
-               pixel = a < threshold ? 0 : 0xff000000u
-                     | ((r / a) << 16) | ((g / a) << 8) | (b / a);
-            }
-            *dst = pixel;
+            unsigned i, j;
+            uint32_t r = 0, g = 0, b = 0, a = 0;
+            for (j = 0; j < bh; j++)
+               for (i = 0; i < bw; i++)
+               {
+                  uint32_t c = src[j * ti->width + i];
+                  unsigned alpha = c >> 24;
+                  a += alpha;
+                  r += ((c >> 16) & 0xff) * alpha;
+                  g += ((c >>  8) & 0xff) * alpha;
+                  b += ( c        & 0xff) * alpha;
+               }
+            pixel = a < threshold ? 0 : 0xff000000u
+                  | ((r / a) << 16) | ((g / a) << 8) | (b / a);
          }
+         sprite[y * side + x] = pixel;
          if (!pixel)
             continue;
          if (x < x0)
@@ -4142,13 +4183,10 @@ static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
    h = y1 - y0 + 1;
    /* kept at the size it was drawn: the blit fits it to the tile, so a
     * wide flat console and a tall one end up the same visual size */
-   art->w    = w;
-   art->h    = h;
-   /* one block: the pixels, then the mask */
-   if (!(art->px = (uint16_t*)malloc(art->w * art->h
-               * (sizeof(uint16_t) + 1))))
+   art = pix16_art_alloc(name, len, w, h);
+   if (!art)
       return false;
-   art->mask = (uint8_t*)(art->px + art->w * art->h);
+   *out = art;
    for (y = 0; y < art->h; y++)
       for (x = 0; x < art->w; x++)
       {
@@ -4163,31 +4201,68 @@ static void pix16_order_refresh(pix16_t *pix);
 static const char *pix16_icon_of(const char *playlist);
 
 
+static struct pix16_art *pix16_sprite_alloc(pix16_t *pix, const char *name,
+      size_t len, unsigned width, unsigned height)
+{
+   unsigned i, pixels = width * height;
+   uint16_t black = pix->conv(0xff000000u);
+   struct pix16_art *art = pix16_art_alloc(name, len, width, height);
+   if (!art)
+      return NULL;
+   memset(art->mask, 0, pixels);
+   for (i = 0; i < pixels; i++)
+      art->px[i] = black;
+
+   return art;
+}
+
 #include "pix16_core_sprites.inc"
 
-/* Reconstruct the native 32x32 design before the usual crop, palette
- * conversion and shine mask. Explicit user artwork bypasses this path. */
-static bool pix16_dot_render(const char *name, uint32_t *pixels)
+/* Native Dot-Art consists entirely of opaque rectangles. Their union
+ * determines the crop without first drawing a 32x32 ARGB image. */
+static struct pix16_art *pix16_dot_build(pix16_t *pix, size_t index,
+      const char *name, size_t len)
 {
-   size_t i = pix16_dot_find(name, (size_t)-1);
-   unsigned j;
-   if (i == ARRAY_SIZE(pix16_dot_programs))
-      return pix16_core_sprite(name, pixels);
-   memset(pixels, 0, PIX16_DOT * PIX16_DOT * sizeof(*pixels));
-   for (j = 0; j < pix16_dot_programs[i].count; j++)
+   const uint32_t *boxes = pix16_dot_boxes + pix16_dot_programs[index].start;
+   unsigned count = pix16_dot_programs[index].count;
+   unsigned left = PIX16_DOT, top = PIX16_DOT, right = 0, bottom = 0;
+   unsigned i;
+   struct pix16_art *art;
+
+   for (i = 0; i < count; i++)
    {
-      /* Five bits each for x, y, width-1 and height-1, then RGB index. */
-      uint32_t box = pix16_dot_boxes[pix16_dot_programs[i].start + j];
-      uint32_t color = pix16_dot_colors[box >> 20] | 0xff000000u;
+      uint32_t box = boxes[i];
       unsigned x = box & 31, y = (box >> 5) & 31;
-      unsigned w = 1 + ((box >> 10) & 31);
-      unsigned h = 1 + ((box >> 15) & 31);
+      unsigned xend = x + 1 + ((box >> 10) & 31);
+      unsigned yend = y + 1 + ((box >> 15) & 31);
+      if (x < left) left = x;
+      if (y < top) top = y;
+      if (xend > right) right = xend;
+      if (yend > bottom) bottom = yend;
+   }
+   if (!count || right > PIX16_DOT || bottom > PIX16_DOT)
+      return NULL;
+   art = pix16_sprite_alloc(pix, name, len, right - left, bottom - top);
+   if (!art)
+      return NULL;
+   for (i = 0; i < count; i++)
+   {
+      uint32_t box = boxes[i];
+      uint16_t color = pix->conv(pix16_dot_colors[box >> 20] | 0xff000000u);
+      unsigned x = (box & 31) - left, y = ((box >> 5) & 31) - top;
+      unsigned w = 1 + ((box >> 10) & 31), h = 1 + ((box >> 15) & 31);
       unsigned row, col;
       for (row = y; row < y + h; row++)
-         for (col = x; col < x + w; col++)
-            pixels[row * PIX16_DOT + col] = color;
+      {
+         unsigned at = row * art->w + x;
+         for (col = 0; col < w; col++)
+         {
+            art->px[at + col] = color;
+            art->mask[at + col] = 2;
+         }
+      }
    }
-   return true;
+   return art;
 }
 
 /* Tiles borrow entries until video reset. Inserting another icon must
@@ -4214,29 +4289,34 @@ static const struct pix16_art *pix16_art_load(pix16_t *pix,
          return art->px ? art : NULL;
 
    /* The caller may reuse its label buffer immediately after lookup. */
-   if (n >= (size_t)-1 - sizeof(*art))
+   if (n > (size_t)-1 - sizeof(*art) - 2)
       return NULL;
-   if (!(art = (struct pix16_art*)malloc(sizeof(*art) + n + 1)))
-      return NULL;
-   memset(art, 0, sizeof(*art));
-   art->custom = custom;
-   memcpy(art + 1, playlist_base, n + 1);
-
    if (!custom && playlist_base[0] != '@')
    {
-      uint32_t pixels[PIX16_DOT * PIX16_DOT];
-      if (pix16_dot_render(playlist_base, pixels))
+      i = pix16_dot_find(playlist_base, (size_t)-1);
+      if (i < ARRAY_SIZE(pix16_dot_programs) && pix16_dot_programs[i].count)
       {
-         memset(&ti, 0, sizeof(ti));
-         ti.width = ti.height = PIX16_DOT;
-         ti.pixels = pixels;
-         if (!pix16_art_from_dot_art(pix, art, &ti, PIX16_DOT, true))
-         {
-            free(art);
+         if (!(art = pix16_dot_build(pix, i, playlist_base, n)))
             return NULL;
-         }
          goto cache;
       }
+   }
+   if (!custom && !strncmp(playlist_base, "~core-", 6))
+   {
+      struct pix16_sprite_canvas canvas = {NULL, NULL, PIX16_DOT, PIX16_DOT, 0, 0};
+      canvas.pix = pix;
+      /* Measure the rectangles first, then draw into the cropped cache. */
+      pix16_core_sprite(playlist_base + 6, &canvas);
+      if (canvas.right <= canvas.left || canvas.bottom <= canvas.top
+            || canvas.right > PIX16_DOT || canvas.bottom > PIX16_DOT)
+         return NULL;
+      art = pix16_sprite_alloc(pix, playlist_base, n,
+            canvas.right - canvas.left, canvas.bottom - canvas.top);
+      if (!art)
+         return NULL;
+      canvas.art = art;
+      pix16_core_sprite(playlist_base + 6, &canvas);
+      goto cache;
    }
 
    /* "@boot_logo": assets/pix16/boot_logo.png; a system: its icon in
@@ -4257,10 +4337,7 @@ static const struct pix16_art *pix16_art_load(pix16_t *pix,
       {
          capacity = PATH_MAX_LENGTH;
          if (!(path = (char*)malloc(capacity)))
-         {
-            free(art);
             return NULL;
-         }
       }
       fill_pathname_join_special_ext(path, dir, subdir,
             playlist_base + (logo ? 1 : 0), ".png", capacity);
@@ -4278,17 +4355,15 @@ static const struct pix16_art *pix16_art_load(pix16_t *pix,
    }
 
    if (playlist_base[0] != '@')
-      ok = pix16_art_from_dot_art(pix, art, &ti, PIX16_DOT, false);
+      ok = pix16_art_from_dot_art(pix, &art, playlist_base, n, &ti, PIX16_DOT);
    else
    {
-      n          = (size_t)ti.width * ti.height;
-      /* one block: the pixels, then the mask */
-      art->px    = (uint16_t*)malloc(n * (sizeof(uint16_t) + 1));
-      ok         = art->px != NULL;
+      art = pix16_art_alloc(playlist_base, n, ti.width, ti.height);
+      ok = art != NULL;
       if (ok)
       {
-         art->mask  = (uint8_t*)(art->px + n);
-         for (i = 0; i < n; i++)
+         size_t pixels = (size_t)ti.width * ti.height;
+         for (i = 0; i < pixels; i++)
          {
             uint32_t c   = ti.pixels[i];
             /* Rec. 601 luma: the light lines of a logo, not the dark
@@ -4300,20 +4375,15 @@ static const struct pix16_art *pix16_art_load(pix16_t *pix,
                   : (l >= PIX16_SHINE_LUMA ? 2 : 1);
             art->px[i]    = pix->conv(c | 0xFF000000);
          }
-         art->w = ti.width;
-         art->h = ti.height;
       }
    }
    image_texture_free(&ti);
    if (!ok)
-   {
-      free(art);
       return NULL;
-   }
 cache:
    /* Keep native Dot-Art and explicit overrides. The grouped Arcade tile
     * tries FBNeo next when Arcade.png is absent. */
-   if (!art->px && !custom && playlist_base[0] != '@'
+   if (!art && !custom && playlist_base[0] != '@'
          && !string_is_equal_noncase(playlist_base, "Arcade"))
    {
       unsigned platform = menu_system_platform(playlist_base);
@@ -4321,16 +4391,22 @@ cache:
       {
          memset(&ti, 0, sizeof(ti));
          ti.width = ti.height = MENU_ART_SIZE;
-         ti.pixels = (uint32_t*)malloc(MENU_ART_SIZE * MENU_ART_SIZE * sizeof(uint32_t));
-         if (ti.pixels)
-         {
-            menu_system_icon_render(ti.pixels, platform, MENU_ART_SPRITE);
-            pix16_art_from_dot_art(pix, art, &ti, 64, false);
-            free(ti.pixels);
-         }
+         if (!pix->art_scratch)
+            pix->art_scratch = (uint32_t*)malloc(MENU_ART_SIZE * MENU_ART_SIZE
+                  * sizeof(*pix->art_scratch));
+         ti.pixels = pix->art_scratch;
+         if (!ti.pixels)
+            return NULL;
+         menu_system_icon_render(ti.pixels, platform, MENU_ART_SPRITE);
+         ok = pix16_art_from_dot_art(pix, &art, playlist_base, n, &ti, 64);
+         if (!ok)
+            return NULL;
       }
    }
 
+   if (!art && !(art = pix16_art_alloc(playlist_base, n, 0, 0)))
+      return NULL;
+   art->custom = custom;
    art->next = pix->arts[bucket];
    pix->arts[bucket] = art;
    return art->px ? art : NULL;
@@ -4481,7 +4557,6 @@ static const char *pix16_tile_name(pix16_t *pix, const char *base,
 
 /* the first rows of pix16_systems are the arcade boards */
 #define PIX16_ARCADE_ROWS 5
-static int pix16_system_rank(const char *path);
 
 /* Where each system's tile goes, as the + button set it up:
  * pix16_groups.txt in the config folder, one line per playlist,
@@ -4862,18 +4937,18 @@ static bool pix16_icon_append(struct pix16_icon_list *list, const char *name)
 
 static int pix16_icon_compare(const void *a, const void *b)
 {
-   return dir_list_compare_paths(*(const char *const*)a, *(const char *const*)b, false);
+   return dir_list_compare_paths(*(char *const*)a, *(char *const*)b, false);
 }
 
 /* Index only after the last append, when the stem buffer can no longer move. */
 static bool pix16_icon_index(struct pix16_icon_list *list)
 {
    size_t i;
-   const char *stem = list->stems;
+   char *stem = list->stems;
    if (!list->count)
       return true;
    if (list->count > SIZE_MAX / sizeof(*list->sorted) ||
-         !(list->sorted = (const char**)malloc(list->count * sizeof(*list->sorted))))
+         !(list->sorted = (char**)malloc(list->count * sizeof(*list->sorted))))
       return false;
    for (i = 0; i < list->count; i++)
    {
@@ -5054,21 +5129,19 @@ static bool pix16_is_arcade_builtin(const char *path)
       "Daphne", NULL
    };
    const char *base = path ? path_basename(path) : NULL;
+   char scratch[NAME_MAX_LENGTH];
+   const char *stem;
    size_t i;
    int rank;
    if (!base)
       return false;
+   stem = pix16_stem(base, scratch);
    /* Neo Geo (MVS/AES carts) lives in the ARCADE list */
-   {
-      char nb[NAME_MAX_LENGTH];
-      strlcpy(nb, base, sizeof(nb));
-      path_remove_extension(nb);
-      if (     string_is_equal_noncase(nb, "SNK - Neo Geo")
-            || string_is_equal_noncase(nb, "Neo Geo"))
-         return true;
-   }
+   if (     string_is_equal_noncase(stem, "SNK - Neo Geo")
+         || string_is_equal_noncase(stem, "Neo Geo"))
+      return true;
    /* a playlist that names a console gets its own tile */
-   rank = pix16_system_rank(path);
+   rank = pix16_key_rank(pix16_canonical_key(stem));
    if (rank >= PIX16_ARCADE_ROWS)
       return false;
    if (rank >= 0)
@@ -5167,15 +5240,15 @@ static void pix16_picker_open(pix16_t *pix, bool pce, size_t host, size_t select
  * name per line. Applied once per grid build, never in the sort. */
 static char (*pix16_order)[NAME_MAX_LENGTH];
 static size_t pix16_order_n, pix16_order_cap;
-/* First n slots are scratch for grid positions or Save. The next 2n
- * index saved names, so redraws need no allocations or name scans. */
+/* The name array is followed by n grid positions or Save indices
+ * and 2n hash buckets. Only the ranks are bounded by INT_MAX. */
 static size_t *pix16_order_work;
 static bool pix16_order_tried, pix16_order_incomplete;
 
-static bool pix16_order_reserve(size_t count)
+static bool pix16_order_reserve(size_t count, size_t kept)
 {
    char (*names)[NAME_MAX_LENGTH];
-   size_t *work;
+   size_t stride = sizeof(*names) + sizeof(size_t) + 2 * sizeof(unsigned);
    size_t cap = pix16_order_cap ? pix16_order_cap : 64;
    if (count <= pix16_order_cap)
       return true;
@@ -5183,15 +5256,18 @@ static bool pix16_order_reserve(size_t count)
       return false;
    while (cap < count)
       cap *= 2;
-   if (cap > SIZE_MAX / sizeof(*names) || cap > SIZE_MAX / (3 * sizeof(*work)))
+   if (cap > SIZE_MAX / stride)
       return false;
-   work = (size_t*)realloc(pix16_order_work, 3 * cap * sizeof(*work));
-   if (!work)
-      return false;
-   pix16_order_work = work;
-   names = (char (*)[NAME_MAX_LENGTH])realloc(pix16_order, cap * sizeof(*names));
+   names = (char (*)[NAME_MAX_LENGTH])realloc(pix16_order, cap * stride);
    if (!names)
       return false;
+   /* Capacity is a multiple of 64, keeping the workspace aligned.
+    * Only Save needs its compacted indices across growth. The hash
+    * table is rebuilt after loading or committing the names. */
+   pix16_order_work = (size_t*)(names + cap);
+   if (kept)
+      memmove(pix16_order_work, names + pix16_order_cap,
+            kept * sizeof(*pix16_order_work));
    pix16_order = names;
    pix16_order_cap = cap;
    return true;
@@ -5249,10 +5325,10 @@ static void pix16_order_base(const char *path, char *out, size_t len)
 static void pix16_order_index(void)
 {
    size_t i, buckets = 2 * pix16_order_n;
-   size_t *index;
+   unsigned *index;
    if (!buckets)
       return;
-   index = pix16_order_work + pix16_order_n;
+   index = (unsigned*)(pix16_order_work + pix16_order_n);
    memset(index, 0, buckets * sizeof(*index));
    /* Rank plus one keeps zero empty. Insert in file order so the first
     * occurrence still wins when a name appears more than once. */
@@ -5262,7 +5338,7 @@ static void pix16_order_index(void)
       while (index[pos])
          if (++pos == buckets)
             pos = 0;
-      index[pos] = i + 1;
+      index[pos] = (unsigned)i + 1;
    }
 }
 
@@ -5290,7 +5366,7 @@ static void pix16_order_load(void)
       pix16_trim(line);
       if (!line[0] || line[0] == '#')
          continue;
-      if (!pix16_order_reserve(pix16_order_n + 1))
+      if (!pix16_order_reserve(pix16_order_n + 1, 0))
       {
          pix16_order_incomplete = true;
          break;
@@ -5327,11 +5403,11 @@ static bool pix16_order_save(void)
  * arrangement does not name it, so it sorts after the named ones */
 static int pix16_order_name_rank(const char *base, size_t len)
 {
-   const size_t *index;
+   const unsigned *index;
    size_t pos, buckets = 2 * pix16_order_n;
    if (!buckets)
       return -1;
-   index = pix16_order_work + pix16_order_n;
+   index = (unsigned*)(pix16_order_work + pix16_order_n);
    pos = pix16_name_hash(base, len) % buckets;
    while (index[pos])
    {
@@ -5454,7 +5530,7 @@ static bool pix16_order_commit(pix16_t *pix)
       if (!pix16_order_work[k] && pix16_order_name_rank(
                pix16_order[k], strlen(pix16_order[k])) == (int)k)
          pix16_order_work[kept++] = k;
-   if (!pix16_order_reserve(visible + kept))
+   if (!pix16_order_reserve(visible + kept, kept))
       return false;
    for (k = 0; k < kept; k++)
    {
@@ -5518,32 +5594,18 @@ static void pix16_grid_build(pix16_t *pix)
    pix->top_idx[1]   = PIX16_TOP_NONE; /* Favorites */
    if (n > pix->grid_cap)
    {
-      size_t *m = (size_t*)realloc(pix->grid_map, n * sizeof(size_t));
-      if (!m)
+      size_t *maps;
+      /* All indices are rebuilt below. Avoid copying the old grid. */
+      if (n > (size_t)-1 / (3 * sizeof(*maps)))
          return;
-      pix->grid_map = m;
+      maps = (size_t*)malloc(3 * n * sizeof(*maps));
+      if (!maps)
+         return;
+      free(pix->grid_map);
+      pix->grid_map = maps;
+      pix->sub_idx  = maps + n;
+      pix->sub_host = maps + 2 * n;
       pix->grid_cap = n;
-   }
-   if (n > pix->arcade_cap)
-   {
-      size_t *m = (size_t*)realloc(pix->arcade_idx, n * sizeof(size_t));
-      if (!m)
-         return;
-      pix->arcade_idx = m;
-      pix->arcade_cap = n;
-   }
-
-   if (n > pix->sub_cap)
-   {
-      size_t *a = (size_t*)realloc(pix->sub_idx,  n * sizeof(size_t));
-      size_t *b = a ? (size_t*)realloc(pix->sub_host, n * sizeof(size_t)) : NULL;
-      if (a)
-         pix->sub_idx  = a;
-      if (b)
-         pix->sub_host = b;
-      if (!a || !b)
-         return;
-      pix->sub_cap = n;
    }
 
    /* pix16_groups.txt: playlists shown inside another system's tile */
@@ -5580,6 +5642,9 @@ static void pix16_grid_build(pix16_t *pix)
          break;
       }
    }
+   /* Grouped rows are skipped below, so the remaining host slots
+    * always fit the arcade indices. Repartition even on capacity reuse. */
+   pix->arcade_idx = n ? pix->sub_host + pix->sub_count : NULL;
    /* ARCADE: two or more arcade playlists share one tile; the first in
     * list order stands in for the group */
    for (i = 0; i < n; i++)
@@ -5590,8 +5655,8 @@ static void pix16_grid_build(pix16_t *pix)
       /* Find both PC Engine playlists before filtering grouped rows. */
       if (path && !pix16_pce_grouped(pix))
       {
-         char base[NAME_MAX_LENGTH];
-         pix16_system_base(path_basename(path), base, sizeof(base));
+         char scratch[NAME_MAX_LENGTH];
+         const char *base = pix16_system_base(path_basename(path), scratch);
          if (pix->pce_cart == PIX16_TOP_NONE
                && string_is_equal_noncase(base, "NEC - PC Engine - TurboGrafx 16"))
             pix->pce_cart = i;
@@ -5678,15 +5743,8 @@ static void pix16_grid_build(pix16_t *pix)
 /* Position of a playlist in the systems table (grid order), or -1 */
 static int pix16_system_rank(const char *path)
 {
-   char base[NAME_MAX_LENGTH];
-   int i;
-   if (!path)
-      return -1;
-   pix16_system_base(path_basename(path), base, sizeof(base));
-   for (i = 0; pix16_systems[i].playlist; i++)
-      if (string_is_equal(base, pix16_systems[i].playlist))
-         return i;
-   return -1;
+   char scratch[NAME_MAX_LENGTH];
+   return path ? pix16_key_rank(pix16_system_base(path_basename(path), scratch)) : -1;
 }
 
 /* Grid order: the ARCADE tile, then known systems by maker, consoles
@@ -5782,7 +5840,6 @@ static void pix16_tile_info(pix16_t *pix, size_t list_idx,
       pix16_tile_info_t *t)
 {
    const char *label;
-   char base[NAME_MAX_LENGTH];
 
    label         = pix16_display_label(pix, list_idx);
    t->is_sys     = pix->entry.type == FILE_TYPE_PLAYLIST_COLLECTION;
@@ -5802,7 +5859,8 @@ static void pix16_tile_info(pix16_t *pix, size_t list_idx,
    if (t->is_sys)
    {
       const char *name = NULL, *icon = NULL;
-      pix16_system_base(label, base, sizeof(base));
+      char scratch[NAME_MAX_LENGTH];
+      const char *base = pix16_system_base(label, scratch);
       pix16_ovr_ready();
       if (pix16_names.count || pix16_icons.count)
       {
@@ -6605,18 +6663,21 @@ static void pix16_order_fill(pix16_t *pix, bool refresh)
       return;
    if (list->size > pix->order_cap)
    {
-      size_t *rows;
       pix16_order_slot_t *slots;
-      if (list->size > INT_MAX || list->size > SIZE_MAX / sizeof(*slots))
+      unsigned *rows;
+      size_t stride = sizeof(*slots) + sizeof(*rows);
+      if (list->size > INT_MAX || list->size > SIZE_MAX / stride)
          return;
-      rows = (size_t*)realloc(pix->order_row, list->size * sizeof(*rows));
-      if (!rows)
-         return;
-      pix->order_row = rows;
-      slots = (pix16_order_slot_t*)realloc(pix->order_slots, list->size * sizeof(*slots));
+      slots = (pix16_order_slot_t*)realloc(pix->order_slots, list->size * stride);
       if (!slots)
          return;
+      rows = (unsigned*)(slots + list->size);
+      /* Non-playlist entries can grow the list without changing the
+       * arrangement. Move pending edits before filling the new slots. */
+      if (refresh && previous)
+         memmove(rows, slots + pix->order_cap, previous * sizeof(*rows));
       pix->order_slots = slots;
+      pix->order_row = rows;
       pix->order_cap = list->size;
    }
    for (i = 0; i < list->size; i++)
@@ -6630,7 +6691,7 @@ static void pix16_order_fill(pix16_t *pix, bool refresh)
       host = pix16_group_host_of(list->list[i].path);
       if (pix->order_n >= previous || pix->order_slots[pix->order_n].index != i)
          refresh = false;
-      pix->order_slots[pix->order_n].index = i;
+      pix->order_slots[pix->order_n].index = (unsigned)i;
       pix->order_slots[pix->order_n].state =
            (host && string_is_equal_noncase(host, "HIDDEN")) ? 2
          : (host && !string_is_equal_noncase(host, "HOME")
@@ -6646,7 +6707,7 @@ static void pix16_order_fill(pix16_t *pix, bool refresh)
    if (refresh && previous == pix->order_n)
       return;
    for (i = 0; i < pix->order_n; i++)
-      pix->order_row[i] = i;
+      pix->order_row[i] = (unsigned)i;
 
    /* The list comes in the menu's own order; show the arrangement the
     * user set instead, so the window does not fall back to alphabetical
@@ -6667,7 +6728,7 @@ static void pix16_order_fill(pix16_t *pix, bool refresh)
          {
             memmove(pix->order_row + pos + 1, pix->order_row + pos,
                   (i - pos) * sizeof(*pix->order_row));
-            pix->order_row[pos] = i;
+            pix->order_row[pos] = (unsigned)i;
          }
       }
    }
@@ -6676,7 +6737,7 @@ static void pix16_order_fill(pix16_t *pix, bool refresh)
 static void pix16_order_move(pix16_t *pix, int delta)
 {
    int row = pix->order_sel;
-   size_t slot = pix->order_row[row];
+   unsigned slot = pix->order_row[row];
    pix->order_row[row] = pix->order_row[row + delta];
    pix->order_row[row + delta] = slot;
    pix->order_sel += delta;
@@ -11087,8 +11148,8 @@ static bool pix16_wiz_walk_emit(void *ctx, const char *path, int type)
 
 static int pix16_wiz_walk_cmp(const void *a, const void *b)
 {
-   const char *x = *(const char *const*)a;
-   const char *y = *(const char *const*)b;
+   const char *x = *(char *const*)a;
+   const char *y = *(char *const*)b;
    if (x[-1] != y[-1])
       return y[-1] - x[-1];
    return dir_list_compare_paths(x, y, false);
@@ -11096,17 +11157,17 @@ static int pix16_wiz_walk_cmp(const void *a, const void *b)
 
 static bool pix16_wiz_walk_publish(pix16_wiz_t *w)
 {
-   const char **order;
+   char **order;
    size_t i, pos = w->walk_start, count = w->walk_count;
    if (!count)
       return true;
    if (count > SIZE_MAX / 4 / sizeof(*w->rows) - w->rows_size.count ||
          !RETRO_ARRAY_RESERVE(struct pix16_wiz_item, w->rows, w->rows_size, w->rows_size.count + count) ||
-         !(order = (const char**)malloc(count * sizeof(*order))))
+         !(order = (char**)malloc(count * sizeof(*order))))
       return false;
    for (i = 0; i < count; i++)
    {
-      const char *path = w->row_text + pos + 1;
+      char *path = w->row_text + pos + 1;
       order[i] = path;
       pos += strlen(path) + 2;
       if (path[-1] == RARCH_DIRECTORY)
@@ -13039,11 +13100,11 @@ static void pix16_preview_frame(const pix16_media_view_t *view,
    retro_atomic_store_release_int(&image.status, GFX_THUMBNAIL_STATUS_AVAILABLE);
    if (video->current_video && video->current_video->set_viewport)
       video->current_video->set_viewport(video->data, dims, true, false);
-   if (display->dispctx->blend_begin) display->dispctx->blend_begin(info->userdata);
+   gfx_display_blend_begin(display->dispctx, info->userdata);
    gfx_display_draw_quad(display, info->userdata, dims, (int)x, (int)y, box, dims, black, NULL);
    gfx_thumbnail_draw(info->userdata, dims, &image, x, y, box,
          GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL);
-   if (display->dispctx->blend_end) display->dispctx->blend_end(info->userdata);
+   gfx_display_blend_end(display->dispctx, info->userdata);
    if (video->current_video && video->current_video->set_viewport)
       video->current_video->set_viewport(video->data, dims, false, true);
 }
@@ -13075,7 +13136,7 @@ static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info,
    if (!display->dispctx) return true;
    if (video->current_video && video->current_video->set_viewport)
       video->current_video->set_viewport(video->data, dims, true, false);
-   if (display->dispctx->blend_begin) display->dispctx->blend_begin(info->userdata);
+   gfx_display_blend_begin(display->dispctx, info->userdata);
    pix16_media_quad(display, info->userdata, dims, 0, h, 0.0f);
    bars = !pix->media.view.statusbars_hidden;
    bar = bars ? h / 20 : 0;
@@ -13105,13 +13166,13 @@ static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info,
                false, 0.0f, false);
    }
    menu_media_controls_draw(&pix->media, display, info->userdata, dims, font);
-   if (display->dispctx->blend_end) display->dispctx->blend_end(info->userdata);
+   gfx_display_blend_end(display->dispctx, info->userdata);
    if (video->current_video && video->current_video->set_viewport)
       video->current_video->set_viewport(video->data, dims, false, true);
    return true;
 }
 
-static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
+static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
       size_t i, enum menu_action action);
 
 /* Move and Actions operate on this system. Keep it selected while
@@ -13290,7 +13351,7 @@ static void pix16_grid_rect(void *ctx, unsigned dims, int x, int y,
       pix16_fill(pix, x + pix->view_x, y + pix->view_y, w, h, pix->conv(argb));
 }
 
-static void pix16_render(void *data, unsigned dims, bool is_idle)
+static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
 {
    pix16_t *pix               = (pix16_t*)data;
    struct menu_state *menu_st = menu_state_get_ptr();
@@ -13420,7 +13481,6 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
                && list && list->size > 0
                && list->list[0].type == FILE_TYPE_PLAYLIST_ENTRY)
          {
-            /* pix->entry: a menu_entry_t is too big for the stack */
             MENU_ENTRY_INITIALIZE(pix->entry);
             menu_entry_get(&pix->entry, 0, menu_st->selection_ptr, NULL, true);
             generic_menu_entry_action(pix, &pix->entry, menu_st->selection_ptr,
@@ -13748,8 +13808,8 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          uint16_t fg = pix->colors[PIX16_C_YELLOW];
          if (tab == PIX16_TAB_LISTS && depth == 2)
          {
-            char base[NAME_MAX_LENGTH];
-            pix16_system_base(pix->title, base, sizeof(base));
+            char scratch[NAME_MAX_LENGTH];
+            const char *base = pix16_system_base(pix->title, scratch);
             pix16_system_colors(pix, base, &bg, &fg);
             hl_bg = bg;
             hl_fg = fg;
@@ -13877,6 +13937,19 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       pix16_mouse_draw(pix);
    pix16_finish_view(pix, p_disp, own);
    GFX_ANIMATION_CLEAR_ACTIVE(p_anim);
+}
+
+static void pix16_render(void *data, unsigned dims, bool is_idle)
+{
+   pix16_t *pix = (pix16_t*)data;
+   pix16_render_frame(data, dims, is_idle);
+   /* The renderer has several early exits. Release the raster only
+    * after the last tile, without pinning a full-size icon between frames. */
+   if (pix && pix->art_scratch)
+   {
+      free(pix->art_scratch);
+      pix->art_scratch = NULL;
+   }
 }
 
 static void pix16_render_messagebox(void *data, const char *msg)
@@ -14090,10 +14163,9 @@ static void pix16_free(void *data)
    font_driver_free(pix->media_font);
    pix->media_font = NULL;
    pix16_art_free_all(pix);
-   free(pix->order_row);
+   pix->order_row = NULL;
    free(pix->order_slots);
    free(pix16_order);
-   free(pix16_order_work);
    pix16_order = NULL;
    pix16_order_work = NULL;
    pix16_order_cap = pix16_order_n = 0;
@@ -14101,8 +14173,9 @@ static void pix16_free(void *data)
    pix16_preview_reset(pix);
    free(pix->grid_map);
    pix->grid_map = NULL;
-   free(pix->arcade_idx);
-   free(pix->sub_idx);
+   pix->sub_idx = NULL;
+   pix->sub_host = NULL;
+   pix->grid_cap = 0;
    pix16_boot_count_free(pix);
 #ifdef HAVE_LANGEXTRA
    pix16_sheets_free(pix);
@@ -14114,7 +14187,6 @@ static void pix16_free(void *data)
    pix16_ovr_loaded = false;
    if (pix16_mg_owner == pix)
       pix16_mg_owner = NULL;
-   free(pix->sub_host);
    pix16_wiz_close(pix);
    if (pix16_wiz_owner == pix)
       pix16_wiz_owner = NULL;
@@ -14783,7 +14855,7 @@ static void pix16_grid_step(pix16_t *pix, enum menu_action action)
    }
 }
 
-static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
+static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
       size_t i, enum menu_action action)
 {
    pix16_t *pix = (pix16_t*)userdata;
@@ -14805,6 +14877,11 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
       }
       if (menu_media_controls_action(&pix->media, action, menu_driver_get_current_time()))
          return MENU_ACTION_NOOP;
+      if (action == MENU_ACTION_SCROLL_HOME)
+      {
+         menu_media_step_viewer(&pix->media, menu_state_get_ptr(), action, false);
+         return MENU_ACTION_NOOP;
+      }
       if (action == MENU_ACTION_UP || action == MENU_ACTION_DOWN
             || action == MENU_ACTION_LEFT || action == MENU_ACTION_RIGHT)
       {
@@ -15766,7 +15843,7 @@ static int pix16_osk_ptr_at_pos(void *data, int x, int y, unsigned dims)
 }
 
 static int pix16_pointer_down(void *data, unsigned x, unsigned y,
-      unsigned ptr, menu_file_list_cbs_t *cbs, menu_entry_t *entry, unsigned action)
+      unsigned ptr, menu_file_list_cbs_t *cbs, struct menu_row_view *entry, unsigned action)
 {
    pix16_t *pix = (pix16_t*)data;
    const pix16_hit_t *hit;
@@ -15856,7 +15933,7 @@ static int pix16_pointer_down(void *data, unsigned x, unsigned y,
 
 static int pix16_pointer_up(void *data, unsigned x, unsigned y, unsigned ptr,
       enum menu_input_pointer_gesture gesture,
-      menu_file_list_cbs_t *cbs, menu_entry_t *entry, unsigned action)
+      menu_file_list_cbs_t *cbs, struct menu_row_view *entry, unsigned action)
 {
    pix16_t *pix = (pix16_t*)data;
    const pix16_rect_t *r;

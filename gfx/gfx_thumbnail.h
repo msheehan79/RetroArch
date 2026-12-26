@@ -129,6 +129,9 @@ bool gfx_thumbnail_set_content(gfx_thumbnail_path_data_t *path_data, const char 
 /* Sets current thumbnail content to the specified image.
  * Returns true if content is valid */
 bool gfx_thumbnail_set_content_image(gfx_thumbnail_path_data_t *path_data, const char *img_dir, const char *img_name);
+/* Borrow a complete history path for the duration of this call. */
+bool gfx_thumbnail_set_content_image_path(gfx_thumbnail_path_data_t *path_data,
+      const char *path);
 
 /* Sets current thumbnail content to the specified playlist entry.
  * Returns true if content is valid.
@@ -502,6 +505,7 @@ unsigned gfx_thumbnail_downscale_cap(void);
  * for this update only. Include prefetched rows with visible = false. */
 typedef struct gfx_thumbnail_cover_batch
 {
+   struct image_png_batch *png_batch;
    gfx_thumbnail_path_data_t *paths;
    playlist_t *playlist;
    gfx_animation_t *anim;
@@ -516,6 +520,9 @@ typedef struct gfx_thumbnail_cover_batch
 void gfx_thumbnail_cover_batch_init(gfx_thumbnail_cover_batch_t *batch,
       gfx_thumbnail_path_data_t *paths, playlist_t *playlist,
       retro_time_t frame_time, bool initial);
+/* Request an explicit local still for a blank visible cover. */
+void gfx_thumbnail_request_cover_file(gfx_thumbnail_cover_batch_t *batch,
+      const char *path, gfx_thumbnail_t *thumbnail);
 void gfx_thumbnail_process_cover(gfx_thumbnail_cover_batch_t *batch,
       size_t idx, gfx_thumbnail_t *thumbnail, bool visible);
 #endif
@@ -574,6 +581,8 @@ bool gfx_spread_request(struct gfx_spread_job **slot,struct gfx_spread_reader **
       bool rgba,float rows);
 bool gfx_spread_animate(struct gfx_spread_reader *reader,int64_t now);
 const struct texture_image *gfx_spread_view(const struct gfx_spread_reader *reader);
+/* Absolute Home through the scroll callback, outside any relative row delta. */
+#define GFX_SPREAD_HOME (-4294967296.0f)
 bool gfx_spread_move(struct gfx_spread_reader *reader,float rows,struct texture_image *view,unsigned *page);
 bool gfx_thumbnail_scroll_spread(void *user,float rows);
 bool gfx_thumbnail_toggle_spread(void *user,const char *path);
@@ -831,6 +840,9 @@ void gfx_thumbnail_draw(
 /* Centre a thumbnail with rounded corners on strip-capable drivers. */
 void gfx_thumbnail_draw_rounded(void *userdata, unsigned video_dims,
       gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims, unsigned radius);
+
+void gfx_thumbnail_draw_game_preview(unsigned video_dims,
+      int x, int y, unsigned dims);
 
 void gfx_thumbnail_draw_shader(
       void *userdata,

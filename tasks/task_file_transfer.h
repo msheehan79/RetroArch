@@ -16,6 +16,9 @@
 #ifndef TASKS_FILE_TRANSFER_H
 #define TASKS_FILE_TRANSFER_H
 
+#include <stdlib.h>
+#include <string.h>
+#include <retro_inline.h>
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <retro_miscellaneous.h>
@@ -110,15 +113,38 @@ void nbio_xfer_close(nbio_handle_t *nbio);
 typedef struct
 {
    void *user_data;
+   /* Both strings live in the tail. A NULL sink means the callback
+    * receives the body in memory, including after a streaming fallback. */
+   const char *path;
+   const char *sink_path;
    enum msg_hash_enums enum_idx;
-   char path[PATH_MAX_LENGTH];
-   /* Where the body was streamed to as it arrived, when the push site
-    * resolved the destination up front; empty when the body is handed
-    * to the callback in memory instead. */
-   char sink_path[PATH_MAX_LENGTH];
    bool keep_zip;
    uint32_t zip_source;
 } file_transfer_t;
+
+/* Both inputs come from bounded path buffers. Once queued the callback
+ * owns the record and can release it with a single free(). */
+static INLINE file_transfer_t *file_transfer_new(const char *path,
+      const char *sink_path)
+{
+   size_t path_size = strlen(path) + 1;
+   size_t sink_size = sink_path ? strlen(sink_path) + 1 : 0;
+   file_transfer_t *transfer = (file_transfer_t*)malloc(
+         sizeof(*transfer) + path_size + sink_size);
+   char *tail;
+   if (!transfer)
+      return NULL;
+   memset(transfer, 0, sizeof(*transfer));
+   tail = (char*)(transfer + 1);
+   transfer->path = tail;
+   memcpy(tail, path, path_size);
+   if (sink_size)
+   {
+      transfer->sink_path = tail + path_size;
+      memcpy(tail + path_size, sink_path, sink_size);
+   }
+   return transfer;
+}
 
 /**
  * task_push_http_download_file:
@@ -149,8 +175,16 @@ void *task_push_http_download_file_with_headers(const char *url,
  * no temporary file beside it, and removed if the transfer fails.  A
  * process killed mid-download leaves a partial file there, which the
  * caller's staging has to allow for. */
+typedef void (*task_http_tap_t)(void *tap_data, const void *data, size_t len);
+
+/* With a @tap, what is written to the file is handed to it as well, for a
+ * caller that would otherwise read the file back: each run of bytes in
+ * order, and NULL when the file starts over from its first byte. Called
+ * on the thread the task runs on, before the task's callback; what it
+ * was handed is the file only if the download then succeeds. */
 void *task_push_http_download_staged_file(const char *url,
       const char *path, bool mute, const char *title, const char *headers,
+      task_http_tap_t tap, void *tap_data,
       retro_task_callback_t cb, void *user_data);
 
 void* task_push_http_transfer_file(const char* url, bool mute, const char* type,

@@ -163,6 +163,9 @@ typedef char win32_dwm_timing_info_size_check[
 #ifdef HAVE_MENU
 #include "../../menu/menu_driver.h"
 #if !defined(__WINRT__)
+#ifdef HAVE_RQR
+#include "win32_qr_drag.h"
+#endif
 #include "win32_text_drop.h"
 #endif
 #endif
@@ -1603,6 +1606,11 @@ static LRESULT win32_wnd_proc_route(HWND hwnd,
          unsigned keysym  = (lparam >> 16) & 0xff;
          bool extended    = (lparam >> 24) & 0x1;
 
+         /* Virtual keyboards can send letter shortcuts without a scan
+          * code. Preserve physical key positions whenever supplied. */
+         if (!keysym && wparam >= 'A' && wparam <= 'Z')
+            keysym = MapVirtualKey((UINT)wparam, 0/*MAPVK_VK_TO_VSC*/);
+
          /* NumLock vs Pause correction */
          if (keysym == 0x45 && (wparam == VK_NUMLOCK || wparam == VK_PAUSE))
             extended = !extended;
@@ -1899,6 +1907,11 @@ LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT message,
 #if defined(HAVE_MENU) && !defined(_XBOX) && !defined(__WINRT__)
    if (message == WM_CREATE)
       win32_text_drop_sync(hwnd, true);
+#ifdef HAVE_RQR
+   else if (message == WM_LBUTTONDOWN && hwnd == win32_text_drop_window &&
+         win32_qr_drag(hwnd, wparam, lparam))
+      return 0;
+#endif
 #endif
    if (message == WIN32_WM_TEXT_ENTRY)
    {
@@ -2292,13 +2305,6 @@ static bool win32_window_create(void *data, unsigned style,
    bool    window_save_positions = settings->bools.video_window_save_positions;
    unsigned    user_width        = width;
    unsigned    user_height       = height;
-   const char *new_label         = msg_hash_to_str(MSG_PROGRAM);
-#ifdef LEGACY_WIN32
-   char *title_local             = utf8_to_local_string_alloc(new_label);
-#else
-   wchar_t *title_local          = utf8_to_utf16_string_alloc(new_label);
-#endif
-
    bool        reused            = false;
 
    if (window_save_positions && !fullscreen)
@@ -2319,7 +2325,6 @@ static bool win32_window_create(void *data, unsigned style,
 
       reused          = true;
       win32_wnd_taken = true;
-      free(title_local);
 
       /* A window minimised has no client area, and the driver makes
        * its surface for the one it finds below (a Vulkan swapchain is
@@ -2361,23 +2366,30 @@ static bool win32_window_create(void *data, unsigned style,
    else
    {
 #ifdef LEGACY_WIN32
-   main_window.hwnd              = CreateWindowEx(0,
-         "RetroArch", title_local,
+      char title_buf[128];
+      char *title_local = utf8_to_local_string_buf_or_alloc(msg_hash_to_str(MSG_PROGRAM),
+            title_buf, sizeof(title_buf));
+      main_window.hwnd = CreateWindowEx(0,
+            "RetroArch", title_local,
 #else
-   main_window.hwnd              = CreateWindowExW(0,
-         L"RetroArch", title_local,
+      wchar_t title_buf[128];
+      wchar_t *title_local = utf8_to_utf16_string_buf_or_alloc(msg_hash_to_str(MSG_PROGRAM),
+            title_buf, ARRAY_SIZE(title_buf));
+      main_window.hwnd = CreateWindowExW(0,
+            L"RetroArch", title_local,
 #endif
-         style,
-         fullscreen ? mon_rect->left
-            : (g_win32->pos_set ? VIDEO_POS_X(g_win32->pos)
-                                : CW_USEDEFAULT),
-         fullscreen ? mon_rect->top
-            : (g_win32->pos_set ? VIDEO_POS_Y(g_win32->pos)
-                                : CW_USEDEFAULT),
-         user_width,
-         user_height,
-         NULL, NULL, NULL, data);
-   free(title_local);
+            style,
+            fullscreen ? mon_rect->left
+               : (g_win32->pos_set ? VIDEO_POS_X(g_win32->pos)
+                                   : CW_USEDEFAULT),
+            fullscreen ? mon_rect->top
+               : (g_win32->pos_set ? VIDEO_POS_Y(g_win32->pos)
+                                   : CW_USEDEFAULT),
+            user_width,
+            user_height,
+            NULL, NULL, NULL, data);
+      if (title_local != title_buf)
+         free(title_local);
    }
    if (!main_window.hwnd)
       return false;
@@ -3037,9 +3049,9 @@ bool win32_video_window_create(void *owner,
 {
    char title[64];
 #ifdef LEGACY_WIN32
-   char *title_local;
+   char title_buf[sizeof(title)], *title_local;
 #else
-   wchar_t *title_local;
+   wchar_t title_buf[sizeof(title)], *title_local;
 #endif
    RECT rect, client;
    POINT origin;
@@ -3087,10 +3099,10 @@ bool win32_video_window_create(void *owner,
    win32_video_window_place(&request->settings, NULL, &rect);
    video_window_title(request, title, sizeof(title));
 #ifdef LEGACY_WIN32
-   title_local = utf8_to_local_string_alloc(title);
+   title_local = utf8_to_local_string_buf_or_alloc(title, title_buf, sizeof(title_buf));
    state->hwnd = CreateWindowEx(0, WIN32_VIDEO_WINDOW_CLASS, title_local,
 #else
-   title_local = utf8_to_utf16_string_alloc(title);
+   title_local = utf8_to_utf16_string_buf_or_alloc(title, title_buf, ARRAY_SIZE(title_buf));
    state->hwnd = CreateWindowExW(0, WIN32_VIDEO_WINDOW_CLASS_W, title_local,
 #endif
          state->fullscreen
@@ -3099,7 +3111,8 @@ bool win32_video_window_create(void *owner,
          rect.left, rect.top,
          rect.right - rect.left, rect.bottom - rect.top,
          NULL, NULL, instance, NULL);
-   free(title_local);
+   if (title_local != title_buf)
+      free(title_local);
    if (!state->hwnd)
    {
       free(state);

@@ -14,6 +14,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "../common/hdr_readback.h"
 #include "../common/media_history.h"
 #include <limits.h>
 #include <stddef.h>
@@ -28,6 +29,7 @@
 #include <gfx/scaler/pixconv.h>
 #include <gfx/video_frame.h>
 #include <formats/image.h>
+#include "../common/video_mvp.h"
 #include <formats/image_yuv_blit.h>
 #include "../common/vulkan_video_import.h"
 #include <retro_inline.h>
@@ -54,6 +56,9 @@
 #include "../font_driver.h"
 #include "../video_driver.h"
 #include "../gfx_instrument.h"
+#include "../gfx_menu_mask.h"
+#include "../video_frame_held.h"
+#include "../common/record_ring.h"
 #ifdef HAVE_THREADS
 #include "../video_thread_wrapper.h"
 #endif
@@ -93,6 +98,7 @@
 #include "../common/vulkan_android_queue.h"
 #endif
 #include "../common/rgba16_pack.h"
+#include <memalign.h>
 #ifdef HAVE_OPENXR
 #include "../common/vulkan_openxr.h"
 #endif
@@ -256,6 +262,7 @@ struct vk_texture
 {
    VkDeviceSize memory_size;     /* uint64_t alignment */
    uint64_t planar_draw_serial;
+   unsigned *mask_refs;
 
    struct vk_texture *media_owner;
    struct vk_media_pool *media_pool;
@@ -341,6 +348,13 @@ struct vk_per_frame
 
    VkCommandPool cmd_pool; /* ptr alignment */
    VkCommandBuffer cmd;    /* ptr alignment */
+   /* A redraw samples the last frame from the texture of the slot that
+    * took it, and its own slot's fence is the only one that covers
+    * that read. The slot whose texture this slot's submission sampled,
+    * and the last slot whose submission sampled this one's; each one
+    * more than the slot, 0 for none. */
+   uint8_t texture_read;
+   uint8_t texture_reader;
 };
 
 struct vk_draw_quad
@@ -521,6 +535,9 @@ typedef struct vk
    bool pyrowave_quiescing;
 #endif
    retro_time_t presented_at;
+   /* The frame the time vulkan_get_last_present_time() last gave is
+    * of, 0 when its source does not say */
+   uint32_t present_time_frame;
 #if defined(_WIN32) && !defined(__WINRT__)
    /* The swapchain whose window's output was last asked whether it
     * flips a fullscreen window itself, and the one it said so for
@@ -722,6 +739,11 @@ typedef struct vk
          unsigned index[2];
          bool drawn;      /* acquired and drawn; released after submit */
          bool released;   /* the runtime has had an image of it */
+         /* Its image missed a new frame - the screen hidden, the
+          * headset not drawn, no image free: 1, and 2 once a repeat
+          * has tried to draw it, in frame stale_frame */
+         unsigned char stale;
+         uint64_t stale_frame;
          /* The plan its last image was drawn from, kept as it changes */
          video_xr_slot_t plan;
          video_xr_inset_t insets[RETRO_VIDEO_VIEWS_MAX];
@@ -796,7 +818,7 @@ typedef struct vk
    unsigned video_dims;
    unsigned tex_dims;
    unsigned out_vp_dims;
-   unsigned rotation;
+   float rotation_cos, rotation_sin;
    unsigned rotation_raw;
    /* The main window's HDR mode, latched at init for the chain builds
     * on the video thread; a mode the swapchain serves as made is taken
@@ -816,14 +838,10 @@ typedef struct vk
    unsigned num_frame_resources;
    unsigned last_valid_index;
    /* The software frame the texture at last_valid_index holds: a
-    * redraw of it is drawn from there, not uploaded again. Without
-    * the threaded wrapper only, whose buffers a frame the driver never
-    * drew can refill. src NULL for none. */
+    * redraw of it is drawn from there, not uploaded again. */
    struct
    {
-      const void *src;
-      size_t      pitch;
-      unsigned    dims;
+      video_frame_held_t held;
       VkFormat    fmt;
    } upload;
    /* Format and HDR state of retained renderer resources. */
@@ -833,6 +851,8 @@ typedef struct vk
     * (atomic: the video thread rebuilds) */
    retro_atomic_int_t built_hdr_output;
    retro_atomic_int_t texture_format_support;
+   VkPhysicalDevice mask_gpu;
+   bool mask_supported;
    bool     built;
 
    video_info_t video;
@@ -877,17 +897,29 @@ typedef struct vk
 
    struct
    {
+#if defined(HAVE_THREADS) && defined(VK_EXT_external_memory_host) && defined(RETRO_ATOMIC_LOCK_FREE)
+#define VK_RECORD_HOST
+      PFN_vkGetMemoryHostPointerPropertiesEXT host_query;
+      size_t host_alignment;
+      bool host_checked;
+#endif
+      /* A GPU recording's copies, apart from the swapchain's frames: a
+       * new swapchain counts those from the start again */
       struct
       {
-         uint64_t serial;
+         struct vk_texture staging;
+#ifdef VK_RECORD_HOST
+         struct vk_record_host *host;
+#endif
          /* The extent the copy was made at, packed. */
          unsigned dims;
          VkFormat format;
-      } record[VULKAN_MAX_SWAPCHAIN_IMAGES];
-      uint64_t serial;
-      uint64_t consumed;
-      struct scaler_ctx scaler_bgr;
-      struct scaler_ctx scaler_rgb;
+         /* The frame whose fence says it is there, until it is known */
+         unsigned frame;
+         bool busy;
+      } record[RECORD_RING_SLOTS];
+      record_ring_t ring;
+      unsigned record_dims;
       struct vk_texture staging[VULKAN_MAX_SWAPCHAIN_IMAGES];
       /* Extent actually copied by the last vulkan_readback(). May be
        * smaller than the staging texture when the copy region had to be
@@ -976,6 +1008,7 @@ typedef struct vk
        * render_pass, [1] for sdr_render_pass */
       struct vk_effect_template effect_tpl[2];
       struct vk_effect effects[VK_EFFECTS_MAX];
+      float effect_params[4];
       unsigned effect_count;
       /* gfx_display meshes: [0] triangle list, [1] strip, blended */
       VkPipeline mesh_pipelines[2];
@@ -1352,14 +1385,33 @@ static struct vk_buffer vulkan_create_buffer(
    alloc.sType                = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
    alloc.pNext                = NULL;
    alloc.allocationSize       = mem_reqs.size;
-   alloc.memoryTypeIndex      = vulkan_find_memory_type(
-         &context->memory_properties,
-         mem_reqs.memoryTypeBits,
-           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-   res = vulkan_allocate_cpu_write_memory(context->device,
-         &context->memory_properties, mem_reqs.memoryTypeBits,
-         &alloc, &buffer.memory);
+   if (usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+   {
+      /* Short-lived staging writes need no device-local BAR allocation. */
+      const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                       | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      alloc.memoryTypeIndex = vulkan_find_memory_type_fallback(
+            &context->memory_properties, mem_reqs.memoryTypeBits,
+            host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, host);
+      if ((context->memory_properties.memoryTypes[alloc.memoryTypeIndex].propertyFlags
+               & host) != host)
+      {
+         vkDestroyBuffer(context->device, buffer.buffer, NULL);
+         memset(&buffer, 0, sizeof(buffer));
+         return buffer;
+      }
+      res = vkAllocateMemory(context->device, &alloc, NULL, &buffer.memory);
+   }
+   else
+   {
+      alloc.memoryTypeIndex = vulkan_find_memory_type(
+            &context->memory_properties, mem_reqs.memoryTypeBits,
+              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      res = vulkan_allocate_cpu_write_memory(context->device,
+            &context->memory_properties, mem_reqs.memoryTypeBits,
+            &alloc, &buffer.memory);
+   }
    if (res != VK_SUCCESS)
    {
       RARCH_ERR("[Vulkan] Failed to allocate buffer memory (VkResult: %d).\n", res);
@@ -1368,7 +1420,13 @@ static struct vk_buffer vulkan_create_buffer(
       return buffer;
    }
    vulkan_debug_mark_memory(context->device, buffer.memory);
-   vkBindBufferMemory(context->device, buffer.buffer, buffer.memory, 0);
+   if (vkBindBufferMemory(context->device, buffer.buffer, buffer.memory, 0) != VK_SUCCESS)
+   {
+      vkDestroyBuffer(context->device, buffer.buffer, NULL);
+      vkFreeMemory(context->device, buffer.memory, NULL);
+      memset(&buffer, 0, sizeof(buffer));
+      return buffer;
+   }
 
    buffer.size                = len;
 
@@ -1452,17 +1510,13 @@ static bool vulkan_buffer_chain_alloc(const struct vulkan_context *context,
       /* We have to allocate a new node, might allocate larger
        * buffer here than block_size in case we have
        * a very large allocation. */
-      if (len < chain->block_size)
-         len = chain->block_size;
-
       if (!(chain->current->next = vulkan_buffer_chain_alloc_node(
-                  context, len, chain->usage)))
+                  context, MAX(len, chain->block_size), chain->usage)))
          return false;
 
       chain->current = chain->current->next;
       chain->offset  = 0;
-      /* This cannot possibly fail. */
-      retro_assert(vulkan_buffer_chain_suballoc(chain, len, range));
+      return vulkan_buffer_chain_suballoc(chain, len, range);
    }
    return true;
 }
@@ -1896,9 +1950,10 @@ static bool vulkan_draw_bind(vk_t *vk, const struct vk_draw_triangles *call)
    return vulkan_draw_bind_lent(vk, call, NULL);
 }
 
-static void vulkan_draw_triangles(vk_t *vk, const struct vk_draw_triangles *call)
+static void vulkan_draw_triangles(vk_t *vk, const struct vk_draw_triangles *call,
+      const struct vk_buffer_range *lent)
 {
-   if (!vulkan_draw_bind(vk, call))
+   if (!vulkan_draw_bind_lent(vk, call, lent))
       return;
    /* VBO is already uploaded. */
    vkCmdBindVertexBuffers(vk->cmd, 0, 1,
@@ -1924,8 +1979,12 @@ static void vulkan_destroy_texture(
       vkDestroyImage(device, tex->image, NULL);
    if (tex->buffer)
       vkDestroyBuffer(device, tex->buffer, NULL);
-   if (tex->memory)
+   if (tex->memory && (!tex->mask_refs || !--*tex->mask_refs))
+   {
       vkFreeMemory(device, tex->memory, NULL);
+      free(tex->mask_refs);
+   }
+   tex->mask_refs = NULL;
 
 #ifdef VULKAN_DEBUG_TEXTURE_ALLOC
    if (tex->image)
@@ -2090,6 +2149,7 @@ struct vk_deferred_staging
  * rather than a command buffer, a submit and a fence each. */
 struct vk_deferred_cmd
 {
+   struct vk_buffer_chain uploads;
    struct vk_deferred_staging *staging;
    VkFence fence;
    struct vk_deferred_cmd *next;
@@ -2195,12 +2255,17 @@ static void vulkan_deferred_fence_recycle(vk_t *vk, VkFence fence)
    vk->deferred_fences = pool;
 }
 
+static void vulkan_buffer_chain_free(
+      VkDevice device,
+      struct vk_buffer_chain *chain);
+
 static void vulkan_deferred_cmd_release(vk_t *vk,
       struct vk_deferred_cmd *node)
 {
    VkDevice device                   = vk->context->device;
    struct vk_deferred_staging *stage = node->staging;
    vkFreeCommandBuffers(device, vk->staging_pool, 1, &node->cmd);
+   vulkan_buffer_chain_free(device, &node->uploads);
    while (stage)
    {
       struct vk_deferred_staging *next = stage->next;
@@ -2273,7 +2338,10 @@ static VkCommandBuffer vulkan_upload_batch_cmd(vk_t *vk)
       free(node);
       return VK_NULL_HANDLE;
    }
-   vk->upload_batch            = node;
+   node->uploads.block_size = 1024 * 1024;
+   node->uploads.alignment  = 8;
+   node->uploads.usage      = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   vk->upload_batch         = node;
    return node->cmd;
 }
 
@@ -2643,14 +2711,63 @@ static void vulkan_wait_own_submissions(vk_t *vk)
    vulkan_deferred_cmds_tick(vk);
 }
 
+/* Only immutable masks use this allocation. Every image has a distinct
+ * aligned range and its own mip chain. The upload loop keeps earlier
+ * textures alive until the batch finishes or aborts. */
+struct vk_mask_batch
+{
+   VkDeviceMemory memory;
+   VkDeviceSize stride;
+   unsigned *refs;
+   unsigned count;
+   unsigned type;
+};
+
+static bool vulkan_bind_mask_range(VkDevice device, struct vk_mask_batch *batch,
+      struct vk_texture *tex, const VkMemoryAllocateInfo *alloc,
+      VkDeviceSize alignment, VkDeviceSize *offset)
+{
+   if (batch->count < 2 || !alignment || !alloc->allocationSize)
+      return false;
+   if (!batch->memory)
+   {
+      VkMemoryAllocateInfo pool = *alloc;
+      if (alloc->allocationSize > UINT64_MAX - (alignment - 1))
+         return false;
+      batch->stride = (alloc->allocationSize + alignment - 1) & ~(alignment - 1);
+      if (batch->stride > UINT64_MAX / batch->count)
+         return false;
+      pool.allocationSize = batch->stride * batch->count;
+      batch->refs = (unsigned*)calloc(1, sizeof(unsigned));
+      if (!batch->refs || vkAllocateMemory(device, &pool, NULL, &batch->memory) != VK_SUCCESS)
+      {
+         free(batch->refs);
+         batch->count = 0;
+         return false;
+      }
+      batch->type = alloc->memoryTypeIndex;
+      vulkan_debug_mark_memory(device, batch->memory);
+   }
+   if (batch->type != alloc->memoryTypeIndex || batch->stride < alloc->allocationSize
+         || batch->stride % alignment || *batch->refs >= batch->count)
+      return false;
+   *offset          = batch->stride * (*batch->refs)++;
+   tex->memory      = batch->memory;
+   tex->mask_refs   = batch->refs;
+   tex->memory_size = alloc->allocationSize;
+   tex->memory_type = batch->type;
+   return true;
+}
+
 static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
       struct vk_texture *old,
       unsigned width, unsigned height,
       VkFormat format,
       const void *initial,
       const VkComponentMapping *swizzle,
-      enum vk_texture_type type, bool mipmaps)
+      enum vk_texture_type type, bool mipmaps, struct vk_mask_batch *batch)
 {
+   VkDeviceSize bind_offset = 0;
    unsigned i;
    uint64_t buffer_size_64;
    uint32_t buffer_width;
@@ -2952,7 +3069,8 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
       tex.memory_size = alloc.allocationSize;
       tex.memory_type = alloc.memoryTypeIndex;
    }
-   else
+   else if (!batch || !vulkan_bind_mask_range(device, batch, &tex,
+            &alloc, mem_reqs.alignment, &bind_offset))
    {
       VkResult res = vkAllocateMemory(device, &alloc, NULL, &tex.memory);
       if (res != VK_SUCCESS)
@@ -2970,8 +3088,13 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
       tex.memory_type = alloc.memoryTypeIndex;
    }
 
-   if (tex.image)
-      vkBindImageMemory(device, tex.image, tex.memory, 0);
+   if (tex.image && vkBindImageMemory(device, tex.image, tex.memory, bind_offset) != VK_SUCCESS
+         && type == VULKAN_TEXTURE_STATIC)
+   {
+      vulkan_destroy_texture(device, &tex);
+      memset(&tex, 0, sizeof(tex));
+      return tex;
+   }
    if (tex.buffer)
       vkBindBufferMemory(device, tex.buffer, tex.memory, 0);
 
@@ -3000,7 +3123,14 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
       view.subresourceRange.baseArrayLayer = 0;
       view.subresourceRange.layerCount     = 1;
 
-      vkCreateImageView(device, &view, NULL, &tex.view);
+      if (vkCreateImageView(device, &view, NULL, &tex.view) != VK_SUCCESS
+            && type == VULKAN_TEXTURE_STATIC)
+      {
+         tex.view = VK_NULL_HANDLE;
+         vulkan_destroy_texture(device, &tex);
+         memset(&tex, 0, sizeof(tex));
+         return tex;
+      }
    }
    else
       tex.view        = VK_NULL_HANDLE;
@@ -3080,19 +3210,37 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
                   (tex.flags & VK_TEX_FLAG_MIPMAP)
                   ? VK_IMAGE_LAYOUT_GENERAL
                   : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-               struct vk_deferred_staging *keep;
-               struct vk_texture tmp                = vulkan_create_texture_ex(vk, NULL,
-                     width, height, format, initial, NULL, VULKAN_TEXTURE_STAGING, false);
+               struct vk_buffer_range range;
 
-               if (     tmp.buffer == VK_NULL_HANDLE
-                     || !(keep = vulkan_upload_batch_reserve(vk, &staging)))
+               /* Small packed images share coherent transfer storage until
+                * this batch retires. Larger uploads keep their own buffer. */
+               if (     vk->upload_batch
+                     && (format == VK_FORMAT_B8G8R8A8_UNORM
+                        || (format == VK_FORMAT_R8_UNORM && !(width & 3)))
+                     && width <= 256 && height <= 256
+                     && vulkan_buffer_chain_alloc(vk->context, &vk->upload_batch->uploads,
+                        (size_t)buffer_size_64, &range))
                {
-                  /* Nothing recorded the upload: an image left
-                   * undefined is no texture to hand out */
-                  vulkan_destroy_texture(vk->context->device, &tmp);
-                  vulkan_destroy_texture(vk->context->device, &tex);
-                  memset(&tex, 0, sizeof(tex));
-                  return tex;
+                  staging = vk->upload_batch->cmd;
+                  memcpy(range.data, initial, (size_t)buffer_size_64);
+               }
+               else
+               {
+                  struct vk_deferred_staging *keep;
+                  struct vk_texture tmp = vulkan_create_texture_ex(vk, NULL,
+                        width, height, format, initial, NULL, VULKAN_TEXTURE_STAGING, false, NULL);
+                  if (     tmp.buffer == VK_NULL_HANDLE
+                        || !(keep = vulkan_upload_batch_reserve(vk, &staging)))
+                  {
+                     vulkan_destroy_texture(vk->context->device, &tmp);
+                     vulkan_destroy_texture(vk->context->device, &tex);
+                     memset(&tex, 0, sizeof(tex));
+                     return tex;
+                  }
+                  range.buffer = tmp.buffer;
+                  range.offset = 0;
+                  vulkan_upload_batch_keep(vk, keep, &tmp, VK_NULL_HANDLE,
+                        VK_NULL_HANDLE);
                }
 
                /* If doing mipmapping on upload, keep in general
@@ -3110,7 +3258,7 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-               region.bufferOffset                    = 0;
+               region.bufferOffset                    = range.offset;
                region.bufferRowLength                 = 0;
                region.bufferImageHeight               = 0;
                region.imageSubresource.mipLevel       = 0;
@@ -3124,7 +3272,7 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
                region.imageExtent.height              = height;
                region.imageExtent.depth               = 1;
 
-               vkCmdCopyBufferToImage(staging, tmp.buffer,
+               vkCmdCopyBufferToImage(staging, range.buffer,
                      tex.image, layout_fmt, 1, &region);
 
                if (tex.flags & VK_TEX_FLAG_MIPMAP)
@@ -3191,10 +3339,6 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
                      VK_PIPELINE_STAGE_TRANSFER_BIT,
                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
-               /* The batch goes ahead of the frame that first samples
-                * the texture; the staging copy is released with it. */
-               vulkan_upload_batch_keep(vk, keep, &tmp, VK_NULL_HANDLE,
-                     VK_NULL_HANDLE);
                tex.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
             break;
@@ -3247,7 +3391,7 @@ static struct vk_texture vulkan_create_texture(vk_t *vk,
       enum vk_texture_type type)
 {
    return vulkan_create_texture_ex(vk, old, width, height, format,
-         initial, swizzle, type, true);
+         initial, swizzle, type, true, NULL);
 }
 
 #include "../common/vulkan_media_pool.h"
@@ -3818,80 +3962,49 @@ static void gfx_display_vk_draw_pipeline(
       gfx_display_t *p_disp,
       void *data, unsigned video_dims)
 {
-   static uint8_t ubo_scratch_data[768];
    static struct video_coords blank_coords;
    static struct video_coords mesh_coords;
-   float t                          = p_disp ? p_disp->effect_time : 0.0f;
-   float output_size[2];
-   float yflip                      = 1.0f;
    unsigned flags;
-   vk_t *vk                         = (vk_t*)data;
+   float *params;
+   vk_t *vk = (vk_t*)data;
 
-   if (!vk || !draw)
+   if (!vk || !draw || !draw->effect)
       return;
 
-   draw->pos                        = VIDEO_POS_PACK(0, 0);
-   draw->matrix_data                = NULL;
-
-   output_size[0]                   = (float)VIDEO_SCALE_W(vulkan_display_dims(vk));
-   output_size[1]                   = (float)VIDEO_SCALE_H(vulkan_display_dims(vk));
-
-   if (!draw->effect)
-      return;
-   flags                            = ((struct vk_effect*)draw->effect)->desc->flags;
+   draw->pos         = VIDEO_POS_PACK(0, 0);
+   draw->matrix_data = NULL;
+   params            = vk->display.effect_params;
+   flags             = ((struct vk_effect*)draw->effect)->desc->flags;
    if (flags & GFX_EFFECT_MESH)
    {
-      float alpha                   = draw->color ? draw->color[3] : 1.0f;
-      /* Ribbon computes its own clip-space Y from noise,
-       * bypassing the VBO Y-flip that normally handles
-       * Vulkan's inverted clip Y.  Negate yflip so
-       * gl_Position.y *= yflip corrects for this. */
-      float ribbon_yflip            = -yflip;
-      /* Drawn from the mesh's own buffer; the count is all
-       * the draw takes from here */
       if (!p_disp || !p_disp->effect_mesh)
          return;
-      mesh_coords.vertices          = p_disp->effect_vertices;
-      draw->coords                  = &mesh_coords;
+      mesh_coords.vertices = p_disp->effect_vertices;
+      draw->coords         = &mesh_coords;
+      /* The ribbons compute clip-space Y without the VBO's Y flip. */
       if (flags & GFX_EFFECT_RIBBON)
       {
-         draw->backend_data = (void*)gfx_display_ribbon_ubo(p_disp, ribbon_yflip);
+         draw->backend_data = (void*)gfx_display_ribbon_ubo(p_disp, -1.0f);
          draw->backend_data_size = 51 * 4 * sizeof(float);
+         return;
       }
-      else
-      {
-         draw->backend_data = ubo_scratch_data;
-         draw->backend_data_size = 3 * sizeof(float);
-         memcpy(ubo_scratch_data, &t, sizeof(t));
-         memcpy(ubo_scratch_data + sizeof(float), &ribbon_yflip, sizeof(ribbon_yflip));
-         memcpy(ubo_scratch_data + 2 * sizeof(float), &alpha, sizeof(alpha));
-      }
+      params[0] = p_disp->effect_time;
+      params[1] = -1.0f;
+      params[2] = draw->color ? draw->color[3] : 1.0f;
+      draw->backend_data_size = 3 * sizeof(float);
    }
    else
    {
-      draw->backend_data               = ubo_scratch_data;
-      draw->backend_data_size          = sizeof(math_matrix_4x4)
-         + 4 * sizeof(float);
-
-      /* Match UBO layout in shader. */
-      memcpy(ubo_scratch_data,
-            &vk->mvp_no_rot,
-            sizeof(math_matrix_4x4));
-      memcpy(ubo_scratch_data + sizeof(math_matrix_4x4),
-            output_size,
-            sizeof(output_size));
-
-      /* Shader uses FragCoord, need to fix up. */
-      if (flags & GFX_EFFECT_YFLIP)
-         yflip = -1.0f;
-
-      memcpy(ubo_scratch_data + sizeof(math_matrix_4x4)
-            + 2 * sizeof(float), &t, sizeof(t));
-      memcpy(ubo_scratch_data + sizeof(math_matrix_4x4)
-            + 3 * sizeof(float), &yflip, sizeof(yflip));
+      unsigned dims = vulkan_display_dims(vk);
+      params[0] = (float)VIDEO_SCALE_W(dims);
+      params[1] = (float)VIDEO_SCALE_H(dims);
+      params[2] = p_disp ? p_disp->effect_time : 0.0f;
+      params[3] = (flags & GFX_EFFECT_YFLIP) ? -1.0f : 1.0f;
+      draw->backend_data_size = sizeof(vk->display.effect_params);
       draw->coords          = &blank_coords;
       blank_coords.vertices = 4;
    }
+   draw->backend_data = params;
 }
 #endif
 
@@ -4202,7 +4315,6 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
       float tint[4];
       float music[8];
    } *ubo;
-   math_matrix_4x4 user;
    struct vk_draw_triangles call;
    VkDeviceSize offset      = 0;
    VkBuffer buffer;
@@ -4238,13 +4350,7 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
 
    /* The display's 0..1 space is bottom-up, as draw() bakes it: y
     * becomes w - y, the homogeneous 1 - y, before the display's MVP */
-   memcpy(user.data, mvp, sizeof(user.data));
-   {
-      unsigned c;
-      for (c = 0; c < 4; c++)
-         user.data[c * 4 + 1] = mvp[c * 4 + 3] - mvp[c * 4 + 1];
-   }
-   matrix_4x4_multiply(ubo->mvp, vk->mvp_no_rot, user);
+   video_mvp_unit_mesh(ubo->mvp.data, mvp, 1);
 
    /* The whole display, as draw() sets it for a strip at the origin;
     * the viewport a quad before this one left is its own */
@@ -4307,11 +4413,26 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
    return true;
 }
 
+#if defined(HAVE_SHADERPIPELINE) || defined(VULKAN_HDR_SWAPCHAIN)
+/* Fullscreen effects and linear UI textures share an MVP plus one vec4. */
+static float *vulkan_display_map_params(vk_t *vk, struct vk_draw_triangles *call,
+      struct vk_buffer_range *uniform, const void *mvp)
+{
+   call->uniform_size = sizeof(math_matrix_4x4) + 4 * sizeof(float);
+   if (!vulkan_buffer_chain_alloc(vk->context, &vk->chain->ubo,
+            call->uniform_size, uniform))
+      return NULL;
+   memcpy(uniform->data, mvp, sizeof(math_matrix_4x4));
+   call->uniform = NULL;
+   return (float*)((uint8_t*)uniform->data + sizeof(math_matrix_4x4));
+}
+#endif
+
 /* Unclipped display quads belong to the display target, not the core's
  * letterboxed viewport. Keep an explicit menu clip when one is active,
  * and leave the core's default clip unchanged after this draw. */
 static void vulkan_display_draw_triangles(vk_t *vk,
-      const struct vk_draw_triangles *call)
+      const struct vk_draw_triangles *call, const struct vk_buffer_range *lent)
 {
    bool clipped = (vk->flags & VK_FLAG_TRACKER_USE_SCISSOR) != 0;
    VkRect2D saved = vk->tracker.scissor;
@@ -4325,7 +4446,7 @@ static void vulkan_display_draw_triangles(vk_t *vk,
       vk->flags |= VK_FLAG_TRACKER_USE_SCISSOR;
       vk->tracker.dirty |= VULKAN_DIRTY_DYNAMIC_BIT;
    }
-   vulkan_draw_triangles(vk, call);
+   vulkan_draw_triangles(vk, call, lent);
    if (!clipped)
    {
       vk->tracker.scissor = saved;
@@ -4339,6 +4460,9 @@ static void gfx_display_vk_draw(gfx_display_ctx_draw_t *draw,
 {
    int use_default_tc, use_default_color;
    bool is_effect;
+#ifdef HAVE_SHADERPIPELINE
+   bool is_mesh;
+#endif
    struct vk_buffer_range range;
    struct vk_texture *texture    = NULL;
    const float *vertex           = NULL;
@@ -4394,9 +4518,9 @@ static void gfx_display_vk_draw(gfx_display_ctx_draw_t *draw,
    /* The mesh effects read the mesh as it is stored, from the buffer
     * the mesh keeps; without one there is nothing they can be given,
     * and no effect this frame */
-   if (     is_effect
-         && (((struct vk_effect*)draw->effect)->desc->flags
-            & GFX_EFFECT_MESH))
+   is_mesh = is_effect && (((struct vk_effect*)draw->effect)->desc->flags
+         & GFX_EFFECT_MESH);
+   if (is_mesh)
    {
       const gfx_display_mesh_t *mesh = disp_get_ptr()->effect_mesh;
       int slot;
@@ -4442,6 +4566,8 @@ static void gfx_display_vk_draw(gfx_display_ctx_draw_t *draw,
       case 1:
          {
             struct vk_draw_triangles call;
+            struct vk_buffer_range uniform;
+            const struct vk_buffer_range *lent = NULL;
 
             call.pipeline = vulkan_effect_pipeline(vk,
                   (struct vk_effect*)draw->effect,
@@ -4457,7 +4583,16 @@ static void gfx_display_vk_draw(gfx_display_ctx_draw_t *draw,
             call.vbo          = &range;
             call.vertices     = draw->coords->vertices;
 
-            vulkan_display_draw_triangles(vk, &call);
+            if (!is_mesh)
+            {
+               float *params = vulkan_display_map_params(vk, &call,
+                     &uniform, &vk->mvp_no_rot);
+               if (!params)
+                  return;
+               memcpy(params, draw->backend_data, 4 * sizeof(float));
+               lent = &uniform;
+            }
+            vulkan_display_draw_triangles(vk, &call, lent);
          }
          break;
 #endif
@@ -4507,25 +4642,21 @@ static void gfx_display_vk_draw(gfx_display_ctx_draw_t *draw,
                   && texture->format == VK_FORMAT_R16G16B16A16_SFLOAT
                   && vk->display.pipeline_linear_sdr != VK_NULL_HANDLE)
             {
-               struct
-               {
-                  math_matrix_4x4 mvp;
-                  float params[4];
-               } lin_ubo;
-               memcpy(&lin_ubo.mvp, call.uniform, sizeof(lin_ubo.mvp));
-               lin_ubo.params[0] = vk->hdr.menu_nits;
-               lin_ubo.params[1] = (float)vk->hdr.ubo_values.expand_gamut;
-               lin_ubo.params[2] = 0.0f;
-               lin_ubo.params[3] = 0.0f;
-               call.pipeline     = vk->display.pipeline_linear_sdr;
-               call.uniform      = &lin_ubo;
-               call.uniform_size = sizeof(lin_ubo);
-               vulkan_display_draw_triangles(vk, &call);
+               struct vk_buffer_range uniform;
+               float *params = vulkan_display_map_params(vk, &call,
+                     &uniform, call.uniform);
+               if (!params)
+                  return;
+               params[0] = vk->hdr.menu_nits;
+               params[1] = (float)vk->hdr.ubo_values.expand_gamut;
+               params[2] = params[3] = 0.0f;
+               call.pipeline = vk->display.pipeline_linear_sdr;
+               vulkan_display_draw_triangles(vk, &call, &uniform);
                break;
             }
 #endif
 
-            vulkan_display_draw_triangles(vk, &call);
+            vulkan_display_draw_triangles(vk, &call, NULL);
          }
          break;
    }
@@ -7310,7 +7441,7 @@ static void vulkan_deinit_textures(vk_t *vk)
    /* The cache may point into a swapchain texture we are about to
     * unmap. Retire it and wait out any reader before doing so. */
    video_driver_cached_frame_retire();
-   vk->upload.src = NULL;
+   vk->upload.held.held_src = NULL;
 
    vkDestroySampler(vk->context->device, vk->samplers.nearest,        NULL);
    vkDestroySampler(vk->context->device, vk->samplers.linear,         NULL);
@@ -9350,6 +9481,215 @@ static void vulkan_init_static_resources(vk_t *vk)
    vulkan_init_quad_ibo(vk, VULKAN_QUAD_IBO_DEFAULT_QUADS);
 }
 
+#ifdef VK_RECORD_HOST
+/* One reference for the Vulkan binding and one while a wrapper slot
+ * owns the pixels. The encoder can outlive the device. */
+struct vk_record_host
+{
+   retro_atomic_int_t refs;
+   uint8_t *pixels;
+};
+
+static void vulkan_record_host_drop(void *owner, unsigned slot)
+{
+   struct vk_record_host *host = (struct vk_record_host*)owner;
+   (void)slot;
+   if (retro_atomic_fetch_sub_int(&host->refs, 1) == 1)
+   {
+      memalign_free(host->pixels);
+      free(host);
+   }
+}
+
+static void vulkan_record_host_probe(vk_t *vk)
+{
+   VkPhysicalDeviceExternalMemoryHostPropertiesEXT host;
+   VkPhysicalDeviceProperties2 props;
+   VkPhysicalDeviceExternalBufferInfo info;
+   VkExternalBufferProperties bp;
+   PFN_vkGetPhysicalDeviceProperties2 properties;
+   PFN_vkGetPhysicalDeviceExternalBufferProperties external;
+   PFN_vkGetInstanceProcAddr proc = vulkan_symbol_wrapper_instance_proc_addr();
+   VkInstance instance = vk->context->instance;
+   vk->readback.host_checked = true;
+   if (!proc || vk->context->instance_api_version < VK_API_VERSION_1_1
+         || vk->context->gpu_properties.apiVersion < VK_API_VERSION_1_1)
+      return;
+   vk->readback.host_query = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+      vkGetDeviceProcAddr(vk->context->device, "vkGetMemoryHostPointerPropertiesEXT");
+   if (!vk->readback.host_query)
+      return;
+   properties = (PFN_vkGetPhysicalDeviceProperties2)
+      proc(instance, "vkGetPhysicalDeviceProperties2");
+   external = (PFN_vkGetPhysicalDeviceExternalBufferProperties)
+      proc(instance, "vkGetPhysicalDeviceExternalBufferProperties");
+   if (!properties || !external)
+      return;
+   memset(&info, 0, sizeof(info));
+   memset(&bp, 0, sizeof(bp));
+   info.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+   info.usage      = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+   bp.sType        = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+   external(vk->context->gpu, &info, &bp);
+   if ((bp.externalMemoryProperties.externalMemoryFeatures
+            & (VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+             | VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
+         != VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+      return;
+   memset(&host, 0, sizeof(host));
+   memset(&props, 0, sizeof(props));
+   host.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+   props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+   props.pNext = &host;
+   properties(vk->context->gpu, &props);
+   if (host.minImportedHostPointerAlignment <= (size_t)-1 / 4)
+      vk->readback.host_alignment = (size_t)host.minImportedHostPointerAlignment;
+}
+
+static bool vulkan_record_host_create(vk_t *vk, unsigned slot)
+{
+   struct vk_texture *tex = &vk->readback.record[slot].staging;
+   struct vk_record_host *host;
+   VkExternalMemoryBufferCreateInfo ext;
+   VkBufferCreateInfo info;
+   VkMemoryRequirements req;
+   VkMemoryHostPointerPropertiesEXT types;
+   VkImportMemoryHostPointerInfoEXT import_info;
+   VkMemoryAllocateInfo alloc;
+   VkDevice device = vk->context->device;
+   const VkPhysicalDeviceMemoryProperties *mem = &vk->context->memory_properties;
+   const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+   size_t alignment = vk->readback.host_alignment;
+   size_t size;
+   unsigned i;
+
+   if (!(host = (struct vk_record_host*)calloc(1, sizeof(*host))))
+      return false;
+   memset(&ext, 0, sizeof(ext));
+   memset(&info, 0, sizeof(info));
+   ext.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+   ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+   info.sType      = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+   info.pNext      = &ext;
+   info.usage      = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   info.size       = (VkDeviceSize)VIDEO_SCALE_AREA(vk->vp.dims) * 4 + 64;
+   if (vkCreateBuffer(device, &info, NULL, &tex->buffer) != VK_SUCCESS)
+   {
+      tex->buffer = VK_NULL_HANDLE;
+      goto fail;
+   }
+   vkGetBufferMemoryRequirements(device, tex->buffer, &req);
+   if (req.size > (size_t)-1 - 2 * alignment - sizeof(uintptr_t))
+      goto fail;
+   size = ((size_t)req.size + alignment - 1) & ~(alignment - 1);
+   if (!(host->pixels = (uint8_t*)memalign_alloc(alignment, size)))
+      goto fail;
+   memset(host->pixels + info.size - 64, 0, 64);
+   memset(&types, 0, sizeof(types));
+   types.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+   if (vk->readback.host_query(device,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            host->pixels, &types) != VK_SUCCESS)
+      goto fail;
+   for (i = 0; i < mem->memoryTypeCount; i++)
+      if (     (types.memoryTypeBits & req.memoryTypeBits & (1u << i))
+            && (mem->memoryTypes[i].propertyFlags & flags) == flags)
+         break;
+   if (i == mem->memoryTypeCount)
+      goto fail;
+   memset(&import_info, 0, sizeof(import_info));
+   memset(&alloc, 0, sizeof(alloc));
+   import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+   import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+   import_info.pHostPointer = host->pixels;
+   alloc.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+   alloc.pNext           = &import_info;
+   alloc.allocationSize  = size;
+   alloc.memoryTypeIndex = i;
+   if (vkAllocateMemory(device, &alloc, NULL, &tex->memory) != VK_SUCCESS)
+   {
+      tex->memory = VK_NULL_HANDLE;
+      goto fail;
+   }
+   if (vkBindBufferMemory(device, tex->buffer, tex->memory, 0) != VK_SUCCESS)
+      goto fail;
+   tex->dims   = vk->vp.dims;
+   tex->stride = VIDEO_SCALE_W(tex->dims) * 4;
+   tex->format = VK_FORMAT_B8G8R8A8_UNORM;
+   tex->type   = VULKAN_TEXTURE_READBACK;
+   retro_atomic_int_init(&host->refs, 1);
+   vk->readback.record[slot].host = host;
+   return true;
+
+fail:
+   vulkan_destroy_texture(device, tex);
+   if (host->pixels)
+      memalign_free(host->pixels);
+   free(host);
+   return false;
+}
+#endif
+
+static void vulkan_record_destroy_slot(vk_t *vk, unsigned slot)
+{
+   vulkan_destroy_texture(vk->context->device,
+         &vk->readback.record[slot].staging);
+#ifdef VK_RECORD_HOST
+   if (vk->readback.record[slot].host)
+   {
+      vulkan_record_host_drop(vk->readback.record[slot].host, 0);
+      vk->readback.record[slot].host = NULL;
+   }
+#endif
+}
+
+/* Whether a recording's copy is there, waiting for it with @block */
+static bool vulkan_record_there(vk_t *vk, unsigned slot, bool block)
+{
+   unsigned frame = vk->readback.record[slot].frame;
+   VkFence fence;
+   if (!vk->readback.record[slot].busy)
+      return true;
+   fence = vk->context->swapchain_fences[frame];
+   if (vk->context->swapchain_fences_signalled[frame] && fence)
+   {
+      /* This copy's submission, or a later one in its turn */
+      if ((block
+               ? vkWaitForFences(vk->context->device, 1, &fence, VK_TRUE,
+                     UINT64_MAX)
+               : vkGetFenceStatus(vk->context->device, fence)) != VK_SUCCESS)
+         return false;
+   }
+   else if (frame != vk->context->current_frame_index)
+   {
+      if (!block)
+         return false;
+      vulkan_wait_own_submissions(vk);
+   }
+   /* else acquire has waited for the fence, to draw in this turn again */
+   vk->readback.record[slot].busy = false;
+   return true;
+}
+
+/* Lets go of a recording's copies; without @all, of those the GPU is not
+ * writing yet */
+static void vulkan_record_release(vk_t *vk, bool all)
+{
+   unsigned i;
+   for (i = 0; i < RECORD_RING_SLOTS; i++)
+   {
+      if (!vk->readback.record[i].staging.memory)
+         continue;
+      if (!all && !vulkan_record_there(vk, i, false))
+         continue;
+      vulkan_record_destroy_slot(vk, i);
+      vk->readback.record[i].busy = false;
+   }
+   record_ring_reset(&vk->readback.ring);
+}
+
 static void vulkan_deinit_static_resources(vk_t *vk)
 {
    int i;
@@ -9381,6 +9721,7 @@ static void vulkan_deinit_static_resources(vk_t *vk)
          vulkan_destroy_texture(
                vk->context->device,
                &vk->readback.staging[i]);
+   vulkan_record_release(vk, true);
 }
 
 static void vulkan_deinit_menu(vk_t *vk)
@@ -9559,8 +9900,6 @@ static void vulkan_free(void *data)
       video_context_driver_free();
    }
 
-   scaler_ctx_gen_reset(&vk->readback.scaler_bgr);
-   scaler_ctx_gen_reset(&vk->readback.scaler_rgb);
 
    /* Tested against this vk, not unconditionally: a driver teardown
     * that races an init must not clear what the init has already
@@ -9984,48 +10323,14 @@ static void vulkan_init_hw_render(vk_t *vk)
 static void vulkan_init_readback(vk_t *vk, bool video_gpu_record,
       bool recording)
 {
-   unsigned width, height;
-
    if (!(video_gpu_record && recording))
    {
-      vk->flags                       &= ~VK_FLAG_READBACK_STREAMED;
+      vk->flags             &= ~VK_FLAG_READBACK_STREAMED;
       return;
    }
-
-   memset(vk->readback.record, 0, sizeof(vk->readback.record));
-   scaler_ctx_gen_reset(&vk->readback.scaler_bgr);
-   scaler_ctx_gen_reset(&vk->readback.scaler_rgb);
-   vk->flags                          |=  VK_FLAG_READBACK_STREAMED;
-
-   width                               = VIDEO_SCALE_W(vk->vp.dims);
-   height                              = VIDEO_SCALE_H(vk->vp.dims);
-   vk->readback.scaler_bgr.in_width    = width;
-   vk->readback.scaler_bgr.in_height   = height;
-   vk->readback.scaler_bgr.out_width   = width;
-   vk->readback.scaler_bgr.out_height  = height;
-   vk->readback.scaler_bgr.in_fmt      = SCALER_FMT_ARGB8888;
-   vk->readback.scaler_bgr.out_fmt     = SCALER_FMT_BGR24;
-   vk->readback.scaler_bgr.scaler_type = SCALER_TYPE_POINT;
-
-   vk->readback.scaler_rgb.in_width    = width;
-   vk->readback.scaler_rgb.in_height   = height;
-   vk->readback.scaler_rgb.out_width   = width;
-   vk->readback.scaler_rgb.out_height  = height;
-   vk->readback.scaler_rgb.in_fmt      = SCALER_FMT_ABGR8888;
-   vk->readback.scaler_rgb.out_fmt     = SCALER_FMT_BGR24;
-   vk->readback.scaler_rgb.scaler_type = SCALER_TYPE_POINT;
-
-   if (!scaler_ctx_gen_filter(&vk->readback.scaler_bgr))
-   {
-      vk->flags &= ~VK_FLAG_READBACK_STREAMED;
-      RARCH_ERR("[Vulkan] Failed to initialize scaler context.\n");
-   }
-
-   if (!scaler_ctx_gen_filter(&vk->readback.scaler_rgb))
-   {
-      vk->flags &= ~VK_FLAG_READBACK_STREAMED;
-      RARCH_ERR("[Vulkan] Failed to initialize scaler context.\n");
-   }
+   record_ring_reset(&vk->readback.ring);
+   vk->readback.record_dims  = vk->vp.dims;
+   vk->flags                |=  VK_FLAG_READBACK_STREAMED;
 }
 
 #ifdef VULKAN_HDR_SWAPCHAIN
@@ -10172,6 +10477,9 @@ static void *vulkan_init(const video_info_t *video)
 
    if (!(vk = (vk_t*)calloc(1, sizeof(*vk))))
       return NULL;
+   video_mvp_unit(vk->mvp_no_rot.data, 0);
+   vk->mvp_menu = vk->mvp_no_rot;
+   vk->rotation_cos = 1.0f;
 #ifdef HAVE_PYROWAVE
    retro_atomic_int_init(&vk->pyrowave_format, 0);
 #endif
@@ -10290,6 +10598,20 @@ static void *vulkan_init(const video_info_t *video)
       goto error;
    }
 
+   /* Integrated devices can expose the same RAM through several heaps.
+    * Only use a discrete GPU's largest local heap as a separate limit. */
+   if (vk->context->gpu_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+   {
+      const VkPhysicalDeviceMemoryProperties *mem = &vk->context->memory_properties;
+      VkDeviceSize largest = 0;
+      unsigned heap;
+      for (heap = 0; heap < mem->memoryHeapCount; heap++)
+         if ((mem->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+               && mem->memoryHeaps[heap].size > largest)
+            largest = mem->memoryHeaps[heap].size;
+      video_state_get_ptr()->local_memory_mb = (unsigned)(largest >> 20);
+   }
+
 #ifdef HAVE_RECORD_VULKAN
    if (vk->context->recording_device)
    {
@@ -10393,7 +10715,6 @@ static void *vulkan_init(const video_info_t *video)
    vulkan_set_viewport(vk, temp_dims, false, true);
 
 #ifdef VULKAN_HDR_SWAPCHAIN
-   vk->hdr.ubo_values.mvp                 = vk->mvp_no_rot;
    vk->hdr.menu_nits           = video_driver_hdr_main()->menu_nits;
    vk->hdr.ubo_values.paper_white_nits    = video_driver_hdr_main()->paper_white_nits;
 
@@ -10510,6 +10831,10 @@ static void *vulkan_init(const video_info_t *video)
       vulkan_hdr_buffers_init(vk, vk->video_dims);
 #endif
 
+#ifdef VK_RECORD_HOST
+   /* Only the threaded recording reader can return a host loan. */
+   vk->readback.host_checked = !video->is_threaded;
+#endif
    /* Not a frame yet, so the recording state is read here, on the
     * thread that writes it: video_thread_init() has not returned. */
 #ifdef HAVE_RECORD_VULKAN
@@ -10551,8 +10876,11 @@ static void vulkan_check_swapchain(vk_t *vk)
       rebuild_all     = (env && env[0] == '1') ? 1 : 0;
    }
 
-   memset(vk->readback.record, 0, sizeof(vk->readback.record));
    vulkan_wait_own_submissions(vk);
+   /* With what the last frames copied for a recording there, and to be
+    * read yet */
+   for (v = 0; v < RECORD_RING_SLOTS; v++)
+      vk->readback.record[v].busy = false;
    /* Queue-idle permits retiring deferred storage; history leases survive
     * swapchain recreation and continue to own their images. */
    vulkan_deferred_textures_flush(vk);
@@ -11281,68 +11609,43 @@ static bool vulkan_set_shader(void *data,
    return ok;
 }
 
-static void vulkan_set_projection(vk_t *vk,
-      struct video_ortho *ortho, bool allow_rotate)
+static void vulkan_set_projection(vk_t *vk, bool allow_rotate)
 {
-   float radians, cosine, sine;
-   static math_matrix_4x4 rot     = {
-      {  0.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   math_matrix_4x4 trn     = {
-      {  1.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     1.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    1.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   math_matrix_4x4 tmp     = {
-      {  1.0f,     0.0f,    0.0f,    0.0f ,
-         0.0f,     1.0f,    0.0f,    0.0f ,
-         0.0f,     0.0f,    1.0f,    0.0f ,
-         0.0f,     0.0f,    0.0f,    1.0f }
-   };
+   float tx = vk->translate_x;
+   float ty = vk->translate_y;
 
-   MAT_ELEM_4X4(trn, 0, 3) = vk->translate_x / (float)VIDEO_SCALE_W(vk->vp.dims);
-   MAT_ELEM_4X4(trn, 1, 3) = vk->translate_y / (float)VIDEO_SCALE_H(vk->vp.dims);
+   /* Most viewports do not extend beyond the drawable. */
+   if (tx != 0.0f)
+      tx /= (float)VIDEO_SCALE_W(vk->vp.dims);
+   if (ty != 0.0f)
+      ty /= (float)VIDEO_SCALE_H(vk->vp.dims);
 
-   /* Calculate projection. */
-   matrix_4x4_ortho(vk->mvp_no_rot, ortho->left, ortho->right,
-         ortho->bottom, ortho->top, ortho->znear, ortho->zfar);
-
+   /* Negative offsets also apply to the unrotated menu. */
+   vk->mvp_menu.data[12] = tx - 1.0f;
+   vk->mvp_menu.data[13] = ty - 1.0f;
    if (!allow_rotate)
-      tmp = vk->mvp_no_rot;
+      vk->mvp = vk->mvp_menu;
    else
-   {
-      radians                 = M_PI * vk->rotation / 180.0f;
-      cosine                  = cosf(radians);
-      sine                    = sinf(radians);
-      MAT_ELEM_4X4(rot, 0, 0) = cosine;
-      MAT_ELEM_4X4(rot, 0, 1) = -sine;
-      MAT_ELEM_4X4(rot, 1, 0) = sine;
-      MAT_ELEM_4X4(rot, 1, 1) = cosine;
-      matrix_4x4_multiply(tmp, rot, vk->mvp_no_rot);
-   }
-   matrix_4x4_multiply(vk->mvp, trn, tmp);
-
-   /* Required for translate_x+y / negative offsets to also work in RGUI */
-   matrix_4x4_multiply(vk->mvp_menu, trn, vk->mvp_no_rot);
+      video_mvp_affine(vk->mvp.data, vk->mvp_no_rot.data,
+            vk->rotation_cos, -vk->rotation_sin,
+            vk->rotation_sin, vk->rotation_cos, tx, ty, 0);
 }
 
 static void vulkan_set_rotation(void *data, unsigned rotation)
 {
-   vk_t *vk               = (vk_t*)data;
-   struct video_ortho ortho = {0, 1, 0, 1, -1, 1};
+   vk_t *vk = (vk_t*)data;
+   float radians;
 
    if (!vk)
       return;
 
-   /* Raw 0-3 alongside the transformed degrees; see the gl3
-    * spelling of this comment. */
+   /* Viewport changes reuse the same rotation, including after a
+    * temporary unrotated menu projection. */
    vk->rotation_raw = rotation;
-   vk->rotation = 270 * rotation;
-   vulkan_set_projection(vk, &ortho, true);
+   radians = M_PI * (270 * rotation) / 180.0f;
+   vk->rotation_cos = cosf(radians);
+   vk->rotation_sin = sinf(radians);
+   vulkan_set_projection(vk, true);
 }
 
 static void vulkan_set_video_mode(void *data,
@@ -11377,7 +11680,6 @@ static void vulkan_set_video_mode(void *data,
 static void vulkan_set_viewport(void *data, unsigned dims,
       bool force_full, bool allow_rotate)
 {
-   struct video_ortho ortho  = {0, 1, 0, 1, -1, 1};
    vk_t *vk                  = (vk_t*)data;
 
    vk->vp.full_dims   = dims;
@@ -11400,7 +11702,7 @@ static void vulkan_set_viewport(void *data, unsigned dims,
    else
       vk->translate_y = 0.0;
 
-   vulkan_set_projection(vk, &ortho, allow_rotate);
+   vulkan_set_projection(vk, allow_rotate);
 
    /* Set last backbuffer viewport. */
    if (!force_full)
@@ -11419,15 +11721,57 @@ static void vulkan_set_viewport(void *data, unsigned dims,
    vk->tracker.dirty |= VULKAN_DIRTY_DYNAMIC_BIT;
 }
 
-static void vulkan_readback(vk_t *vk, struct vk_image *readback_image)
+/* A recording's own, which nothing is writing or reading. A screenshot
+ * keeps the staging buffer it was given until its read is done. */
+static bool vulkan_readback_reusable(const struct vk_texture *staging,
+      unsigned dims, VkFormat format, bool record)
+{
+   return record
+      && staging->memory && staging->buffer && !staging->mapped
+      && staging->dims == dims && staging->format == format;
+}
+
+/* Into the recording's next slot with @record, else the frame's own */
+static void vulkan_readback(vk_t *vk, struct vk_image *readback_image,
+      bool record)
 {
    VkBufferImageCopy region;
    struct vk_texture *staging;
    struct video_viewport vp;
    VkMemoryBarrier barrier;
-   unsigned slot = vk->context->current_frame_index;
+   int slot = 0;
 
-   vk->readback.record[slot].serial = 0;
+   if (record)
+   {
+      unsigned i;
+      unsigned busy = 0;
+      unsigned made = 0;
+#ifdef VK_RECORD_HOST
+      /* Probe before the first transfer so it needs no warm-up copy. */
+      if (!vk->readback.host_checked)
+         vulkan_record_host_probe(vk);
+#endif
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
+      {
+#ifdef VK_RECORD_HOST
+         struct vk_record_host *host = vk->readback.record[i].host;
+         if (host && retro_atomic_load_acquire_int(&host->refs) != 1)
+         {
+            busy |= 1u << i;
+            continue;
+         }
+#endif
+         if (!vulkan_record_there(vk, i, false))
+            busy |= 1u << i;
+         if (vk->readback.record[i].staging.memory)
+            made |= 1u << i;
+      }
+      if ((slot = record_ring_slot(&vk->readback.ring, busy, made)) < 0)
+         return;
+      staging = &vk->readback.record[slot].staging;
+   }
+   else
+      staging = &vk->readback.staging[vk->context->current_frame_index];
 
    vp.pos                                 = VIDEO_POS_PACK(0, 0);
    vp.dims                                = 0;
@@ -11484,10 +11828,10 @@ static void vulkan_readback(vk_t *vk, struct vk_image *readback_image)
    }
    region.imageExtent.depth               = 1;
 
-   vk->readback.copied_dims               = VIDEO_SCALE_PACK(
-         region.imageExtent.width, region.imageExtent.height);
+   if (!record)
+      vk->readback.copied_dims            = VIDEO_SCALE_PACK(
+            region.imageExtent.width, region.imageExtent.height);
 
-   staging  = &vk->readback.staging[vk->context->current_frame_index];
    {
       /* The staging buffer is a raw byte copy of the source image, so its
        * texel size MUST match the source. For an ordinary (SDR / HDR10)
@@ -11501,28 +11845,47 @@ static void vulkan_readback(vk_t *vk, struct vk_image *readback_image)
       if (vk->flags & VK_FLAG_READBACK_HDR)
          staging_format = vk->context->swapchain_format;
 #endif
-      *staging = vulkan_create_texture(vk,
-            staging->memory != VK_NULL_HANDLE ? staging : NULL,
-            VIDEO_SCALE_W(vk->vp.dims), VIDEO_SCALE_H(vk->vp.dims),
-            staging_format,
-            NULL, NULL, VULKAN_TEXTURE_READBACK);
+#ifdef VK_RECORD_HOST
+      if (record)
+      {
+         bool reusable = vulkan_readback_reusable(staging, vk->vp.dims,
+               staging_format, true);
+         bool want_host = vk->readback.host_alignment
+            && staging_format == VK_FORMAT_B8G8R8A8_UNORM
+            && vk->context->swapchain_format == VK_FORMAT_B8G8R8A8_UNORM;
+         if (vk->readback.record[slot].host && !reusable)
+            vulkan_record_destroy_slot(vk, slot);
+         if (want_host && !vk->readback.record[slot].host)
+         {
+            if (staging->memory)
+               vulkan_record_destroy_slot(vk, slot);
+            if (!vulkan_record_host_create(vk, slot))
+               vk->readback.host_alignment = 0;
+         }
+      }
+#endif
+      if (!vulkan_readback_reusable(staging, vk->vp.dims, staging_format, record))
+         *staging = vulkan_create_texture(vk,
+               staging->memory != VK_NULL_HANDLE ? staging : NULL,
+               VIDEO_SCALE_W(vk->vp.dims), VIDEO_SCALE_H(vk->vp.dims),
+               staging_format, NULL, NULL, VULKAN_TEXTURE_READBACK);
    }
 
    if (!staging->memory || !staging->buffer)
       return;
-   if (vk->flags & VK_FLAG_READBACK_STREAMED)
+   if (record)
    {
       VkFormat format = vk->context->swapchain_format;
 #ifdef VULKAN_HDR_SWAPCHAIN
-      if (vk->flags & VK_FLAG_READBACK_HDR)
-         format = VK_FORMAT_UNDEFINED;
-      else if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+      if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
          format = VK_FORMAT_B8G8R8A8_UNORM;
 #endif
       vk->readback.record[slot].dims   = VIDEO_SCALE_PACK(
             region.imageExtent.width, region.imageExtent.height);
       vk->readback.record[slot].format = format;
-      vk->readback.record[slot].serial = ++vk->readback.serial;
+      vk->readback.record[slot].frame  = vk->context->current_frame_index;
+      vk->readback.record[slot].busy   = true;
+      record_ring_shown(&vk->readback.ring, slot);
    }
 
    vkCmdCopyImageToBuffer(vk->cmd, readback_image->image,
@@ -11666,6 +12029,25 @@ static void vulkan_retain_backbuffer(vk_t *vk, struct vk_image *backbuffer)
 /* One swap of the retained image: copy it into the swapchain image
  * acquired by the previous swap_buffers() and present. Same submit shape
  * as vulkan_inject_black_frame(), with the copy where the clear is. */
+/* Before slot @slot's frame texture is written from the CPU: waits out
+ * the redraw that sampled it from another slot, when that submission
+ * is still the other slot's last. The frame's own slot was waited by
+ * the acquire that handed it over; a redraw of it sits on a later one. */
+static void vulkan_frame_texture_settle(vk_t *vk, unsigned slot)
+{
+   struct vk_per_frame *pf = &vk->swapchain[slot];
+   unsigned reader         = pf->texture_reader;
+   if (!reader)
+      return;
+   pf->texture_reader      = 0;
+   reader--;
+   if (     vk->swapchain[reader].texture_read == slot + 1
+         && vk->context->swapchain_fences_signalled[reader]
+         && vk->context->swapchain_fences[reader] != VK_NULL_HANDLE)
+      vkWaitForFences(vk->context->device, 1,
+            &vk->context->swapchain_fences[reader], VK_TRUE, UINT64_MAX);
+}
+
 /* A frame whose GPU work is still pending is not presented while the
  * queue lock is held.
  *
@@ -11713,6 +12095,8 @@ static bool vulkan_present_retained_once(vk_t *vk)
    struct vk_image *backbuffer;
 
    if (     !(vk->context->flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN)
+         || (vk->context->flags & VK_CTX_FLAG_INVALID_SWAPCHAIN)
+         || vk->retained.image  == VK_NULL_HANDLE
          || vk->retained_dims   != vk->context->swapchain_dims)
       return false;
 
@@ -11724,6 +12108,7 @@ static bool vulkan_present_retained_once(vk_t *vk)
       return false;
 
    vk->chain                           = chain;
+   chain->texture_read                 = 0;
    vk->cmd                             = chain->cmd;
 
    begin_info.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -12018,18 +12403,27 @@ static retro_time_t vulkan_get_last_present_time(void *data)
    vk_t *vk = (vk_t*)data;
    if (!vk || !vk->context)
       return 0;
+   vk->present_time_frame = 0;
    if (vk->presented_at > 0)
       return vk->presented_at;
    /* The device's own report first, where it has one; failing that,
     * whatever the window system context can say. On Windows that is
     * the compositor's vertical blank, which covers drivers that do not
     * expose display timing. */
-   t = vulkan_last_present_time(VULKAN_CTX_DATA_FROM_CONTEXT(vk->context));
+   t = vulkan_last_present_time(VULKAN_CTX_DATA_FROM_CONTEXT(vk->context),
+         &vk->present_time_frame);
    if (t > 0)
       return t;
+   vk->present_time_frame = 0;
    if (vk->ctx_driver && vk->ctx_driver->last_present_time)
       return vk->ctx_driver->last_present_time(vk->ctx_data);
    return 0;
+}
+
+static uint32_t vulkan_get_last_present_frame(void *data)
+{
+   vk_t *vk = (vk_t*)data;
+   return vk ? vk->present_time_frame : 0;
 }
 
 static unsigned vulkan_driver_pacing_set(void *data, unsigned mode)
@@ -12443,14 +12837,6 @@ static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pas
    VkClearValue clear_color;
    struct vk_buffer_range ubo_range;
    VkDescriptorSet set                    = VK_NULL_HANDLE;
-   vulkan_hdr_uniform_t ubo_values        = vk->hdr.ubo_values;
-
-   ubo_values.mvp                         = vk->mvp_no_rot;
-   vulkan_hdr_ubo_mode(&ubo_values, hdr_mode);
-
-   /* Menu/overlay composite: use menu_nits for SDR menu brightness */
-   ubo_values.paper_white_nits            = is_menu_composite
-      ? menu_nits : paper_white_nits;
 
    rp_info.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
    rp_info.pNext                    = NULL;
@@ -12474,7 +12860,7 @@ static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pas
     * empty, so the target is cleared and leaves in the layout the pass
     * gives it. */
    if (     !vulkan_buffer_chain_alloc(vk->context, &vk->chain->ubo,
-               sizeof(ubo_values), &ubo_range)
+               sizeof(vulkan_hdr_uniform_t), &ubo_range)
          || (set = vulkan_descriptor_manager_alloc(vk->context->device,
                &vk->chain->descriptor_manager)) == VK_NULL_HANDLE)
    {
@@ -12501,15 +12887,30 @@ static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pas
       VkWriteDescriptorSet write;
       VkDescriptorImageInfo image_info;
 
-      /* memcpy: the range may be less aligned than the struct. */
-      memcpy(ubo_range.data, &ubo_values, sizeof(ubo_values));
+      const vulkan_hdr_uniform_t *base = &vk->hdr.ubo_values;
+      const size_t params = offsetof(vulkan_hdr_uniform_t, paper_white_nits);
+      vulkan_hdr_uniform_t pass;
+      uint8_t *dst = (uint8_t*)ubo_range.data;
+
+      /* The mapped range need not be struct-aligned. Copy the projection
+       * and clamp vectors directly, then only the pass-specific fields. */
+      memcpy(dst, &vk->mvp_no_rot, sizeof(base->mvp));
+      memcpy(dst + sizeof(base->mvp), (const uint8_t*)base + sizeof(base->mvp),
+            params - sizeof(base->mvp));
+      pass.paper_white_nits = is_menu_composite ? menu_nits : paper_white_nits;
+      pass.subpixel_layout  = base->subpixel_layout;
+      pass.scanlines        = base->scanlines;
+      pass.expand_gamut     = base->expand_gamut;
+      vulkan_hdr_ubo_mode(&pass, hdr_mode);
+      memcpy(dst + params, (const uint8_t*)&pass + params,
+            offsetof(vulkan_hdr_uniform_t, hdr_mode) + sizeof(pass.hdr_mode) - params);
 
       VULKAN_SET_UNIFORM_BUFFER(vk->context->device,
             set,
             0,
             ubo_range.buffer,
             ubo_range.offset,
-            sizeof(ubo_values));
+            sizeof(vulkan_hdr_uniform_t));
 
       image_info.sampler              = vk->samplers.nearest;
       image_info.imageView            = source_image->view;
@@ -13113,17 +13514,13 @@ static void vulkan_views_draw_stock(vk_t *vk, struct vk_texture *src,
       const VkRect2D *sci, const math_matrix_4x4 *mvp, VkSampler sampler,
       const float *compose)
 {
-   struct
+   struct stock_uniform
    {
       math_matrix_4x4 mvp;
       float clamp[4];
-      float compose[4];
-   } ubo;
+   };
    struct vk_draw_triangles call;
-   struct vk_buffer_range range;
-#ifdef VULKAN_HDR_SWAPCHAIN
-   vulkan_hdr_uniform_t hdr_ubo;
-#endif
+   struct vk_buffer_range range, uniform;
    VkViewport saved_vp = vk->vk_vp;
    VkRect2D saved_sci  = vk->tracker.scissor;
    uint32_t saved_flag = vk->flags & VK_FLAG_TRACKER_USE_SCISSOR;
@@ -13135,35 +13532,9 @@ static void vulkan_views_draw_stock(vk_t *vk, struct vk_texture *src,
    float uw            = (float)v->width  / tw;
    float vh            = (float)v->height / th;
 
-   ubo.mvp      = *mvp;
-   ubo.clamp[0] = u0 + 0.5f / tw;
-   ubo.clamp[1] = v0 + 0.5f / th;
-   ubo.clamp[2] = u0 + uw - 0.5f / tw;
-   ubo.clamp[3] = v0 + vh - 0.5f / th;
-#ifdef VULKAN_HDR_SWAPCHAIN
-   if (vk->views.hdr_stock)
-   {
-      /* The HDR pass's values, its source size slot the clamp */
-      hdr_ubo                    = vk->hdr.ubo_values;
-      hdr_ubo.mvp                = *mvp;
-      hdr_ubo.not_used1.width    = ubo.clamp[0];
-      hdr_ubo.not_used1.height   = ubo.clamp[1];
-      hdr_ubo.not_used1.pad0     = ubo.clamp[2];
-      hdr_ubo.not_used1.pad1     = ubo.clamp[3];
-      if (vk->views.hdr_stock_nits > 0.0f)
-         hdr_ubo.paper_white_nits = vk->views.hdr_stock_nits;
-      vulkan_hdr_ubo_mode(&hdr_ubo, vk->views.hdr_stock - 1);
-   }
-#endif
-
-   vk->vk_vp            = *vp;
-   vk->tracker.scissor  = *sci;
-   vk->flags           |= VK_FLAG_TRACKER_USE_SCISSOR;
-   vk->tracker.dirty   |= VULKAN_DIRTY_DYNAMIC_BIT;
-
    call.pipeline     = vk->pipelines.stock_rect;
-   call.uniform      = &ubo;
-   call.uniform_size = sizeof(ubo) - sizeof(ubo.compose);
+   call.uniform      = NULL;
+   call.uniform_size = sizeof(struct stock_uniform);
 #ifdef VULKAN_HDR_SWAPCHAIN
    if (vk->views.hdr_stock)
    {
@@ -13171,8 +13542,7 @@ static void vulkan_views_draw_stock(vk_t *vk, struct vk_texture *src,
          ? vk->views.stock_pipeline
          : (vk->flags & VK_FLAG_SDR_PIPELINE)
          ? vk->pipelines.stock_rect_hdr_sdr : vk->pipelines.stock_rect_hdr;
-      call.uniform      = &hdr_ubo;
-      call.uniform_size = sizeof(hdr_ubo);
+      call.uniform_size = sizeof(vulkan_hdr_uniform_t);
       blend             = VK_NULL_HANDLE;
    }
    else
@@ -13201,20 +13571,60 @@ static void vulkan_views_draw_stock(vk_t *vk, struct vk_texture *src,
       call.pipeline  = blend;
    if (compose)
    {
-      memcpy(ubo.compose, compose, sizeof(ubo.compose));
       call.pipeline     = vk->views.on_unorm
          ? vk->views.compose_unorm[(unsigned)compose[1]]
          : vk->views.compose[(unsigned)compose[1]];
-      call.uniform      = &ubo;
-      call.uniform_size = sizeof(ubo);
+      call.uniform_size = sizeof(struct stock_uniform) + 4 * sizeof(float);
       blend             = VK_NULL_HANDLE;
    }
+   if (!call.pipeline || !vulkan_buffer_chain_alloc(vk->context,
+            &vk->chain->ubo, call.uniform_size, &uniform))
+      return;
+
+   /* Compose takes precedence over HDR. Write only the selected layout
+    * into the mapped range, without reading back from device memory. */
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (!compose && vk->views.hdr_stock)
+   {
+      vulkan_hdr_uniform_t *hdr = (vulkan_hdr_uniform_t*)uniform.data;
+      const vulkan_hdr_uniform_t *params = &vk->hdr.ubo_values;
+      hdr->mvp              = *mvp;
+      hdr->not_used1.width  = u0 + 0.5f / tw;
+      hdr->not_used1.height = v0 + 0.5f / th;
+      hdr->not_used1.pad0   = u0 + uw - 0.5f / tw;
+      hdr->not_used1.pad1   = v0 + vh - 0.5f / th;
+      hdr->not_used2        = params->not_used2;
+      hdr->paper_white_nits = vk->views.hdr_stock_nits > 0.0f
+         ? vk->views.hdr_stock_nits : params->paper_white_nits;
+      hdr->subpixel_layout  = params->subpixel_layout;
+      hdr->scanlines        = params->scanlines;
+      hdr->expand_gamut     = params->expand_gamut;
+      vulkan_hdr_ubo_mode(hdr, vk->views.hdr_stock - 1);
+   }
+   else
+#endif
+   {
+      struct stock_uniform *ubo = (struct stock_uniform*)uniform.data;
+      ubo->mvp      = *mvp;
+      ubo->clamp[0] = u0 + 0.5f / tw;
+      ubo->clamp[1] = v0 + 0.5f / th;
+      ubo->clamp[2] = u0 + uw - 0.5f / tw;
+      ubo->clamp[3] = v0 + vh - 0.5f / th;
+      if (compose)
+         memcpy((uint8_t*)uniform.data + sizeof(*ubo), compose,
+               4 * sizeof(float));
+   }
+
+   vk->vk_vp            = *vp;
+   vk->tracker.scissor  = *sci;
+   vk->flags           |= VK_FLAG_TRACKER_USE_SCISSOR;
+   vk->tracker.dirty   |= VULKAN_DIRTY_DYNAMIC_BIT;
+
    call.texture      = src;
    call.sampler      = sampler;
    call.vbo          = &range;
    call.vertices     = 4;
-   if (     call.pipeline
-         && vulkan_draw_bind(vk, &call)
+   if (     vulkan_draw_bind_lent(vk, &call, &uniform)
          && vulkan_buffer_chain_alloc(vk->context, &vk->chain->vbo,
             4 * sizeof(struct vk_vertex), &range))
    {
@@ -13363,34 +13773,45 @@ static void vulkan_views_draw_pass(vk_t *vk, vulkan_filter_chain_t *fc,
    vulkan_views_draw_final(vk, fc, &vp, &sci, &vk->mvp, again);
 }
 
+/* Borrow the unit projection for upright views. The other three are
+ * quarter turns about the centre in clip space. */
+static const math_matrix_4x4 *vulkan_views_turn_mvp(const vk_t *vk,
+      unsigned turn)
+{
+   static const math_matrix_4x4 rotated[3] = {
+      {{ 0,-2,0,0,  2, 0,0,0,  0,0,-1,0, -1, 1,0,1 }},
+      {{-2, 0,0,0,  0,-2,0,0,  0,0,-1,0,  1, 1,0,1 }},
+      {{ 0, 2,0,0, -2, 0,0,0,  0,0,-1,0,  1,-1,0,1 }}
+   };
+   turn &= 3u;
+   return turn ? &rotated[turn - 1] : &vk->mvp_no_rot;
+}
+
 /* The cut describes a rectangle after the turn, in normalized units. */
-static void vulkan_views_member_mvp(const vk_t *vk,
+static const math_matrix_4x4 *vulkan_views_member_mvp(const vk_t *vk,
       const video_views_placement_t *p, math_matrix_4x4 *mvp)
 {
    static const float turn_xy[4][2] = {
       { 1.0f, 0.0f }, { 0.0f, 1.0f }, { -1.0f, 0.0f }, { 0.0f, -1.0f }
    };
    unsigned turn = VIDEO_VIEWS_PLACEMENT_TURN(p->flags);
-   float c       = turn_xy[turn][0];
-   float s       = turn_xy[turn][1];
-   math_matrix_4x4 transform;
-   matrix_4x4_identity(transform);
-   MAT_ELEM_4X4(transform, 0, 0) = c;
-   MAT_ELEM_4X4(transform, 0, 1) = s;
-   MAT_ELEM_4X4(transform, 1, 0) = -s;
-   MAT_ELEM_4X4(transform, 1, 1) = c;
-   if (p->flags & VIDEO_VIEWS_PLACEMENT_CUT)
+   if (!(p->flags & VIDEO_VIEWS_PLACEMENT_CUT))
+      return vulkan_views_turn_mvp(vk, turn);
    {
-      MAT_ELEM_4X4(transform, 0, 0) /= p->src.width;
-      MAT_ELEM_4X4(transform, 0, 1) /= p->src.width;
-      MAT_ELEM_4X4(transform, 1, 0) /= p->src.height;
-      MAT_ELEM_4X4(transform, 1, 1) /= p->src.height;
-      MAT_ELEM_4X4(transform, 0, 3) =
-         (1.0f - 2.0f * p->src.x) / p->src.width - 1.0f;
-      MAT_ELEM_4X4(transform, 1, 3) =
-         (1.0f - 2.0f * p->src.y) / p->src.height - 1.0f;
+      float c = turn_xy[turn][0];
+      float s = turn_xy[turn][1];
+      float xx = c, xy = s, yx = -s, yy = c;
+      float tx, ty;
+      xx /= p->src.width;
+      xy /= p->src.width;
+      yx /= p->src.height;
+      yy /= p->src.height;
+      tx = (1.0f - 2.0f * p->src.x) / p->src.width - 1.0f;
+      ty = (1.0f - 2.0f * p->src.y) / p->src.height - 1.0f;
+      video_mvp_affine(mvp->data, vk->mvp_no_rot.data,
+            xx, xy, yx, yy, tx, ty, 1);
    }
-   matrix_4x4_multiply(*mvp, transform, vk->mvp_no_rot);
+   return mvp;
 }
 
 static void vulkan_views_texture(const struct vk_image *img,
@@ -13418,7 +13839,8 @@ static void vulkan_views_compose(vk_t *vk,
    struct vk_texture shaded, *tex;
    struct retro_video_view whole;
    const struct retro_video_view *src;
-   math_matrix_4x4 mvp;
+   math_matrix_4x4 cut_mvp;
+   const math_matrix_4x4 *mvp;
    VkViewport vp;
    VkRect2D sci;
    float opts[4];
@@ -13429,15 +13851,15 @@ static void vulkan_views_compose(vk_t *vk,
             || (!vk->views.on_unorm && !vk->views.compose_direct)))
       return;
    if (staged)
-      mvp = vk->mvp_no_rot;
+      mvp = &vk->mvp_no_rot;
    else
-      vulkan_views_member_mvp(vk, p, &mvp);
+      mvp = vulkan_views_member_mvp(vk, p, &cut_mvp);
    vulkan_views_vp(dst, &vp);
    vulkan_views_sci(cut, &sci);
    if (fc && !staged)
    {
       if (!layer)
-         vulkan_views_draw_final(vk, fc, &vp, &sci, &mvp, again);
+         vulkan_views_draw_final(vk, fc, &vp, &sci, mvp, again);
       return;
    }
    if (staged || blank || image)
@@ -13485,7 +13907,7 @@ static void vulkan_views_compose(vk_t *vk,
    opts[2] = blank ? -1.0f
       : (float)(image && (map->image_argb & (1u << p->view)));
    opts[3] = (float)(!nearest) + (encode ? 2.0f : 0.0f);
-   vulkan_views_draw_stock(vk, tex, src, &vp, &sci, &mvp,
+   vulkan_views_draw_stock(vk, tex, src, &vp, &sci, mvp,
          nearest ? vk->samplers.nearest : vk->samplers.linear,
          member && (vk->views.on_unorm || vk->views.compose_direct)
             ? opts : NULL);
@@ -13861,7 +14283,8 @@ static void vulkan_views_shade_members_for(vk_t *vk,
       video_views_rect_t rect;
       VkViewport vp;
       VkRect2D sci;
-      math_matrix_4x4 mvp;
+      math_matrix_4x4 cut_mvp;
+      const math_matrix_4x4 *mvp;
       unsigned *drawn, bit;
       if (!(shaded_members & slot_bit))
          continue;
@@ -13876,9 +14299,9 @@ static void vulkan_views_shade_members_for(vk_t *vk,
       rect.dims = p->dst.dims;
       vulkan_views_vp(&rect, &vp);
       vulkan_views_sci(&rect, &sci);
-      vulkan_views_member_mvp(vk, p, &mvp);
+      mvp = vulkan_views_member_mvp(vk, p, &cut_mvp);
       vulkan_views_begin(vk, img, rect.dims, vk->views.compose_pass);
-      vulkan_views_draw_final(vk, fc, &vp, &sci, &mvp, (*drawn & bit) != 0);
+      vulkan_views_draw_final(vk, fc, &vp, &sci, mvp, (*drawn & bit) != 0);
       vulkan_views_end(vk, img);
       vulkan_filter_chain_use_final_target(fc, VK_NULL_HANDLE);
       *drawn |= bit;
@@ -14555,7 +14978,7 @@ static void vulkan_window_attach(vk_t *vk,
    {
       if (f)
       {
-         video_driver_close_windows(f, f->window_screens[w]);
+         video_driver_close_windows(f, f->window_places[w]);
          vk->windows.held.closed_edit[w] = f->settings[w].edit;
       }
       vk->windows.held.closed |= 1u << w;
@@ -14563,7 +14986,7 @@ static void vulkan_window_attach(vk_t *vk,
    else
    {
       if (f)
-         video_driver_attach_windows(f->window_screens[w], f->retry);
+         video_driver_attach_windows(f->window_places[w], f->retry);
       vk->windows.held.failed |= 1u << w;
    }
    vulkan_window_retire(vk, w, false);
@@ -14575,7 +14998,7 @@ static void vulkan_window_request(vk_t *vk, const video_windows_frame_t *f,
 {
    memset(out, 0, sizeof(*out));
    out->screen     = w;
-   out->screens    = f->window_screens[w] & ~(f->core.over | f->core.layer);
+   out->screens    = f->window_places[w] & ~(f->core.over | f->core.layer);
    out->generation = vk->windows.win[w].native.generation;
    out->settings   = f->settings[w];
    out->display    = f->display;
@@ -16786,6 +17209,18 @@ static bool vulkan_xr_projection_ok(const vk_t *vk, bool new_frame,
           || (kept_frame && vulkan_openxr_has_given(vk->context->xr)));
 }
 
+/* The frame count the headset's chains draw with. */
+static void vulkan_xr_chains_frame(vulkan_filter_chain_t **xr_chains,
+      vulkan_filter_chain_t *xr_frame, uint64_t frame_count)
+{
+   unsigned i;
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+      if (xr_chains[i])
+         vulkan_filter_chain_set_frame_count(xr_chains[i], frame_count);
+   if (xr_frame)
+      vulkan_filter_chain_set_frame_count(xr_frame, frame_count);
+}
+
 /* This frame's quads: the views' screens, or the whole frame at
  * frame_dims' shape, and the UI when ui_dims is set; eyes: the tracked
  * eyes' screen is the projection's. */
@@ -16925,24 +17360,6 @@ static bool vulkan_xr_inset(const vk_t *vk, unsigned s, unsigned l,
    return true;
 }
 
-/* Turn-only MVP for a stack member in a headset slot. */
-static void vulkan_xr_turn_mvp(const vk_t *vk, unsigned turn,
-      math_matrix_4x4 *mvp)
-{
-   static const float turn_xy[4][2] = {
-      { 1.0f, 0.0f }, { 0.0f, 1.0f }, { -1.0f, 0.0f }, { 0.0f, -1.0f }
-   };
-   float c = turn_xy[turn & 3u][0];
-   float s = turn_xy[turn & 3u][1];
-   math_matrix_4x4 transform;
-   matrix_4x4_identity(transform);
-   MAT_ELEM_4X4(transform, 0, 0) = c;
-   MAT_ELEM_4X4(transform, 0, 1) = s;
-   MAT_ELEM_4X4(transform, 1, 0) = -s;
-   MAT_ELEM_4X4(transform, 1, 1) = c;
-   matrix_4x4_multiply(*mvp, transform, vk->mvp_no_rot);
-}
-
 static VIDEO_NOINLINE unsigned vulkan_xr_slot_dims(
       const video_xr_slot_t *slot)
 {
@@ -16988,7 +17405,7 @@ static bool vulkan_xr_stage_member(vk_t *vk, vulkan_filter_chain_t *fc,
    video_views_rect_t local;
    VkViewport vp;
    VkRect2D sci;
-   math_matrix_4x4 mvp;
+   const math_matrix_4x4 *mvp;
    bool replay             = !image && !new_frame
       && vulkan_filter_chain_replay_ready(fc);
 
@@ -17006,7 +17423,7 @@ static bool vulkan_xr_stage_member(vk_t *vk, vulkan_filter_chain_t *fc,
    local.dims = dst->dims;
    vulkan_views_vp(&local, &vp);
    vulkan_views_sci(&local, &sci);
-   vulkan_xr_turn_mvp(vk, turn, &mvp);
+   mvp = vulkan_views_turn_mvp(vk, turn);
    if (!replay)
    {
       if (image)
@@ -17018,9 +17435,9 @@ static bool vulkan_xr_stage_member(vk_t *vk, vulkan_filter_chain_t *fc,
    vulkan_filter_chain_set_scissor(fc, &sci);
    if (replay)
       vulkan_filter_chain_build_viewport_pass_replay(fc, vk->cmd, &vp,
-            mvp.data);
+            mvp->data);
    else
-      vulkan_filter_chain_build_viewport_pass(fc, vk->cmd, &vp, mvp.data);
+      vulkan_filter_chain_build_viewport_pass(fc, vk->cmd, &vp, mvp->data);
    vulkan_filter_chain_set_scissor(fc, NULL);
    vulkan_views_end(vk, img);
    vulkan_filter_chain_use_final_target(fc, VK_NULL_HANDLE);
@@ -17034,7 +17451,7 @@ static void vulkan_xr_draw_member(vk_t *vk, const video_views_rect_t *dst,
 {
    struct vk_texture shaded, *tex;
    struct retro_video_view src;
-   math_matrix_4x4 mvp;
+   const math_matrix_4x4 *mvp = vulkan_views_turn_mvp(vk, staged ? 0 : turn);
    VkViewport vp;
    VkRect2D sci;
    float opts[4];
@@ -17045,13 +17462,11 @@ static void vulkan_xr_draw_member(vk_t *vk, const video_views_rect_t *dst,
             vk->views.member_targets[slot_idx].dims,
             VK_FORMAT_R8G8B8A8_UNORM, &shaded);
       tex     = &shaded;
-      mvp     = vk->mvp_no_rot;
       nearest = true;
    }
    else if (blank)
    {
       tex = &vk->default_texture;
-      vulkan_xr_turn_mvp(vk, turn, &mvp);
       nearest = true;
    }
    else if (image)
@@ -17059,14 +17474,12 @@ static void vulkan_xr_draw_member(vk_t *vk, const video_views_rect_t *dst,
       if (!image_tex)
          return;
       tex = (struct vk_texture*)image_tex;
-      vulkan_xr_turn_mvp(vk, turn, &mvp);
    }
    else
    {
       if (view < 0)
          return;
       tex = &vk->swapchain[vk->views.last_index].view_images[view];
-      vulkan_xr_turn_mvp(vk, turn, &mvp);
    }
    src.x            = 0;
    src.y            = 0;
@@ -17082,7 +17495,7 @@ static void vulkan_xr_draw_member(vk_t *vk, const video_views_rect_t *dst,
    opts[1] = (float)blend;
    opts[2] = blank ? -1.0f : (float)(image && image_argb);
    opts[3] = staged ? 0.0f : (float)!nearest;
-   vulkan_views_draw_stock(vk, tex, &src, &vp, &sci, &mvp,
+   vulkan_views_draw_stock(vk, tex, &src, &vp, &sci, mvp,
          nearest ? vk->samplers.nearest : vk->samplers.linear,
          (vk->views.on_unorm || vk->views.compose_ready) ? opts : NULL);
 }
@@ -17895,8 +18308,11 @@ static void vulkan_xr_draw(vk_t *vk, const video_frame_info_t *video_info,
       xr_frame = xr_shrink;
    for (s = 0; s < VIDEO_XR_MAX_SLOTS; s++)
    {
-      bool ok, same;
+      bool ok, same, again;
       vk->xr.slots[s].drawn = false;
+      /* Until this frame is in its image. */
+      if (new_frame && s != VIDEO_XR_MENU_SLOT)
+         vk->xr.slots[s].stale = 1;
       /* A menu that comes back must not show the last one's image. */
       if (     s == VIDEO_XR_MENU_SLOT && !vk->xr.set.slots[s].dims
             && vk->xr.slots[s].num_images)
@@ -17918,10 +18334,19 @@ static void vulkan_xr_draw(vk_t *vk, const video_frame_info_t *video_info,
       same = s != VIDEO_XR_MENU_SLOT && vulkan_xr_same(vk, s);
       /* A swapchain made again for a new size is not released, and a
        * plan that changed is drawn again. */
-      if (!new_frame && vk->xr.slots[s].released && same)
+      if (     !new_frame && vk->xr.slots[s].released && same
+            && !vk->xr.slots[s].stale)
          continue;
       if (s == VIDEO_XR_MENU_SLOT && !window_drawn)
          continue;
+      /* A screen that comes back on a repeat shows the frame that
+       * brought it back, whenever the runtime frees its image. */
+      again = !new_frame && vk->xr.slots[s].stale;
+      if (again && vk->xr.slots[s].stale == 1)
+      {
+         vk->xr.slots[s].stale       = 2;
+         vk->xr.slots[s].stale_frame = vk->media_shader_frame;
+      }
 #ifdef HAVE_THREADS
       slock_lock(vk->context->queue_lock);
 #endif
@@ -17938,7 +18363,17 @@ static void vulkan_xr_draw(vk_t *vk, const video_frame_info_t *video_info,
          vulkan_xr_copy_ui(vk, s, ui_dims);
       else
       {
-         vulkan_xr_draw_screen(vk, s, xr_chains, xr_frame, new_frame);
+         /* The frames its image missed left its chains where an older
+          * one had them: they run again, from the frame kept. */
+         if (again)
+            vulkan_xr_chains_frame(xr_chains, xr_frame,
+                  vk->xr.slots[s].stale_frame);
+         vulkan_xr_draw_screen(vk, s, xr_chains, xr_frame,
+               new_frame || again);
+         if (again)
+            vulkan_xr_chains_frame(xr_chains, xr_frame,
+                  vk->media_shader_frame);
+         vk->xr.slots[s].stale = 0;
          /* Copied only when it changes: a frame costs the compare */
          if (!same)
             vulkan_xr_keep(vk, s);
@@ -18114,6 +18549,11 @@ static bool vulkan_record_native(vk_t *vk, const video_frame_info_t *info,
    if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
       mode = vk->context->flags & VK_CTX_FLAG_HDR_SCRGB ? 2 : 1;
 #endif
+   /* The recorder samples the image: with none to offer it fails,
+    * rather than record nothing */
+   if (vk->context->flags & VK_CTX_FLAG_SWAPCHAIN_UNSAMPLED)
+      return record_vulkan_gpu_capture(info->recording_gpu, vk->cmd, NULL,
+            info->recording_gpu_timestamp, vk->vp.dims, mode);
    memset(&source, 0, sizeof(source));
    source.image = backbuffer->image;
    source.view = backbuffer->view;
@@ -18333,6 +18773,24 @@ static void vulkan_pyrowave_unsubmitted(vk_t *vk,
 }
 #endif
 
+#ifdef HAVE_MENU
+static void vulkan_game_preview(void *data, void *chain,
+      unsigned video_dims, unsigned pos, unsigned dims)
+{
+   vk_t *vk = (vk_t*)data;
+   VkViewport vp = vk->video_vp;
+   vp.x      = (float)VIDEO_POS_X(pos);
+   vp.y      = (float)VIDEO_POS_Y(pos);
+   (void)video_dims;
+   vp.width  = (float)VIDEO_SCALE_W(dims);
+   vp.height = (float)VIDEO_SCALE_H(dims);
+   vulkan_filter_chain_build_viewport_pass_again((vulkan_filter_chain_t*)chain,
+         vk->cmd, &vp, vk->mvp.data);
+   vk->tracker.pipeline = VK_NULL_HANDLE;
+   vk->tracker.dirty |= VULKAN_DIRTY_DYNAMIC_BIT;
+}
+#endif
+
 static bool vulkan_frame(void *data, const void *frame,
       unsigned dims,
       uint64_t frame_count,
@@ -18502,6 +18960,9 @@ static bool vulkan_frame(void *data, const void *frame,
    bool windows_drawn                            = false;
 #endif
    bool movie_frame                              = vk->movie_pending;
+   bool repeats_interval                         = false;
+   /* The retained image holds this frame's picture */
+   bool retained_now                             = false;
 
 #ifdef HAVE_OPENXR
    bool xr_window = (vk->flags & VK_FLAG_OPEN_XR) != 0;
@@ -18640,6 +19101,11 @@ static bool vulkan_frame(void *data, const void *frame,
 
    /* Bookkeeping on start of frame. */
    chain                                         = &vk->swapchain[frame_index];
+   chain->texture_read                           = 0;
+   /* Its presents are filed under it for the display's reports; a
+    * repeat or a dark frame is the same frame presented again */
+   if (!(vk->context->flags & VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK))
+      VULKAN_CTX_DATA_FROM_CONTEXT(vk->context)->present_frame++;
    backbuffer                                    = &vk->backbuffers[swapchain_index];
    manager                                       = &chain->descriptor_manager;
    buff_chain_vbo                                = &chain->vbo;
@@ -18740,17 +19206,14 @@ static bool vulkan_frame(void *data, const void *frame,
 #ifdef HAVE_RECORD_PYROWAVE_VULKAN
    if (video_info->recording_pyrowave_receive) frame = NULL;
 #endif
-   if (     frame && video_info->frame_repeat
-         && frame == vk->upload.src
-         && dims  == vk->upload.dims
-         && pitch == vk->upload.pitch
-         && vk->tex_fmt == vk->upload.fmt
+   if (     vk->tex_fmt == vk->upload.fmt
          && !(vk->flags & VK_FLAG_HW_ENABLE)
-         && !vulkan_views_write_wanted(vk, video_info))
+         && !vulkan_views_write_wanted(vk, video_info)
+         && video_frame_held_is(&vk->upload.held, frame, dims, pitch,
+            video_info))
    {
       /* The cached frame redrawn: already in the texture it was
        * uploaded to, which is what gets sampled */
-      GFX_INSTR_INC(GFX_INSTR_FRAME_KEPT);
    }
    else if (     frame && VIDEO_SCALE_W(dims) && VIDEO_SCALE_H(dims)
          && !(vk->flags & VK_FLAG_HW_ENABLE)
@@ -18767,7 +19230,9 @@ static bool vulkan_frame(void *data, const void *frame,
       views_buf_x          = frame_mem_x;
       views_buf_y          = frame_mem_y;
       vk->last_valid_index = frame_index;
-      vk->upload.src       = NULL;
+      vk->upload.fmt       = vk->tex_fmt;
+      video_frame_held_set(&vk->upload.held, views_pending ? NULL : frame,
+            dims, pitch, video_info);
    }
    else if (frame && VIDEO_SCALE_W(dims) && VIDEO_SCALE_H(dims)
          && (!(vk->flags & VK_FLAG_HW_ENABLE)))
@@ -18848,6 +19313,7 @@ static bool vulkan_frame(void *data, const void *frame,
          if (frame != chain->texture.mapped)
          {
             GFX_INSTR_INC(GFX_INSTR_FRAME_COPY_HOST);
+            vulkan_frame_texture_settle(vk, frame_index);
             dst = (uint8_t*)chain->texture.mapped;
             if (chain->texture.stride == pitch)
                /* Stride matches pitch â€” single contiguous copy regardless
@@ -18925,11 +19391,10 @@ static bool vulkan_frame(void *data, const void *frame,
          video_driver_cached_frame_retire();
 
       vk->last_valid_index = frame_index;
-      vk->upload.src       = (retire_cached
-            || video_driver_thread_wrapper_active()) ? NULL : frame;
-      vk->upload.pitch     = pitch;
-      vk->upload.dims      = dims;
       vk->upload.fmt       = vk->tex_fmt;
+      video_frame_held_set(&vk->upload.held,
+            (retire_cached || views_pending) ? NULL : frame, dims, pitch,
+            video_info);
    }
 
    vk->views.map      = NULL;
@@ -19606,8 +20071,18 @@ pick_views:
          if (vk->swapchain[vk->last_valid_index].texture_optimal.memory
                != VK_NULL_HANDLE)
             tex = &vk->swapchain[vk->last_valid_index].texture_optimal;
-         else if (tex->image)
-            vulkan_transition_texture(vk, vk->cmd, tex);
+         else
+         {
+            if (tex->image)
+               vulkan_transition_texture(vk, vk->cmd, tex);
+            /* Another slot's texture, sampled where the CPU writes it */
+            if (vk->last_valid_index != frame_index)
+            {
+               chain->texture_read = (uint8_t)(vk->last_valid_index + 1);
+               vk->swapchain[vk->last_valid_index].texture_reader =
+                  (uint8_t)(frame_index + 1);
+            }
+         }
 
          /* If the texture hasn't been uploaded yet (e.g. after
           * reinit from HDR toggle with no cached frame),
@@ -19927,7 +20402,7 @@ pick_views:
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-         vulkan_readback(vk, backbuffer);
+         vulkan_readback(vk, backbuffer, true);
 
          VULKAN_IMAGE_LAYOUT_TRANSITION(
                vk->cmd,
@@ -20079,8 +20554,22 @@ pick_views:
       if (vk->flags & VK_FLAG_MENU_ENABLE)
       {
          if (menu_here)
+         {
+            gfx_display_t *disp = disp_get_ptr();
+            gfx_game_preview_t preview;
+            if (!views && !views_ui && !views_blend && !views_unorm
+                  && filter_chain && video_info->shader_active)
+            {
+               preview.draw   = vulkan_game_preview;
+               preview.driver = vk;
+               preview.chain  = filter_chain;
+               preview.dims   = vk->vp.dims;
+               disp->game_preview = &preview;
+            }
             vulkan_draw_menu(vk, video_info, menu_is_alive,
                   VIDEO_SCALE_PACK(width, height));
+            disp->game_preview = NULL;
+         }
       }
       else if (statistics_show && notes_here)
       {
@@ -20219,7 +20708,16 @@ pick_views:
             xr_map, xr_eyes, xr_chains, xr_frame, xr_frame_shrink,
             xr_frame_dims, xr_src_dims, xr_ui_dims, xr_window_drawn);
    else
+   {
       vk->xr.ui_dims = 0;
+      /* A frame the headset is not drawn. */
+      if ((frame || movie_frame) && !video_info->frame_repeat)
+      {
+         unsigned s;
+         for (s = 0; s < VIDEO_XR_MENU_SLOT; s++)
+            vk->xr.slots[s].stale = 1;
+      }
+   }
 #endif
 
 #ifdef HAVE_VIDEO_WINDOWS
@@ -20281,8 +20779,7 @@ pick_views:
       if (  (vk->flags & VK_FLAG_READBACK_STREAMED)
           && !(vk->flags & VK_FLAG_GPU_RECORDING))
       {
-         scaler_ctx_gen_reset(&vk->readback.scaler_bgr);
-         scaler_ctx_gen_reset(&vk->readback.scaler_rgb);
+         vulkan_record_release(vk, false);
          vk->flags &= ~VK_FLAG_READBACK_STREAMED;
       }
 
@@ -20358,7 +20855,8 @@ pick_views:
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-         vulkan_readback(vk, readback_source);
+         vulkan_readback(vk, readback_source,
+               !(vk->flags & VK_FLAG_READBACK_PENDING));
 
 #ifdef HAVE_OPENXR
          if (vk->flags & VK_FLAG_OPEN_XR)
@@ -20413,9 +20911,24 @@ pick_views:
       }
    }
 
+   /* Settled now that a pending resize has set the interval */
+   repeats_interval = (vk->context->swap_interval > 1)
+         && !(video_info->shader_subframes > 1)
+         && !black_frame_insertion
+#ifdef HAVE_OPENXR
+         && !(vk->flags & VK_FLAG_OPEN_XR)
+#endif
+         && !(vk->context->flags & VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK);
+
    /* Not from the BFI light dupes, which recurse in here with the
-    * emulation lock held and would only copy the same image again. */
-   if (     video_info->retain_output
+    * emulation lock held and would only copy the same image again.
+    * An interval's repeats take the copy only from a chain with passes
+    * of its own: the stock chain has no history or feedback to move on
+    * and draws a repeat from the frame's texture, with no image kept
+    * and none copied. */
+   if (     (     video_info->retain_output
+               || (     repeats_interval
+                     && (views || filter_chain != vk->filter_chain_default)))
          && (backbuffer->image != VK_NULL_HANDLE)
          && (vk->context->flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN)
          && !(vk->context->flags & VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK)
@@ -20424,6 +20937,7 @@ pick_views:
       vulkan_retain_backbuffer(vk, backbuffer);
       vk->retained_light = 1;
       vk->retained_dark  = 0;
+      retained_now       = vk->retained.image != VK_NULL_HANDLE;
    }
 
    if (    waits_for_semaphores
@@ -20889,18 +21403,17 @@ pick_views:
     * so we fake it by duping out more frames. Shader subframes
       uses same concept but split above so sub_frame logic the
       same as the other apis that do support real swap_interval  */
-   if (      (vk->context->swap_interval > 1)
-         &&  !(video_info->shader_subframes > 1)
-         &&  !black_frame_insertion
-#ifdef HAVE_OPENXR
-         &&  !(vk->flags & VK_FLAG_OPEN_XR)
-#endif
-         &&  (!(vk->context->flags & VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK)))
+   if (repeats_interval)
    {
       vk->context->flags |= VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK;
       for (k = 1; k < (int) vk->context->swap_interval; k++)
       {
-         if (!vulkan_frame(vk, NULL, 0, frame_count, 0, msg,
+         /* The same picture again: drawn anew it would run the shaders'
+          * history and feedback on by a frame the core never made. Only
+          * this frame's picture: one kept from an earlier frame is not
+          * what a frame that had no image to draw in shows. */
+         if (     !(retained_now && vulkan_present_retained_once(vk))
+               && !vulkan_frame(vk, NULL, 0, frame_count, 0, msg,
                   video_info))
          {
             vk->context->flags &= ~VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK;
@@ -21049,6 +21562,8 @@ static bool vulkan_get_current_sw_framebuffer(void *data,
          return false;
    }
 
+   /* The core draws in it from here on */
+   vulkan_frame_texture_settle(vk, vk->context->current_frame_index);
    framebuffer->data         = chain->texture.mapped;
    framebuffer->pitch        = chain->texture.stride;
    framebuffer->format       = vk->video.source_fp16
@@ -21335,6 +21850,19 @@ static void vulkan_media_texture_changed(vk_t *vk, uintptr_t id, bool uploaded)
       vk->media_last_texture = uploaded ? id : 0;
 }
 
+static void vulkan_set_texture_filter(struct vk_texture *texture,
+      enum texture_filter_type filter_type)
+{
+   bool has_mips = (texture->flags & VK_TEX_FLAG_MIPMAP) != 0;
+   texture->flags &= ~(VK_TEX_FLAG_DEFAULT_SMOOTH
+                     | VK_TEX_FLAG_MIPMAP);
+   if (filter_type == TEXTURE_FILTER_MIPMAP_LINEAR || filter_type ==
+         TEXTURE_FILTER_LINEAR)
+      texture->flags |= VK_TEX_FLAG_DEFAULT_SMOOTH;
+   if (filter_type == TEXTURE_FILTER_MIPMAP_LINEAR && has_mips)
+      texture->flags |= VK_TEX_FLAG_MIPMAP;
+}
+
 static uintptr_t vulkan_load_texture_internal(vk_t *vk, void *data,
       enum texture_filter_type filter_type)
 {
@@ -21372,7 +21900,6 @@ static uintptr_t vulkan_load_texture_internal(vk_t *vk, void *data,
       VkFormat        tex_fmt = VK_FORMAT_B8G8R8A8_UNORM;
       VkComponentMapping swz;
       const VkComponentMapping *pswz = NULL;
-      bool has_mips;
       if (image->fp16)
          tex_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; /* R,G,B,A as stored */
       else if (image->pix10)
@@ -21388,15 +21915,8 @@ static uintptr_t vulkan_load_texture_internal(vk_t *vk, void *data,
             image->width, image->height,
             tex_fmt, image->pixels, pswz, VULKAN_TEXTURE_STATIC,
             filter_type == TEXTURE_FILTER_MIPMAP_LINEAR ||
-            filter_type == TEXTURE_FILTER_MIPMAP_NEAREST);
-      has_mips        = (texture->flags & VK_TEX_FLAG_MIPMAP) != 0;
-      texture->flags &= ~(VK_TEX_FLAG_DEFAULT_SMOOTH
-                        | VK_TEX_FLAG_MIPMAP);
-      if (filter_type == TEXTURE_FILTER_MIPMAP_LINEAR || filter_type ==
-            TEXTURE_FILTER_LINEAR)
-         texture->flags |= VK_TEX_FLAG_DEFAULT_SMOOTH;
-      if (filter_type == TEXTURE_FILTER_MIPMAP_LINEAR && has_mips)
-         texture->flags |= VK_TEX_FLAG_MIPMAP;
+            filter_type == TEXTURE_FILTER_MIPMAP_NEAREST, NULL);
+      vulkan_set_texture_filter(texture, filter_type);
    }
 
    /* Not made, or made and not uploaded: refused, not handed out */
@@ -23772,6 +24292,91 @@ static bool vulkan_set_frame_format(void *data, bool rgb32,
 
 static bool vulkan_record_read(void *data, uint8_t *buffer, bool bgrx,
       bool *bottom_up);
+#ifdef VK_RECORD_HOST
+static bool vulkan_record_acquire(void *data, unsigned dims,
+      const uint8_t **pixels, struct record_video_lease *lease);
+#endif
+
+static bool vulkan_read_viewport_begin(void *data, video_readback_t *rb,
+      bool hdr);
+
+/* A portability device can forbid component mapping. Keep its original
+ * BGRA path instead of assuming imageViewFormatSwizzle was enabled. */
+static bool vulkan_mask_supported(VkPhysicalDevice gpu)
+{
+   VkExtensionProperties *props;
+   VkFormatProperties format;
+   uint32_t i, count = 0;
+   bool supported = false;
+   const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+         | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+         | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+   vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R8_UNORM, &format);
+   if ((format.optimalTilingFeatures & required) != required
+         || vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS
+         || !count || !(props = (VkExtensionProperties*)malloc(count * sizeof(*props))))
+      return false;
+   if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, props) == VK_SUCCESS)
+   {
+      for (i = 0; i < count; i++)
+         if (!strcmp(props[i].extensionName, "VK_KHR_portability_subset"))
+            break;
+      supported = i == count;
+   }
+   free(props);
+   return supported;
+}
+
+static bool vulkan_load_menu_masks(void *data, const struct texture_image *images,
+      unsigned count, enum texture_filter_type filter, uintptr_t *ids)
+{
+   static const VkComponentMapping white = {
+      VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE,
+      VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R
+   };
+   vk_t *vk = (vk_t*)data;
+   struct vk_mask_batch batch = {0};
+   uint8_t *coverage;
+   unsigned i, size;
+   bool mip = filter == TEXTURE_FILTER_MIPMAP_LINEAR
+           || filter == TEXTURE_FILTER_MIPMAP_NEAREST;
+   if (!vk || !vk->context || !vk->context->gpu || !images || !count)
+      return false;
+   if (vk->mask_gpu != vk->context->gpu)
+   {
+      vk->mask_gpu = vk->context->gpu;
+      vk->mask_supported = vulkan_mask_supported(vk->mask_gpu);
+   }
+   if (!vk->mask_supported || (images[0].width & 3)
+         || !(coverage = gfx_menu_mask_pack(images, count)))
+      return false;
+   size = images[0].width;
+   batch.count = count;
+   for (i = 0; i < count; i++)
+   {
+      struct vk_texture *texture = (struct vk_texture*)calloc(1, sizeof(*texture));
+      if (!texture)
+         break;
+      *texture = vulkan_create_texture_ex(vk, NULL, size, size, VK_FORMAT_R8_UNORM,
+            coverage + i * size * size, &white, VULKAN_TEXTURE_STATIC, mip, &batch);
+      if (!texture->image)
+      {
+         free(texture);
+         break;
+      }
+      vulkan_set_texture_filter(texture, filter);
+      ids[i] = (uintptr_t)texture;
+      vulkan_media_texture_changed(vk, ids[i], true);
+   }
+   free(coverage);
+   if (i == count)
+      return true;
+   /* Earlier copies are already recorded. Retire them with the same
+    * deferred lifetime as any other immutable texture. */
+   while (i)
+      vulkan_unload_texture_internal(vk, ids[--i]);
+   return false;
+}
 
 static const video_poke_interface_t vulkan_poke_interface = {
    vulkan_get_flags,
@@ -23860,7 +24465,15 @@ static const video_poke_interface_t vulkan_poke_interface = {
 #endif
    NULL, /* frame_mem_map */
    vulkan_present_immediate,
-   vulkan_hw_context_destroyed
+   vulkan_hw_context_destroyed,
+   vulkan_get_last_present_frame,
+   vulkan_read_viewport_begin,
+   vulkan_load_menu_masks,
+#ifdef VK_RECORD_HOST
+   vulkan_record_acquire
+#else
+   NULL
+#endif
 };
 
 static void vulkan_get_poke_interface(void *data,
@@ -23889,65 +24502,25 @@ static void vulkan_viewport_info(void *data, struct video_viewport *vp)
    vp->full_dims   = VIDEO_SCALE_PACK(width, height);
 }
 
-static bool vulkan_record_read(void *data, uint8_t *buffer, bool bgrx,
-      bool *bottom_up)
+/* A recording's copy into its buffer: BGR24 bottom up, or with @bgrx
+ * B,G,R,X top down */
+static bool vulkan_record_copy(vk_t *vk, unsigned slot, uint8_t *buffer,
+      bool bgrx, bool *bottom_up)
 {
-   vk_t *vk = (vk_t*)data;
    struct vk_texture *staging;
    const uint8_t *src;
    uint8_t *dst;
    void *mapped = NULL;
-   uint64_t newest;
    size_t pitch;
-   unsigned i, slot = VULKAN_MAX_SWAPCHAIN_IMAGES;
    unsigned width, height, vp_w, vp_h, y;
    VkFormat format;
-
-   if (!vk || !VIDEO_SCALE_W(vk->vp.dims) || !VIDEO_SCALE_H(vk->vp.dims))
-      return false;
-   if (vk->context->flags & VK_CTX_FLAG_INVALID_SWAPCHAIN)
-   {
-      memset(vk->readback.record, 0, sizeof(vk->readback.record));
-      return false;
-   }
-   if (     !(vk->flags & VK_FLAG_READBACK_STREAMED)
-         || (unsigned)vk->readback.scaler_bgr.in_width != VIDEO_SCALE_W(vk->vp.dims)
-         || (unsigned)vk->readback.scaler_bgr.in_height != VIDEO_SCALE_H(vk->vp.dims))
-   {
-      vulkan_init_readback(vk, true,
-            (vk->flags & VK_FLAG_GPU_RECORDING) ? true : false);
-      return false;
-   }
-
-   newest = vk->readback.consumed;
-   for (i = 0; i < vk->context->num_swapchain_images; i++)
-   {
-      VkFence fence = vk->context->swapchain_fences[i];
-      if (vk->readback.record[i].serial <= newest
-            || !vk->readback.staging[i].memory
-            || vk->readback.staging[i].dims != vk->vp.dims)
-         continue;
-      /* Acquire already waited and reset the current slot's fence.
-       * Other submitted slots must be polled before touching memory. */
-      if (vk->context->swapchain_fences_signalled[i])
-      {
-         if (!fence || vkGetFenceStatus(vk->context->device, fence) != VK_SUCCESS)
-            continue;
-      }
-      else if (i != vk->context->current_frame_index)
-         continue;
-      newest = vk->readback.record[i].serial;
-      slot   = i;
-   }
-   if (slot == VULKAN_MAX_SWAPCHAIN_IMAGES)
-      return false;
 
    format = vk->readback.record[slot].format;
    if (format != VK_FORMAT_B8G8R8A8_UNORM
          && format != VK_FORMAT_R8G8B8A8_UNORM
          && format != VK_FORMAT_A8B8G8R8_UNORM_PACK32)
       return false;
-   staging = &vk->readback.staging[slot];
+   staging = &vk->readback.record[slot].staging;
    if (staging->mapped)
       return false;
    if (vkMapMemory(vk->context->device, staging->memory,
@@ -23984,7 +24557,6 @@ static bool vulkan_record_read(void *data, uint8_t *buffer, bool bgrx,
       video_frame_copy_to_bgrx(buffer, vp_w, vp_h, src, staging->stride,
             width, height, format != VK_FORMAT_B8G8R8A8_UNORM);
       vkUnmapMemory(vk->context->device, staging->memory);
-      vk->readback.consumed = newest;
       return true;
    }
    *bottom_up = true;
@@ -24005,8 +24577,93 @@ static bool vulkan_record_read(void *data, uint8_t *buffer, bool bgrx,
       conv_abgr8888_bgr24(dst, src, (int)width, (int)height,
             -(int)pitch, (int)staging->stride);
    vkUnmapMemory(vk->context->device, staging->memory);
-   vk->readback.consumed = newest;
    return true;
+}
+
+static int vulkan_record_latest(vk_t *vk)
+{
+   record_ring_t *ring = &vk->readback.ring;
+   int slot = -1;
+   unsigned i;
+   for (i = 0; i < RECORD_RING_SLOTS; i++)
+      if (     ring->reads[i]
+            && (  slot < 0
+               || (int)(ring->order[i] - ring->order[slot]) > 0)
+            && vulkan_record_there(vk, i, false))
+         slot = (int)i;
+   return slot;
+}
+
+#ifdef VK_RECORD_HOST
+static bool vulkan_record_acquire(void *data, unsigned dims,
+      const uint8_t **pixels, struct record_video_lease *lease)
+{
+   vk_t *vk = (vk_t*)data;
+   struct vk_record_host *host;
+   int slot;
+   if (vk->vp.dims != dims)
+      return false;
+   *pixels = NULL;
+   if (vk->context->flags & VK_CTX_FLAG_INVALID_SWAPCHAIN)
+      return true;
+   if (     !(vk->flags & VK_FLAG_READBACK_STREAMED)
+         || vk->readback.record_dims != dims)
+   {
+      vulkan_init_readback(vk, true, (vk->flags & VK_FLAG_GPU_RECORDING) != 0);
+      return true;
+   }
+   if (!vk->readback.host_alignment)
+      return false;
+   vk->readback.ring.shown = false;
+   slot = vulkan_record_latest(vk);
+   if (slot < 0)
+      return true;
+   if (!(host = vk->readback.record[slot].host)
+         || vk->readback.record[slot].dims != dims
+         || vk->readback.record[slot].staging.dims != dims
+         || vk->readback.record[slot].format != VK_FORMAT_B8G8R8A8_UNORM)
+      return false;
+
+   record_ring_skip(&vk->readback.ring, slot);
+   retro_atomic_fetch_add_int(&host->refs, 1);
+   lease->owner = host;
+   lease->slot  = 0;
+   lease->done  = vulkan_record_host_drop;
+   GFX_INSTR_INC(GFX_INSTR_RECORD_HOST_LEND);
+   *pixels = host->pixels;
+   return true;
+}
+#endif
+
+/* On the wrapper's thread, which has the newest frame that is there: what
+ * it does not take in time is as good as never shown */
+static bool vulkan_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   vk_t *vk = (vk_t*)data;
+   record_ring_t *ring;
+   int slot;
+
+   if (!vk || !VIDEO_SCALE_W(vk->vp.dims) || !VIDEO_SCALE_H(vk->vp.dims))
+      return false;
+   if (vk->context->flags & VK_CTX_FLAG_INVALID_SWAPCHAIN)
+      return false;
+   if (     !(vk->flags & VK_FLAG_READBACK_STREAMED)
+         || vk->readback.record_dims != vk->vp.dims)
+   {
+      vulkan_init_readback(vk, true,
+            (vk->flags & VK_FLAG_GPU_RECORDING) ? true : false);
+      return false;
+   }
+
+   ring        = &vk->readback.ring;
+   ring->shown = false;
+   slot        = vulkan_record_latest(vk);
+   if (slot < 0)
+      return false;
+   record_ring_skip(ring, slot);
+   return vk->readback.record[slot].staging.dims == vk->vp.dims
+      && vulkan_record_copy(vk, (unsigned)slot, buffer, bgrx, bottom_up);
 }
 
 /* bgrx: write top-down 32-bit BGRX (read_viewport_bgrx) instead of
@@ -24027,8 +24684,7 @@ static bool vulkan_read_viewport_internal(vk_t *vk, uint8_t *buffer,
    /* Lazy init / reinit: (re)initialize streamed readback when recording
     * starts after driver init, or when viewport dimensions change. */
    if (  !(vk->flags & VK_FLAG_READBACK_STREAMED)
-       || (unsigned)vk->readback.scaler_bgr.in_width  != VIDEO_SCALE_W(vk->vp.dims)
-       || (unsigned)vk->readback.scaler_bgr.in_height != VIDEO_SCALE_H(vk->vp.dims))
+       || vk->readback.record_dims != vk->vp.dims)
    {
       if (vk->flags & VK_FLAG_GPU_RECORDING)
       {
@@ -24048,71 +24704,18 @@ static bool vulkan_read_viewport_internal(vk_t *vk, uint8_t *buffer,
 #endif /* VULKAN_HDR_SWAPCHAIN */
    if (vk->flags & VK_FLAG_READBACK_STREAMED)
    {
-      const uint8_t *src     = NULL;
-      struct scaler_ctx *ctx = NULL;
-
-      switch (format)
-      {
-         case VK_FORMAT_R8G8B8A8_UNORM:
-         case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-            ctx = &vk->readback.scaler_rgb;
-            break;
-
-         case VK_FORMAT_B8G8R8A8_UNORM:
-            ctx = &vk->readback.scaler_bgr;
-            break;
-
-         default:
-            RARCH_ERR("[Vulkan] Unexpected swapchain format. Cannot readback.\n");
-            break;
-      }
-
-      if (ctx)
-      {
-         if (staging->memory == VK_NULL_HANDLE)
-            return false;
-
-         if (!bgrx)
-            buffer += 3 * (VIDEO_SCALE_H(vk->vp.dims) - 1) * VIDEO_SCALE_W(vk->vp.dims);
-         vkMapMemory(vk->context->device, staging->memory,
-               staging->offset, VK_WHOLE_SIZE, 0, (void**)&src);
-
-         if (     (staging->flags & VK_TEX_FLAG_NEED_MANUAL_CACHE_MANAGEMENT)
-               && (staging->memory != VK_NULL_HANDLE))
-         {
-            VkMappedMemoryRange range;
-            range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            range.pNext  = NULL;
-            range.memory = staging->memory;
-            range.offset = 0;
-            range.size   = VK_WHOLE_SIZE;
-            vkInvalidateMappedMemoryRanges(vk->context->device, 1, &range);
-         }
-
-         if (bgrx)
-         {
-            /* Only the region vulkan_readback() copied is valid. */
-            unsigned vp_w = VIDEO_SCALE_W(vk->vp.dims);
-            unsigned vp_h = VIDEO_SCALE_H(vk->vp.dims);
-            unsigned cp_w = VIDEO_SCALE_W(vk->readback.copied_dims);
-            unsigned cp_h = VIDEO_SCALE_H(vk->readback.copied_dims);
-            if (!cp_w || cp_w > vp_w)
-               cp_w = vp_w;
-            if (!cp_h || cp_h > vp_h)
-               cp_h = vp_h;
-            video_frame_copy_to_bgrx(buffer, vp_w, vp_h,
-                  src, staging->stride, cp_w, cp_h,
-                  format != VK_FORMAT_B8G8R8A8_UNORM);
-         }
-         else
-         {
-            ctx->in_stride  =  (int)staging->stride;
-            ctx->out_stride = -(int)VIDEO_SCALE_W(vk->vp.dims) * 3;
-            scaler_ctx_scale_direct(ctx, buffer, src);
-         }
-
-         vkUnmapMemory(vk->context->device, staging->memory);
-      }
+      bool ret;
+      bool bottom_up;
+      record_ring_t *ring = &vk->readback.ring;
+      int slot            = record_ring_next(ring);
+      if (     slot < 0
+            || !vulkan_record_there(vk, (unsigned)slot,
+                  ring->behind >= RECORD_RING_FULL))
+         return false;
+      ret = vk->readback.record[slot].staging.dims == vk->vp.dims
+         && vulkan_record_copy(vk, (unsigned)slot, buffer, bgrx, &bottom_up);
+      record_ring_read(ring, slot);
+      return ret;
    }
    else
    {
@@ -24282,55 +24885,236 @@ static bool vulkan_read_viewport_bgrx(void *data, uint8_t *buffer,
 }
 
 #ifdef VULKAN_HDR_SWAPCHAIN
-/* ST.2084 (PQ) inverse-EOTF: normalised linear (v = nits/10000, [0,1]) ->
- * PQ code [0,1]. Same constants as the forward HDR pipeline. */
-static float vulkan_pq_encode(float v)
+/* Both encodings are PQ-coded and full range: HDR10 in its BT.2020
+ * primaries, scRGB in Rec.709's. The mastering display is the output as
+ * it is configured. */
+static void vulkan_readback_meta(struct rpng_hdr_metadata *meta,
+      const hdr_readback_light_t *light, unsigned dims, bool scrgb,
+      float max_nits, float min_nits)
 {
-   const float m1 = 0.1593017578125f, m2 = 78.84375f;
-   const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-   float yp;
-   if (v < 0.0f) v = 0.0f;
-   else if (v > 1.0f) v = 1.0f;
-   yp = powf(v, m1);
-   return powf((c1 + c2 * yp) / (1.0f + c3 * yp), m2);
+   if (scrgb)
+      hdr_readback_meta_scrgb(meta, light, VIDEO_SCALE_W(dims),
+            VIDEO_SCALE_H(dims));
+   else
+      hdr_readback_meta_hdr10(meta, light, VIDEO_SCALE_W(dims),
+            VIDEO_SCALE_H(dims));
+   meta->max_luminance = max_nits;
+   meta->min_luminance = min_nits;
 }
+#endif
 
-/* One scRGB (Rec.709 linear, 1.0 = 80 nits) channel -> 16-bit PQ code. */
-static uint16_t vulkan_scrgb_channel_to_pq16(float scrgb)
+/* A screenshot under way (read_viewport_begin): the staging buffer its
+ * frame was copied into, taken from the frame's slot, and a fence of its
+ * own. The slot's is reset and submitted again by the frames that follow,
+ * which nobody may do while another thread waits for it. */
+typedef struct
 {
-   float nits = scrgb * 80.0f; /* kscRGBWhiteNits, matching hdr_common.glsl */
-   float pq;
-   if (nits < 0.0f) nits = 0.0f;             /* extended-gamut negatives clamp */
-   else if (nits > 10000.0f) nits = 10000.0f;
-   pq = vulkan_pq_encode(nits / 10000.0f);
-   if (pq < 0.0f) pq = 0.0f;
-   else if (pq > 1.0f) pq = 1.0f;
-   return (uint16_t)(pq * 65535.0f + 0.5f);
-}
+   VkDevice device;
+   VkFence fence;
+   struct vk_texture staging;
+   unsigned dims;
+   float max_nits, min_nits;
+   bool rgba;                    /* the bytes are R,G,B,X */
+   bool scrgb;
+} vulkan_screenshot_t;
 
-/* 10-bit PQ code -> absolute nits, for deriving MaxCLL / MaxFALL from an
- * HDR10 read-back. Lazily built; the HDR10 backbuffer is 10-bit so a
- * 1024-entry table is exact. */
-static float vulkan_pq10_to_nits_lut[1024];
-static bool  vulkan_pq10_lut_ready = false;
-
-static void vulkan_build_pq10_lut(void)
+/* The rows as the GPU wrote them */
+static uint8_t *vulkan_screenshot_map(vulkan_screenshot_t *shot)
 {
-   const float m1 = 0.1593017578125f, m2 = 78.84375f;
-   const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-   int i;
-   for (i = 0; i < 1024; i++)
+   struct vk_texture *staging = &shot->staging;
+   if (shot->fence != VK_NULL_HANDLE)
    {
-      float e   = (float)i / 1023.0f;
-      float ep  = powf(e, 1.0f / m2);
-      float num = ep - c1;
-      float den = c2 - c3 * ep;
-      if (num < 0.0f) num = 0.0f;
-      vulkan_pq10_to_nits_lut[i] = powf(num / den, 1.0f / m1) * 10000.0f;
+      if (vkWaitForFences(shot->device, 1, &shot->fence, VK_TRUE,
+               UINT64_MAX) != VK_SUCCESS)
+         return NULL;
    }
-   vulkan_pq10_lut_ready = true;
+   if (     !staging->mapped
+         && vkMapMemory(shot->device, staging->memory, staging->offset,
+               VK_WHOLE_SIZE, 0, &staging->mapped) != VK_SUCCESS)
+   {
+      staging->mapped = NULL;
+      return NULL;
+   }
+   if (staging->flags & VK_TEX_FLAG_NEED_MANUAL_CACHE_MANAGEMENT)
+   {
+      VkMappedMemoryRange range;
+      range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+      range.pNext  = NULL;
+      range.memory = staging->memory;
+      range.offset = 0;
+      range.size   = VK_WHOLE_SIZE;
+      vkInvalidateMappedMemoryRanges(shot->device, 1, &range);
+   }
+   return (uint8_t*)staging->mapped;
 }
-#endif /* VULKAN_HDR_SWAPCHAIN */
+
+static const void *vulkan_screenshot_wait(void *handle, ptrdiff_t *pitch)
+{
+   vulkan_screenshot_t *shot = (vulkan_screenshot_t*)handle;
+   uint8_t *rows             = vulkan_screenshot_map(shot);
+   if (rows && shot->rgba)
+   {
+      /* In place: the buffer is the screenshot's */
+      conv_argb8888_abgr8888(rows, rows,
+            (int)VIDEO_SCALE_W(shot->dims), (int)VIDEO_SCALE_H(shot->dims),
+            (int)shot->staging.stride, (int)shot->staging.stride);
+      shot->rgba = false;
+   }
+   *pitch = (ptrdiff_t)shot->staging.stride;
+   return rows;
+}
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+static bool vulkan_screenshot_wait_hdr(void *handle, uint16_t *rgb,
+      struct rpng_hdr_metadata *meta)
+{
+   vulkan_screenshot_t *shot  = (vulkan_screenshot_t*)handle;
+   hdr_readback_light_t light = {0};
+   const uint8_t *src         = vulkan_screenshot_map(shot);
+   unsigned width             = VIDEO_SCALE_W(shot->dims);
+   unsigned height            = VIDEO_SCALE_H(shot->dims);
+   bool red_high              =
+      shot->staging.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+   unsigned y;
+
+   if (!src)
+      return false;
+   if (shot->scrgb)
+      hdr_readback_half_rect(rgb, src, shot->staging.stride, width, height,
+            false, &light);
+   else
+      for (y = 0; y < height; y++)
+         hdr_readback_row_pq10(rgb + (size_t)y * width * 3,
+               (const uint32_t*)(src + (size_t)y * shot->staging.stride),
+               width, red_high, &light);
+   vulkan_readback_meta(meta, &light, shot->dims, shot->scrgb,
+         shot->max_nits, shot->min_nits);
+   return true;
+}
+#endif
+
+static void vulkan_screenshot_release(void *handle)
+{
+   vulkan_screenshot_t *shot = (vulkan_screenshot_t*)handle;
+   if (shot->fence != VK_NULL_HANDLE)
+   {
+      /* Not waited for: the GPU may be writing yet */
+      vkWaitForFences(shot->device, 1, &shot->fence, VK_TRUE, UINT64_MAX);
+      vkDestroyFence(shot->device, shot->fence, NULL);
+   }
+   vulkan_destroy_texture(shot->device, &shot->staging);
+   free(shot);
+}
+
+static bool vulkan_read_viewport_begin(void *data, video_readback_t *rb,
+      bool hdr)
+{
+   vk_t *vk = (vk_t*)data;
+   VkFormat format;
+   VkFenceCreateInfo fence_info;
+   VkResult res;
+   struct vk_texture *staging;
+   vulkan_screenshot_t *shot;
+   bool scrgb = false;
+
+   if (!vk)
+      return false;
+
+   format = vk->context->swapchain_format;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+   {
+      scrgb = (vk->context->flags & VK_CTX_FLAG_HDR_SCRGB) != 0;
+      hdr   = hdr && (scrgb || vulkan_is_hdr10_format(format));
+      /* as the frame's tonemap leaves it */
+      if (!hdr)
+         format = VK_FORMAT_B8G8R8A8_UNORM;
+   }
+   else
+#endif
+      hdr = false;
+   if (     !hdr
+         && format != VK_FORMAT_B8G8R8A8_UNORM
+         && format != VK_FORMAT_R8G8B8A8_UNORM
+         && format != VK_FORMAT_A8B8G8R8_UNORM_PACK32)
+      return false;
+   if (!(shot = (vulkan_screenshot_t*)calloc(1, sizeof(*shot))))
+      return false;
+
+   /* The frame copies into the slot it is drawn in, and moves on */
+   staging    = &vk->readback.staging[vk->context->current_frame_index];
+   vk->flags |= VK_FLAG_READBACK_PENDING;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (hdr)
+      vk->flags |= VK_FLAG_READBACK_HDR;
+#endif
+
+   video_driver_cached_frame();
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+   vk->flags &= ~VK_FLAG_READBACK_HDR;
+#endif
+   /* No frame was drawn, or none that could be read */
+   if ((vk->flags & VK_FLAG_READBACK_PENDING) || !staging->memory)
+   {
+      vk->flags &= ~VK_FLAG_READBACK_PENDING;
+      free(shot);
+      return false;
+   }
+
+   shot->device   = vk->context->device;
+   shot->staging  = *staging;
+   shot->dims     = vk->readback.copied_dims;
+   shot->rgba     = !hdr && format != VK_FORMAT_B8G8R8A8_UNORM;
+   shot->scrgb    = scrgb;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   shot->max_nits = vk->hdr.max_output_nits;
+   shot->min_nits = vk->hdr.min_output_nits;
+#endif
+   memset(staging, 0, sizeof(*staging));
+
+   /* Nothing but a fence, which is reached once all before it is done */
+   fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+   fence_info.pNext = NULL;
+   fence_info.flags = 0;
+   res              = vkCreateFence(shot->device, &fence_info, NULL,
+         &shot->fence);
+   if (res == VK_SUCCESS)
+   {
+#ifdef HAVE_THREADS
+      slock_lock(vk->context->queue_lock);
+#endif
+      res = vulkan_queue_signal_fence(vk->context->queue, shot->fence);
+#ifdef HAVE_THREADS
+      slock_unlock(vk->context->queue_lock);
+#endif
+      if (res != VK_SUCCESS)
+         vkDestroyFence(shot->device, shot->fence, NULL);
+   }
+   if (res != VK_SUCCESS)
+   {
+      shot->fence = VK_NULL_HANDLE;
+      vulkan_wait_own_submissions(vk);
+   }
+
+   rb->handle       = shot;
+   rb->release      = vulkan_screenshot_release;
+   rb->dims         = shot->dims;
+   rb->holds_driver = true;
+   rb->wait         = hdr ? NULL : vulkan_screenshot_wait;
+   rb->wait_hdr     = NULL;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (hdr)
+   {
+      hdr_readback_light_t light = {0};
+      rb->wait_hdr = vulkan_screenshot_wait_hdr;
+      /* its table is made here, and not on two threads */
+      if (!scrgb)
+         hdr_readback_row_pq10(NULL, NULL, 0, false, &light);
+   }
+#endif
+   return true;
+}
 
 #ifdef VULKAN_HDR_SWAPCHAIN
 /* HDR screenshot read-back. Copies the HDR backbuffer straight into the
@@ -24359,6 +25143,8 @@ static bool vulkan_read_viewport_hdr(void *data, uint16_t *buffer,
    bool is_scrgb;
    unsigned readback_slot;
    unsigned caller_dims;
+   unsigned vp_dims;
+   hdr_readback_light_t light = {0};
 
    if (!vk)
       return false;
@@ -24373,6 +25159,8 @@ static bool vulkan_read_viewport_hdr(void *data, uint16_t *buffer,
 
    if (!is_scrgb && !vulkan_is_hdr10_format(vk->context->swapchain_format))
       return false;
+   if (!buffer)
+      return true;
 
    caller_dims = vk->vp.dims;
 
@@ -24442,128 +25230,32 @@ static bool vulkan_read_viewport_hdr(void *data, uint16_t *buffer,
       unsigned vp_height = MIN(VIDEO_SCALE_H(vk->vp.dims),
             VIDEO_SCALE_H(vk->video_dims));
       const uint8_t *src = (const uint8_t*)staging->mapped;
-      /* Per-pixel light level (nits of the brightest channel), accumulated
-       * to derive MaxCLL (peak) and MaxFALL (frame average) for the cLLI
-       * chunk. */
-      float max_cll      = 0.0f;
-      double sum_fall    = 0.0;
+      /* The copy keeps the swapchain's order: [29:20] is B in
+       * A2B10G10R10, R in A2R10G10B10. */
+      bool red_high = staging->format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
 
       if (is_scrgb)
-      { /* nothing extra to prepare */ }
-      else if (!vulkan_pq10_lut_ready)
-         vulkan_build_pq10_lut();
-
-      /* Bottom-up: start at the last output row and walk backwards, reading
-       * the (top-down) staging rows forwards - mirrors vulkan_read_viewport. */
-      buffer += (size_t)3 * (vp_height - 1) * vp_width;
-
-      if (is_scrgb)
-      {
-         /* RGBA16F: 4 halves per pixel; take R,G,B, drop A. Decode the
-          * halves, scale to nits and PQ-encode. */
-         for (y = 0; y < (int)vp_height; y++,
-               src += staging->stride, buffer -= 3 * vp_width)
-         {
-            const uint16_t *row = (const uint16_t*)src;
-            int x;
-            for (x = 0; x < (int)vp_width; x++)
-            {
-               float r = retro_half_to_float(row[x * 4 + 0]);
-               float g = retro_half_to_float(row[x * 4 + 1]);
-               float b = retro_half_to_float(row[x * 4 + 2]);
-               float lvl;
-               buffer[x * 3 + 0] = vulkan_scrgb_channel_to_pq16(r);
-               buffer[x * 3 + 1] = vulkan_scrgb_channel_to_pq16(g);
-               buffer[x * 3 + 2] = vulkan_scrgb_channel_to_pq16(b);
-               /* Light level = brightest channel in nits (scRGB 1.0 = 80). */
-               lvl = r; if (g > lvl) lvl = g; if (b > lvl) lvl = b;
-               lvl *= 80.0f;
-               if (lvl < 0.0f) lvl = 0.0f;
-               else if (lvl > 10000.0f) lvl = 10000.0f;
-               if (lvl > max_cll) max_cll = lvl;
-               sum_fall += lvl;
-            }
-         }
-      }
+         hdr_readback_half_rect(buffer, src, staging->stride, vp_width,
+               vp_height, true, &light);
       else
-      {
-         /* The copy keeps the swapchain's order: [29:20] is B in
-          * A2B10G10R10, R in A2R10G10B10. */
-         unsigned r_shift = (staging->format
-               == VK_FORMAT_A2R10G10B10_UNORM_PACK32) ? 20 : 0;
-         unsigned b_shift = 20 - r_shift;
-         for (y = 0; y < (int)vp_height; y++,
-               src += staging->stride, buffer -= 3 * vp_width)
-         {
-            const uint32_t *row = (const uint32_t*)src;
-            int x;
-            for (x = 0; x < (int)vp_width; x++)
-            {
-               uint32_t w = row[x];
-               uint32_t r = (w >> r_shift) & 0x3FF;
-               uint32_t g = (w >> 10     ) & 0x3FF;
-               uint32_t b = (w >> b_shift) & 0x3FF;
-               uint32_t mx;
-               float lvl;
-               /* 10->16 bit, replicating high bits so 0x3FF -> 0xFFFF. */
-               buffer[x * 3 + 0] = (uint16_t)((r << 6) | (r >> 4));
-               buffer[x * 3 + 1] = (uint16_t)((g << 6) | (g >> 4));
-               buffer[x * 3 + 2] = (uint16_t)((b << 6) | (b >> 4));
-               /* Light level = brightest channel decoded from PQ to nits. */
-               mx = r; if (g > mx) mx = g; if (b > mx) mx = b;
-               lvl = vulkan_pq10_to_nits_lut[mx];
-               if (lvl > max_cll) max_cll = lvl;
-               sum_fall += lvl;
-            }
-         }
-      }
+         for (y = 0; y < (int)vp_height; y++)
+            hdr_readback_row_pq10(buffer + (size_t)3 * (vp_height - 1 - y) * vp_width,
+                  (const uint32_t*)(src + (size_t)y * staging->stride),
+                  vp_width, red_high, &light);
 
       /* Stash the derived light levels so the metadata block below (outside
        * this scope) can write the cLLI chunk. */
-      vk->hdr.max_cll  = max_cll;
-      vk->hdr.max_fall = (vp_width && vp_height)
-         ? (float)(sum_fall / ((double)vp_width * (double)vp_height))
-         : 0.0f;
+      vk->hdr.max_cll  = light.max;
+      vk->hdr.max_fall = hdr_readback_average(&light, vp_width, vp_height);
+      vp_dims          = VIDEO_SCALE_PACK(vp_width, vp_height);
    }
 
    /* Both encodings are PQ-coded and full range. HDR10 keeps its BT.2100
     * (Rec.2020) primaries; scRGB is Rec.709, so tag primaries=1 and skip any
     * gamut matrix - the stored values are Rec.709, just PQ-coded. */
    if (out_meta)
-   {
-      memset(out_meta, 0, sizeof(*out_meta));
-      out_meta->colour_primaries      = is_scrgb ? 1 : 9;
-      out_meta->transfer_function     = 16; /* SMPTE ST 2084 (PQ) */
-      out_meta->matrix_coefficients   = 0;  /* RGB (must be 0 for PNG)  */
-      out_meta->video_full_range_flag = 1;
-
-      /* cLLI: peak and frame-average light level measured from the pixels
-       * above. The encoder emits the chunk when either is non-zero. */
-      out_meta->max_cll  = vk->hdr.max_cll;
-      out_meta->max_fall = vk->hdr.max_fall;
-
-      /* mDCV: mastering display volume. Chromaticities match the tagged
-       * primaries (D65 white); luminance is the configured HDR output range.
-       * R,G,B order. */
-      out_meta->write_mdcv = 1;
-      if (is_scrgb)
-      {
-         /* Rec.709 primaries. */
-         out_meta->primary_chromaticity[0][0] = 0.640f; out_meta->primary_chromaticity[0][1] = 0.330f;
-         out_meta->primary_chromaticity[1][0] = 0.300f; out_meta->primary_chromaticity[1][1] = 0.600f;
-         out_meta->primary_chromaticity[2][0] = 0.150f; out_meta->primary_chromaticity[2][1] = 0.060f;
-      }
-      else
-      {
-         /* Rec.2020 primaries. */
-         out_meta->primary_chromaticity[0][0] = 0.708f; out_meta->primary_chromaticity[0][1] = 0.292f;
-         out_meta->primary_chromaticity[1][0] = 0.170f; out_meta->primary_chromaticity[1][1] = 0.797f;
-         out_meta->primary_chromaticity[2][0] = 0.131f; out_meta->primary_chromaticity[2][1] = 0.046f;
-      }
-      out_meta->white_point[0] = 0.3127f; out_meta->white_point[1] = 0.3290f; /* D65 */
-      out_meta->max_luminance  = vk->hdr.max_output_nits;
-      out_meta->min_luminance  = vk->hdr.min_output_nits;
-   }
+      vulkan_readback_meta(out_meta, &light, vp_dims, is_scrgb,
+            vk->hdr.max_output_nits, vk->hdr.min_output_nits);
 
    return true;
 }
@@ -24804,6 +25496,20 @@ static void vulkan_render_overlay(vk_t *vk, unsigned dims)
    vk->vp = vp;
 }
 
+#include "../overlay_rotation.h"
+
+static void vulkan_overlay_vertex_rotate(void *data, unsigned image,
+      float x, float y, float w, float h, float radians)
+{
+   vk_t *vk = (vk_t*)data;
+   struct vk_vertex *v;
+   if (!vk || !vk->overlay.vertex || image >= vk->overlay.count)
+      return;
+   v = &vk->overlay.vertex[4 * image];
+   overlay_rotate_quad(x, y, w, h, radians, &v[0].x, &v[0].y,
+         &v[2].x, &v[2].y, &v[1].x, &v[1].y, &v[3].x, &v[3].y);
+}
+
 static void vulkan_overlay_vertex_geom(void *data, unsigned image,
       float x, float y,
       float w, float h)
@@ -24966,6 +25672,8 @@ static const video_overlay_interface_t vulkan_overlay_interface = {
    vulkan_overlay_vertex_geom,
    vulkan_overlay_full_screen,
    vulkan_overlay_set_alpha,
+   NULL,
+   vulkan_overlay_vertex_rotate,
 };
 
 static void vulkan_get_overlay_interface(void *data,

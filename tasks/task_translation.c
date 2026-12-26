@@ -14,6 +14,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -91,6 +92,7 @@ typedef struct translation_response
    /* Decoded image data (BMP/PNG file bytes, NOT base64) */
    void *image_data;
    size_t image_size;
+   size_t image_capacity; /* writable HTTP image field, zero for other backends */
 
    /* Decoded audio data (WAV bytes, NOT base64) */
    void *sound_data;
@@ -131,7 +133,6 @@ typedef struct translation_driver
     * source_lang: Source language code or NULL for auto-detect
     * target_lang: Target language code
     * mode: 0=image, 1=speech, 2=narrator, 3=image+speech
-    * game_label: "system__gamename" identifier
     * paused: Current pause state
     * callback: Function to call with results
     * userdata: Passed to callback
@@ -142,7 +143,6 @@ typedef struct translation_driver
          const char *source_lang,
          const char *target_lang,
          unsigned mode,
-         const char *game_label,
          bool paused,
          translation_response_cb_t callback,
          void *userdata);
@@ -155,7 +155,6 @@ static bool http_translate(
       const char *source_lang,
       const char *target_lang,
       unsigned mode,
-      const char *sys_lbl,
       bool paused,
       translation_response_cb_t callback,
       void *userdata);
@@ -218,7 +217,7 @@ bool is_narrator_running(bool accessibility_enable)
 
 static void task_auto_translate_handler(retro_task_t *task)
 {
-   int               *mode_ptr = (int*)task->user_data;
+   int mode = *(const int*)task->state;
    uint32_t runloop_flags      = runloop_get_flags();
    access_state_t *access_st   = access_state_get_ptr();
 #ifdef HAVE_ACCESSIBILITY
@@ -229,7 +228,7 @@ static void task_auto_translate_handler(retro_task_t *task)
    if ((flg & RETRO_TASK_FLG_CANCELLED) > 0)
       goto task_finished;
 
-   switch (*mode_ptr)
+   switch (mode)
    {
       case 1: /* Speech   Mode */
 #ifdef HAVE_AUDIOMIXER
@@ -258,13 +257,11 @@ task_finished:
 
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 
-   if (*mode_ptr == 1 || *mode_ptr == 2)
+   if (mode == 1 || mode == 2)
    {
       bool was_paused = (runloop_flags & RUNLOOP_FLAG_PAUSED) ? true : false;
       command_event(CMD_EVENT_AI_SERVICE_CALL, &was_paused);
    }
-   if (task->user_data)
-       free(task->user_data);
 }
 
 static void ai_service_call_auto_translate_task(access_state_t *access_st,
@@ -280,17 +277,10 @@ static void ai_service_call_auto_translate_task(access_state_t *access_st,
    }
    else /* Speech or Narrator Mode */
    {
-      int* mode          = (int*)malloc(sizeof(int));
-      retro_task_t  *t   = task_init();
-      if (!t || !mode)
-      {
-         free(t);
-         free(mode);
+      retro_task_t *t = task_init_with_state(sizeof(int));
+      if (!t)
          return;
-      }
-
-      *mode              = ai_service_mode;
-      t->user_data       = mode;
+      *(int*)t->state = ai_service_mode;
       t->handler         = task_auto_translate_handler;
       /* It waits on the mixer and the narrator, then sets the next
        * request off: the frontend's state, read and written where the
@@ -301,12 +291,109 @@ static void ai_service_call_auto_translate_task(access_state_t *access_st,
    }
 }
 
+/* BMP rows may be padded, bottom-up and unaligned. Read only the
+ * selected BGR triples and write the final display format directly. */
+static void translation_scale_bmp(uint8_t *out, const uint8_t *pixels,
+      unsigned iw, unsigned ih, int stride, unsigned ow, unsigned oh,
+      bool rgb565)
+{
+   unsigned dx = (iw << 16) / ow, dy = (ih << 16) / oh;
+   unsigned x0 = (iw << 15) / ow, yp = (ih << 15) / oh;
+   unsigned pitch = ow * (rgb565 ? 2 : 4);
+   unsigned x, y, last = ih;
+   if (iw == ow && ih == oh)
+   {
+      if (rgb565)
+         conv_bgr24_rgb565(out, pixels, ow, oh, pitch, stride);
+      else
+         conv_bgr24_argb8888(out, pixels, ow, oh, pitch, stride);
+      return;
+   }
+   for (y = 0; y < oh; y++, yp += dy, out += pitch)
+   {
+      unsigned sy = yp >> 16;
+      const uint8_t *row = pixels + (ptrdiff_t)sy * stride;
+      unsigned xp = x0;
+      if (sy == last)
+         memmove(out, out - pitch, pitch);
+      else if (rgb565)
+      {
+         uint16_t *dst = (uint16_t*)out;
+         for (x = 0; x < ow; x++, xp += dx)
+         {
+            const uint8_t *p = row + (xp >> 16) * 3;
+            dst[x] = (uint16_t)(((p[2] & 0xf8) << 8)
+                  | ((p[1] & 0xfc) << 3) | (p[0] >> 3));
+         }
+      }
+      else
+      {
+         uint32_t *dst = (uint32_t*)out;
+         for (x = 0; x < ow; x++, xp += dx)
+         {
+            const uint8_t *p = row + (xp >> 16) * 3;
+            dst[x] = 0xff000000u | (p[2] << 16) | (p[1] << 8) | p[0];
+         }
+      }
+      last = sy;
+   }
+}
+
+/* Match the point scaler's fixed-point pixel centres. When neither
+ * dimension grows, each write ends at or before the sampled pixel's
+ * end, so the decoded PNG can also be the destination. */
+static void translation_scale_png(uint8_t *out, const uint32_t *pixels,
+      unsigned iw, unsigned ih, unsigned ow, unsigned oh, bool rgb565)
+{
+   unsigned dx = (iw << 16) / ow, dy = (ih << 16) / oh;
+   unsigned x0 = (iw << 15) / ow, yp = (ih << 15) / oh;
+   size_t pitch = (size_t)ow * (rgb565 ? 2 : 4);
+   unsigned x, y, last = ih;
+   for (y = 0; y < oh; y++, yp += dy, out += pitch)
+   {
+      unsigned sy = yp >> 16;
+      const uint32_t *row = pixels + (size_t)sy * iw;
+      unsigned xp = x0;
+      if (sy == last)
+         memmove(out, out - pitch, pitch);
+      else if (rgb565)
+      {
+         for (x = 0; x < ow; x++, xp += dx)
+         {
+            uint32_t p = row[xp >> 16];
+            uint16_t color = (uint16_t)(((p >> 8) & 0xf800)
+                  | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f));
+            memcpy(out + x * 2, &color, sizeof(color));
+         }
+      }
+      else
+      {
+         uint32_t *dst = (uint32_t*)out;
+         for (x = 0; x < ow; x++, xp += dx)
+            dst[x] = row[xp >> 16] | 0xff000000u;
+      }
+      last = sy;
+   }
+}
+
+/* Separate the contiguous loop from the point sampler so GCC can
+ * vectorize the native-size path. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
+static void translation_opaque_png(uint32_t *pixels, size_t count)
+{
+   size_t i;
+   for (i = 0; i < count; i++)
+      pixels[i] |= 0xff000000u;
+}
+
 static void handle_translation_response(
       translation_response_t *response,
       void *user_data)
 {
-   uint8_t* raw_output_data          = NULL;
-   struct scaler_ctx* scaler         = NULL;
+   bool has_image;
+   uint8_t* owned_output             = NULL;
    const void* raw_image_data        = NULL;
    void* raw_image_data_alpha        = NULL;
    settings_t* settings              = config_get_ptr();
@@ -315,10 +402,9 @@ static void handle_translation_response(
 #endif
    video_driver_state_t
       *video_st                      = video_state_get_ptr();
-   const enum retro_pixel_format
-      video_driver_pix_fmt           = video_st->pix_fmt;
    access_state_t *access_st         = access_state_get_ptr();
 #ifdef HAVE_GFX_WIDGETS
+   bool replace_overlay              = false;
    bool gfx_widgets_paused           = (video_st->main_flags &
       VIDEO_FLAG_WIDGETS_PAUSED) ? true : false;
 #endif
@@ -332,13 +418,19 @@ static void handle_translation_response(
    if (!response)
       goto finish;
 
+   has_image = response->image_data && response->image_size >= 8
+         && response->image_size <= INT_MAX;
 #ifdef HAVE_GFX_WIDGETS
 #ifdef HAVE_ACCESSIBILITY
-   /* When auto mode is on, we turn off the overlay
-    * once we have the result for the next call.*/
-   if (gfx_widgets_ai_service_overlay_get_state() != 0
-       && access_st->ai_service_auto == 2)
-      gfx_widgets_ai_service_overlay_unload();
+   if (access_st->ai_service_auto == 2
+         && gfx_widgets_ai_service_overlay_get_state() == 1)
+   {
+      replace_overlay = !response->error && has_image
+            && video_st->poke && video_st->poke->load_texture
+            && video_st->poke->unload_texture;
+      if (!replace_overlay)
+         gfx_widgets_ai_service_overlay_unload();
+   }
 #endif
 #endif
 
@@ -359,31 +451,11 @@ static void handle_translation_response(
    /* Handle image overlay */
    /* Shorter than a PNG signature is no image at all, and both paths
     * below read the first bytes to tell the format. */
-   if (     response->image_data
-         && response->image_size >= 8
-         && response->image_size <= 0x7fffffff)
+   if (has_image)
    {
       char *raw_image_file_data = (char*)response->image_data;
       int new_image_size        = (int)response->image_size;
-      unsigned image_width, image_height;
-      /* Bytes from one row of raw_image_data to the next, and whether
-       * the first row in memory is the top of the image. */
-      size_t   image_row        = 0;
-      bool     image_top_down   = false;
-      enum scaler_pix_fmt image_fmt = SCALER_FMT_BGR24;
-      /* Get the video frame dimensions reference */
-      unsigned dims   = 0;
-      bool     is_hw_fb;
-      video_driver_cached_frame_info(&dims, NULL, NULL);
-      is_hw_fb = video_driver_cached_frame_is_hw_render()
-         || video_driver_pix_fmt == RETRO_PIXEL_FORMAT_SCRGB_RGBA16F;
-
-      /* try two different modes for text display *
-       * In the first mode, we use display widget overlays, but they require
-       * the video poke interface to be able to load image buffers.
-       *
-       * The other method is to draw to the video buffer directly, which needs
-       * a software core to be running. */
+      /* The widget surface draws the reply at viewport size. */
 #ifdef HAVE_GFX_WIDGETS
       if (   video_st->poke
           && video_st->poke->load_texture
@@ -400,13 +472,15 @@ static void handle_translation_response(
             image_type = IMAGE_TYPE_PNG;
          else
          {
+            if (replace_overlay)
+               gfx_widgets_ai_service_overlay_unload();
             RARCH_LOG("[Translation] Invalid image type.\n");
             goto finish;
          }
 
          if (!gfx_widgets_ai_service_overlay_load(
                raw_image_file_data, (unsigned)new_image_size,
-               image_type))
+               image_type, replace_overlay))
          {
             /* TODO/FIXME - localize */
             const char *_msg = "Video driver not supported.";
@@ -426,8 +500,29 @@ static void handle_translation_response(
 #endif
       /* Can't use display widget overlays, so try writing to video buffer */
       {
+         unsigned image_width, image_height;
+         /* Bytes from one row of raw_image_data to the next, and whether
+          * the first row in memory is the top of the image. */
+         size_t   image_row        = 0;
+         bool     image_top_down   = false;
+         enum scaler_pix_fmt image_fmt = SCALER_FMT_BGR24;
          size_t pitch;
-         /* Write to video buffer directly (software cores only) */
+         uint8_t *raw_output_data;
+         unsigned dims = 0, w, h;
+         bool rgb565 = video_st->pix_fmt != RETRO_PIXEL_FORMAT_XRGB8888;
+         bool png_opaque = false;
+         if (!video_driver_cached_frame_info(&dims, NULL, NULL))
+            goto finish;
+         w = VIDEO_SCALE_W(dims);
+         h = VIDEO_SCALE_H(dims);
+         if (!w || !h)
+            goto finish;
+         if (video_driver_cached_frame_is_hw_render()
+               || video_st->pix_fmt == RETRO_PIXEL_FORMAT_SCRGB_RGBA16F)
+         {
+            RARCH_LOG("[Translation] Hardware frame buffer core, but selected video driver isn't supported.\n");
+            goto finish;
+         }
 
          /* This is a BMP file coming back: a 54-byte header and 24-bit
           * rows padded to four bytes, bottom-up unless the height is
@@ -472,25 +567,33 @@ static void handle_translation_response(
          {
             /* PNG file */
 #ifdef HAVE_RPNG
+            struct rpng_info info;
             int retval   = 0;
             rpng_t *rpng = rpng_alloc();
             if (!rpng)
                goto finish;
 
-            image_width  =
-                  ((uint32_t) ((uint8_t)raw_image_file_data[16]) << 24)
-                + ((uint32_t) ((uint8_t)raw_image_file_data[17]) << 16)
-                + ((uint32_t) ((uint8_t)raw_image_file_data[18]) << 8)
-                + ((uint32_t) ((uint8_t)raw_image_file_data[19]) << 0);
-            image_height =
-                  ((uint32_t) ((uint8_t)raw_image_file_data[20]) << 24)
-                + ((uint32_t) ((uint8_t)raw_image_file_data[21]) << 16)
-                + ((uint32_t) ((uint8_t)raw_image_file_data[22]) << 8)
-                + ((uint32_t) ((uint8_t)raw_image_file_data[23]) << 0);
-
-            rpng_set_buf_ptr(rpng, raw_image_file_data, (size_t)new_image_size);
-            rpng_start(rpng);
+            if (!rpng_set_buf_ptr(rpng, raw_image_file_data, (size_t)new_image_size)
+                  || !rpng_start(rpng))
+            {
+               rpng_free(rpng);
+               goto finish;
+            }
             while (rpng_iterate_image(rpng));
+
+            /* Reject oversized replies before allocating decoded pixels.
+             * A plain grayscale or RGB source already decodes opaque. */
+            if (!rpng_get_info(rpng, &info) || !info.width || !info.height
+                  || info.width > TRANSLATION_IMAGE_DIM_MAX
+                  || info.height > TRANSLATION_IMAGE_DIM_MAX)
+            {
+               rpng_free(rpng);
+               goto finish;
+            }
+            image_width  = info.width;
+            image_height = info.height;
+            png_opaque = !info.has_trns
+                  && (info.color_type == 0 || info.color_type == 2);
 
             do
             {
@@ -528,102 +631,60 @@ static void handle_translation_response(
             goto finish;
          }
 
-         if (    !VIDEO_SCALE_W(dims)
-              || !VIDEO_SCALE_H(dims))
-            goto finish;
-
-         if (is_hw_fb)
+         pitch = (size_t)w * (rgb565 ? 2 : 4);
+         if (raw_image_data_alpha && w <= image_width && h <= image_height)
          {
-            /*
-               In this case, we used the viewport to grab the image
-               and translate it, and we have the translated image in
-               the raw_image_data buffer.
-            */
-            RARCH_LOG("[Translation] Hardware frame buffer core, but selected video driver isn't supported.\n");
-            goto finish;
+            raw_output_data = (uint8_t*)raw_image_data_alpha;
          }
-
-         if (image_fmt == SCALER_FMT_ARGB8888
-               && (video_driver_pix_fmt == RETRO_PIXEL_FORMAT_XRGB8888
-                  || video_driver_pix_fmt == RETRO_PIXEL_FORMAT_RGB565)
-               && image_width == VIDEO_SCALE_W(dims)
-               && image_height == VIDEO_SCALE_H(dims))
+         else
          {
-            raw_output_data      = (uint8_t*)raw_image_data_alpha;
-            raw_image_data_alpha = NULL;
-            pitch                = image_row;
-            if (video_driver_pix_fmt == RETRO_PIXEL_FORMAT_RGB565)
+            /* Base64 was decoded in place. BMP sampling still needs the
+             * file, but after PNG decode the entire field is available.
+             * The HTTP callback owns the storage through presentation. */
+            size_t used = raw_image_data_alpha ? 0 : response->image_size;
+            size_t capacity = response->image_capacity;
+            size_t bytes;
+            if (pitch > SIZE_MAX / h)
+               goto finish;
+            bytes = pitch * h;
+            raw_output_data = NULL;
+            if (capacity >= used && capacity - used >= bytes)
             {
-               pitch = (size_t)image_width * sizeof(uint16_t);
-               conv_argb8888_rgb565(raw_output_data, raw_output_data,
-                     image_width, image_height, (int)pitch, (int)image_row);
+               uint8_t *start = (uint8_t*)response->image_data + used;
+               size_t pad = (16 - ((uintptr_t)start & 15)) & 15;
+               if (pad <= capacity - used - bytes)
+                  raw_output_data = start + pad;
             }
-            goto draw_image;
+            if (!raw_output_data)
+            {
+               owned_output = (uint8_t*)malloc(bytes);
+               if (!owned_output)
+                  goto finish;
+               raw_output_data = owned_output;
+            }
          }
 
-         if (!(scaler = (struct scaler_ctx*)calloc(1, sizeof(struct scaler_ctx))))
-            goto finish;
-
-         /* The assigned pitch may not be reliable.  The width of
-            the video frame can change during run-time, but the
-            pitch may not, so we just assign it as the width
-            times the byte depth.
-         */
-
-         if (video_driver_pix_fmt == RETRO_PIXEL_FORMAT_XRGB8888)
+         if (image_fmt == SCALER_FMT_ARGB8888)
          {
-            raw_output_data    = (uint8_t*)malloc(VIDEO_SCALE_AREA(dims) * 4 * sizeof(uint8_t));
-            scaler->out_fmt    = SCALER_FMT_ARGB8888;
-            pitch              = VIDEO_SCALE_W(dims) * 4;
-            scaler->out_stride = (int)pitch;
+            if (w != image_width || h != image_height)
+               translation_scale_png(raw_output_data, (const uint32_t*)raw_image_data,
+                     image_width, image_height, w, h, rgb565);
+            else if (rgb565)
+               conv_argb8888_rgb565(raw_output_data, raw_output_data,
+                     w, h, (int)pitch, (int)image_row);
+            else if (!png_opaque)
+               translation_opaque_png((uint32_t*)raw_output_data,
+                     VIDEO_SCALE_AREA(dims));
          }
          else
          {
-            raw_output_data    = (uint8_t*)malloc(VIDEO_SCALE_AREA(dims) * 2 * sizeof(uint8_t));
-            scaler->out_fmt    = SCALER_FMT_RGB565;
-            pitch              = VIDEO_SCALE_W(dims) * 2;
-            scaler->out_stride = (int)pitch;
+            const uint8_t *top = (const uint8_t*)raw_image_data;
+            if (!image_top_down)
+               top += (image_height - 1) * image_row;
+            translation_scale_bmp(raw_output_data, top, image_width, image_height,
+                  image_top_down ? (int)image_row : -(int)image_row, w, h, rgb565);
          }
-
-         if (!raw_output_data)
-            goto finish;
-
-         scaler->in_fmt        = image_fmt;
-         scaler->in_width      = image_width;
-         scaler->in_height     = image_height;
-         scaler->out_width     = VIDEO_SCALE_W(dims);
-         scaler->out_height    = VIDEO_SCALE_H(dims);
-         scaler->scaler_type   = SCALER_TYPE_POINT;
-         if (!scaler_ctx_gen_filter(scaler))
-            goto finish;
-
-         /* The server's image need not match the frame: the input
-          * steps by its own rows, top row first, and the output is the
-          * frame's size. */
-         if (image_top_down)
-         {
-            scaler->in_stride  = (int)image_row;
-            scaler_ctx_scale_direct(scaler, raw_output_data,
-                  raw_image_data);
-         }
-         else
-         {
-            scaler->in_stride  = -(int)image_row;
-            scaler_ctx_scale_direct(scaler, raw_output_data,
-                  (const uint8_t*)raw_image_data
-                  + (image_height - 1) * image_row);
-         }
-draw_image:
-         if (image_fmt == SCALER_FMT_ARGB8888
-               && video_driver_pix_fmt == RETRO_PIXEL_FORMAT_XRGB8888)
-         {
-            uint32_t *pixels = (uint32_t*)raw_output_data;
-            size_t i;
-            /* The software frame has always discarded the PNG alpha. */
-            for (i = 0; i < VIDEO_SCALE_AREA(dims); i++)
-               pixels[i] |= 0xff000000u;
-         }
-         video_driver_frame(raw_output_data,
+         video_driver_frame_transient(raw_output_data,
                VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), pitch);
       }
    }
@@ -758,13 +819,8 @@ draw_image:
 finish:
    if (raw_image_data_alpha)
        free(raw_image_data_alpha);
-   if (scaler)
-   {
-      scaler_ctx_gen_reset(scaler);
-      free(scaler);
-   }
-   if (raw_output_data)
-      free(raw_output_data);
+   if (owned_output)
+      free(owned_output);
 
    /* Handle auto-translate */
    if (response->auto_translate)
@@ -976,6 +1032,74 @@ static void translation_sw_convert_cb(void *userdata,
          width * 3);
 }
 
+/* The readback allocation fits the larger of the input and output.
+ * Reduce first so even a mixed resize needs no intermediate frame.
+ * Point sampling is separable, so the two axes keep their original
+ * centre samples regardless of the order in which we resize them. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* Inlining at the allocation site can turn each fixed-size pixel
+ * store into a call to __memcpy_chk on fortified GCC builds. */
+__attribute__((noinline))
+#endif
+static bool translation_resize_viewport(struct scaler_ctx *scaler,
+      uint8_t *pixels, unsigned src_dims, unsigned dst_dims)
+{
+   unsigned iw = VIDEO_SCALE_W(src_dims), ih = VIDEO_SCALE_H(src_dims);
+   unsigned ow = VIDEO_SCALE_W(dst_dims), oh = VIDEO_SCALE_H(dst_dims);
+   unsigned w = iw < ow ? iw : ow, h = ih < oh ? ih : oh;
+   uint64_t dx, dy, x0, y0;
+   unsigned y, last = h;
+   if (!w || !h)
+      return false;
+   if (w != iw || h != ih)
+   {
+      scaler->in_fmt = SCALER_FMT_BGR24;
+      if (!video_frame_convert_to_bgr24(scaler, pixels, pixels,
+               iw, ih, iw * 3, w, h, w * 3))
+         return false;
+   }
+   if (w == ow && h == oh)
+      return true;
+
+   /* During expansion each source pixel is at or before its target.
+    * Walk backwards and load the complete triplet before overwriting. */
+   dx = ((uint64_t)w << 16) / ow;
+   dy = ((uint64_t)h << 16) / oh;
+   x0 = ((uint64_t)w << 15) / ow;
+   y0 = ((uint64_t)h << 15) / oh;
+   for (y = oh; y-- > 0; )
+   {
+      unsigned sy = (unsigned)((y0 + y * dy) >> 16);
+      uint8_t *dst = pixels + (size_t)y * ow * 3;
+      const uint8_t *src = pixels + (size_t)sy * w * 3;
+      if (sy == last)
+         memmove(dst, dst + ow * 3, ow * 3);
+      else if (w == ow)
+      {
+         if (dst != src)
+            memmove(dst, src, ow * 3);
+      }
+      else
+      {
+         unsigned x;
+         uint64_t pos = x0 + (ow - 1) * dx;
+         dst += ow * 3;
+         for (x = ow; x-- > 0; pos -= dx)
+         {
+            const uint8_t *sample = src + (pos >> 16) * 3;
+            uint16_t bg;
+            uint8_t r = sample[2];
+            memcpy(&bg, sample, sizeof(bg));
+            dst -= 3;
+            memcpy(dst, &bg, sizeof(bg));
+            dst[2] = r;
+         }
+      }
+      last = sy;
+   }
+   return true;
+}
+
 bool run_translation_service(settings_t *settings, bool paused)
 {
    return run_translation_service_notify(settings, paused, NULL, NULL);
@@ -989,11 +1113,9 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
    size_t pitch;
    unsigned dims                     = 0;
    uint8_t *bit24_image              = NULL;
-   uint8_t *bit24_image_prev         = NULL;
-   struct scaler_ctx *scaler         = NULL;
+   struct scaler_ctx scaler_storage  = {0};
+   struct scaler_ctx *scaler         = &scaler_storage;
    bool success                      = false;
-   char *sys_lbl                     = NULL;
-   core_info_t *core_info            = NULL;
    video_driver_state_t *video_st    = video_state_get_ptr();
 #ifdef HAVE_GFX_WIDGETS
    access_state_t *access_st         = access_state_get_ptr();
@@ -1006,45 +1128,6 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
    }
 #endif
 
-   if (!(scaler = (struct scaler_ctx*)calloc(1, sizeof(struct scaler_ctx))))
-      goto finish;
-
-   /* get the core info here so we can pass long the game name */
-   core_info_get_current_core(&core_info);
-
-   if (core_info)
-   {
-      size_t lbl_len;
-      const char *lbl                     = NULL;
-      const char *sys_id                  = core_info->system_id
-         ? core_info->system_id : "core";
-      size_t sys_id_len                   = strlen(sys_id);
-      const struct playlist_entry *entry  = NULL;
-      playlist_t *current_playlist        = playlist_get_cached();
-
-      if (current_playlist)
-      {
-         playlist_get_index_by_path(
-            current_playlist, path_get(RARCH_PATH_CONTENT), &entry);
-
-         if (entry && entry->label && *entry->label)
-            lbl = entry->label;
-      }
-
-      if (!lbl)
-         lbl       = path_basename(path_get(RARCH_PATH_BASENAME));
-      lbl_len      = strlen(lbl);
-      sys_lbl      = (char*)malloc(lbl_len + sys_id_len + 3);
-
-      if (sys_lbl)
-      {
-         memcpy(sys_lbl, sys_id, sys_id_len);
-         memcpy(sys_lbl + sys_id_len, "__", 2);
-         memcpy(sys_lbl + 2 + sys_id_len, lbl, lbl_len);
-         sys_lbl[sys_id_len + 2 + lbl_len] = '\0';
-      }
-   }
-
    {
       bool has_cpu_pixels = false;
       if (!video_driver_cached_frame_info(&dims, &pitch,
@@ -1054,6 +1137,7 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
       if (!has_cpu_pixels
             || video_st->pix_fmt == RETRO_PIXEL_FORMAT_SCRGB_RGBA16F)
       {
+         size_t area;
          /* HW render core, or no cached frame yet.  Fall back to
           * read_viewport for OCR -- not ideal (the viewport may
           * have shaders applied that degrade OCR quality), but
@@ -1068,41 +1152,26 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
 
          video_driver_get_viewport_info(&vp);
 
-         if (!VIDEO_SCALE_W(vp.dims) || !VIDEO_SCALE_H(vp.dims))
+         area = VIDEO_SCALE_AREA(vp.dims);
+         if (!area || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims))
             goto finish;
-
-         bit24_image_prev = (uint8_t*)malloc(VIDEO_SCALE_AREA(vp.dims) * 3);
-
-         if (!bit24_image_prev)
+         if (area < VIDEO_SCALE_AREA(dims))
+            area = VIDEO_SCALE_AREA(dims);
+         if (area > SIZE_MAX / 3
+               || !(bit24_image = (uint8_t*)malloc(area * 3)))
             goto finish;
 
          if (!(      video_st->current_video->read_viewport
                   && video_st->current_video->read_viewport(
-                     video_st->data, bit24_image_prev, false)))
+                     video_st->data, bit24_image, false)))
          {
             RARCH_LOG("[Translation] Could not read viewport for translation service.\n");
             goto finish;
          }
 
-         if (vp.dims == dims)
-         {
-            bit24_image      = bit24_image_prev;
-            bit24_image_prev = NULL;
-         }
-         else
-         {
-            bit24_image = (uint8_t*)malloc(VIDEO_SCALE_AREA(dims) * 3);
-            if (!bit24_image)
-               goto finish;
-            scaler->in_fmt = SCALER_FMT_BGR24;
-            if (!video_frame_convert_to_bgr24(scaler, bit24_image,
-                     bit24_image_prev,
-                     VIDEO_SCALE_W(vp.dims), VIDEO_SCALE_H(vp.dims),
-                     VIDEO_SCALE_W(vp.dims) * 3,
-                     VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims),
-                     VIDEO_SCALE_W(dims) * 3))
-               goto finish;
-         }
+         if (vp.dims != dims && !translation_resize_viewport(
+                  scaler, bit24_image, vp.dims, dims))
+            goto finish;
       }
       else
       {
@@ -1120,7 +1189,8 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
          const enum retro_pixel_format
             video_driver_pix_fmt           = video_st->pix_fmt;
 
-         if (!(bit24_image = (uint8_t*)malloc(VIDEO_SCALE_AREA(dims) * 3)))
+         if (VIDEO_SCALE_AREA(dims) > SIZE_MAX / 3
+               || !(bit24_image = (uint8_t*)malloc(VIDEO_SCALE_AREA(dims) * 3)))
             goto finish;
 
          if (video_driver_pix_fmt == RETRO_PIXEL_FORMAT_XRGB8888)
@@ -1142,6 +1212,7 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
       }
    }
    scaler_ctx_gen_reset(scaler);
+   scaler = NULL;
 
    if (!bit24_image)
       goto finish;
@@ -1180,7 +1251,7 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
                bit24_image, dims,
                source_lang, target_lang,
                ai_service_mode,
-               sys_lbl, paused,
+               paused,
                notify ? handle_translation_response_notify
                       : handle_translation_response, notify)))
             free(notify);
@@ -1188,14 +1259,10 @@ bool run_translation_service_notify(settings_t *settings, bool paused,
    }
 
 finish:
-   if (bit24_image_prev)
-      free(bit24_image_prev);
+   if (scaler)
+      scaler_ctx_gen_reset(scaler);
    if (bit24_image)
       free(bit24_image);
-   if (scaler)
-      free(scaler);
-   if (sys_lbl)
-      free(sys_lbl);
    return success;
 }
 
@@ -1221,10 +1288,7 @@ static void handle_translation_cb(
    rjson_t *json                  = NULL;
    int json_current_key           = 0;
    translation_response_t response;
-   int new_image_size             = 0;
-   int new_sound_size             = 0;
-   char *err_str                  = NULL;
-   char *auto_str                 = NULL;
+   const char *err_str            = NULL;
    access_state_t *access_st      = access_state_get_ptr();
 
    /* Initialize response */
@@ -1239,13 +1303,13 @@ static void handle_translation_cb(
    {
       if (error)
          RARCH_ERR("[Translation] HTTP error: %s\n", error);
-      err_str = strdup(error ? error : "The AI service did not answer.");
+      err_str = error ? error : "The AI service did not answer.";
       goto failed;
    }
 
-   if (!(json = rjson_open_buffer(data->data, data->len)))
+   if (!(json = rjson_open_lent(data->data, data->len)))
    {
-      err_str = strdup("Invalid JSON body.");
+      err_str = "Invalid JSON body.";
       goto failed;
    }
 
@@ -1255,7 +1319,7 @@ static void handle_translation_cb(
       static const char *keys[] = {
          "image", "sound", "text", "error", "auto", "press"
       };
-      const char *str           = NULL;
+      char *str                 = NULL;
       size_t str_len            = 0;
       enum rjson_type json_type = rjson_next(json);
 
@@ -1265,7 +1329,13 @@ static void handle_translation_cb(
          continue;
       if (rjson_get_context_type(json) != RJSON_OBJECT)
          continue;
-      str = rjson_get_string(json, &str_len);
+      /* HTTP retains the writable body through the callback. Keep each
+       * value in its own consumed token, including escaped strings. */
+      if (!(str = rjson_get_lent_string(json, &str_len)))
+      {
+         err_str = "Invalid JSON body.";
+         goto failed;
+      }
 
       if ((rjson_get_context_count(json) & 1) == 1)
       {
@@ -1285,42 +1355,30 @@ static void handle_translation_cb(
          switch (json_current_key)
          {
             case 0: /* image - base64 encoded */
-               response.image_data = unbase64(str, (int)str_len, &new_image_size);
-               response.image_size = new_image_size;
+               response.image_capacity = str_len;
+               response.image_size = unbase64_inplace(str, str_len);
+               response.image_data = response.image_size ? str : NULL;
                break;
             case 1: /* sound - base64 encoded */
-               response.sound_data = unbase64(str, (int)str_len, &new_sound_size);
-               response.sound_size = new_sound_size;
+               response.sound_size = unbase64_inplace(str, str_len);
+               response.sound_data = response.sound_size ? str : NULL;
                break;
             case 2: /* text */
-               response.text = strdup(str);
+               response.text = str;
                break;
             case 3: /* error */
-               err_str = strdup(str);
+               response.error = str;
                break;
             case 4: /* auto */
-               auto_str = strdup(str);
+               response.auto_translate = string_is_equal(str, "auto");
                break;
             case 5: /* press */
-               response.key_presses = strdup(str);
+               response.key_presses = str;
                break;
          }
          json_current_key = -1;
       }
    }
-
-   /* Handle "No text found" as a special error */
-   if (string_is_equal(err_str, "No text found."))
-      response.error = err_str;
-   else if (err_str)
-   {
-      response.error = err_str;
-      err_str = NULL; /* Transfer ownership */
-   }
-
-   /* Check for auto-translate flag */
-   if (auto_str && string_is_equal(auto_str, "auto"))
-      response.auto_translate = true;
 
    /* Validate we have something to process */
    if (   !response.image_data
@@ -1331,8 +1389,7 @@ static void handle_translation_cb(
        && access_st->ai_service_auto != 2)
    {
       RARCH_ERR("[Translation] Invalid JSON body.\n");
-      if (!err_str)
-         err_str = strdup("Invalid JSON body.");
+      err_str = "Invalid JSON body.";
       goto failed;
    }
 
@@ -1352,22 +1409,6 @@ finish:
       free(ctx);
    if (json)
       rjson_free(json);
-   if (auto_str)
-      free(auto_str);
-   /* Note: response fields are freed by caller or handle_translation_response
-    * except for these which we own: */
-   if (response.image_data)
-      free(response.image_data);
-   if (response.sound_data)
-      free(response.sound_data);
-   if (response.text)
-      free(response.text);
-   if (response.error && response.error != err_str)
-      free(response.error);
-   if (err_str)
-      free(err_str);
-   if (response.key_presses)
-      free(response.key_presses);
 }
 
 /* ============================================================
@@ -1397,24 +1438,146 @@ static size_t translation_url_append(char *s, size_t size, size_t _len,
    return _len;
 }
 
+static const char translation_prefix[] = "{ \"image\": \"";
+
+/* Consume the prefixed PNG allocation on both success and failure. */
+static char *translation_request_body(uint8_t *storage, size_t capacity,
+      uint64_t bytes,
+      const char *system_id, const char *label, bool paused, uint16_t held,
+      size_t *body_len)
+{
+   const size_t prefix_len = sizeof(translation_prefix) - 1;
+   static const char label_key[] = ", \"label\": ";
+   static const char state[] = ", \"state\": { \"paused\": 0"
+      ", \"b\": 0, \"y\": 0, \"select\": 0, \"start\": 0"
+      ", \"up\": 0, \"down\": 0, \"left\": 0, \"right\": 0"
+      ", \"a\": 0, \"x\": 0, \"l\": 0, \"r\": 0"
+      ", \"l2\": 0, \"r2\": 0, \"l3\": 0, \"r3\": 0 } }";
+   const char *parts[2];
+   size_t encoded, total, raw[2], escaped[2];
+   unsigned i;
+   unsigned flags = ((unsigned)held << 1) | (paused ? 1u : 0u);
+   char *body = (char*)storage, *p;
+
+   if (!storage || capacity < prefix_len || bytes > capacity - prefix_len
+         || !bytes || bytes > INT_MAX / 4 * 3)
+      goto error;
+   encoded = (bytes + 2) / 3 * 4;
+   total = prefix_len + encoded + sizeof(state);
+   if (system_id && label)
+   {
+      if (total >= INT_MAX - sizeof(label_key) - 3)
+         goto error;
+      parts[0] = system_id;
+      parts[1] = label;
+      total += sizeof(label_key) - 1 + 4; /* quotes and "__" */
+      for (i = 0; i < 2; i++)
+      {
+         raw[i] = strlen(parts[i]);
+         escaped[i] = rjson_escape_string_into(NULL, INT_MAX - total - 1,
+               parts[i], raw[i]);
+         if (escaped[i] == (size_t)-1)
+            goto error;
+         total += escaped[i];
+      }
+   }
+   if (total >= INT_MAX)
+      goto error;
+   if (capacity >= total + 1)
+   {
+      /* Trim spare capacity before queuing the asynchronous upload.
+       * Keep the original allocation if the optional shrink fails. */
+      if (capacity - (total + 1) >= 64)
+      {
+         char *trimmed = (char*)realloc(body, total + 1);
+         if (trimmed)
+            body = trimmed;
+      }
+      p = body + prefix_len;
+      if (base64_inplace((unsigned char*)p, (size_t)bytes, encoded + 1)
+            != encoded)
+         goto error;
+   }
+   else
+   {
+      /* A growing realloc could copy the entire PNG. Encode directly
+       * into the new allocation instead. */
+      char *expanded = (char*)malloc(total + 1);
+      if (!expanded)
+         goto error;
+      p = expanded + prefix_len;
+      if (base64_into(p, encoded + 1, body + prefix_len, (size_t)bytes)
+            != encoded)
+      {
+         free(expanded);
+         goto error;
+      }
+      free(body);
+      body = expanded;
+   }
+   memcpy(body, translation_prefix, prefix_len);
+   p += encoded;
+   *p++ = '"';
+   if (system_id && label)
+   {
+      memcpy(p, label_key, sizeof(label_key) - 1);
+      p += sizeof(label_key) - 1;
+      *p++ = '"';
+      for (i = 0; i < 2; i++)
+      {
+         if (i)
+         {
+            *p++ = '_';
+            *p++ = '_';
+         }
+         if (escaped[i] == raw[i])
+            memcpy(p, parts[i], raw[i]);
+         else if (rjson_escape_string_into(p, escaped[i], parts[i], raw[i])
+               != escaped[i])
+            goto error;
+         p += escaped[i];
+      }
+      *p++ = '"';
+   }
+   memcpy(p, state, sizeof(state));
+   /* Only the values contain zeroes, in pause then RetroPad order. */
+   while (flags && *p)
+   {
+      if (*p == '0')
+      {
+         *p = (char)('0' + (flags & 1));
+         flags >>= 1;
+      }
+      p++;
+   }
+   *body_len = total;
+   return body;
+
+error:
+   free(body);
+   return NULL;
+}
+
 static bool http_translate(
       const uint8_t *bit24_image,
       unsigned dims,
       const char *source_lang,
       const char *target_lang,
       unsigned mode,
-      const char *sys_lbl,
       bool paused,
       translation_response_cb_t callback,
       void *userdata)
 {
-   uint8_t *bmp_buffer               = NULL;
+   uint8_t *storage                  = NULL;
+   size_t capacity                   = 0;
    uint64_t buffer_bytes             = 0;
-   char *bmp64_buffer                = NULL;
-   rjsonwriter_t *jsonwriter         = NULL;
-   const char *json_buffer           = NULL;
+   core_info_t *core_info            = NULL;
+   const char *sys_id                = NULL;
+   const char *lbl                   = NULL;
+   uint16_t held                     = 0;
+   size_t body_len                   = 0;
+   char *json_buffer                 = NULL;
    http_translate_ctx_t *ctx         = NULL;
-   int bmp64_len                     = 0;
    bool success                      = false;
    settings_t *settings              = config_get_ptr();
 #ifdef HAVE_GFX_WIDGETS
@@ -1424,96 +1587,49 @@ static bool http_translate(
    access_state_t *access_st         = access_state_get_ptr();
 #endif
 
-   /* Encode the framebuffer screenshot as a PNG (BGR24) for the
-    * translation service.  rpng_save_image_bgr24_string handles the
-    * vertical flip via negative stride + bottom-row pointer, so no
-    * intermediate buffer is needed.  Variable is named bmp_buffer for
-    * historical reasons (the request format was originally a BMP
-    * blob gated on an always-false TRANSLATE_USE_BMP local; that
-    * branch has been deleted as dead code). */
-   {
-      size_t pitch = VIDEO_SCALE_W(dims) * 3;
 #ifdef HAVE_RPNG
-      bmp_buffer   = rpng_save_image_bgr24_string(
-            bit24_image + VIDEO_SCALE_W(dims) * (VIDEO_SCALE_H(dims) - 1) * 3,
-            VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), (signed)-pitch, &buffer_bytes);
-#else
-      /* Encoding the screenshot requires RPNG; without it the translation
-       * request cannot be built, so fail cleanly below on the NULL buffer. */
-      (void)pitch;
-      bmp_buffer   = NULL;
-#endif
-   }
-
-   if (!(bmp64_buffer = base64((void *)bmp_buffer,
-         (int)(sizeof(uint8_t) * buffer_bytes),
-         &bmp64_len)))
-      goto finish;
-
-   if (!(jsonwriter = rjsonwriter_open_memory()))
-      goto finish;
-
-   rjsonwriter_raw(jsonwriter, "{", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_add_string(jsonwriter, "image");
-   rjsonwriter_raw(jsonwriter, ":", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_add_string_len(jsonwriter, bmp64_buffer, bmp64_len);
-
-   /* Form request... */
-   if (sys_lbl)
+   /* Flip by stride and leave room for the JSON image key. */
    {
-      rjsonwriter_raw(jsonwriter, ",", 1);
-      rjsonwriter_raw(jsonwriter, " ", 1);
-      rjsonwriter_add_string(jsonwriter, "label");
-      rjsonwriter_raw(jsonwriter, ":", 1);
-      rjsonwriter_raw(jsonwriter, " ", 1);
-      rjsonwriter_add_string(jsonwriter, sys_lbl);
+      int pitch = VIDEO_SCALE_W(dims) * 3;
+      storage = rpng_save_image_bgr24_prefixed(
+            bit24_image + (size_t)pitch * (VIDEO_SCALE_H(dims) - 1),
+            VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), -pitch,
+            sizeof(translation_prefix) - 1, &buffer_bytes, &capacity);
    }
-
-   rjsonwriter_raw(jsonwriter, ",", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_add_string(jsonwriter, "state");
-   rjsonwriter_raw(jsonwriter, ":", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_raw(jsonwriter, "{", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_add_string(jsonwriter, "paused");
-   rjsonwriter_raw(jsonwriter, ":", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_rawf(jsonwriter, "%u", (paused ? 1 : 0));
-   {
-      static const char* state_labels[] = { "b", "y", "select", "start", "up", "down", "left", "right", "a", "x", "l", "r", "l2", "r2", "l3", "r3" };
-      int i;
-#ifdef HAVE_ACCESSIBILITY
-      /* in RetroPad order, as the labels are */
-      uint16_t held = input_driver_ai_gamepad_held();
 #endif
-      for (i = 0; i < (int)ARRAY_SIZE(state_labels); i++)
+   if (!storage)
+      return false;
+   /* Borrow both strings only while building the owned HTTP body. */
+   core_info_get_current_core(&core_info);
+
+   if (core_info)
+   {
+      const struct playlist_entry *entry  = NULL;
+      playlist_t *current_playlist        = playlist_get_cached();
+
+      sys_id = core_info->system_id ? core_info->system_id : "core";
+      if (current_playlist)
       {
-         rjsonwriter_raw(jsonwriter, ",", 1);
-         rjsonwriter_raw(jsonwriter, " ", 1);
-         rjsonwriter_add_string(jsonwriter, state_labels[i]);
-         rjsonwriter_raw(jsonwriter, ":", 1);
-         rjsonwriter_raw(jsonwriter, " ", 1);
-#ifdef HAVE_ACCESSIBILITY
-         rjsonwriter_rawf(jsonwriter, "%u",
-               (unsigned)((held >> i) & 1u));
-#else
-         rjsonwriter_rawf(jsonwriter, "%u", 0);
-#endif
-      }
-   }
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_raw(jsonwriter, "}", 1);
-   rjsonwriter_raw(jsonwriter, " ", 1);
-   rjsonwriter_raw(jsonwriter, "}", 1);
+         playlist_get_index_by_path(
+            current_playlist, path_get(RARCH_PATH_CONTENT), &entry);
 
-   if ((json_buffer = rjsonwriter_get_memory_buffer(jsonwriter, NULL)))
+         if (entry && entry->label && *entry->label)
+            lbl = entry->label;
+      }
+
+      if (!lbl)
+         lbl = path_basename(path_get(RARCH_PATH_BASENAME));
+   }
+#ifdef HAVE_ACCESSIBILITY
+   held = input_driver_ai_gamepad_held();
+#endif
+   json_buffer = translation_request_body(storage, capacity, buffer_bytes,
+         sys_id, lbl, paused, held, &body_len);
+   if (json_buffer)
    {
 #ifdef DEBUG
       if (access_st->ai_service_auto != 2)
-         RARCH_LOG("[Translation] Request size: %d\n", bmp64_len);
+         RARCH_LOG("[Translation] Request size: %d\n", (int)body_len);
 #endif
 
       {
@@ -1598,20 +1714,16 @@ static bool http_translate(
          {
             ctx->callback = callback;
             ctx->userdata = userdata;
-            task_push_http_post_transfer(new_ai_service_url,
-                  json_buffer, true, NULL, handle_translation_cb, ctx);
-            success = true;
+            success = task_push_http_post_transfer_owned(new_ai_service_url,
+                  json_buffer, body_len, true, handle_translation_cb, ctx) != NULL;
+            json_buffer = NULL;
+            if (!success)
+               free(ctx);
          }
       }
    }
 
-finish:
-   if (bmp_buffer)
-      free(bmp_buffer);
-   if (bmp64_buffer)
-      free(bmp64_buffer);
-   if (jsonwriter)
-      rjsonwriter_free(jsonwriter);
+   free(json_buffer);
    return success;
 }
 
@@ -1683,12 +1795,10 @@ static bool apple_translate(
       const char *source_lang,
       const char *target_lang,
       unsigned mode,
-      const char *game_label,
       bool paused,
       translation_response_cb_t callback,
       void *userdata)
 {
-   (void)game_label;
    (void)paused;
 
    apple_translate_ctx.callback = callback;

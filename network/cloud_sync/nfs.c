@@ -20,21 +20,41 @@
 #include <net/net_compat.h>
 #include <net/net_nfs3.h>
 #include <retro_miscellaneous.h>
+#include <features/features_cpu.h>
+#include <retro_timers.h>
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
+#include <file/file_path.h>
 #include <time/rtime.h>
+#include <lrc_hash.h>
 
 #include "../cloud_sync_driver.h"
+#include "../cloud_sync_share.h"
 #include "../../configuration.h"
 #include "../../verbosity.h"
 
 #define NFSPFX "[NFS] "
 
 /* Downloads land in <file>.rafetching and are renamed over the local
- * file only once complete; uploads land in <path>.rauploading on the
- * server and are renamed into place the same way. */
+ * file only once complete; uploads land in a file of the sync's own on
+ * the server (cloud_sync_share.h) and are renamed into place the same
+ * way. */
 #define NFS_LOCAL_TMP_SUFFIX  ".rafetching"
-#define NFS_REMOTE_TMP_SUFFIX ".rauploading"
+/* More directories than a sync's could hold is an export that leads in
+ * circles */
+#define NFS_LIST_DIRS 8192
+/* What a large download asks for at a time */
+#define NFS_READ_CHUNK (1024 * 1024)
+
+/* A server that is lost is tried again up to so many times that far apart,
+ * in ms, and for no longer than a request may take */
+#define NFS_CONNECT_TRIES 5
+/* and at the start of a sync, where the server may be off for all that is
+ * known: only one that was there and is lost is, the first time at once */
+#define NFS_BEGIN_TRIES   3
+#ifndef NFS_CONNECT_WAIT
+#define NFS_CONNECT_WAIT  1000
+#endif
 
 /* Per-session scratch, allocated once in begin: path buffers and the
  * transfer buffer stay off the task thread's stack and out of the
@@ -44,10 +64,17 @@ typedef struct
    uint8_t io[64 * 1024];
    char base[PATH_MAX_LENGTH];      /* <subdir>/cloud_sync */
    char remote[PATH_MAX_LENGTH];    /* the file on the server */
-   char tmp[PATH_MAX_LENGTH];       /* <remote>.rauploading */
+   char tmp[PATH_MAX_LENGTH];       /* the upload, beside <remote> */
    char backup[PATH_MAX_LENGTH];    /* <remote>-<yymmdd-hhmmss>[-n] */
    char dir[PATH_MAX_LENGTH];       /* directories made on the way */
    char local_tmp[PATH_MAX_LENGTH]; /* <file>.rafetching */
+   cloud_sync_tmp_t upload;         /* the name of <tmp> */
+   bool no_links;                   /* the server makes none */
+   bool no_same;                    /* nor looks before it replaces */
+   bool gone;                       /* the server, for this sync */
+   bool locked;
+   bool lock_unsure;                /* making it got no answer */
+   char lock[PATH_MAX_LENGTH];      /* on the save at <remote> */
 } nfs_sync_scratch_t;
 
 typedef struct
@@ -64,6 +91,7 @@ static struct
    char server[256];
    char export_path[PATH_MAX_LENGTH];
    char subdir[PATH_MAX_LENGTH];
+   char note[PATH_MAX_LENGTH];      /* of an upload under way */
    unsigned timeout;
    unsigned port;
    unsigned mount_port;
@@ -89,6 +117,52 @@ static void nfs_sync_capture(void)
    nfs_set.version     = settings->uints.nfs_version;
    nfs_set.readahead   = settings->uints.nfs_readahead;
    nfs_set.destructive = settings->bools.cloud_sync_destructive;
+   fill_pathname_join_special(nfs_set.note,
+         settings->paths.directory_core_assets, "cloud_sync_nfs.upload",
+         sizeof(nfs_set.note));
+}
+
+/* A request got no answer: true when the server gives one again. One that
+ * does not is not asked again in this sync. */
+static bool nfs_back(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s)
+{
+   unsigned         tries;
+   struct rnfs_stat st;
+   retro_time_t     start = cpu_features_get_time_usec();
+   RARCH_WARN(NFSPFX "Connection lost, connecting again\n");
+   for (tries = 1; rnfs_stat(ctx, s->base, &st) != 0
+         && rnfs_get_status(ctx) == RNFS_STATUS_NONE; tries++)
+   {
+      if (     tries == NFS_CONNECT_TRIES
+            || cpu_features_get_time_usec() - start
+               >= (retro_time_t)(nfs_set.timeout ? nfs_set.timeout : 10) * 1000000)
+      {
+         RARCH_ERR(NFSPFX "Connect failed: %s\n", rnfs_get_error(ctx));
+         s->gone = true;
+         return false;
+      }
+      retro_sleep(NFS_CONNECT_WAIT);
+   }
+   return true;
+}
+
+/* What was done with a file failed: whether to go about it once more. Not
+ * when all was answered, or when it was another device's, since @v no
+ * longer says which was meant. @before is rnfs_get_unanswered()'s. */
+static bool nfs_again(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s,
+      unsigned before, const cloud_sync_version_t *v)
+{
+   return rnfs_get_unanswered(ctx) != before && !(v && v->refused)
+      && nfs_back(ctx, s);
+}
+
+/* Removes an upload's temporary file */
+static void nfs_drop_tmp(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s,
+      const char *path)
+{
+   if (     rnfs_unlink(ctx, path) == 0
+         || rnfs_get_status(ctx) == RNFS_STATUS_NOENT)
+      s->upload.left = false;
 }
 
 /* @a/@b into @s; false when it does not fit, so a truncated name is
@@ -168,38 +242,91 @@ static bool nfs_sync_parent_dir(struct rnfs_ctx *ctx, const char *remote,
    return nfs_sync_mkdirs(ctx, dir);
 }
 
-/* A free name beside @remote for the copy a non-destructive replace or
- * delete keeps: <remote>-<yymmdd-hhmmss>, then -2 to -9 within the same
- * second. False when none is free or the server does not answer. */
-static bool nfs_sync_backup_name(struct rnfs_ctx *ctx, char *s, size_t len,
-      const char *remote)
+/* <remote>-<yymmdd-hhmmss> into @s, for the copy a non-destructive
+ * replace or delete keeps. Its length, or 0 when it does not fit with a
+ * number after it. */
+static size_t nfs_sync_backup_base(char *s, size_t len, const char *remote)
 {
    char      ts[24];
    struct tm tm_buf;
    time_t    t;
    size_t    _len;
-   unsigned  n;
 
    time(&t);
    rtime_localtime(&t, &tm_buf);
    if (!strftime(ts, sizeof(ts), "-%y%m%d-%H%M%S", &tm_buf))
-      return false;
+      return 0;
    if (     (_len = strlcpy(s, remote, len)) >= len
          || (_len += strlcpy(s + _len, ts, len - _len)) + 3 > len)
-      return false;
-   for (n = 1; n <= 9; n++)
+      return 0;
+   return _len;
+}
+
+/* The @n'th name within the second: as it is, then -2 and up */
+static void nfs_sync_backup_number(char *s, size_t _len, unsigned n)
+{
+   if (n < 2)
+      return;
+   s[_len]     = '-';
+   s[_len + 1] = (char)('0' + n);
+   s[_len + 2] = '\0';
+}
+
+/* A free name for the copy of @remote. False when none is free or the
+ * server does not answer. */
+static bool nfs_sync_backup_name(struct rnfs_ctx *ctx, char *s, size_t len,
+      const char *remote)
+{
+   size_t   _len = nfs_sync_backup_base(s, len, remote);
+   unsigned n;
+   for (n = 1; _len && n <= CLOUD_SYNC_BACKUP_NAMES; n++)
    {
       struct rnfs_stat st;
-      if (n > 1)
-      {
-         s[_len]     = '-';
-         s[_len + 1] = (char)('0' + n);
-         s[_len + 2] = '\0';
-      }
+      nfs_sync_backup_number(s, _len, n);
       if (rnfs_stat(ctx, s, &st) != 0)
          return rnfs_get_status(ctx) == RNFS_STATUS_NOENT;
    }
    return false;
+}
+
+/* A link of @from as @to: 1 when made, 0 when there are no links to be
+ * had, -1 when the name is taken or the server does not say. */
+static int nfs_sync_link(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s,
+      const char *from, const char *to)
+{
+   if (s->no_links)
+      return 0;
+   if (rnfs_link(ctx, from, to) == 0)
+      return 1;
+   switch (rnfs_get_status(ctx))
+   {
+      case RNFS_STATUS_EXIST:
+      case RNFS_STATUS_NOENT:
+      case RNFS_STATUS_NONE:
+         return -1;
+   }
+   /* Not asked again in this sync */
+   RARCH_DBG(NFSPFX "No hard links here: %s\n", rnfs_get_error(ctx));
+   s->no_links = true;
+   return 0;
+}
+
+/* The file at s->remote under the name of its copy as well, s->backup:
+ * it is there all along until the new one replaces it. As
+ * nfs_sync_link(). */
+static int nfs_sync_link_backup(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s)
+{
+   size_t   _len = nfs_sync_backup_base(s->backup, sizeof(s->backup), s->remote);
+   unsigned n;
+   for (n = 1; _len && n <= CLOUD_SYNC_BACKUP_NAMES; n++)
+   {
+      int rc;
+      nfs_sync_backup_number(s->backup, _len, n);
+      if (     (rc = nfs_sync_link(ctx, s, s->remote, s->backup)) >= 0
+            || rnfs_get_status(ctx) != RNFS_STATUS_EXIST)
+         return rc;
+   }
+   return -1;
 }
 
 static bool nfs_sync_begin(cloud_sync_complete_handler_t cb,
@@ -211,6 +338,8 @@ static bool nfs_sync_begin(cloud_sync_complete_handler_t cb,
    nfs_sync_scratch_t *s        = NULL;
    struct rnfs_ctx    *ctx      = NULL;
    size_t              _len     = 0;
+   unsigned            tries;
+   retro_time_t        start;
 
    if (string_is_empty(server) || string_is_empty(export_path))
    {
@@ -227,13 +356,6 @@ static bool nfs_sync_begin(cloud_sync_complete_handler_t cb,
          (uint16_t)nfs_set.mount_port);
    rnfs_set_version(ctx, nfs_set.version);
    rnfs_set_readahead(ctx, nfs_set.readahead * 1024);
-
-   RARCH_LOG(NFSPFX "Connecting to %s:%s\n", server, export_path);
-   if (rnfs_connect(ctx, server, export_path) != 0)
-   {
-      RARCH_ERR(NFSPFX "Connect failed: %s\n", rnfs_get_error(ctx));
-      goto fail;
-   }
 
    /* <subdir>/cloud_sync with no empty components: leading,
     * trailing and repeated slashes in the setting are dropped */
@@ -254,9 +376,39 @@ static bool nfs_sync_begin(cloud_sync_complete_handler_t cb,
       RARCH_ERR(NFSPFX "NFS subdirectory is too long\n");
       goto fail;
    }
-   strlcpy(s->dir, s->base, sizeof(s->dir));
-   if (!nfs_sync_mkdirs(ctx, s->dir))
-      goto fail;
+   start = cpu_features_get_time_usec();
+   for (tries = 1; ; tries++)
+   {
+      unsigned before = rnfs_get_unanswered(ctx);
+      RARCH_LOG(NFSPFX "Connecting to %s:%s\n", server, export_path);
+      if (rnfs_connect(ctx, server, export_path) != 0)
+         RARCH_ERR(NFSPFX "Connect failed: %s\n", rnfs_get_error(ctx));
+      else
+      {
+         strlcpy(s->dir, s->base, sizeof(s->dir));
+         if (nfs_sync_mkdirs(ctx, s->dir))
+            break;
+      }
+      if (     rnfs_get_unanswered(ctx) == before || tries == NFS_BEGIN_TRIES
+            || cpu_features_get_time_usec() - start
+               >= (retro_time_t)(nfs_set.timeout ? nfs_set.timeout : 10) * 1000000)
+         goto fail;
+      RARCH_WARN(NFSPFX "Connection lost, connecting again\n");
+      if (tries > 1)
+         retro_sleep(NFS_CONNECT_WAIT);
+   }
+
+   s->no_links = false;
+   s->no_same  = false;
+   s->locked   = false;
+   s->gone     = false;
+   s->lock_unsure = false;
+   cloud_sync_tmp_init(&s->upload);
+   if (cloud_sync_tmp_noted(&s->upload, nfs_set.note))
+   {
+      nfs_drop_tmp(ctx, s, s->upload.path);
+      cloud_sync_tmp_settle(&s->upload, nfs_set.note);
+   }
 
    nfs_st.ctx = ctx;
    nfs_st.s   = s;
@@ -276,6 +428,8 @@ static bool nfs_sync_end(cloud_sync_complete_handler_t cb, void *user_data)
 {
    if (nfs_st.ctx)
       rnfs_free(nfs_st.ctx);
+   if (nfs_st.s)
+      cloud_sync_tmp_settle(&nfs_st.s->upload, nfs_set.note);
    free(nfs_st.s);
    nfs_st.ctx = NULL;
    nfs_st.s   = NULL;
@@ -283,60 +437,243 @@ static bool nfs_sync_end(cloud_sync_complete_handler_t cb, void *user_data)
    return true;
 }
 
+/* The MD5 of what went over, for the caller to have */
+static void nfs_version_hashed(cloud_sync_version_t *v, MD5_CTX *md5)
+{
+   unsigned char digest[16];
+   if (!v)
+      return;
+   MD5_Final(digest, md5);
+   cloud_sync_md5_hex(v->md5, digest);
+}
+
+/* Whether the file at @path, @st, is the one of @v: 1 or 0, or -1 when that
+ * cannot be told. */
+static int nfs_is_version(struct rnfs_ctx *ctx, uint8_t *buf, size_t len,
+      const char *path, const struct rnfs_stat *st,
+      const cloud_sync_version_t *v)
+{
+   MD5_CTX           md5;
+   unsigned char     digest[16];
+   char              hex[33];
+   int64_t           count;
+   struct rnfs_file *remote;
+
+   if (cloud_sync_stat_same(v, st->size, st->mtime, st->mtime_nsec))
+      return 1;
+   if (!(remote = rnfs_open(ctx, path, RNFS_O_RDONLY)))
+   {
+      RARCH_ERR(NFSPFX "Open '%s' failed: %s\n", path, rnfs_get_error(ctx));
+      return -1;
+   }
+   MD5_Init(&md5);
+   while ((count = rnfs_read(ctx, remote, buf, len)) > 0)
+      MD5_Update(&md5, buf, (unsigned long)count);
+   if (count < 0)
+      RARCH_ERR(NFSPFX "Read '%s' failed: %s\n", path, rnfs_get_error(ctx));
+   rnfs_close(ctx, remote);
+   if (count < 0)
+      return -1;
+   MD5_Final(digest, &md5);
+   cloud_sync_md5_hex(hex, digest);
+   return !strncmp(v->etag, hex, 32);
+}
+
+/* The file there is another than the one meant, or there is one, or none */
+static void nfs_refuse(cloud_sync_version_t *v, const char *path)
+{
+   RARCH_LOG(NFSPFX "'%s' is not the one the manifest has\n", path);
+   v->known   = false;
+   v->etag[0] = '\0';
+   v->refused = true;
+}
+
+static int nfs_lock_make(const char *path)
+{
+   if (rnfs_mkdir(nfs_st.ctx, path) == 0)
+      return 1;
+   if (path == nfs_st.s->lock && rnfs_get_status(nfs_st.ctx) == RNFS_STATUS_NONE)
+      nfs_st.s->lock_unsure = true;
+   return rnfs_get_status(nfs_st.ctx) == RNFS_STATUS_EXIST ? -1 : 0;
+}
+
+static void nfs_lock_remove(const char *path)
+{
+   /* once more without an answer: left there it is in the way of all */
+   if (     rnfs_rmdir(nfs_st.ctx, path) != 0
+         && rnfs_get_status(nfs_st.ctx) == RNFS_STATUS_NONE)
+      rnfs_rmdir(nfs_st.ctx, path);
+}
+
+static bool nfs_lock_made(const char *path, uint64_t *when)
+{
+   struct rnfs_stat st;
+   if (rnfs_stat(nfs_st.ctx, path, &st) != 0)
+      return false;
+   *when = st.mtime;
+   return true;
+}
+
+static const cloud_sync_lock_t nfs_lock_dirs = {
+   nfs_lock_make, nfs_lock_remove, nfs_lock_made
+};
+
+/* False when another device has it, and does not let go, or there is no
+ * answer */
+static bool nfs_lock(nfs_sync_scratch_t *s)
+{
+   int  rc   = 0;
+   bool ours = s->lock_unsure;
+   s->lock_unsure = false;
+   if (cloud_sync_lock_path(s->lock, sizeof(s->lock), s->remote))
+      rc  = cloud_sync_lock(&nfs_lock_dirs, &s->upload, s->lock,
+            s->backup, sizeof(s->backup), ours);
+   if (s->lock_unsure)
+      return false;
+   if (rc < 0)
+      RARCH_ERR(NFSPFX "Another device is at '%s'\n", s->remote);
+   s->locked = rc > 0;
+   return rc >= 0;
+}
+
+static void nfs_unlock(nfs_sync_scratch_t *s)
+{
+   if (s->locked)
+      nfs_lock_remove(s->lock);
+   s->locked = false;
+}
+
+/* s->tmp in the place of s->remote, or with no @replace nothing, if that is
+ * still @st; with @keep, that as a copy beside it. As rnfs_replace_same(). */
+static int nfs_if_same(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s,
+      const struct rnfs_stat *st, bool replace, bool keep)
+{
+   unsigned n;
+   int      rc   = 1;
+   size_t   _len = keep ? nfs_sync_backup_base(s->backup, sizeof(s->backup),
+         s->remote) : 1;
+   if (s->no_same || (replace && keep && s->no_links))
+      return 1;
+   if (!_len || !cloud_sync_lock_path(s->lock, sizeof(s->lock), s->remote))
+      return 1;
+   for (n = 1; n <= CLOUD_SYNC_BACKUP_NAMES; n++)
+   {
+      struct rnfs_stat there;
+      if (keep)
+         nfs_sync_backup_number(s->backup, _len, n);
+      /* the rename to it would replace one of that name */
+      if (keep && !replace && rnfs_stat(ctx, s->backup, &there) == 0)
+         continue;
+      rc = replace
+         ? rnfs_replace_same(ctx, s->tmp, s->remote, keep ? s->backup : NULL,
+               s->lock, st)
+         : rnfs_remove_same(ctx, s->remote, keep ? s->backup : NULL,
+               s->lock, st);
+      if (rc > 0)
+         s->no_same = true;
+      else if (rc < 0 && rnfs_get_status(ctx) == RNFS_STATUS_NONE)
+         s->lock_unsure = true;
+      /* another device's, which is waited for as any lock is */
+      else if (rc < 0 && rnfs_get_status(ctx) == RNFS_STATUS_LOCKED)
+         return 1;
+      if (rc >= 0 || !keep || rnfs_get_status(ctx) != RNFS_STATUS_EXIST)
+         return rc;
+   }
+   return -1;
+}
+
 /* The local file is replaced only by a complete download: it is
  * written beside it and renamed over it, so a failure at any point
  * leaves the local file as it was. Success with no file means the
  * server answered that the file is not there. */
-static bool nfs_read(const char *path, const char *file,
-      cloud_sync_complete_handler_t cb, void *user_data)
+static bool nfs_read_once(const char *path, const char *file,
+      cloud_sync_version_t *version, RFILE **out)
 {
    nfs_sync_scratch_t *s      = nfs_st.s;
    struct rnfs_ctx    *ctx    = nfs_st.ctx;
    struct rnfs_file   *remote = NULL;
    RFILE              *local  = NULL;
-   int64_t             count  = 0;
+   uint64_t            offset = 0;
+   uint8_t            *buf    = NULL;
+   uint8_t            *into;
+   const uint8_t      *data;
+   size_t              len;
+   size_t              chunk;
    bool                ok     = true;
+   MD5_CTX             md5;
+   struct rnfs_stat    st;
 
    if (     !nfs_sync_join(s->remote, sizeof(s->remote), s->base, path)
          || !nfs_sync_suffix(s->local_tmp, sizeof(s->local_tmp), file,
                NFS_LOCAL_TMP_SUFFIX))
    {
       RARCH_ERR(NFSPFX "Path too long for '%s'\n", path);
-      cb(user_data, path, false, NULL);
-      return true;
+      return false;
    }
-   if (!(remote = rnfs_open(ctx, s->remote, RNFS_O_RDONLY)))
+   if (!(remote = rnfs_open_read(ctx, s->remote, &st, &data, &len)))
    {
       if (rnfs_get_status(ctx) == RNFS_STATUS_NOENT)
       {
-         cb(user_data, path, true, NULL);
+         if (version)
+            version->known = true;
          return true;
       }
       RARCH_ERR(NFSPFX "Open '%s' failed: %s\n",
             s->remote, rnfs_get_error(ctx));
-      cb(user_data, path, false, NULL);
-      return true;
+      return false;
    }
    if (!(local = filestream_open(s->local_tmp, RETRO_VFS_FILE_ACCESS_WRITE,
                RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK)))
    {
       RARCH_ERR(NFSPFX "Could not create '%s'\n", s->local_tmp);
       rnfs_close(ctx, remote);
-      cb(user_data, path, false, NULL);
-      return true;
+      return false;
    }
-   while ((count = rnfs_read(ctx, remote, s->io, sizeof(s->io))) > 0)
-      if (filestream_write(local, s->io, count) != count)
+   /* Hashed as it comes, for a caller that would read it back to */
+   MD5_Init(&md5);
+   if (len > st.size)
+      len = (size_t)st.size;
+   if (len)
+   {
+      if (filestream_write(local, data, (int64_t)len) != (int64_t)len)
+         ok = false;
+      MD5_Update(&md5, data, (unsigned long)len);
+      offset = len;
+   }
+   /* A large one goes on in pieces that take several requests, for them to
+    * be under way together */
+   into  = s->io;
+   chunk = sizeof(s->io);
+   if (ok && st.size - offset > chunk)
+   {
+      size_t large = st.size - offset < NFS_READ_CHUNK
+         ? (size_t)(st.size - offset) : NFS_READ_CHUNK;
+      if ((buf = (uint8_t*)malloc(large)))
       {
+         into  = buf;
+         chunk = large;
+      }
+   }
+   while (ok && offset < st.size)
+   {
+      int64_t count = rnfs_read(ctx, remote, into,
+            st.size - offset < chunk ? (size_t)(st.size - offset) : chunk);
+      if (count <= 0)
+      {
+         if (count < 0)
+            RARCH_ERR(NFSPFX "Read '%s' failed: %s\n",
+                  s->remote, rnfs_get_error(ctx));
+         else
+            RARCH_ERR(NFSPFX "'%s' ended before its end\n", s->remote);
          ok = false;
          break;
       }
-   if (count < 0)
-   {
-      RARCH_ERR(NFSPFX "Read '%s' failed: %s\n",
-            s->remote, rnfs_get_error(ctx));
-      ok = false;
+      if (filestream_write(local, into, count) != count)
+         ok = false;
+      MD5_Update(&md5, into, (unsigned long)count);
+      offset += (uint64_t)count;
    }
+   free(buf);
    rnfs_close(ctx, remote);
    if (filestream_close(local) != 0)
       ok = false;
@@ -348,30 +685,112 @@ static bool nfs_read(const char *path, const char *file,
    if (!ok)
    {
       filestream_delete(s->local_tmp);
-      cb(user_data, path, false, NULL);
-      return true;
+      return false;
    }
    local = filestream_open(file, RETRO_VFS_FILE_ACCESS_READ,
          RETRO_VFS_FILE_ACCESS_HINT_NONE);
-   cb(user_data, path, local != NULL, local);
+   if (local && version)
+   {
+      nfs_version_hashed(version, &md5);
+      cloud_sync_stat_version(version, st.size, st.mtime, st.mtime_nsec);
+   }
+   *out = local;
+   return local != NULL;
+}
+
+static bool nfs_read(const char *path, const char *file,
+      cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data)
+{
+   nfs_sync_scratch_t *s     = nfs_st.s;
+   RFILE              *local = NULL;
+   bool                ok    = false;
+   unsigned            tries;
+   for (tries = 0; tries < 2 && !s->gone; tries++)
+   {
+      unsigned before = rnfs_get_unanswered(nfs_st.ctx);
+      if (     (ok = nfs_read_once(path, file, version, &local))
+            || !nfs_again(nfs_st.ctx, s, before, version))
+         break;
+   }
+   cb(user_data, path, ok, local);
    return true;
 }
 
+/* The @size bytes of @local into @remote, read from the disk to where they
+ * are sent from, and several pieces under way at a time. False when that
+ * did not do, and all is to be written again. */
+static bool nfs_write_ahead(struct rnfs_ctx *ctx, struct rnfs_file *remote,
+      RFILE *local, uint64_t size, MD5_CTX *md5)
+{
+   uint64_t left = size;
+   while (left)
+   {
+      size_t   n  = left == (size_t)left ? (size_t)left : (size_t)1 << 30;
+      uint8_t *to = rnfs_write_place(ctx, remote, &n);
+      if (!to || filestream_read(local, to, (int64_t)n) != (int64_t)n)
+         break;
+      MD5_Update(md5, to, (unsigned long)n);
+      if (rnfs_write_send(ctx, remote, n) != 0)
+         break;
+      left -= n;
+   }
+   return rnfs_write_wait(ctx, remote) == 0 && !left;
+}
+
+/* Writes @local to a new remote file at @path, and has what it is then in
+ * @sent. A small one goes in one request, read into it from the disk,
+ * where the server takes that; others through @buf. *@opened says whether
+ * the file could be made. */
 static bool nfs_write_file(struct rnfs_ctx *ctx, uint8_t *buf, size_t len,
-      const char *path, RFILE *local)
+      const char *path, RFILE *local, MD5_CTX *md5, struct rnfs_stat *sent,
+      bool *opened)
 {
    struct rnfs_file *remote;
+   uint8_t          *to;
+   int64_t           size  = filestream_get_size(local);
    int64_t           count = 0;
+   int               rc;
    bool              ok    = true;
+
+   *opened = true;
+   MD5_Init(md5);
+   if (filestream_seek(local, 0, RETRO_VFS_SEEK_POSITION_START) != 0)
+      return false;
+   if (     size >= 0 && size <= RNFS_PUT_MAX
+         && (to = rnfs_put_begin(ctx, path, (size_t)size)))
+   {
+      if (filestream_read(local, to, size) != size)
+         return false;
+      MD5_Update(md5, to, (unsigned long)size);
+      if ((rc = rnfs_put_end(ctx, sent)) == 0)
+         return true;
+      *opened = false;
+      if (rc < 0)
+         return false;
+      /* not this server: as the large ones */
+      MD5_Init(md5);
+      if (filestream_seek(local, 0, RETRO_VFS_SEEK_POSITION_START) != 0)
+         return false;
+   }
 
    if (!(remote = rnfs_open(ctx, path,
                RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC)))
+   {
+      *opened = false;
       return false;
-   if (filestream_seek(local, 0, RETRO_VFS_SEEK_POSITION_START) != 0)
-      ok = false;
+   }
+   *opened = true;
+   if (size > 0 && !nfs_write_ahead(ctx, remote, local, (uint64_t)size, md5))
+   {
+      /* from its start, one after the other */
+      MD5_Init(md5);
+      ok = rnfs_seek(ctx, remote, 0, 0) == 0
+         && filestream_seek(local, 0, RETRO_VFS_SEEK_POSITION_START) == 0;
+   }
    while (ok && (count = filestream_read(local, buf, len)) > 0)
    {
       int64_t offset = 0;
+      MD5_Update(md5, buf, (unsigned long)count);
       while (offset < count)
       {
          int64_t written = rnfs_write(ctx, remote, buf + offset,
@@ -386,60 +805,205 @@ static bool nfs_write_file(struct rnfs_ctx *ctx, uint8_t *buf, size_t len,
    }
    if (count < 0)
       ok = false;
-   if (rnfs_close(ctx, remote) != 0)
+   if ((rc = rnfs_close_stat(ctx, remote, sent)) < 0)
       ok = false;
-   return ok;
+   return ok && (rc == 0 || rnfs_stat(ctx, path, sent) == 0);
 }
 
-/* The upload is written to <path>.rauploading and renamed over <path>,
+/* What is known of an upload that is taking the old file's place */
+typedef struct
+{
+   struct rnfs_stat sent;   /* what the new file is */
+   MD5_CTX md5;             /* of it */
+   bool replacing;          /* it may be in place */
+   bool absent;             /* there was none */
+   bool moved;              /* the old one may be at s->backup */
+} nfs_replace_t;
+
+static bool nfs_stat_same(const struct rnfs_stat *a, const struct rnfs_stat *b)
+{
+   return a->size == b->size && a->mtime == b->mtime
+      && a->mtime_nsec == b->mtime_nsec && a->is_dir == b->is_dir;
+}
+
+/* The new file is in place */
+static void nfs_update_done(cloud_sync_version_t *version, nfs_replace_t *r)
+{
+   nfs_version_hashed(version, &r->md5);
+   if (version)
+      cloud_sync_stat_version(version, r->sent.size, r->sent.mtime,
+            r->sent.mtime_nsec);
+}
+
+/* An upload that got no answer as it took the old file's place: how far
+ * that got. True when it is in place: its own name is this sync's alone,
+ * and nothing but the rename takes it away, or the save is a second name of
+ * it. Else the export is put back to how it was, for all of it to be done
+ * again. */
+static bool nfs_update_landed(struct rnfs_ctx *ctx, nfs_sync_scratch_t *s,
+      cloud_sync_version_t *version, nfs_replace_t *r)
+{
+   struct rnfs_stat st, there;
+   int              rc;
+   if (rnfs_stat(ctx, s->tmp, &st) != 0)
+   {
+      if (rnfs_get_status(ctx) != RNFS_STATUS_NOENT)
+         return false;
+      s->upload.left = false;
+      nfs_update_done(version, r);
+      return true;
+   }
+   rc = rnfs_stat(ctx, s->remote, &st);
+   if (r->absent && rc == 0 && nfs_stat_same(&st, &r->sent))
+   {
+      nfs_drop_tmp(ctx, s, s->tmp);
+      nfs_update_done(version, r);
+      return true;
+   }
+   if (r->moved)
+   {
+      if (rc != 0 && rnfs_get_status(ctx) == RNFS_STATUS_NOENT)
+         rnfs_rename(ctx, s->backup, s->remote);
+   }
+   /* a second name of the old one, or a copy that is the same */
+   else if (rc == 0 && s->backup[0]
+         && rnfs_stat(ctx, s->backup, &there) == 0 && nfs_stat_same(&st, &there))
+      rnfs_unlink(ctx, s->backup);
+   nfs_drop_tmp(ctx, s, s->tmp);
+   return false;
+}
+
+/* The upload is written to a file beside <path> and renamed over it,
  * which RENAME does in one step. With destructive sync off the copy
- * being replaced is first renamed to a backup name, and put back if the
- * final rename fails. Whenever the server's answer is missing the
- * upload fails rather than skip the backup. */
-static bool nfs_update(const char *path, RFILE *rfile,
-      cloud_sync_complete_handler_t cb, void *user_data)
+ * being replaced is first given a backup name as well, by a hard link,
+ * so that there is no moment without a file at <path>. One that is not
+ * to be there yet is put there by a link too, which does not replace
+ * another device's. Where the server makes no links, the old copy is
+ * renamed instead, and put back if the final rename fails. Whenever the
+ * server's answer is missing the upload fails rather than skip the
+ * backup. */
+static bool nfs_update_once(const char *path, RFILE *rfile,
+      cloud_sync_version_t *version, nfs_replace_t *r)
 {
    nfs_sync_scratch_t *s        = nfs_st.s;
    struct rnfs_ctx    *ctx      = nfs_st.ctx;
-   bool                backed_up = false;
+   bool                opened;
+   bool                ok;
+   int                 linked    = 0;
+   bool                known     = version && version->known;
+   bool                keep_old  = !nfs_set.destructive
+         && !string_is_equal(path, CLOUD_SYNC_SERVER_MANIFEST);
    struct rnfs_stat    st;
 
    if (     !nfs_sync_join(s->remote, sizeof(s->remote), s->base, path)
-         || !nfs_sync_suffix(s->tmp, sizeof(s->tmp), s->remote,
-               NFS_REMOTE_TMP_SUFFIX))
+         || !cloud_sync_tmp_path(&s->upload, s->tmp, sizeof(s->tmp),
+               s->remote))
    {
       RARCH_ERR(NFSPFX "Path too long for '%s'\n", path);
-      cb(user_data, path, false, rfile);
-      return true;
+      return false;
    }
-   if (!nfs_sync_parent_dir(ctx, s->remote, s->dir, sizeof(s->dir)))
+   /* One that could not be removed: once more, while it is still noted.
+    * It is not written over: it can be a save's other name. */
+   if (s->upload.left)
+      nfs_drop_tmp(ctx, s, s->upload.path);
+   if (s->upload.left && string_is_equal(s->upload.path, s->tmp))
    {
-      RARCH_ERR(NFSPFX "No directory for '%s': %s\n",
-            s->remote, rnfs_get_error(ctx));
-      cb(user_data, path, false, rfile);
-      return true;
+      RARCH_ERR(NFSPFX "Could not remove '%s': %s\n",
+            s->tmp, rnfs_get_error(ctx));
+      return false;
    }
-   if (!nfs_write_file(ctx, s->io, sizeof(s->io), s->tmp, rfile))
+   cloud_sync_tmp_note(&s->upload, nfs_set.note, s->tmp);
+
+   ok = nfs_write_file(ctx, s->io, sizeof(s->io), s->tmp, rfile, &r->md5,
+         &r->sent, &opened);
+   /* Its directory is there more often than not, and is not asked for
+    * before */
+   if (!ok && !opened && rnfs_get_status(ctx) == RNFS_STATUS_NOENT)
+      ok = nfs_sync_parent_dir(ctx, s->remote, s->dir, sizeof(s->dir))
+         && nfs_write_file(ctx, s->io, sizeof(s->io), s->tmp, rfile, &r->md5,
+         &r->sent, &opened);
+   if (!ok)
    {
       RARCH_ERR(NFSPFX "Write '%s' failed: %s\n",
             s->tmp, rnfs_get_error(ctx));
       goto fail;
    }
 
-   if (     !nfs_set.destructive
-         && !string_is_equal(path, CLOUD_SYNC_SERVER_MANIFEST))
+   /* As it will be once renamed */
+   if (r->sent.size != (uint64_t)filestream_tell(rfile))
+   {
+      RARCH_ERR(NFSPFX "'%s' is not as it was written\n", s->tmp);
+      goto fail;
+   }
+
+   s->backup[0] = '\0';
+   r->replacing = true;
+again:
+   /* Over NFSv4 the server looks again as it replaces it. Else there is a
+    * lock, but for one that is not to be there yet: the link then replaces
+    * nothing. */
+   if (     (keep_old || known) && !(known && !*version->etag)
+         && !s->locked
+         && (rnfs_get_version(ctx) != 4 || s->no_same || (keep_old && s->no_links))
+         && !nfs_lock(s))
+      goto fail;
+
+   if (keep_old || known)
    {
       if (rnfs_stat(ctx, s->remote, &st) == 0)
       {
-         if (     !nfs_sync_backup_name(ctx, s->backup, sizeof(s->backup),
-                     s->remote)
-               || rnfs_rename(ctx, s->remote, s->backup) != 0)
+         if (known)
+         {
+            int is = *version->etag ? nfs_is_version(ctx, s->io,
+                  sizeof(s->io), s->remote, &st, version) : 0;
+            if (!is)
+               nfs_refuse(version, s->remote);
+            if (is != 1)
+               goto fail;
+         }
+         if (!s->locked)
+         {
+            int rc = nfs_if_same(ctx, s, &st, true, keep_old);
+            if (rc == 0)
+            {
+               s->upload.left = false;
+               goto placed;
+            }
+            if (rc < 0)
+            {
+               uint32_t status = rnfs_get_status(ctx);
+               RARCH_ERR(NFSPFX "Could not replace '%s': %s\n",
+                     s->remote, rnfs_get_error(ctx));
+               /* Another device has been there since */
+               if (known && (status == RNFS_STATUS_NOT_SAME
+                        || status == RNFS_STATUS_NOENT))
+                  nfs_refuse(version, s->remote);
+               goto fail;
+            }
+            /* Not here: with a lock, and what it is by then */
+            if (!nfs_lock(s))
+               goto fail;
+            if (s->locked)
+               goto again;
+         }
+         if (keep_old && !(linked = nfs_sync_link_backup(ctx, s)))
+         {
+            if (     !nfs_sync_backup_name(ctx, s->backup, sizeof(s->backup),
+                        s->remote)
+                  || !(r->moved = true)
+                  || rnfs_rename(ctx, s->remote, s->backup) != 0)
+            {
+               RARCH_ERR(NFSPFX "Could not keep the old '%s': %s\n",
+                     s->remote, rnfs_get_error(ctx));
+               goto fail;
+            }
+         }
+         if (linked < 0)
          {
             RARCH_ERR(NFSPFX "Could not keep the old '%s': %s\n",
                   s->remote, rnfs_get_error(ctx));
             goto fail;
          }
-         backed_up = true;
       }
       else if (rnfs_get_status(ctx) != RNFS_STATUS_NOENT)
       {
@@ -447,52 +1011,308 @@ static bool nfs_update(const char *path, RFILE *rfile,
                s->remote, rnfs_get_error(ctx));
          goto fail;
       }
+      else if (known && *version->etag)
+      {
+         nfs_refuse(version, s->remote);
+         goto fail;
+      }
+      else
+         r->absent = true;
    }
 
-   if (rnfs_rename(ctx, s->tmp, s->remote) != 0)
+   if (r->absent && (linked = nfs_sync_link(ctx, s, s->tmp, s->remote)))
+   {
+      if (linked < 0)
+      {
+         RARCH_ERR(NFSPFX "Could not link '%s' as '%s': %s\n",
+               s->tmp, s->remote, rnfs_get_error(ctx));
+         /* Another device's is there since */
+         if (known && rnfs_get_status(ctx) == RNFS_STATUS_EXIST)
+            nfs_refuse(version, s->remote);
+         goto fail;
+      }
+      nfs_drop_tmp(ctx, s, s->tmp);
+   }
+   else if (rnfs_rename(ctx, s->tmp, s->remote) != 0)
    {
       RARCH_ERR(NFSPFX "Rename '%s' -> '%s' failed: %s\n",
             s->tmp, s->remote, rnfs_get_error(ctx));
-      if (backed_up)
+      /* The old one's own name again, or no longer a second one. That
+       * only after the server said no: a rename it did not answer may
+       * have been made, and then this is the one copy. */
+      if (rnfs_get_status(ctx) == RNFS_STATUS_NONE)
+         goto fail;
+      if (r->moved)
          rnfs_rename(ctx, s->backup, s->remote);
+      else if (linked > 0)
+         rnfs_unlink(ctx, s->backup);
       goto fail;
    }
-   cb(user_data, path, true, rfile);
+   else
+      s->upload.left = false;
+placed:
+   nfs_unlock(s);
+   nfs_update_done(version, r);
    return true;
 
 fail:
-   rnfs_unlink(ctx, s->tmp);
-   cb(user_data, path, false, rfile);
+   /* Without an answer the upload's file is what tells how far that got */
+   if (r->replacing && rnfs_get_status(ctx) != RNFS_STATUS_NONE)
+      r->replacing = false;
+   nfs_unlock(s);
+   if (!r->replacing)
+      nfs_drop_tmp(ctx, s, s->tmp);
+   return false;
+}
+
+static bool nfs_update(const char *path, RFILE *rfile,
+      cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data)
+{
+   nfs_sync_scratch_t *s   = nfs_st.s;
+   struct rnfs_ctx    *ctx = nfs_st.ctx;
+   bool                ok  = false;
+   unsigned            tries;
+   s->lock_unsure = false;
+   for (tries = 0; tries < 2 && !s->gone; tries++)
+   {
+      nfs_replace_t r;
+      unsigned      before = rnfs_get_unanswered(ctx);
+      bool          again  = false;
+      memset(&r, 0, sizeof(r));
+      if (!(ok = nfs_update_once(path, rfile, version, &r)))
+      {
+         again = nfs_again(ctx, s, before, version);
+         if (r.replacing && !s->gone)
+            ok = nfs_update_landed(ctx, s, version, &r);
+      }
+      /* its other name, when that got no answer */
+      if (ok && s->upload.left && rnfs_get_unanswered(ctx) != before)
+         nfs_drop_tmp(ctx, s, s->tmp);
+      if (ok || !again)
+         break;
+   }
+   cb(user_data, path, ok, rfile);
    return true;
 }
 
 /* A file the server answers is not there counts as removed. With
  * destructive sync off the file is renamed to a backup name instead. */
-static bool nfs_free(const char *path, cloud_sync_complete_handler_t cb,
-      void *user_data)
+static bool nfs_free_once(const char *path, cloud_sync_version_t *version)
 {
    nfs_sync_scratch_t *s        = nfs_st.s;
    struct rnfs_ctx    *ctx      = nfs_st.ctx;
+   bool                check    = version && version->known && *version->etag;
    struct rnfs_stat    st;
-   int                 rc;
+   int                 rc       = 0;
 
    if (!nfs_sync_join(s->remote, sizeof(s->remote), s->base, path))
    {
       RARCH_ERR(NFSPFX "Path too long for '%s'\n", path);
-      cb(user_data, path, false, NULL);
-      return true;
+      return false;
    }
-   if (nfs_set.destructive)
-      rc = rnfs_unlink(ctx, s->remote);
-   else if ((rc = rnfs_stat(ctx, s->remote, &st)) == 0)
-      rc = nfs_sync_backup_name(ctx, s->backup, sizeof(s->backup), s->remote)
-         ? rnfs_rename(ctx, s->remote, s->backup) : -1;
+again:
+   if (     check && !s->locked && (rnfs_get_version(ctx) != 4 || s->no_same)
+         && !nfs_lock(s))
+   {
+      return false;
+   }
+   if (check || !nfs_set.destructive)
+      rc = rnfs_stat(ctx, s->remote, &st);
+   if (rc == 0 && check)
+   {
+      int is = nfs_is_version(ctx, s->io, sizeof(s->io), s->remote,
+            &st, version);
+      if (is != 1)
+      {
+         if (!is)
+            nfs_refuse(version, s->remote);
+         nfs_unlock(s);
+         return false;
+      }
+      if (!s->locked && !s->no_same)
+      {
+         rc = nfs_if_same(ctx, s, &st, false, !nfs_set.destructive);
+         if (rc > 0)
+         {
+            /* Not here: with a lock, and what it is by then */
+            if (!nfs_lock(s))
+            {
+               return false;
+            }
+            rc = 0;
+            if (s->locked)
+               goto again;
+         }
+         else
+         {
+            if (rc < 0 && rnfs_get_status(ctx) == RNFS_STATUS_NOT_SAME)
+               nfs_refuse(version, s->remote);
+            goto done;
+         }
+      }
+   }
+   if (rc == 0)
+   {
+      if (nfs_set.destructive)
+         rc = rnfs_unlink(ctx, s->remote);
+      else
+         rc = nfs_sync_backup_name(ctx, s->backup, sizeof(s->backup), s->remote)
+            ? rnfs_rename(ctx, s->remote, s->backup) : -1;
+   }
+done:
    if (rc != 0 && rnfs_get_status(ctx) == RNFS_STATUS_NOENT)
       rc = 0;
+   nfs_unlock(s);
    if (rc != 0)
       RARCH_ERR(NFSPFX "Could not remove '%s': %s\n",
             s->remote, rnfs_get_error(ctx));
-   cb(user_data, path, rc == 0, NULL);
+   return rc == 0;
+}
+
+static bool nfs_free(const char *path,
+      cloud_sync_version_t *version, cloud_sync_complete_handler_t cb,
+      void *user_data)
+{
+   nfs_sync_scratch_t *s  = nfs_st.s;
+   bool                ok = false;
+   unsigned            tries;
+   s->lock_unsure = false;
+   for (tries = 0; tries < 2 && !s->gone; tries++)
+   {
+      unsigned before = rnfs_get_unanswered(nfs_st.ctx);
+      if (     (ok = nfs_free_once(path, version))
+            || !nfs_again(nfs_st.ctx, s, before, version))
+         break;
+   }
+   cb(user_data, path, ok, NULL);
+   return true;
+}
+
+/* One more directory for nfs_list() to read, relative and ending in a
+ * slash. */
+static bool nfs_list_push(char ***dirs, size_t *count, size_t *cap, const char *dir)
+{
+   if (*count == *cap)
+   {
+      size_t  n    = *cap ? *cap * 2 : 16;
+      char  **more = n <= NFS_LIST_DIRS ? (char**)realloc(*dirs, n * sizeof(*more)) : NULL;
+      if (!more)
+         return false;
+      *dirs = more;
+      *cap  = n;
+   }
+   if (!((*dirs)[*count] = strdup(dir)))
+      return false;
+   (*count)++;
+   return true;
+}
+
+/* A walk of the export's directories under the sync's own, for the files
+ * in them: the manifest, the copies kept of files replaced or deleted
+ * and what an upload has not finished are none of the sync's. */
+static bool nfs_list_once(const char *file, RFILE **list)
+{
+   nfs_sync_scratch_t *s     = nfs_st.s;
+   struct rnfs_ctx    *ctx   = nfs_st.ctx;
+   char              **dirs  = NULL;
+   size_t              count = 0, cap = 0, at;
+   RFILE              *out   = filestream_open(file, RETRO_VFS_FILE_ACCESS_WRITE,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   bool                ok    = out && nfs_list_push(&dirs, &count, &cap, "");
+
+   for (at = 0; ok && at < count; at++)
+   {
+      struct rnfs_dir          *dir;
+      const struct rnfs_dirent *ent;
+      size_t                    _len;
+
+      /* s->remote is the directory, s->tmp an entry's name relative to
+       * the sync's */
+      if (!nfs_sync_join(s->remote, sizeof(s->remote), s->base, dirs[at]))
+      {
+         ok = false;
+         break;
+      }
+      _len = strlen(s->remote);
+      while (_len > 1 && s->remote[_len - 1] == '/')
+         s->remote[--_len] = '\0';
+      if (!(dir = rnfs_opendir(ctx, s->remote)))
+      {
+         /* No directory of the sync's yet: no files */
+         if (!at && rnfs_get_status(ctx) == RNFS_STATUS_NOENT)
+            break;
+         RARCH_ERR(NFSPFX "Could not list '%s': %s\n", s->remote, rnfs_get_error(ctx));
+         ok = false;
+         break;
+      }
+      while (ok && (ent = rnfs_readdir(ctx, dir)))
+      {
+         const char *name = ent->name;
+         if (     !*name || string_is_equal(name, ".") || string_is_equal(name, "..")
+               || strchr(name, '\t') || strchr(name, '\n'))
+            continue;
+         _len = strlcpy(s->tmp, dirs[at], sizeof(s->tmp));
+         if (_len + strlen(name) + 2 >= sizeof(s->tmp))
+            ok = false;
+         else if (ent->st.is_dir && string_ends_with(name, CLOUD_SYNC_TMP_SUFFIX))
+            continue; /* a lock */
+         else if (ent->st.is_dir)
+         {
+            _len          += strlcpy(s->tmp + _len, name, sizeof(s->tmp) - _len);
+            s->tmp[_len++] = '/';
+            s->tmp[_len]   = '\0';
+            ok             = nfs_list_push(&dirs, &count, &cap, s->tmp);
+         }
+         else if (     !(!at && string_is_equal(name, CLOUD_SYNC_SERVER_MANIFEST))
+                    && !string_ends_with(name, CLOUD_SYNC_TMP_SUFFIX)
+                    && !cloud_sync_backup_name(name))
+         {
+            _len          += strlcpy(s->tmp + _len, name, sizeof(s->tmp) - _len);
+            s->tmp[_len++] = '\n';
+            ok             = filestream_write(out, s->tmp, (int64_t)_len) == (int64_t)_len;
+         }
+      }
+      /* No more, but not because that was all */
+      if (ok && !rnfs_dir_ended(dir))
+      {
+         RARCH_ERR(NFSPFX "Could not list '%s': %s\n", s->remote, rnfs_get_error(ctx));
+         ok = false;
+      }
+      rnfs_closedir(ctx, dir);
+   }
+
+   if (out)
+   {
+      int64_t len = filestream_tell(out);
+      if (filestream_close(out) != 0)
+         ok = false;
+      if (ok && len > 0 && !(*list = filestream_open(file, RETRO_VFS_FILE_ACCESS_READ,
+                  RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+         ok = false;
+      if (!*list)
+         filestream_delete(file);
+   }
+   for (at = 0; at < count; at++)
+      free(dirs[at]);
+   free(dirs);
+   return ok;
+}
+
+static bool nfs_list(const char *file, cloud_sync_complete_handler_t cb,
+      void *user_data)
+{
+   nfs_sync_scratch_t *s    = nfs_st.s;
+   RFILE              *list = NULL;
+   bool                ok   = false;
+   unsigned            tries;
+   for (tries = 0; tries < 2 && !s->gone; tries++)
+   {
+      unsigned before = rnfs_get_unanswered(nfs_st.ctx);
+      if (     (ok = nfs_list_once(file, &list))
+            || !nfs_again(nfs_st.ctx, s, before, NULL))
+         break;
+   }
+   cb(user_data, NULL, ok, list);
    return true;
 }
 
@@ -503,6 +1323,8 @@ cloud_sync_driver_t cloud_sync_nfs = {
    nfs_update,
    nfs_free,
    "nfs",
-   CLOUD_SYNC_DRIVER_FLG_BLOCKING,
-   nfs_sync_capture
+   CLOUD_SYNC_DRIVER_FLG_BLOCKING | CLOUD_SYNC_DRIVER_FLG_VERSIONS
+      | CLOUD_SYNC_DRIVER_FLG_HASHES,
+   nfs_sync_capture,
+   nfs_list
 };

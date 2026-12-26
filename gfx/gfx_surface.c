@@ -21,6 +21,9 @@
 #include <retro_miscellaneous.h>
 #include <formats/image_yuv_blit.h>
 #include <streams/image_texture_file.h>
+#ifdef HAVE_RBMP
+#include <formats/rbmp.h>
+#endif
 
 #include "gfx_surface.h"
 #include "gfx_instrument.h"
@@ -231,12 +234,95 @@ gfx_surface_t *gfx_surface_new_import(unsigned dims,
    return s;
 }
 
+/* Borrowed BMP pixels live until the last upload completes. */
+static void gfx_surface_destroy(gfx_surface_t *s)
+{
+#ifdef HAVE_RBMP
+   rbmp_free(s->bmp);
+#endif
+   free(s->rgb);
+   free(s);
+}
+
 /* A decoded image a still was given, pixels and descriptor */
 static void gfx_surface_image_free(void *payload)
 {
    struct texture_image *img = (struct texture_image*)payload;
    image_texture_free(img);
    free(img);
+}
+
+#ifdef HAVE_RPNG
+static bool gfx_surface_upload_png(gfx_surface_t *s,
+      struct texture_image *img, size_t bytes);
+#endif
+
+#ifdef HAVE_RBMP
+static void gfx_surface_return_bmp(void *payload)
+{
+   gfx_surface_t *s = (gfx_surface_t*)payload;
+   rbmp_recycle_output(s->bmp, s->img.pixels, s->bmp_bytes);
+   s->img.pixels = NULL;
+}
+
+static bool gfx_surface_upload_bmp(gfx_surface_t *s,
+      struct texture_image *img, size_t bytes)
+{
+   s->bmp_bytes = bytes;
+   s->img.pixels = img->pixels;
+   if (gfx_surface_submit_image_borrowed(s, img, s, gfx_surface_return_bmp))
+      return true;
+   gfx_surface_return_bmp(s);
+   return false;
+}
+#endif
+
+static void gfx_surface_discard_pending(gfx_surface_t *s)
+{
+   struct texture_image *img = s->next_img;
+   if (!img)
+      return;
+   s->next_img = NULL;
+   if (img != &s->frame.pending.img)
+   {
+      gfx_surface_image_free(img);
+      return;
+   }
+#ifdef HAVE_RBMP
+   if (s->pending_type == IMAGE_TYPE_BMP)
+   {
+      rbmp_recycle_output(s->bmp, img->pixels, s->frame.pending.bytes);
+      img->pixels = NULL;
+      return;
+   }
+#endif
+#ifdef HAVE_RPNG
+   if (s->pending_type == IMAGE_TYPE_PNG && s->png_pool)
+   {
+      /* A newer reply superseded this one before it reached the driver. */
+      size_t active = s->png_pool->output_bytes;
+      s->png_pool->output_bytes = s->frame.pending.bytes;
+      rpng_pool_recycle_output(s->png_pool, img->pixels);
+      s->png_pool->output_bytes = active;
+      img->pixels = NULL;
+      return;
+   }
+#endif
+   image_texture_free(img);
+}
+
+static void gfx_surface_queue_still(gfx_surface_t *s,
+      const struct texture_image *img, enum image_type_enum type, size_t bytes)
+{
+   gfx_surface_discard_pending(s);
+   s->frame.pending.img = *img;
+   s->pending_type = type;
+#if defined(HAVE_RPNG) || defined(HAVE_RBMP)
+   s->frame.pending.bytes = bytes;
+#else
+   (void)bytes;
+#endif
+   s->next_img = &s->frame.pending.img;
 }
 
 /* Whether a 2101010 frame has to be narrowed for the driver up. */
@@ -667,9 +753,7 @@ static void gfx_surface_done(void *user, uintptr_t handle)
 
    if (s->dying)
    {
-      if (s->next_img)
-         gfx_surface_image_free(s->next_img);
-      s->next_img = NULL;
+      gfx_surface_discard_pending(s);
       if (s->imported && s->dropped && s->import.abandon)
          s->import.abandon(s->import.owner, s->import.done,
                s->import.done_value);
@@ -680,8 +764,7 @@ static void gfx_surface_done(void *user, uintptr_t handle)
          gfx_surface_unload(&s->handle);
       if (s->retired_handle)
          gfx_surface_unload(&s->retired_handle);
-      free(s->rgb);
-      free(s);
+      gfx_surface_destroy(s);
       return;
    }
    /* An image given while this one was on its way goes up now */
@@ -689,7 +772,22 @@ static void gfx_surface_done(void *user, uintptr_t handle)
    {
       struct texture_image *img = s->next_img;
       s->next_img               = NULL;
-      gfx_surface_submit_image(s, img);
+      if (img == &s->frame.pending.img)
+      {
+#ifdef HAVE_RBMP
+         if (s->pending_type == IMAGE_TYPE_BMP)
+            gfx_surface_upload_bmp(s, img, s->frame.pending.bytes);
+         else
+#endif
+#ifdef HAVE_RPNG
+         if (s->pending_type == IMAGE_TYPE_PNG)
+            gfx_surface_upload_png(s, img, s->frame.pending.bytes);
+         else
+#endif
+            gfx_surface_take_image(s, img);
+      }
+      else
+         gfx_surface_submit_image(s, img);
    }
    /* The last touch: a release may free the surface (gfx_display's
     * texture loads do). dropped is cleared on the next completion. */
@@ -820,11 +918,11 @@ static bool gfx_surface_planar(gfx_surface_t *s,
       unsigned i;
       for (i = 0; i < 3; i++)
       {
-         s->planar.planes[i]  = p->planes[i];
-         s->planar.strides[i] = p->strides[i];
+         s->frame.planar.planes[i]  = p->planes[i];
+         s->frame.planar.strides[i] = p->strides[i];
       }
-      s->planar.chroma_step = p->chroma_step;
-      s->planar.yuv         = s->yuv & ~IMAGE_YUV_FLAG_VU;
+      s->frame.planar.chroma_step = p->chroma_step;
+      s->frame.planar.yuv         = s->yuv & ~IMAGE_YUV_FLAG_VU;
       s->img.pixels         = NULL;
       s->img.width          = w;
       s->img.height         = h;
@@ -832,7 +930,7 @@ static bool gfx_surface_planar(gfx_surface_t *s,
       s->img.compressed     = NULL;
       s->img.pix10          = false;
       s->img.fp16           = false;
-      s->img.planar         = &s->planar;
+      s->img.planar         = &s->frame.planar;
       *fmt                  = 8;
       return true;
    }
@@ -1236,6 +1334,16 @@ void gfx_surface_free(gfx_surface_t *s)
    if (!s)
       return;
    GFX_INSTR_INC(GFX_INSTR_SURFACE_FREE);
+#ifdef HAVE_RPNG
+   /* Only the decoded pixels can still be in flight. The synchronous
+    * decoder has returned all scratch storage before submission. */
+   if (s->png_pool)
+   {
+      rpng_pool_release(s->png_pool);
+      free(s->png_pool);
+      s->png_pool = NULL;
+   }
+#endif
    if (s->inflight || s->decoding)
    {
       /* The video thread still reads the slot and, for a load, will
@@ -1245,15 +1353,13 @@ void gfx_surface_free(gfx_surface_t *s)
       return;
    }
    gfx_surface_unlend(s, false);
-   if (s->next_img)
-      gfx_surface_image_free(s->next_img);
+   gfx_surface_discard_pending(s);
    if (s->handle)
       gfx_surface_unload(&s->handle);
    /* Its producers are gone by now: a retired texture goes too */
    if (s->retired_handle)
       gfx_surface_unload(&s->retired_handle);
-   free(s->rgb);
-   free(s);
+   gfx_surface_destroy(s);
 }
 
 enum gfx_surface_submit_result gfx_surface_submit_import(gfx_surface_t *s,
@@ -1326,8 +1432,7 @@ static bool gfx_surface_submit_image_internal(gfx_surface_t *s,
    {
       if (borrow_now)
          return false;
-      if (s->next_img)
-         gfx_surface_image_free(s->next_img);
+      gfx_surface_discard_pending(s);
       s->next_img = img;
       return true;
    }
@@ -1442,6 +1547,28 @@ void gfx_surface_image_request(image_texture_request_t *req,
    req->jpeg_thumbnail  = false;
 }
 
+#ifdef HAVE_RPNG
+/* The surface lives through its upload completion even on teardown.
+ * A retired surface has already dropped its pool, so just free then. */
+static void gfx_surface_return_png(void *payload)
+{
+   gfx_surface_t *s = (gfx_surface_t*)payload;
+   rpng_pool_recycle_output(s->png_pool, s->img.pixels);
+   s->img.pixels = NULL;
+}
+
+static bool gfx_surface_upload_png(gfx_surface_t *s,
+      struct texture_image *img, size_t bytes)
+{
+   s->png_pool->output_bytes = bytes;
+   s->img.pixels = img->pixels;
+   if (gfx_surface_submit_image_borrowed(s, img, s, gfx_surface_return_png))
+      return true;
+   gfx_surface_return_png(s);
+   return false;
+}
+#endif
+
 bool gfx_surface_submit_buffer(gfx_surface_t *s,
       enum image_type_enum type, const void *buf, size_t len,
       bool supports_rgba)
@@ -1451,6 +1578,55 @@ bool gfx_surface_submit_buffer(gfx_surface_t *s,
    if (!s || !buf || !len)
       return false;
    gfx_surface_image_request(&req, supports_rgba, GFX_SURFACE_REQ_COMPRESSED);
+#ifdef HAVE_RBMP
+   if (type == IMAGE_TYPE_BMP && (s->handle || s->inflight)
+         && !s->num_slots && !GFX_SURFACE_IS_PLANAR(s))
+   {
+      size_t bytes;
+      if (!s->bmp)
+         s->bmp = rbmp_alloc();
+      img.supports_rgba = req.rgba;
+      if (!rbmp_decode_buffer(s->bmp, buf, len, &img.width, &img.height, req.rgba))
+         return false;
+      img.pixels = rbmp_take_output(s->bmp, &bytes);
+      if (!s->inflight)
+         return gfx_surface_upload_bmp(s, &img, bytes);
+      gfx_surface_queue_still(s, &img, type, bytes);
+      return true;
+   }
+#endif
+#ifdef HAVE_RPNG
+   /* A second upload is evidence of a stream of stills. Avoid keeping
+    * a decoder for a one-off upload. A pool never owns queued pixels. */
+   if (type == IMAGE_TYPE_PNG && (s->handle || s->inflight) && !s->png_pool)
+      s->png_pool = (struct rpng_pool*)calloc(1, sizeof(*s->png_pool));
+   if (type == IMAGE_TYPE_PNG && s->png_pool)
+   {
+      /* Scratch is idle as soon as decode returns. Preserve the active
+       * allocation size even if the new decode fails or detects JPEG. */
+      size_t active = s->png_pool->output_bytes;
+      size_t bytes;
+      bool ok;
+      s->png_pool->output_bytes = 0;
+      ok = image_texture_load_buffer_sink_pooled(s->png_pool, NULL, NULL,
+            &img, type, buf, len, &req, NULL, NULL, NULL, 0, NULL);
+      bytes = s->png_pool->output_bytes;
+      s->png_pool->output_bytes = active;
+      if (!ok)
+         return false;
+      if (bytes && img.pixels && !img.compressed && !img.planar)
+      {
+         if (!s->inflight)
+            return gfx_surface_upload_png(s, &img, bytes);
+         if (!s->num_slots && !GFX_SURFACE_IS_PLANAR(s))
+         {
+            gfx_surface_queue_still(s, &img, type, bytes);
+            return true;
+         }
+      }
+   }
+   else
+#endif
    if (!image_texture_load_buffer_request(&img, type, buf, len, &req,
             NULL, NULL))
       return false;
@@ -1467,10 +1643,18 @@ bool gfx_surface_take_image(gfx_surface_t *s, struct texture_image *img)
       return false;
    /* A plain upload only retains the pixels. Fit narrows in place,
     * so the completion can free them without a heap descriptor.
-    * Pending replacements and compressed images need the full image. */
-   if (!s->inflight && img->pixels && !img->compressed && !img->planar)
+    * While busy, keep the next still separate from the driver's image. */
+   if (img->pixels && !img->compressed && !img->planar
+         && (!s->inflight || (!s->num_slots && !GFX_SURFACE_IS_PLANAR(s))))
    {
-      bool ok = gfx_surface_submit_image_borrowed(s, img, img->pixels, free);
+      bool ok;
+      if (s->inflight && img->width && img->height)
+      {
+         gfx_surface_queue_still(s, img, IMAGE_TYPE_NONE, 0);
+         img->pixels = NULL;
+         return true;
+      }
+      ok = gfx_surface_submit_image_borrowed(s, img, img->pixels, free);
       if (!ok)
          free(img->pixels);
       img->pixels = NULL;
@@ -1490,6 +1674,7 @@ bool gfx_surface_submit_image_borrowed(gfx_surface_t *s,
       gfx_surface_payload_free_t payload_free)
 {
    bool ok;
+   bool threaded = false;
    uintptr_t tex = 0;
 
    if (     !s || !img || !img->width || !img->height
@@ -1505,9 +1690,14 @@ bool gfx_surface_submit_image_borrowed(gfx_surface_t *s,
       return false;
 
 #ifdef HAVE_THREADS
-   if (     VIDEO_SCALE_FITS(img->width, img->height)
-         && video_driver_thread_wrapper_active()
-         && task_is_on_main_thread())
+   threaded = video_driver_thread_wrapper_active();
+   if (threaded && !task_is_on_main_thread())
+      goto plain_load;
+#endif
+   /* Direct stills can use the same format, size and filter checks
+    * as queued uploads when the driver supports texture updates. */
+   if (!s->num_slots && (threaded || s->can_update)
+         && VIDEO_SCALE_FITS(img->width, img->height))
    {
       gfx_surface_src_t src;
       enum gfx_surface_submit_result r;
@@ -1528,8 +1718,12 @@ bool gfx_surface_submit_image_borrowed(gfx_surface_t *s,
             payload_free(payload);
          return true;
       }
-      /* Refused: the plain load takes it */
+      /* Direct submission already tried a replacement load. */
+      if (!threaded)
+         return false;
    }
+#ifdef HAVE_THREADS
+plain_load:
 #endif
    ok = video_driver_texture_load(img, s->filter, &tex);
    if (!ok || !tex)
@@ -1572,12 +1766,33 @@ typedef struct
    struct texture_image *imgs;
    unsigned count;
    unsigned done;
+   gfx_surface_load_set_t load_set;
 } gfx_surface_upload_batch_t;
 
 static uintptr_t gfx_surface_upload_batch(void *data)
 {
    gfx_surface_upload_batch_t *batch = (gfx_surface_upload_batch_t*)data;
    unsigned i, done = 0;
+   if (batch->load_set && batch->count > 1 && batch->count <= 8)
+   {
+      uintptr_t ids[8];
+      enum texture_filter_type filter = batch->slots[0]->filter;
+      for (i = 1; i < batch->count; i++)
+         if (batch->slots[i]->filter != filter)
+            break;
+      if (i == batch->count && batch->load_set(batch->imgs, i, filter, ids))
+      {
+         for (i = 0; i < batch->count; i++)
+         {
+            gfx_surface_t *s = batch->slots[i];
+            s->handle         = ids[i];
+            s->texture_filter = filter;
+            s->dims           = VIDEO_SCALE_PACK(batch->imgs[i].width, batch->imgs[i].height);
+            s->fmt            = GFX_SURFACE_FMT_NONE;
+         }
+         return batch->count;
+      }
+   }
    for (i = 0; i < batch->count; i++)
       if (gfx_surface_submit_image_now_borrowed(batch->slots[i], &batch->imgs[i]))
          done++;
@@ -1589,6 +1804,24 @@ static void gfx_surface_upload_on_caller(void *data)
    gfx_surface_upload_batch_t *batch = (gfx_surface_upload_batch_t*)data;
    batch->done = (unsigned)video_thread_run_blocking(
          gfx_surface_upload_batch, batch);
+}
+
+unsigned gfx_surface_submit_stills_now(gfx_surface_t *const *slots,
+      struct texture_image *imgs, unsigned count, gfx_surface_load_set_t load_set)
+{
+   gfx_surface_upload_batch_t batch;
+   unsigned i;
+   if (!slots || !imgs || !count)
+      return 0;
+   for (i = 0; i < count; i++)
+      if (!slots[i] || slots[i]->handle || slots[i]->inflight || slots[i]->num_slots)
+         return 0;
+   batch.load_set = load_set;
+   batch.slots = slots;
+   batch.imgs  = imgs;
+   batch.count = count;
+   gfx_surface_upload_on_caller(&batch);
+   return batch.done;
 }
 #endif
 
@@ -1628,6 +1861,7 @@ static unsigned gfx_surface_submit_files_internal(gfx_surface_t *const *slots,
          if (i == count)
          {
             gfx_surface_upload_batch_t batch;
+            batch.load_set = NULL;
             batch.slots = slots + first;
             batch.imgs  = imgs;
             batch.count = count;
@@ -1701,10 +1935,14 @@ static unsigned gfx_surface_submit_named_internal(gfx_surface_t **slots, unsigne
    const char *paths[GFX_SURFACE_DECODE_BATCH];
    unsigned capacity = n < GFX_SURFACE_DECODE_BATCH
          ? n : GFX_SURFACE_DECODE_BATCH;
+   /* Pack completed paths together. Always leave a full path for the
+    * next callback, submitting early if a long prefix fills the arena. */
+   size_t bytes = PATH_MAX_LENGTH + (size_t)(capacity ? capacity - 1 : 0)
+         * (PATH_MAX_LENGTH < 256 ? PATH_MAX_LENGTH : 256);
    unsigned first = 0, done = 0;
    char *buf;
 
-   if (!slots || !n || !(buf = (char*)malloc((size_t)capacity * PATH_MAX_LENGTH)))
+   if (!slots || !n || !(buf = (char*)malloc(bytes)))
    {
       if (work)
          work(arg);
@@ -1715,16 +1953,17 @@ static unsigned gfx_surface_submit_named_internal(gfx_surface_t **slots, unsigne
     * Only the current batch needs path storage, even for large themes. */
    while (first < n)
    {
-      unsigned i, count = n - first;
-      if (count > capacity)
-         count = capacity;
-      for (i = 0; i < count; i++)
+      size_t used = 0;
+      unsigned count = 0;
+      while (count < capacity && count < n - first && bytes - used >= PATH_MAX_LENGTH)
       {
-         char *at = buf + (size_t)i * PATH_MAX_LENGTH;
-         gfx_surface_still(&slots[first + i], filter);
+         char *at = buf + used;
+         gfx_surface_still(&slots[first + count], filter);
          *at = '\0';
-         path(first + i, ud, at, PATH_MAX_LENGTH);
-         paths[i] = at;
+         path(first + count, ud, at, PATH_MAX_LENGTH);
+         at[PATH_MAX_LENGTH - 1] = '\0';
+         paths[count++] = at;
+         used += strlen(at) + 1;
       }
       done += gfx_surface_submit_files_internal(slots + first, paths, count,
             supports_rgba, immediate, work, arg);
@@ -1797,14 +2036,12 @@ static void gfx_surface_decoded(retro_task_t *task, void *task_data,
       if (!s->decoding && !s->inflight)
       {
          gfx_surface_unlend(s, false);
-         if (s->next_img)
-            gfx_surface_image_free(s->next_img);
+         gfx_surface_discard_pending(s);
          if (s->handle)
             gfx_surface_unload(&s->handle);
          if (s->retired_handle)
             gfx_surface_unload(&s->retired_handle);
-         free(s->rgb);
-      free(s);
+         gfx_surface_destroy(s);
       }
       return;
    }
@@ -2472,11 +2709,11 @@ bool gfx_surface_player_release(gfx_surface_player_t *gsp,
          unsigned i;
          for (i = 0; i < 3; i++)
          {
-            planes.planes[i] = s->planar.planes[i];
-            planes.strides[i] = s->planar.strides[i];
+            planes.planes[i] = s->frame.planar.planes[i];
+            planes.strides[i] = s->frame.planar.strides[i];
          }
-         planes.chroma_step = s->planar.chroma_step;
-         gfx_surface_set_yuv(s, s->planar.yuv);
+         planes.chroma_step = s->frame.planar.chroma_step;
+         gfx_surface_set_yuv(s, s->frame.planar.yuv);
          r = gfx_surface_submit_planes_held(s, slot, &planes, rgba);
       }
       else if (gsp && gsp->hold_canvas && s->img.pixels

@@ -57,6 +57,7 @@ settings_t *config_get_ptr(void)
 }
 
 stub_request_t stub_req;
+bool stub_refuse_download;
 
 void stub_reset(void)
 {
@@ -117,6 +118,17 @@ void *task_push_webdav_put_stream(const char *url,
    return stub_record("PUT", headers, cb, user_data);
 }
 
+void *task_push_http_transfer_with_content(const char *url,
+      const char *method, const void *content, size_t content_len,
+      const char *content_type, bool mute, bool headers_accept_err,
+      const char *headers, retro_task_callback_t cb, void *user_data)
+{
+   (void)content; (void)content_len; (void)content_type; (void)mute;
+   (void)headers_accept_err;
+   (void)url;
+   return stub_record(method, headers, cb, user_data);
+}
+
 void *task_push_webdav_delete(const char *url, bool suppress,
       const char *headers, retro_task_callback_t cb, void *user_data)
 {
@@ -126,11 +138,19 @@ void *task_push_webdav_delete(const char *url, bool suppress,
 
 /* A download to a staging file (cloud sync reads) is a GET
  * like any other here. */
+task_http_tap_t stub_tap;
+void          *stub_tap_data;
+
 void *task_push_http_download_staged_file(const char *url,
       const char *path, bool mute, const char *title, const char *headers,
+      task_http_tap_t tap, void *tap_data,
       retro_task_callback_t cb, void *user_data)
 {
+   stub_tap      = tap;
+   stub_tap_data = tap_data;
    (void)url; (void)mute; (void)path; (void)title;
+   if (stub_refuse_download)
+      return NULL;
    return stub_record("GET", headers, cb, user_data);
 }
 
@@ -156,4 +176,11 @@ void *task_push_webdav_copy(const char *url, const char *dest,
 {
    (void)url; (void)dest; (void)suppress;
    return stub_record("COPY", headers, cb, user_data);
+}
+
+/* The server is gone, by the driver's word */
+unsigned stub_silences;
+void cloud_sync_silent(void)
+{
+   stub_silences++;
 }

@@ -193,7 +193,7 @@ static int planar_growth(unsigned channels, bool floating)
       release_buffers(ff);
       return failed;
    }
-   if (encode_audio(ff, false) || !ff->encode_failed || ff->audio.planar_buf
+   if (encode_audio(ff, false, false) || !ff->encode_failed || ff->audio.planar_buf
          || ff->audio.planar_buf_frames) failed = 1;
    fail_at = 0;
    if (!planarize_audio(ff)) failed = 1;
@@ -264,6 +264,69 @@ static int converted_fifo_push(void)
    retro_eventcount_free(&ff.data);
    retro_spsc_free(&ff.audio_fifo);
    return failed;
+}
+
+static int direct_planar_s16(void)
+{
+   ffmpeg_t ff = {0};
+   const int16_t src[] = {1, 2, 3, 4, 5, 6};
+   const int16_t want[] = {1, 4, 2, 5, 3, 6};
+   int16_t out[6];
+   int failed;
+   ff.params.channels = 3;
+   ff.audio.buffer = (uint8_t*)out;
+   if (!retro_spsc_init(&ff.audio_fifo, 64))
+      return 1;
+   retro_spsc_write(&ff.audio_fifo, src, sizeof(src));
+   failed = ffmpeg_read_planar_s16(&ff, 3)
+         || !ffmpeg_read_planar_s16(&ff, 2)
+         || memcmp(out, want, sizeof(out)) || ff.audio.planar_buf
+         || retro_spsc_read(&ff.audio_fifo, out, sizeof(out));
+   /* After 60 bytes the next block wraps after channel two. */
+   if (!failed)
+   {
+      uint8_t pad[48] = {0};
+      retro_spsc_write(&ff.audio_fifo, pad, sizeof(pad));
+      retro_spsc_read(&ff.audio_fifo, pad, sizeof(pad));
+      retro_spsc_write(&ff.audio_fifo, src, sizeof(src));
+      memset(out, 0, sizeof(out));
+      failed = !ffmpeg_read_planar_s16(&ff, 2)
+            || memcmp(out, want, sizeof(out));
+   }
+   retro_spsc_free(&ff.audio_fifo);
+   return failed;
+}
+
+static int direct_planar_spans(void)
+{
+   int16_t input[17 * 8];
+   int16_t planes[17 * 8], reference[17 * 8];
+   float packed[17 * 8], expected[17 * 8], out[17 * 8];
+   unsigned channels, i, split;
+   for (i = 0; i < 17 * 8; i++)
+      input[i] = (int16_t)(i * 991 - 32768);
+   input[1] = 32767;
+   for (channels = 2; channels <= 8; channels++)
+   {
+      unsigned n = 17 * channels;
+      convert_s16_to_float(packed, input, n, 1.0f);
+      planarize_s16(reference, input, 17, channels);
+      planarize_float(expected, packed, 17, channels);
+      for (split = 1; split <= n; split++)
+      {
+         memset(planes, 0, sizeof(planes));
+         ffmpeg_planar_s16_span(planes, input, 0, split, 17, channels);
+         ffmpeg_planar_s16_span(planes, input + split, split, n - split, 17, channels);
+         if (memcmp(planes, reference, n * sizeof(int16_t)))
+            return 1;
+         memset(out, 0, sizeof(out));
+         ffmpeg_planar_float_span(out, input, 0, split, 17, channels);
+         ffmpeg_planar_float_span(out, input + split, split, n - split, 17, channels);
+         if (memcmp(out, expected, n * sizeof(float)))
+            return 1;
+      }
+   }
+   return 0;
 }
 
 static int wrapped_float_tail(void)
@@ -428,6 +491,8 @@ int record_audio_growth_test_run(void)
    int failed = 0;
    failed |= silence_tail(0, false);
    failed |= wrapped_silence();
+   failed |= direct_planar_s16();
+   failed |= direct_planar_spans();
    failed |= wrapped_float_tail();
    failed |= converted_fifo_push();
    failed |= silence_tail(1, false);

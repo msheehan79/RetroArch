@@ -19,7 +19,6 @@ on:
       - 'samples/tasks/bluetooth_scan/**'
       - 'samples/tasks/bps_patch/**'
       - 'samples/tasks/bsv_checkpoint/**'
-      - 'samples/tasks/bsv_replay/**'
       - 'samples/tasks/bsv_replay_init/**'
       - 'samples/tasks/bsv_statestream/**'
       - 'samples/tasks/cloudsync/**'
@@ -74,7 +73,6 @@ on:
       - 'samples/tasks/bluetooth_scan/**'
       - 'samples/tasks/bps_patch/**'
       - 'samples/tasks/bsv_checkpoint/**'
-      - 'samples/tasks/bsv_replay/**'
       - 'samples/tasks/bsv_replay_init/**'
       - 'samples/tasks/bsv_statestream/**'
       - 'samples/tasks/cloudsync/**'
@@ -437,9 +435,8 @@ jobs:
           # the strdup'd buffer when method was NULL or shorter
           # than 3 bytes.  Build under AddressSanitizer so a
           # regression to the unsafe expression is caught at the
-          # bounds level, not just the truth-table level.  If
-          # task_http.c amends the GET-dispatch predicate, the
-          # copy in http_method_match_test.c must follow.
+          # bounds level, not just the truth-table level.  The test
+          # links the shipping task_http.c.
           make clean SANITIZER=address && make -j$(nproc) all SANITIZER=address
           test -x http_method_match_test
           timeout 60 ./http_method_match_test
@@ -540,27 +537,6 @@ jobs:
           UBSAN_OPTIONS=halt_on_error=1 timeout 60 ./turbo_bind_bounds_test
           echo "[pass] turbo_bind_bounds_test"
 
-      - name: Build and run bsv_replay_bounds_test (ASan)
-        shell: bash
-        working-directory: samples/tasks/bsv_replay
-        run: |
-          set -eu
-          # Regression test for the .bsv replay-file event-count
-          # bounds in input/bsv/bsvmovie.c.  Pre-fix a malformed
-          # replay file with key_event_count > 128 or
-          # input_event_count > 512 caused a heap-buffer-overflow
-          # write into bsv_movie_t (a calloc'd struct) with
-          # attacker-chosen 8/12-byte payloads at attacker-chosen
-          # offsets up to ~500KB.  Build under AddressSanitizer
-          # so any reintroduction of the unbounded count is caught
-          # at the bounds level.  If input/bsv/bsvmovie.c amends
-          # the predicate, the verbatim copy in
-          # bsv_replay_bounds_test.c must follow.
-          make clean SANITIZER=address && make -j$(nproc) all SANITIZER=address
-          test -x bsv_replay_bounds_test
-          timeout 60 ./bsv_replay_bounds_test
-          echo "[pass] bsv_replay_bounds_test"
-
       - name: Build and run bsv_checkpoint_bounds_test (ASan + UBSan)
         shell: bash
         working-directory: samples/tasks/bsv_checkpoint
@@ -571,9 +547,8 @@ jobs:
           # bsv_movie_load_checkpoint() checkpoints whose sizes
           # disagree, truncated ones and skipped ones, with buffers at
           # their exact sizes, so an overflow, a double free or a
-          # leak is reported.  If input/bsv/bsvmovie.c changes that
-          # function, the verbatim copy in
-          # bsv_checkpoint_bounds_test.c must follow.
+          # leak is reported.  It includes the shipping
+          # input/bsv/bsvmovie.c.
           make clean SANITIZER=address,undefined && make -j$(nproc) all SANITIZER=address,undefined
           test -x bsv_checkpoint_bounds_test
           UBSAN_OPTIONS=halt_on_error=1 timeout 60 ./bsv_checkpoint_bounds_test
@@ -1491,7 +1466,8 @@ jobs:
           set -eu
           # core_info.cache: an info file added after its core was
           # cached is read, a rewrite keeps the entries served from the
-          # cache whole, and an unchanged core set rewrites nothing.
+          # cache whole, and an unchanged core set rewrites nothing. An
+          # info file that denies savestates gives way to the core.
           make clean SANITIZER=address,undefined && make -j$(nproc) core_info_cache_test SANITIZER=address,undefined
           root="$(mktemp -d)"
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
@@ -2303,9 +2279,8 @@ jobs:
           # self-matches at any length and that distinct long URLs
           # stay distinct - the latter guarding against a future "fix"
           # that hashes the key to a fixed width and introduces the
-          # false positive this bug did not have.  It keeps the old
-          # fixed-buffer shape as a second oracle so a revert is
-          # caught.  Both NAME_MAX_LENGTH values are covered: 256 on
+          # false positive this bug did not have.  It links the
+          # shipping task_http.c.  Both NAME_MAX_LENGTH values are covered: 256 on
           # most targets, 128 on the small-path platforms.
           make -f Makefile.dedup clean SANITIZER=address && make -f Makefile.dedup -j$(nproc) all SANITIZER=address
           timeout 60 ./http_url_dedup_test

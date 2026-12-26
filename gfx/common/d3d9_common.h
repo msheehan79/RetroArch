@@ -19,7 +19,7 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <retro_inline.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 #include <features/features_cpu.h>
 
 #ifndef _XBOX
@@ -162,7 +162,6 @@ typedef struct d3d9_video
    RECT font_rect;
    RECT font_rect_shifted;
    math_matrix_4x4 mvp;
-   math_matrix_4x4 mvp_rotate;
    math_matrix_4x4 mvp_transposed;
 
    struct video_viewport vp;
@@ -174,6 +173,18 @@ typedef struct d3d9_video
    LPDIRECT3DDEVICE9 dev;
    LPDIRECT3D9 d3d9;
    D3DVIEWPORT9 out_vp;
+   /* A screenshot's surface, while the frame it is of is drawn again:
+    * see d3d9_read_dest_take(). Borrowed from read_viewport. */
+   LPDIRECT3DSURFACE9 read_dest;
+   /* The next frame is this screenshot's (d3d9_screenshot_begin), and
+    * those on their way */
+   struct d3d9_screenshot *read_shot;
+   struct d3d9_screenshot *read_shots;
+   struct d3d9_record *read_record;
+   /* Owned between recording frames, never across a device reset. */
+   LPDIRECT3DSURFACE9 read_surface;
+   unsigned read_dims;
+   bool read_recording;
    float translate_x;
    float translate_y;
 
@@ -268,7 +279,7 @@ typedef struct d3d9_video
 #ifdef HAVE_THREADS
       retro_eventcount_t turn_ec;
 #endif
-      /* D3D9_HW_TURN_* in d3d9hlsl.c */
+      /* D3D9_HW_TURN_* in d3d9_hw.h */
       retro_atomic_int_t turn;
       /* The thread holding the core's turn, 0 for none */
       retro_atomic_int_t core_tid;
@@ -364,6 +375,104 @@ void d3d9_present_init(d3d9_video_t *d3d, bool vsync);
  * under Direct3D 9Ex Presentation, else the compositor's last vblank;
  * 0 where neither can say. Never blocks. */
 retro_time_t d3d9_last_present_time(d3d9_video_t *d3d);
+
+/* The matrix that puts [0,1] coordinates on a viewport of @vp_dims, with
+ * @y_sign 1 for y up and -1 for y down, for mul(vector, matrix); with
+ * @columns the transpose, which the Cg shaders take. Direct3D 9 has a
+ * pixel's centre at its whole coordinate, so everything goes half a pixel
+ * left and up for texels to land on pixels. */
+static INLINE void d3d9_ortho_pixels(float *ortho, unsigned vp_dims,
+      float y_sign, bool columns)
+{
+   unsigned vp_width  = VIDEO_SCALE_W(vp_dims);
+   unsigned vp_height = VIDEO_SCALE_H(vp_dims);
+   float move_x       = -1.0f;
+   float move_y       = -y_sign;
+   if (vp_width && vp_height)
+   {
+      move_x         -= 1.0f / (float)vp_width;
+      move_y         += 1.0f / (float)vp_height;
+   }
+   memset(ortho, 0, 16 * sizeof(*ortho));
+   ortho[0]                 = 2.0f;
+   ortho[5]                 = 2.0f * y_sign;
+   ortho[10]                = 1.0f;
+   ortho[15]                = 1.0f;
+   ortho[columns ? 3 : 12]  = move_x;
+   ortho[columns ? 7 : 13]  = move_y;
+}
+
+static INLINE void d3d9_read_surface_free(d3d9_video_t *d3d)
+{
+   if (d3d->read_surface)
+      IDirect3DSurface9_Release(d3d->read_surface);
+   d3d->read_surface = NULL;
+}
+
+/* The caller owns the surface during a possible cached redraw. That
+ * redraw can reset the device and release the driver's cached resources. */
+static INLINE LPDIRECT3DSURFACE9 d3d9_read_surface_take(d3d9_video_t *d3d,
+      D3DFORMAT format)
+{
+   LPDIRECT3DSURFACE9 surface = NULL;
+   unsigned dims = d3d->vp.full_dims;
+   if (d3d->read_surface && d3d->read_dims == dims)
+   {
+      surface = d3d->read_surface;
+      d3d->read_surface = NULL;
+      return surface;
+   }
+   d3d9_read_surface_free(d3d);
+   if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(d3d->dev,
+               VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), format,
+               D3DPOOL_SYSTEMMEM, &surface, NULL)))
+      return NULL;
+   return surface;
+}
+
+#ifndef _XBOX
+/* read_viewport_begin, and what it gives the caller: a hardware core
+ * that shares the device wants poll and release in the driver's turn */
+bool d3d9_screenshot_begin(d3d9_video_t *d3d, video_readback_t *rb);
+bool d3d9_screenshot_poll(void *handle, bool block);
+void d3d9_screenshot_release(void *handle);
+d3d9_video_t *d3d9_screenshot_driver(void *handle);
+/* Of the frame drawn, before Present */
+void d3d9_screenshot_take(d3d9_video_t *d3d);
+/* A GPU recording's: takes each frame before Present, gives them back
+ * some frames later. False when the device does not, and the back buffer
+ * is to be read; *@ret is false for one that is not there yet. */
+void d3d9_record_take(d3d9_video_t *d3d);
+bool d3d9_record_read(d3d9_video_t *d3d, uint8_t *buffer, bool bgrx,
+      bool *ret);
+void d3d9_record_free(d3d9_video_t *d3d);
+/* Before a reset, which takes no surface in the default pool: what is
+ * on its way of either is fetched, waiting for the GPU */
+void d3d9_reads_settle(d3d9_video_t *d3d);
+#endif
+
+/* Copies the back buffer for the read_viewport that asked for this frame,
+ * before Present: what the buffer holds after it is not defined, and it
+ * was drawn with the menu. read_dest left set says there is no copy. */
+static INLINE void d3d9_read_dest_take(d3d9_video_t *d3d)
+{
+#ifndef _XBOX
+   LPDIRECT3DSURFACE9 d3d9_back = NULL;
+   if (d3d->read_shot)
+      d3d9_screenshot_take(d3d);
+   else if (d3d->read_recording)
+      d3d9_record_take(d3d);
+   if (     !d3d->read_dest
+         || FAILED(IDirect3DDevice9_GetBackBuffer(d3d->dev, 0, 0,
+               D3DBACKBUFFER_TYPE_MONO, (LPDIRECT3DSURFACE9*)&d3d9_back))
+         || !d3d9_back)
+      return;
+   if (SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(d3d->dev,
+               d3d9_back, d3d->read_dest)))
+      d3d->read_dest = NULL;
+   IDirect3DSurface9_Release(d3d9_back);
+#endif
+}
 
 /* A frame's Present, as d3d9_present_init set it up. Under Direct3D
  * 9Ex Presentation it is timed for the threaded presenter

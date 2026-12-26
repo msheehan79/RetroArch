@@ -1640,11 +1640,11 @@ unsigned companion_core_shader_sim_res(companion_core_t *core,
       if (w && h)
       {
          if (which == COMPANION_SIM_RES_MIN)
-            return VIDEO_SCALE_PACK((unsigned)w->min, (unsigned)h->min);
+            return VIDEO_SCALE_PACK((unsigned)w->aux.range.min, (unsigned)h->aux.range.min);
          if (which == COMPANION_SIM_RES_MAX)
-            return VIDEO_SCALE_PACK((unsigned)w->max, (unsigned)h->max);
-         return VIDEO_SCALE_PACK(w->default_value.unsigned_integer,
-               h->default_value.unsigned_integer);
+            return VIDEO_SCALE_PACK((unsigned)w->aux.range.max, (unsigned)h->aux.range.max);
+         return VIDEO_SCALE_PACK(w->data.number.initial.unsigned_integer,
+               h->data.number.initial.unsigned_integer);
       }
    }
 #endif
@@ -2608,6 +2608,8 @@ bool companion_core_playlist_new(companion_core_t *core, const char *name,
    fill_pathname_slash(path, sizeof(path));
    l  = strlen(path);
    l += strlcpy(path + l, name, sizeof(path) - l);
+   if (l + STRLEN_CONST(".lpl") >= sizeof(path))
+      return false;
    if (!string_is_equal_case_insensitive(path_get_extension(path), "lpl"))
       strlcpy(path + l, ".lpl", sizeof(path) - l);
    if (path_is_valid(path))

@@ -178,11 +178,11 @@ jobs:
         shell: bash
         run: |
           set -eu
-          # The loader shares its runtime, active instance, recorder and
-          # messenger tables and property set between threads with no
-          # lock. Threads enumerate, create, reinitialize and log against
-          # a stand-in runtime while the main thread cycles instances and
-          # messengers; a race or a use-after-free in any of it fails.
+          # The loader shares its runtime and active instance between
+          # threads with no lock. Threads enumerate, create and
+          # reinitialize against a stand-in runtime while the main
+          # thread cycles instances and calls into the runtime; a race
+          # or a use-after-free in any of it fails.
           make clean
           make SANITIZER=thread check
           make clean
@@ -291,7 +291,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          # OpenXR is opt-in; the vendored Khronos loader is built into
+          # OpenXR is opt-in; the loader in deps/openxr is built into
           # the tree, so nothing has to be installed. Qt has to go: the
           # menu harness below replaces main(), which lives in ui_qt.o
           # with Qt enabled.

@@ -33,6 +33,7 @@
 #include <formats/rvorbis.h>
 
 #include "vorbis_seek_fixture.h"
+#include "vorbis_blocks_fixture.h"
 
 #define READ_FRAMES 1000
 
@@ -74,7 +75,9 @@ static size_t read_frames(void *a, int s16, void *out, size_t frames)
 
 static void test_pipeline(int s16)
 {
-   static const uint64_t targets[] = { 1, 700, 1024, 3000, 6933, 13866 };
+   /* The last is one frame short of the end, where the input has run out
+    * before the target is reached. */
+   uint64_t targets[] = { 1, 700, 1024, 3000, 6933, 13866, 0 };
    size_t   size = s16 ? sizeof(int16_t) : sizeof(float);
    unsigned ch = 0, rate = 0;
    uint64_t total = 0;
@@ -96,6 +99,7 @@ static void test_pipeline(int s16)
       audio_transfer_free(a, AUDIO_TYPE_VORBIS);
       return;
    }
+   targets[sizeof(targets) / sizeof(targets[0]) - 1] = total - 1;
    ref = (unsigned char*)calloc((size_t)total, size);
    out = (unsigned char*)calloc(READ_FRAMES, size);
    n   = ref && out ? read_frames(a, s16, ref, (size_t)total) : 0;
@@ -129,6 +133,45 @@ static void test_pipeline(int s16)
    free(ref);
    free(out);
    audio_transfer_free(a, AUDIO_TYPE_VORBIS);
+}
+
+/* Started again on a file with the same headers, in the middle of one:
+ * the decoder is kept, and plays it from the head as a new one does. */
+static void test_restart(void)
+{
+   static float ref[READ_FRAMES], out[READ_FRAMES];
+   void    *a    = open_fixture();
+   uint8_t *copy = (uint8_t*)malloc(sizeof(vorbis_seek_fixture));
+   size_t   n, got = 0;
+   int      i;
+
+   if (!a || !copy)
+   {
+      fprintf(stderr, "FAIL: restart: open\n");
+      failures++;
+      free(copy);
+      if (a)
+         audio_transfer_free(a, AUDIO_TYPE_VORBIS);
+      return;
+   }
+   n = read_frames(a, 0, ref, READ_FRAMES);
+   for (i = 0; i < 2; i++)
+   {
+      read_frames(a, 0, out, 777);
+      memcpy(copy, vorbis_seek_fixture, sizeof(vorbis_seek_fixture));
+      audio_transfer_set_buffer_ptr(a, AUDIO_TYPE_VORBIS, copy,
+            sizeof(vorbis_seek_fixture));
+      if (audio_transfer_start(a, AUDIO_TYPE_VORBIS))
+         got = read_frames(a, 0, out, READ_FRAMES);
+      if (got != n || memcmp(out, ref, n * sizeof(float)))
+      {
+         fprintf(stderr, "FAIL: restart %d: %u frames, or not a new one's\n",
+               i, (unsigned)got);
+         failures++;
+      }
+   }
+   audio_transfer_free(a, AUDIO_TYPE_VORBIS);
+   free(copy);
 }
 
 /* Feed the mono fixture in windows that split the identification,
@@ -173,11 +216,65 @@ static void test_windows(void)
       }
 }
 
+/* Pages that end in a long block ahead of a short one have decoded past
+ * their granule by then: a seek that starts from one lands where it was
+ * asked to all the same. */
+static void test_blocks(int s16)
+{
+   size_t   size  = s16 ? sizeof(int16_t) : sizeof(float);
+   unsigned ch    = 0, rate = 0;
+   uint64_t total = 0, at;
+   int      wrong = 0;
+   unsigned char *ref, *out;
+   void    *a = audio_transfer_new(AUDIO_TYPE_VORBIS);
+
+   if (!a)
+   {
+      failures++;
+      return;
+   }
+   audio_transfer_set_buffer_ptr(a, AUDIO_TYPE_VORBIS,
+         (void*)vorbis_blocks_fixture, sizeof(vorbis_blocks_fixture));
+   if (audio_transfer_start(a, AUDIO_TYPE_VORBIS))
+      audio_transfer_info(a, AUDIO_TYPE_VORBIS, &ch, &rate, &total);
+   ref = (unsigned char*)calloc((size_t)total + 1, size);
+   out = (unsigned char*)calloc(READ_FRAMES, size);
+   if (     !ref || !out || total != 16000
+         || read_frames(a, s16, ref, (size_t)total) != (size_t)total)
+   {
+      fprintf(stderr, "FAIL: blocks: playthrough\n");
+      failures++;
+      total = 0;
+   }
+   for (at = 0; at < total; at += 61)
+   {
+      size_t want = READ_FRAMES;
+      if (at + want > total)
+         want = (size_t)(total - at);
+      if (     !audio_transfer_seek(a, AUDIO_TYPE_VORBIS, at)
+            || read_frames(a, s16, out, want) != want
+            || memcmp(out, ref + (size_t)at * size, want * size))
+         wrong++;
+   }
+   if (wrong)
+   {
+      fprintf(stderr, "FAIL: blocks: %d %s seeks off the playthrough\n",
+            wrong, s16 ? "s16" : "f32");
+      failures++;
+   }
+   free(ref);
+   free(out);
+   audio_transfer_free(a, AUDIO_TYPE_VORBIS);
+}
+
 int main(void)
 {
    test_windows();
    test_pipeline(1);
+   test_restart();
    test_pipeline(0);
+   test_blocks(1);
+   test_blocks(0);
    printf("audio_transfer_vorbis_seek: %s (%d failures)\n",
          failures ? "FAIL" : "PASS", failures);
    return failures ? 1 : 0;

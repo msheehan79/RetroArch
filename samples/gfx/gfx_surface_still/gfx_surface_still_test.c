@@ -4,6 +4,7 @@
  * in order. Stub driver, simulated wrapper, task queue and image
  * decoder. */
 #include <stdio.h>
+#include <streams/image_texture_file.h>
 #include <stdlib.h>
 #include <string.h>
 #include <formats/image_narrow.h>
@@ -17,6 +18,7 @@
 #include "gfx/video_driver.h"
 #include "gfx/video_thread_wrapper.h"
 #include "gfx/gfx_surface.h"
+#include "gfx/gfx_menu_mask.h"
 #include <formats/image_yuv_blit.h>
 
 #undef memcpy
@@ -145,6 +147,24 @@ enum video_texture_update video_driver_texture_update(uintptr_t id,
 }
 
 bool video_driver_texture_can_update(void) { return true; }
+static unsigned st_sets;
+static bool st_load_set(const struct texture_image *imgs, unsigned count,
+      enum texture_filter_type filter, uintptr_t *ids)
+{
+   unsigned i;
+   st_sets++;
+   if (st_load_fail || filter != TEXTURE_FILTER_LINEAR || count != 2)
+      return false;
+   for (i = 0; i < count; i++)
+   {
+      st_saw((void*)&imgs[i]);
+      ids[i] = st_next++;
+      st_loads++;
+      st_live++;
+   }
+   return true;
+}
+
 static unsigned st_batches;
 
 uintptr_t video_thread_run_blocking(custom_command_method_t func, void *data)
@@ -324,6 +344,20 @@ bool image_texture_load_request(struct texture_image *img,
    return true;
 }
 
+void image_png_batch_release(struct image_png_batch *batch)
+{
+   (void)batch;
+}
+
+bool image_texture_load_request_sink_batch(struct image_png_batch *batch,
+      struct texture_image *img, const char *path, const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud, int *probe,
+      unsigned cap, const struct image_row_sink *sink)
+{
+   (void)batch; (void)probe; (void)cap; (void)sink;
+   return image_texture_load_request(img, path, req, should_abort, ud);
+}
+
 /* The set's own threads hand back their read pools as they finish;
  * the caller's thread keeps its own. Noted by thread. */
 static uintptr_t st_flush_thread[ST_DECODE_THREADS];
@@ -344,6 +378,65 @@ bool image_texture_load_buffer_request(struct texture_image *img,
    return type == IMAGE_TYPE_PNG && s && len == 1
       && image_texture_load_request(img, "16", req, should_abort, ud);
 }
+
+#ifdef HAVE_RPNG
+static unsigned st_pool_decodes, st_pool_releases;
+
+bool image_texture_load_buffer_sink_pooled(struct rpng_pool *pool,
+      struct data_transfer *keep, bool *kept, struct texture_image *img,
+      enum image_type_enum type, const void *buf, size_t len,
+      const image_texture_request_t *req, bool (*abort_cb)(void *),
+      void *ud, int *probe, unsigned cap, const struct image_row_sink *sink)
+{
+   (void)keep; (void)kept; (void)probe; (void)cap; (void)sink;
+   if (!pool->buf[RPNG_POOL_RING])
+      pool->buf[RPNG_POOL_RING] = malloc(64);
+   st_pool_decodes++;
+   pool->output_bytes = 99; /* a failed decode can have allocated output */
+   if (!image_texture_load_buffer_request(img, type, buf, len, req,
+            abort_cb, ud))
+      return false;
+   if (pool->buf[RPNG_POOL_OUT])
+   {
+      free(img->pixels);
+      img->pixels = pool->buf[RPNG_POOL_OUT];
+      pool->buf[RPNG_POOL_OUT] = NULL;
+   }
+   pool->output_bytes = img->width * img->height * 4;
+   if (*(const char*)buf == 'p')
+   {
+      pool->output_bytes += 16;
+      img->pixels = realloc(img->pixels, pool->output_bytes);
+   }
+   return true;
+}
+
+void rpng_pool_recycle_output(struct rpng_pool *pool, void *pixels)
+{
+   if (!pool)
+      free(pixels);
+   else
+   {
+      CHECK(pool->buf[RPNG_POOL_OUT] != pixels, "recycled live output twice");
+      if (pool->buf[RPNG_POOL_OUT])
+         free(pixels);
+      else
+         pool->buf[RPNG_POOL_OUT] = pixels;
+      pool->output_bytes = 0;
+   }
+}
+
+void rpng_pool_release(struct rpng_pool *pool)
+{
+   if (pool && pool->buf[RPNG_POOL_RING])
+   {
+      free(pool->buf[RPNG_POOL_OUT]);
+      free(pool->buf[RPNG_POOL_RING]);
+      pool->buf[RPNG_POOL_RING] = NULL;
+      st_pool_releases++;
+   }
+}
+#endif
 
 void image_texture_narrow_10bit(struct texture_image *img)
 {
@@ -501,6 +594,16 @@ static void st_set_path(unsigned i, void *ud, char *buf, size_t len)
       snprintf(buf, len, "missing.png");
    else
       snprintf(buf, len, "%u.png", 8 + i);
+}
+
+static void st_long_path(unsigned i, void *ud, char *buf, size_t len)
+{
+   unsigned *next = (unsigned*)ud;
+   CHECK(i == *next, "path callback out of order at %u", i);
+   (*next)++;
+   snprintf(buf, len, "%u.", 8 + i);
+   memset(buf + strlen(buf), 'x', len - strlen(buf) - 1);
+   buf[len - 1] = '\0';
 }
 
 static void st_abandon_import(void *owner, uint64_t done, uint64_t value)
@@ -1014,6 +1117,68 @@ int main(void)
    st_canvas_lease();
    st_still_recovery();
 
+   {
+      uint32_t pixels[2] = {0x00ffffffu, 0x7fffffffu};
+      struct texture_image imgs[2] = {{0}};
+      uint8_t *coverage;
+      unsigned i;
+      for (i = 0; i < 2; i++)
+      {
+         imgs[i].width = imgs[i].height = 1;
+         imgs[i].pixels = pixels + i;
+      }
+      coverage = gfx_menu_mask_pack(imgs, 2);
+      CHECK(coverage && coverage[0] == 0 && coverage[1] == 127
+            && pixels[1] == 0x7fffffffu, "pack white coverage in slot order");
+      free(coverage);
+      pixels[0] = 0;
+      coverage = gfx_menu_mask_pack(imgs, 2);
+      CHECK(!coverage, "transparent RGB matters when filtering a mask");
+      free(coverage);
+      imgs[1].height = 2;
+      CHECK(!gfx_menu_mask_size(imgs, 2), "mixed sizes require ordinary loads");
+      imgs[1].height = 1;
+      imgs[1].fp16 = true;
+      CHECK(!gfx_menu_mask_size(imgs, 2), "exclude wide formats");
+   }
+
+   {
+      uint32_t pixels[2] = {0xff123456u, 0xffabcdefu};
+      struct texture_image imgs[2] = {{0}};
+      gfx_surface_t *stills[2];
+      unsigned i, before = st_batches;
+      for (i = 0; i < 2; i++)
+      {
+         stills[i] = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+         imgs[i].width = imgs[i].height = 1;
+         imgs[i].pixels = pixels + i;
+      }
+      stills[1]->inflight = 1;
+      CHECK(!gfx_surface_submit_stills_now(stills, imgs, 2, NULL)
+            && st_batches == before && !stills[0]->handle,
+            "busy batch must not start");
+      stills[1]->inflight = 0;
+      st_load_fail = 1;
+      CHECK(gfx_surface_submit_stills_now(stills, imgs, 2, st_load_set) == 1
+            && st_sets == 1
+            && st_batches == before + 1 && !stills[0]->handle && stills[1]->handle
+            && imgs[0].pixels == pixels && imgs[1].pixels == pixels + 1,
+            "one handoff keeps the successful still and both caller buffers");
+      CHECK(!gfx_surface_submit_stills_now(stills, imgs, 2, NULL)
+            && st_batches == before + 1, "batch cannot replace live handles");
+      gfx_surface_free(stills[1]);
+      stills[1] = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+      CHECK(gfx_surface_submit_stills_now(stills, imgs, 2, st_load_set) == 2
+            && st_sets == 2 && st_batches == before + 2
+            && stills[0]->handle && stills[1]->handle
+            && stills[0]->handle != stills[1]->handle
+            && stills[0]->dims == VIDEO_SCALE_PACK(1, 1)
+            && stills[1]->texture_filter == TEXTURE_FILTER_LINEAR,
+            "a set yields distinct handles in one handoff");
+      gfx_surface_free(stills[1]);
+      gfx_surface_free(stills[0]);
+   }
+
    /* The immediate caller owns the descriptor and pixels on both paths. */
    {
       uint32_t pixels[4] = {0};
@@ -1267,6 +1432,18 @@ int main(void)
       for (i = 0; i < SET_N; i++)
          gfx_surface_free(slots[i]);
       CHECK(st_live == 0, "%d live after the set went", st_live);
+      memset(slots, 0, sizeof(slots));
+      calls = 0;
+      up = gfx_surface_submit_named(slots, SET_N, TEXTURE_FILTER_NEAREST,
+            st_long_path, &calls, true);
+      CHECK(up == SET_N && calls == SET_N, "long paths lost slots");
+      st_flush();
+      for (i = 0; i < SET_N; i++)
+      {
+         CHECK(slots[i] && VIDEO_SCALE_W(slots[i]->dims) == 8 + i,
+               "long path reached the wrong slot at %u", i);
+         gfx_surface_free(slots[i]);
+      }
    }
 
    /* A temporary descriptor may go away immediately. A replacement
@@ -1280,15 +1457,36 @@ int main(void)
             && s->payload == pixels, "first pixel buffer did not move");
       free(first);
       CHECK(gfx_surface_take_image(s, next) && !next->pixels
-            && s->next_img && s->next_img->width == 16,
+            && s->next_img == &s->frame.pending.img && s->next_img->width == 16,
             "queued replacement did not retain its descriptor");
       free(next);
+      CHECK(gfx_surface_submit_image(s, st_image(4))
+            && s->next_img != &s->frame.pending.img, "owned replacement");
+      next = st_image(16);
+      pixels = next->pixels;
+      CHECK(gfx_surface_take_image(s, next) && !next->pixels
+            && s->next_img == &s->frame.pending.img, "inline replacement");
+      free(next);
       st_flush();
+      CHECK(!s->next_img && s->payload == pixels, "replacement pixels copied");
       st_flush();
       CHECK(!s->inflight && !s->payload && VIDEO_SCALE_W(s->dims) == 16,
             "queued replacement did not complete");
       gfx_surface_free(s);
       CHECK(!st_live, "taken images leaked a texture");
+   }
+
+   /* Cancel while both the driver and the pending slot own pixels. */
+   {
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      struct texture_image *next = st_image(8);
+      CHECK(gfx_surface_submit_image(s, st_image(16)) && s->inflight
+            && gfx_surface_take_image(s, next) && !next->pixels
+            && s->next_img == &s->frame.pending.img, "pending cancellation");
+      free(next);
+      gfx_surface_free(s);
+      st_flush();
+      CHECK(!st_live, "cancelled replacement leaked a texture");
    }
 
    /* Single decodes keep only the pixels past the submit call. */
@@ -1301,14 +1499,119 @@ int main(void)
             "file submission did not transfer pixels");
       st_flush();
       CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
-            && s->inflight && s->payload == s->img.pixels
-            && s->payload_free == free, "buffer did not transfer pixels");
+            && s->inflight && s->payload && s->img.pixels
+            && s->payload_free, "buffer did not transfer pixels");
       st_flush();
       CHECK(!s->payload && VIDEO_SCALE_W(s->dims) == 16,
             "buffer upload did not complete");
       gfx_surface_free(s);
       CHECK(!st_live, "single uploads leaked a texture");
    }
+
+#ifdef HAVE_RPNG
+   {
+      unsigned decodes = st_pool_decodes, releases = st_pool_releases;
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      void *scratch, *pixels;
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && !s->png_pool, "single PNG retained a pool");
+      st_flush();
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->png_pool, "second PNG did not start a batch");
+      pixels = s->img.pixels;
+      CHECK(pixels && !s->png_pool->buf[RPNG_POOL_OUT],
+            "pending pixels already reusable");
+      st_flush();
+      CHECK(s->png_pool->buf[RPNG_POOL_OUT] == pixels,
+            "completed upload did not recycle pixels");
+      scratch = s->png_pool->buf[RPNG_POOL_RING];
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->inflight && s->payload && s->payload != scratch
+            && s->img.pixels == pixels && !s->png_pool->buf[RPNG_POOL_OUT]
+            && s->png_pool->buf[RPNG_POOL_RING] == scratch
+            && st_pool_decodes == decodes + 2, "PNG scratch was not reused");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "p", 1, true)
+            && s->next_img && s->next_img->pixels != pixels
+            && s->frame.pending.bytes == 1040
+            && s->png_pool->output_bytes == 1024
+            && s->png_pool->buf[RPNG_POOL_RING] == scratch,
+            "queued PNG disturbed active output");
+      CHECK(!gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "xx", 2, true)
+            && s->png_pool->output_bytes == 1024 && s->next_img
+            && s->frame.pending.bytes == 1040, "failed replacement lost sizes");
+      st_flush();
+      CHECK(s->inflight && !s->next_img && s->png_pool->output_bytes == 1040
+            && s->png_pool->buf[RPNG_POOL_OUT] == pixels,
+            "pending PNG did not take over");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->next_img && s->next_img->pixels == pixels,
+            "queued decode did not reuse completed output");
+      st_flush();
+      CHECK(s->inflight && s->img.pixels == pixels
+            && s->png_pool->output_bytes == 1024, "queued PNG handoff");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->next_img, "queued PNG before teardown");
+      pixels = s->next_img->pixels;
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->png_pool->buf[RPNG_POOL_OUT] == pixels
+            && s->png_pool->output_bytes == 1024, "superseded PNG not recycled");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->next_img && s->next_img->pixels == pixels,
+            "burst did not reuse skipped PNG");
+      st_flush();
+      CHECK(s->inflight && s->img.pixels == pixels, "burst lost latest PNG");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->next_img, "queued PNG on shutdown");
+      gfx_surface_free(s);
+      CHECK(st_pool_releases == releases + 1, "pending upload kept PNG scratch");
+      st_flush();
+      CHECK(!st_live, "pending PNG leaked its texture");
+   }
+#endif
+
+#ifdef HAVE_RBMP
+   {
+      uint8_t bmp[54 + 16 * 16 * 3] = { 'B', 'M', 54, 3 };
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      uint32_t *pixels;
+      bmp[10] = 54;
+      bmp[14] = 40;
+      bmp[18] = bmp[22] = 16;
+      bmp[26] = 1;
+      bmp[28] = 24;
+      CHECK(gfx_surface_submit_image(s, st_image(16)), "BMP seed");
+      st_flush();
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_BMP, bmp, sizeof(bmp), true)
+            && s->inflight && s->bmp, "BMP was not borrowed");
+      pixels = s->img.pixels;
+      st_flush();
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true),
+            "PNG after BMP");
+      st_flush();
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_BMP, bmp, sizeof(bmp), true)
+            && s->inflight && s->img.pixels == pixels, "BMP after PNG");
+      bmp[54] = 123;
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_BMP, bmp, sizeof(bmp), true)
+            && s->next_img && s->next_img->pixels != pixels
+            && s->next_img->pixels[240] != pixels[240], "BMP modified live pixels");
+      CHECK(!gfx_surface_submit_buffer(s, IMAGE_TYPE_BMP, bmp, 12, true)
+            && s->next_img && s->pending_type == IMAGE_TYPE_BMP,
+            "truncated BMP lost pending reply");
+      st_flush();
+      CHECK(s->inflight && s->img.pixels != pixels, "BMP replacement did not start");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_BMP, bmp, sizeof(bmp), true)
+            && s->next_img && s->next_img->pixels == pixels,
+            "queued BMP did not reuse completed pixels");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->pending_type != IMAGE_TYPE_BMP, "PNG did not supersede BMP");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_BMP, bmp, sizeof(bmp), true)
+            && s->next_img && s->next_img->pixels == pixels,
+            "BMP did not reuse skipped pixels");
+      gfx_surface_free(s);
+      st_flush();
+      CHECK(!st_live, "pending BMP leaked its texture");
+   }
+#endif
 
    /* 8. direct: the image goes up at once */
    st_async = 0;
@@ -1331,6 +1634,17 @@ int main(void)
       }
       {
          struct texture_image *img = st_image(16);
+         int loads = st_loads, updates = st_updates;
+         a = s->handle;
+         CHECK(gfx_surface_take_image(s, img) && !img->pixels
+               && s->handle == a && st_loads == loads
+               && st_updates == updates + 1 && st_live == 1,
+               "direct same-size still recreated its texture");
+         free(img);
+      }
+      {
+         struct texture_image *img = st_image(16);
+         st_refuse = 1;
          st_load_fail = 1;
          CHECK(!gfx_surface_take_image(s, img) && !img->pixels && st_live == 1,
                "failed load left ownership with the caller");
@@ -1339,6 +1653,28 @@ int main(void)
       gfx_surface_free(s);
       CHECK(st_live == 0, "%d textures live at the end", st_live);
    }
+
+#ifdef HAVE_RPNG
+   {
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      void *pixels;
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true),
+            "direct PNG submissions failed");
+      pixels = s->png_pool->buf[RPNG_POOL_OUT];
+      CHECK(pixels && !s->img.pixels, "direct upload retained pixels");
+      st_refuse = 1;
+      st_load_fail = 1;
+      CHECK(!gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->png_pool->buf[RPNG_POOL_OUT] == pixels,
+            "failed upload lost its PNG allocation");
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->png_pool->buf[RPNG_POOL_OUT] == pixels,
+            "retry did not return PNG pixels");
+      gfx_surface_free(s);
+      CHECK(!st_live, "direct PNG leaked a texture");
+   }
+#endif
 
    /* 9. planar: converted once from where the planes lie, the slot
     * never lent, the colour space the surface's */
@@ -1444,8 +1780,8 @@ int main(void)
       memset(s->slots[0], 0x55, IMAGE_PIXFMT_FRAME_SIZE(s->pixfmt, 4, 4));
       CHECK(gfx_surface_submit_planes_held(s, 1, &p, false)
             == GFX_SURFACE_SUBMIT_QUEUED, "leased planes not queued");
-      CHECK(s->planar.planes[0] == frame && s->planar.planes[1] == frame + 17
-            && s->planar.planes[2] == frame + 16 && s->planar.strides[1] == 8
+      CHECK(s->frame.planar.planes[0] == frame && s->frame.planar.planes[1] == frame + 17
+            && s->frame.planar.planes[2] == frame + 16 && s->frame.planar.strides[1] == 8
             && ((uint8_t*)s->slots[0])[0] == 0x55 && !s->rgb,
             "leased planes copied or lost padded chroma metadata");
       CHECK(gfx_surface_submit_planes_held(s, 1, &p, false)

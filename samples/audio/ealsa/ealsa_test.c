@@ -100,6 +100,40 @@ int main(void)
 
    config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_FLOAT;
 
+   {
+      microphone_driver_t *capture = &microphone_tinyalsa;
+      void *context = capture->init();
+      int16_t samples[32];
+      int pass;
+      ealsa_mock_reset(NULL);
+      config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_INT16;
+      h = capture->open_mic(context, "0,3", 48000, 32, &new_rate);
+      CHECK(h && new_rate == 48000, "mono capture open");
+      if (h)
+      {
+         for (pass = 0; pass < 2; pass++)
+         {
+            CHECK(capture->start_mic(context, h), "capture start");
+            CHECK(capture->bounded_device_read, "worker uses bounded PCM read");
+            CHECK(capture->read(context, h, samples, sizeof(samples)) == sizeof(samples)
+                  && samples[0] == 0 && samples[31] == 31, "capture PCM transfer");
+            ealsa_mock_inject_xruns(1, 0);
+            CHECK(!capture->read(context, h, samples, sizeof(samples)),
+                  "xrun returned without restarting on the reader");
+            if (!pass)
+               CHECK(capture->mic_alive(context, h) &&
+                     capture->read(context, h, samples, sizeof(samples)) == sizeof(samples),
+                     "control recovered capture after xrun");
+            CHECK(capture->stop_mic(context, h) && !capture->mic_alive(context, h),
+                  "capture stopped");
+         }
+         capture->close_mic(context, h);
+      }
+      capture->free(context);
+      CHECK(!ealsa_mock_open_fds(), "capture teardown");
+      config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_FLOAT;
+   }
+
    printf("embedded alsa:\n");
 
    CHECK(alsa_ready_timeout_ms(UINT64_MAX, 48000, 20, 200) == 200,
@@ -136,7 +170,8 @@ int main(void)
    ealsa_mock_reset(&c);
    config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_INT16;
    h = drv->init("0,0", 48000, 64, &new_rate);
-   CHECK(h && !drv->use_float(h) && ealsa_mock_format() == EALSA_FMT_S16_LE,
+   CHECK(h && !drv->use_float(h) && ealsa_mock_format() ==
+         (is_little_endian() ? EALSA_FMT_S16_LE : EALSA_FMT_S16_BE),
          "explicit Int16 request did not open an S16 PCM");
    if (h)
       drv->free(h);

@@ -125,7 +125,14 @@ bool path_is_valid(const char *path)
 bool path_mkdir(const char *dir) { (void)dir; return true; }
 void net_http_urlencode_full(char *dst, const char *src, size_t len)
 { strlcpy(dst, src, len); }
-void task_window_progress_cb(retro_task_t *task) { (void)task; }
+static bool saw_last_entry;
+void task_window_progress_cb(retro_task_t *task)
+{
+   if ((task_get_flags(task) & RETRO_TASK_FLG_FINISHED)
+         && task_get_progress(task) == 100 && task->title
+         && !strcmp(task->title, "Last"))
+      saw_last_entry = true;
+}
 
 static retro_atomic_int_t playlists_freed;
 playlist_parse_t *playlist_parse_begin(const playlist_config_t *config)
@@ -172,27 +179,16 @@ static void parent_callback(retro_task_t *task, void *task_data,
    retro_atomic_store_release_int(&parent_retired, 1);
 }
 
-static void parent_cleanup(retro_task_t *task)
-{
-   pl_thumb_handle_t *pl_thumb = (pl_thumb_handle_t*)task->state;
-   if (pl_thumb)
-      free_pl_thumb_handle(pl_thumb);
-   task->state = NULL;
-}
-
 static retro_task_t *push_entry(void)
 {
-   retro_task_t      *task     = task_init();
-   pl_thumb_handle_t *pl_thumb = (pl_thumb_handle_t*)calloc(1,
-         sizeof(*pl_thumb));
+   retro_task_t *task = pl_thumb_task_new("/tmp/pl_thumbnail_wait_test", "Lane System");
+   pl_thumb_handle_t *pl_thumb = (pl_thumb_handle_t*)task->state;
    gfx_thumbnail_path_data_t *pd = (gfx_thumbnail_path_data_t*)calloc(1,
          sizeof(*pd));
 
    strlcpy(pd->system,           "Lane System",  sizeof(pd->system));
    strlcpy(pd->content_img_full, "entry.png",    sizeof(pd->content_img_full));
    pl_thumb->thumbnail_path_data = pd;
-   pl_thumb->system              = strdup("Lane System");
-   pl_thumb->dir_thumbnails      = strdup("/tmp/pl_thumbnail_wait_test");
    pl_thumb->type_idx            = 1;
    pl_thumb->name_flags          = PLAYLIST_THUMBNAIL_FLAG_FULL_NAME;
    pl_thumb->status              = PL_THUMB_ITERATE_TYPE;
@@ -201,8 +197,7 @@ static retro_task_t *push_entry(void)
 
    task->handler  = task_pl_entry_thumbnail_download_handler;
    task->callback = parent_callback;
-   task->cleanup  = parent_cleanup;
-   task->state    = pl_thumb;
+   task->cleanup  = task_pl_thumb_free;
    task->flags   |= RETRO_TASK_FLG_MUTE;
 
    retro_atomic_store_release_int(&transfers_pushed, 0);
@@ -414,6 +409,7 @@ static void lane_batched(void)
    stub_thumbnails_resolve = false;
    CHECK(retro_atomic_load_acquire_int(&transfers_pushed) == 0,
          "%d transfers", retro_atomic_load_acquire_int(&transfers_pushed));
+   CHECK(saw_last_entry, "broken final row lost the last valid title");
    /* One a step was 1 + 5 a entry */
    CHECK(ticks < 200, "1000 entries took %u steps", ticks);
    if (failures == had)
@@ -422,8 +418,23 @@ static void lane_batched(void)
 
 extern char stub_entry_path[32];
 
+/* Inspect before the unthreaded queue runs its first pass. */
+static bool entry_ready(retro_task_t *task, void *data)
+{
+   pl_thumb_handle_t *handle = (pl_thumb_handle_t*)task->state;
+   bool muted = *(bool*)data;
+   if (task->handler != task_pl_entry_thumbnail_download_handler
+         || !!(task->flags & RETRO_TASK_FLG_MUTE) != muted)
+      return false;
+   return handle->status == PL_THUMB_ITERATE_TYPE
+         && (muted ? !task->title
+                   : task->title && !strcmp(task->title, "Entry"));
+}
+
 static void lane_entry_key(void)
 {
+   bool muted = true;
+   task_finder_data_t query;
    settings_t *settings = config_get_ptr();
    playlist_t *playlist = playlist_parse_end(playlist_parse_begin(NULL));
    task_queue_init(false, NULL);
@@ -446,6 +457,11 @@ static void lane_entry_key(void)
          "automatic download ignored backoff");
    CHECK(task_push_pl_entry_thumbnail_download("Lane", playlist, 0, true, false),
          "manual download blocked by backoff");
+   query.func     = entry_ready;
+   query.userdata = &muted;
+   CHECK(task_queue_find(&query), "muted entry not ready without a title");
+   muted = false;
+   CHECK(task_queue_find(&query), "manual entry missing initial content label");
    pl_thumb_resume = 0;
    playlist_free(playlist);
    stub_entry_path[0] = '\0';

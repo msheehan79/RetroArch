@@ -825,6 +825,10 @@ static uint8_t *read_whole(const char *path, size_t *len)
    return buf;
 }
 
+/* Alternate stepped files and direct memory across format, size,
+ * stride and HDR changes. One-shot files remain the fresh reference. */
+static rpng_encoder_t *reuse;
+
 /* Encodes src into path in one go (steps == 0) or one row a step,
  * returning the step count through *steps. */
 static bool encode_to(const char *path, const uint8_t *base, unsigned w,
@@ -840,19 +844,75 @@ static bool encode_to(const char *path, const uint8_t *base, unsigned w,
       r = rpng_save_image_stream_fmt(base, intf_s, w, h, pitch, fmt, hdr) ? 1 : -1;
    else
    {
-      rpng_encoder_t *e = rpng_encode_begin(base, intf_s, w, h, pitch, fmt, hdr);
+      rpng_encoder_t *e = rpng_encode_restart(reuse, base, intf_s, w, h,
+            pitch, fmt, w, h, hdr);
+      reuse = e;
       *steps = 0;
       if (e)
       {
          while ((r = rpng_encode_step(e, step_one_row, NULL)) == 0)
             (*steps)++;
          (*steps)++;
-         rpng_encode_free(e);
       }
    }
    intfstream_close(intf_s);
    free(intf_s);
    return r == 1;
+}
+
+/* Compare incremental thumbnail sampling to an explicitly packed image
+ * at the same fixed-point pixel centres. Exercise padding and both pitches. */
+static void test_thumbnail(const char *path, enum rpng_pixfmt fmt,
+      unsigned bpp, bool bottom_up)
+{
+   uint32_t src[20 * 11], packed[9 * 5];
+   unsigned x, y, steps;
+   int pitch = bottom_up ? -80 : 80;
+   const uint8_t *base = (const uint8_t*)src + (bottom_up ? 800 : 0);
+   size_t alen = 0, blen = 0;
+   uint8_t *a = NULL, *b = NULL;
+   intfstream_t *stream;
+   int result = -1;
+   for (x = 0; x < sizeof(src); x++)
+      ((uint8_t*)src)[x] = (uint8_t)(x * 37 + x / 11);
+   for (y = 0; y < 5; y++)
+   {
+      unsigned sy = (((11 << 15) / 5) + y * ((11 << 16) / 5)) >> 16;
+      for (x = 0; x < 9; x++)
+      {
+         unsigned sx = (((17 << 15) / 9) + x * ((17 << 16) / 9)) >> 16;
+         memcpy((uint8_t*)packed + (y * 9 + x) * bpp,
+               base + (int)sy * pitch + sx * bpp, bpp);
+      }
+   }
+   if (encode_to(path, (const uint8_t*)packed, 9, 5, 9 * bpp, fmt,
+            NULL, false, &steps))
+      a = read_whole(path, &alen);
+   stream = intfstream_open_file(path, RETRO_VFS_FILE_ACCESS_WRITE,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   if (stream)
+   {
+      rpng_encoder_t *enc = rpng_encode_begin_thumbnail(base, stream,
+            17, 11, pitch, fmt, 9, 5);
+      if (enc)
+      {
+         do
+            result = rpng_encode_step(enc, step_one_row, NULL);
+         while (result == 0);
+         rpng_encode_free(enc);
+      }
+      intfstream_close(stream);
+      free(stream);
+   }
+   if (result == 1)
+      b = read_whole(path, &blen);
+   if (!a || !b || alen != blen || memcmp(a, b, alen))
+   {
+      printf("[ERROR] thumbnail format %d pitch %d\n", fmt, pitch);
+      failures++;
+   }
+   free(a);
+   free(b);
 }
 
 /* The stepped encode writes exactly the file the one-go encode does,
@@ -890,6 +950,13 @@ static void test_stepped_identical(const char *path, enum rpng_pixfmt fmt,
       seed    = seed * 1664525u + 1013904223u;
       src[i]  = (uint8_t)((i / src_bpp) % 251 + ((seed >> 28) & 3));
    }
+   if (h == 5)
+   {
+      /* Identical black rows tie with None. Nonzero repeats choose Up. */
+      memset(src, 0, stride * 2);
+      memcpy(src + 3 * stride, src + 2 * stride, stride);
+      memcpy(src + 4 * stride, src + 2 * stride, stride);
+   }
    base  = bottom_up ? src + (size_t)(h - 1) * stride : src;
    pitch = bottom_up ? -(signed)stride : (signed)stride;
 
@@ -921,6 +988,59 @@ static void test_stepped_identical(const char *path, enum rpng_pixfmt fmt,
             (int)fmt, w, h, bottom_up ? "bottom-up" : "top-down",
             with_hdr ? " hdr" : "", steps);
 
+   /* A caller-owned memory stream may begin at a nonzero offset.
+    * Check exact capacity, a short IEND and a short final IDAT CRC. */
+   if (a && alen)
+   {
+      static const unsigned cuts[] = {0, 1, 13};
+      unsigned ci;
+      for (ci = 0; ci < sizeof(cuts) / sizeof(cuts[0]); ci++)
+      {
+         unsigned cut = cuts[ci];
+         int result = -1;
+         uint8_t *buf = (uint8_t*)malloc(alen + 2);
+         intfstream_t *stream;
+         if (!buf)
+         {
+            failures++;
+            break;
+         }
+         memset(buf, 0xa5, alen + 2);
+         stream = intfstream_open_memory(buf, RETRO_VFS_FILE_ACCESS_WRITE,
+               RETRO_VFS_FILE_ACCESS_HINT_NONE, alen + 1 - cut);
+         if (stream && intfstream_seek(stream, 1, SEEK_SET) == 0)
+         {
+            rpng_encoder_t *enc = rpng_encode_restart(cut ? NULL : reuse,
+                  base, stream, w, h, pitch, fmt, w, h, with_hdr ? &hdr : NULL);
+            if (!cut)
+               reuse = enc;
+            if (enc)
+            {
+               do
+                  result = rpng_encode_step(enc, step_one_row, NULL);
+               while (result == 0);
+               if (cut)
+                  rpng_encode_free(enc);
+            }
+         }
+         if (!stream || buf[0] != 0xa5 || buf[alen + 1 - cut] != 0xa5
+               || (cut ? result != -1 : (result != 1
+                     || intfstream_tell(stream) != (int64_t)alen + 1
+                     || memcmp(a, buf + 1, alen))))
+         {
+            printf("[ERROR] stepped memory output fmt %d %ux%u cut %u\n",
+                  fmt, w, h, cut);
+            failures++;
+         }
+         if (stream)
+         {
+            intfstream_close(stream);
+            free(stream);
+         }
+         free(buf);
+      }
+   }
+
    /* Memory output writes IDAT payloads straight into the result. */
    if (fmt == RPNG_PIXFMT_BGR24 || fmt == RPNG_PIXFMT_RGB48)
    {
@@ -937,6 +1057,24 @@ static void test_stepped_identical(const char *path, enum rpng_pixfmt fmt,
          failures++;
       }
       free(png);
+      if (fmt == RPNG_PIXFMT_BGR24 && !with_hdr)
+      {
+         size_t capacity = 0;
+         png = rpng_save_image_bgr24_prefixed(base, w, h, pitch,
+               13, &bytes, &capacity);
+         if (!png || !a || bytes != alen || capacity < 13 + alen
+               || memcmp(a, png + 13, alen))
+         {
+            printf("[ERROR] prefixed memory PNG differs from stream\n");
+            failures++;
+         }
+         free(png);
+         png = rpng_save_image_bgr24_prefixed(base, w, h, pitch,
+               (size_t)-1, &bytes, &capacity);
+         if (png || bytes || capacity)
+            failures++;
+         free(png);
+      }
    }
 
    /* Abandoned after a few rows: freed, no file left half-open */
@@ -1015,7 +1153,35 @@ int main(int argc, char *argv[])
    if (argc == 2)
       path = argv[1];
 
+   /* A row too large for the tagged deflate input must fail before
+    * allocating scratch rows or emitting the PNG signature. */
+   {
+      uint8_t buf[128] = {0};
+      intfstream_t *stream = intfstream_open_memory(buf, RETRO_VFS_FILE_ACCESS_WRITE,
+            RETRO_VFS_FILE_ACCESS_HINT_NONE, sizeof(buf));
+      rpng_encoder_t *enc = rpng_encode_begin(buf, stream, UINT32_MAX / 4 + 1,
+            1, 0, RPNG_PIXFMT_RGBA32, NULL);
+      if (!stream || enc || intfstream_tell(stream) != 0)
+      {
+         printf("[ERROR] oversized row accepted or wrote output\n");
+         failures++;
+      }
+      rpng_encode_free(enc);
+      if (stream)
+      {
+         intfstream_close(stream);
+         free(stream);
+      }
+   }
+
    printf("Writing temp PNG to: %s\n", path);
+
+   for (p = 0; p < 2; p++)
+   {
+      test_thumbnail(path, RPNG_PIXFMT_RGB565, 2, p != 0);
+      test_thumbnail(path, RPNG_PIXFMT_BGR24, 3, p != 0);
+      test_thumbnail(path, RPNG_PIXFMT_XRGB8888, 4, p != 0);
+   }
 
    pngcheck_probe();
    if (pngcheck_available)
@@ -1110,6 +1276,10 @@ int main(int argc, char *argv[])
       for (fi = 0; fi < sizeof(fmts) / sizeof(fmts[0]); fi++)
       {
          test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 1, 1, false, false);
+         test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 64, 1, false, false);
+         test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 21, 3, false, false);
+         test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 257, 5, false, false);
+         test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 257, 5, true, false);
          test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 37, 29, true, false);
          /* Several IDAT chunks, so chunk flushes fall between steps */
          test_stepped_identical(path, fmts[fi].fmt, fmts[fi].bpp, 640, 480, true, false);
@@ -1122,6 +1292,9 @@ int main(int argc, char *argv[])
    test_stepped_identical(path, RPNG_PIXFMT_BGR24, 3, 65537, 2, false, true);
    test_stepped_identical(path, RPNG_PIXFMT_RGB48, 6, 65537, 2, true, true);
    test_stepped_identical(path, RPNG_PIXFMT_RGBA32, 4, 65537, 2, true, false);
+   rpng_encode_free(reuse);
+   rpng_encode_cache_free();
+   reuse = NULL;
    test_rgba_borrow(path);
 
    /* Best-effort cleanup; not fatal if it fails. */

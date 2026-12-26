@@ -263,6 +263,25 @@ typedef struct runloop_console_save
    char save_root[DIR_MAX_LENGTH];
 } runloop_console_save_t;
 
+/* The legacy OSD shows 255 bytes; promotion to a widget accepts 1023. */
+#define RUNLOOP_NOTICE_CAPACITY 8
+struct runloop_notice
+{
+   char msg[1024];
+   size_t len;
+   unsigned duration;
+   unsigned priority;
+   enum message_queue_category category;
+};
+
+struct runloop_notices
+{
+   struct runloop_notice *entries;
+   /* Active indices form a max-heap. The unused tail holds free indices. */
+   uint8_t order[RUNLOOP_NOTICE_CAPACITY];
+   unsigned count;
+};
+
 struct runloop
 {
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
@@ -371,7 +390,7 @@ struct runloop
    struct subsystem_paths *subsystem_fullpaths;
    struct retro_subsystem_info subsystem_data[SUBSYSTEM_MAX_SUBSYSTEMS];
    struct retro_callbacks retro_ctx;                     /* ptr alignment */
-   msg_queue_t msg_queue;                                /* ptr alignment */
+   struct runloop_notices notices;
    /* Messages pushed off the main thread wait here until the main
     * thread's iterate drains them: the push itself renders widgets and
     * reads settings, which are the main thread's. A lock-free stack -
@@ -415,7 +434,6 @@ struct runloop
    dylib_t secondary_lib_handle;                         /* ptr alignment */
 #endif
 #endif
-   size_t msg_queue_size;
    /* The thread runloop_msg_queue_init() ran on: everything else is a
     * worker to the message push. */
    uintptr_t msg_queue_main_id;
@@ -488,6 +506,8 @@ struct runloop
 
    bool perfcnt_enable;
    bool paused_hotkey;
+   /* runloop_sync_vsync_outruns(), as the rates were last set */
+   bool vsync_outruns;
 
    /* content_closing: true while the core is being torn down, from
     * the first step of closing until the last.
@@ -902,6 +922,20 @@ static INLINE bool runloop_sync_audio_exact(float display_hz,
                   max_timing_skew, true) & RUNLOOP_SYNC_EXACT_RATE) != 0;
 }
 
+/* Whether vsync is kept but cannot hold the content to its rate: the
+ * display presents faster than the content runs, by more than the skew
+ * audio follows - 59.73 fps on a 144 Hz panel. Each present returns
+ * within a refresh, so a blocking audio write is all that holds the
+ * core, and it lets go a device period at a time. */
+static INLINE bool runloop_sync_vsync_outruns(float display_hz,
+      float input_fps, float multiple, float max_timing_skew, bool vrr)
+{
+   if ((input_fps <= 0.0f) || (display_hz <= 0.0f) || (multiple <= 0.0f))
+      return false;
+   return runloop_sync_plan_for(display_hz, input_fps, multiple,
+         max_timing_skew, vrr) == RUNLOOP_SYNC_VSYNC_HOLDS;
+}
+
 /* Everything the pace decision reads, gathered once per iteration into
  * one word. Each bit is one fact about this iteration, named for what
  * it means rather than where it lives: fast-forward is NONBLOCKING
@@ -938,9 +972,12 @@ enum runloop_pace_fact
    PACE_FACT_DRIVER_PACING_MISSING = (1 << 20),/* Driver Pacing is on, but
                                              the driver has no backend
                                              that took it */
-   PACE_FACT_DUPE_SKIP       = (1 << 21)  /* Skip Duplicate Frames is
+   PACE_FACT_DUPE_SKIP       = (1 << 21), /* Skip Duplicate Frames is
                                              leaving the core's repeats
                                              unpresented */
+   PACE_FACT_AUDIO_PERIOD    = (1 << 23), /* synchronous, rate-controlled pump */
+   PACE_FACT_VSYNC_OUTRUNS   = (1 << 22)  /* runloop_sync_vsync_outruns(),
+                                             with audio that blocks */
 };
 
 typedef unsigned runloop_pace_facts_t;
@@ -1029,6 +1066,41 @@ static INLINE bool runloop_pace_dupe_skip_engages(runloop_pace_facts_t f,
                      | RUNLOOP_PACE_TIMER | RUNLOOP_PACE_NOWINDOW));
 }
 
+/* VSync on a display that outruns the content holds nothing, and the
+ * audio write that does lets the core go a device period at a time - a
+ * frame's worth at a 64 ms latency - so frames reach the display
+ * unevenly. The timer holds the content's period there and rate
+ * control keeps the fill off the write; without rate control the timer
+ * and the device would be two clocks, and audio is left to hold. */
+static INLINE bool runloop_pace_outrun_engages(runloop_pace_facts_t f,
+      unsigned pace)
+{
+   return    (f & PACE_FACT_VSYNC_OUTRUNS)
+          && (f & PACE_FACT_RATE_CONTROL)
+          && (f & PACE_FACT_CORE_RAN)
+          && !(f & PACE_FACT_FASTMOTION)
+          && !(f & PACE_FACT_PAUSED)
+          && !(f & PACE_FACT_MENU_ALIVE)
+          && !(f & PACE_FACT_SCANLINE_SYNC)
+          && !(f & PACE_FACT_DRIVER_PACING)
+          && (pace & ~RUNLOOP_PACE_AUDIO) == RUNLOOP_PACE_VSYNC;
+}
+
+/* A shared endpoint releases whole periods at once. When the write
+ * alone holds the loop it can alternate one and two periods per frame.
+ * Meter the frames at the rate fed to the resampler while rate control
+ * keeps the queue clear of the blocking point. */
+static INLINE bool runloop_pace_audio_period(runloop_pace_facts_t f,
+      unsigned pace)
+{
+   return pace == RUNLOOP_PACE_AUDIO
+      && (f & PACE_FACT_AUDIO_PERIOD)
+      && (f & PACE_FACT_RATE_CONTROL)
+      && (f & PACE_FACT_CORE_RAN)
+      && !(f & (PACE_FACT_FASTMOTION | PACE_FACT_NONBLOCKING
+              | PACE_FACT_PAUSED | PACE_FACT_MENU_ALIVE | PACE_FACT_VRR));
+}
+
 static INLINE unsigned runloop_pace_sources(runloop_pace_facts_t f)
 {
    unsigned pace = RUNLOOP_PACE_NONE;
@@ -1100,9 +1172,13 @@ static INLINE unsigned runloop_pace_decide(runloop_pace_facts_t f)
             (f & PACE_FACT_SCANLINE_SYNC) != 0,
             (f & PACE_FACT_RATE_CONTROL)  != 0))
       pace |= RUNLOOP_PACE_TIMER;
+   else if (runloop_pace_audio_period(f, pace))
+      pace |= RUNLOOP_PACE_TIMER;
    else if (runloop_pace_driver_fallback(f, pace))
       pace |= RUNLOOP_PACE_TIMER;
    else if (runloop_pace_dupe_skip_engages(f, pace))
+      pace |= RUNLOOP_PACE_TIMER;
+   else if (runloop_pace_outrun_engages(f, pace))
       pace |= RUNLOOP_PACE_TIMER;
    return pace;
 }
@@ -1143,6 +1219,15 @@ void runloop_frame_work_set(unsigned bit, bool on);
 void runloop_msg_queue_drain_deferred(void);
 
 RETRO_BEGIN_DECLS
+
+bool runloop_notices_init(struct runloop_notices *notices);
+void runloop_notices_deinit(struct runloop_notices *notices);
+/* Borrowed until the next push or teardown. A frame consumes one unit
+ * of duration; a widget takes the whole notice in a single call. */
+const struct runloop_notice *runloop_notice_take(struct runloop_notices *notices,
+      bool whole);
+const char *runloop_notice_frame(struct runloop_notices *notices);
+
 
 void runloop_path_fill_names(void);
 
@@ -1423,7 +1508,7 @@ void runloop_state_free(runloop_state_t *runloop_st);
 
 void runloop_path_set_redirect(settings_t *settings, const char *a, const char *b);
 
-void runloop_path_set_special(char **argv, unsigned num_content);
+void runloop_path_set_special(const char *const *argv, unsigned num_content);
 
 void runloop_path_set_session_names(const char *const *roms,
       unsigned count);

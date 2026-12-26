@@ -1230,6 +1230,42 @@ static void test_idle_title_cleanup(void)
    task_queue_deinit();
 }
 
+/* Draining the stack must not release a slot while a reader still
+ * pins its string. Only the overflow string needs a heap node. */
+static void test_string_slots(void)
+{
+   unsigned round, i;
+   char *held[TASK_STR_SLOTS + 1];
+   task_queue_init(true, NULL);
+   for (round = 0; round < 2; round++)
+   {
+      int e = task_ep_enter();
+      fail_allocation = 2;
+      for (i = 0; i < TASK_STR_SLOTS + 1; i++)
+      {
+         held[i] = strdup("held");
+         assert(held[i]);
+         task_str_retire(held[i]);
+         if (i == TASK_STR_SLOTS - 1)
+         {
+            assert(fail_allocation == 2);
+            task_ep_advance();
+         }
+      }
+      assert(fail_allocation == 1);
+      fail_allocation = 0;
+      task_ep_advance();
+      for (i = 0; i < TASK_STR_SLOTS + 1; i++)
+         assert(!strcmp(held[i], "held"));
+      task_ep_leave(e);
+      task_ep_advance();
+      task_ep_advance();
+      for (i = 0; i < TASK_STR_SLOTS; i++)
+         assert(!retro_atomic_load_acquire_ptr(&task_str_slots[i].s));
+   }
+   task_queue_deinit();
+}
+
 static void test_delayed_cleanup(void)
 {
    task_queue_init(true, NULL);
@@ -1465,6 +1501,25 @@ int main(void)
    free_snapshot(&snapshot);
    sthread_join(thread);
 
+   {
+      char buf[sizeof("replacement title")];
+      assert(task_get_progress_snapshot_buffered(&task, &snapshot,
+               buf, sizeof(buf)));
+      assert(snapshot.title == buf && !strcmp(buf, "replacement title"));
+      assert(!strcmp(snapshot.error, "replacement error"));
+      free(snapshot.error);
+      assert(task_get_progress_snapshot_buffered(&task, &snapshot,
+               buf, sizeof(buf) - 1));
+      assert(snapshot.title != buf && !strcmp(snapshot.title, "replacement title"));
+      free_snapshot(&snapshot);
+      /* Only the error needs an allocation. Failure must not free buf. */
+      fail_allocation = 1;
+      assert(!task_get_progress_snapshot_buffered(&task, &snapshot,
+               buf, sizeof(buf)));
+      assert(!snapshot.title && !snapshot.error && !snapshot.title_len);
+      assert(snapshot.flags & RETRO_TASK_FLG_FINISHED);
+   }
+
    for (i = 1; i <= 2; i++)
    {
       fail_allocation = i;
@@ -1542,6 +1597,7 @@ int main(void)
    test_live_unlink();
    test_finished_runs();
    test_idle_title_cleanup();
+   test_string_slots();
    test_delayed_cleanup();
 #endif
    test_finished_batches();

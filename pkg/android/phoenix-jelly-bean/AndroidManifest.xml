@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
@@ -56,6 +58,11 @@
                 <action android:name="com.retroarch.QUERY_INSTALLED_CORES" />
             </intent-filter>
         </receiver>
+      <provider
+        android:name="com.retroarch.browser.provider.QrImageProvider"
+        android:authorities="${applicationId}.qr"
+        android:exported="false"
+        android:grantUriPermissions="true" />
       <provider
         android:name="com.retroarch.browser.provider.RetroDocumentsProvider"
         android:authorities="${applicationId}.documents"

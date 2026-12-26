@@ -1080,6 +1080,7 @@
 #ifdef HAVE_XMB
 #define DEFAULT_XMB_VERTICAL_FADE_FACTOR           100
 #define DEFAULT_XMB_SHOW_HORIZONTAL_LIST           true
+#define DEFAULT_XMB_SUBMENU_BACKGROUND_ICONS        true
 #define DEFAULT_XMB_SHOW_TITLE_HEADER              true
 #define DEFAULT_XMB_TITLE_ICONS                    true
 #define DEFAULT_XMB_ENTRY_ICONS                    true
@@ -1726,6 +1727,10 @@
  * Cores whose states are too large or not deterministic enough to
  * rewind on play lockstep whatever this says. */
 #define DEFAULT_NETPLAY_LOCKSTEP false
+
+/* Netplay carries the link cable of cores that have one: each player runs
+ * a console of their own. */
+#define DEFAULT_NETPLAY_LINK false
 
 /* Allow connections in slave mode */
 #define DEFAULT_NETPLAY_ALLOW_SLAVES true
@@ -2412,6 +2417,10 @@
 #define DEFAULT_AI_SERVICE_ENABLE false
 
 #define DEFAULT_AI_SERVICE_PAUSE false
+
+/* Serve the NFC reader of a core from a physical one while no tag file
+ * is placed */
+#define DEFAULT_NFC_HARDWARE_READER false
 
 #define DEFAULT_AI_SERVICE_MODE 1
 

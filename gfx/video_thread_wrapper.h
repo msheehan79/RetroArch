@@ -153,7 +153,7 @@ typedef struct thread_packet
       struct
       {
          unsigned index;
-         float x, y, w, h;
+         float x, y, w, h, radians;
       } rect;
 
       struct
@@ -403,13 +403,14 @@ enum video_thread_vp_slot
 
 /* frame.lent when the loan is the spare buffer rather than a ring slot */
 #define VIDEO_THREAD_LEND_SPARE 2
-/* Frame buffers the slots and the spare are taken from: the two host
- * buffers init makes, the driver's frame memory, and host buffers made
- * when every other one is in use */
+/* Pool for the two slots and spare, including host fallbacks when
+ * driver buffers are unavailable or still in flight. */
 #define VIDEO_THREAD_FRAME_MEM 8
 /* Driver frame memory taken at once: the slots, the spare, and enough
  * besides for the frames the GPU may still be reading */
 #define VIDEO_THREAD_FRAME_MEM_DRIVER 5
+/* Bytes in a slot buffer that stands for one until a frame needs it */
+#define VIDEO_THREAD_FRAME_MEM_TOKEN 64
 
 /* The frame ring's bookkeeping, one word: the slot the video thread
  * claims next, how many filled slots wait for it, and whether it is
@@ -900,8 +901,10 @@ typedef struct thread_video
          size_t size;
          uintptr_t id;
          retro_atomic_int_t busy;
+         uint32_t pixels_id; /* what ptr holds: frame_pixels_id */
          bool cached;
       } mem[VIDEO_THREAD_FRAME_MEM];
+      uint32_t pixels_id;    /* the last one given; main thread */
       /* Skipped stock loan: signed pool index + 1, or an idle/consumed
        * state. A negative index reserves the buffer for the worker. */
       retro_atomic_int_t stock_loan;
@@ -925,10 +928,17 @@ typedef struct thread_video
        * place, which a copy into it is padded to; set with the main
        * thread waiting on the video thread */
       unsigned pitch_align;
-      /* Bytes allocated for each slot buffer at thread_init, from the
-       * core's declared maximum geometry. A core that hands over a
-       * larger frame than it declared is clamped to this. */
+      /* Bytes a slot buffer has for a frame, from the core's declared
+       * maximum geometry. A core that hands over a larger frame than it
+       * declared is clamped to this. */
       size_t   buffer_size;
+      /* The core renders with a hardware context, so its frames are not
+       * in the slots: these start with VIDEO_THREAD_FRAME_MEM_TOKEN
+       * bytes, never written, and the driver is asked for no frame
+       * memory. A frame it does hand over in memory takes a buffer of
+       * buffer_size bytes then, as any slot whose buffer is not
+       * writable does. Set at thread_init. */
+      bool     hw_token_slots;
       /* Main thread: buffer_size / current bytes per pixel. */
       size_t   pixel_capacity;
       struct video_thread_frame_slot
@@ -1374,9 +1384,15 @@ void video_thread_invalidate_hw_render_cache(void *data);
  * record yet, and -2 when the driver has no recording reader, for the
  * caller to use read_viewport(). Starts the readbacks on first use and
  * again at a new output size or format. Viewport changes are scaled and
- * letterboxed by the worker. */
+ * letterboxed by the worker. *frame is good until the next call, or with
+ * @lend for as long as it is lent. */
 int video_thread_record_take(void *data, unsigned dims, bool bgrx,
-      const uint8_t **frame, bool *bottom_up);
+      bool lend, const uint8_t **frame, bool *bottom_up);
+/* Lends the frame last taken. False when none can be spared: its
+ * recorder is too far behind, and is to copy it. A lent one outlives the
+ * wrapper if it has to. Main thread. */
+struct record_video_lease;
+bool video_thread_record_lend(void *data, struct record_video_lease *lease);
 /* Whether video_thread_record_take() reads back on the video thread,
  * in either format, rather than returning -2. Main thread. */
 bool video_thread_record_has_reader(void *data);

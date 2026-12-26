@@ -17,6 +17,7 @@
 #define __MENU_DIRWALK_H
 
 #include <stdlib.h>
+#include <string.h>
 #include <boolean.h>
 
 #include <stdint.h>
@@ -80,8 +81,15 @@ enum menu_dirwalk_tag
    MENU_DIRWALK_TAG_PLAYLIST_MANAGER,
    MENU_DIRWALK_TAG_PL_THUMBNAILS,
    MENU_DIRWALK_TAG_CORES,
-   MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE /* accepts one borrowed preview */
+   MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE, /* accepts one borrowed preview */
+   MENU_DIRWALK_TAG_DIRECTORIES /* progressive directory picker or scan */
 };
+
+static INLINE bool menu_dirwalk_progressive(unsigned tag)
+{
+   return tag == MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE
+         || tag == MENU_DIRWALK_TAG_DIRECTORIES;
+}
 
 enum menu_dirwalk_sort
 {
@@ -132,7 +140,7 @@ enum menu_dirwalk_status menu_dirwalk_request_names(const char *dir,
 
 /* Merge the core directory and optional package directories into a
  * zero-initialized result. Sort by type and full path across packages. */
-void menu_dirwalk_read_core_packages(const char *dir, const char *ext, bool hidden,
+bool menu_dirwalk_read_core_packages(const char *dir, const char *ext, bool hidden,
       void (*packages)(void (*visit)(const char*, void*), void*),
       struct menu_string_store **strings, struct menu_dirwalk_names *out);
 
@@ -142,27 +150,38 @@ bool menu_dirwalk_read_names(const char *dir, bool include_hidden,
       bool horizontal_playlists, struct menu_string_store **strings,
       struct menu_dirwalk_names *out);
 
-/* Each name can be detached by the final consumer. Preview rows borrow
- * the same immutable name bytes as the worker's rows. */
+/* Names live in the list store. Preview
+ * rows borrow the worker's immutable names until the task completes. */
 struct menu_dirwalk_entry
 {
    char *name;
-   union
-   {
-      int64_t stat;
-      size_t extension;
-   } key;
-   unsigned prefix : 31;
+   uint32_t key; /* extension offset or inline file size/timestamp */
+   unsigned prefix : 26;
+   unsigned wide_stat : 1;
+   unsigned type : 4;
    unsigned has_stat : 1;
-   int type;
 };
+
+/* Only out-of-range keys need extra storage immediately before the name.
+ * Pool addresses need not be aligned. Only call when has_stat is set. */
+static INLINE int64_t menu_dirwalk_stat(const struct menu_dirwalk_entry *row)
+{
+   int64_t key;
+   if (!row->wide_stat)
+      return row->key;
+   memcpy(&key, row->name - sizeof(key), sizeof(key));
+   return key;
+}
 
 struct menu_dirwalk_list
 {
+   struct menu_string_store *strings;
    struct menu_dirwalk_entry *rows;
    size_t size, capacity;
    unsigned prefix;
    bool by_extension;
+   unsigned preview_skipped;
+   const uint8_t *search; /* packed term lengths and bytes */
 };
 
 void menu_dirwalk_list_free(struct menu_dirwalk_list *list);
@@ -202,6 +221,16 @@ enum menu_dirwalk_status menu_dirwalk_request(
       enum menu_dirwalk_sort sort_mode, unsigned tag,
       struct menu_dirwalk_list **out_list);
 
+/* Filter before allocating rows. A pending unfiltered walk remains
+ * usable when search terms are added during enumeration. */
+struct menu_search_terms;
+enum menu_dirwalk_status menu_dirwalk_request_search(
+      const char *dir, const char *ext,
+      bool include_dirs, bool include_hidden, bool include_compressed,
+      enum menu_dirwalk_sort sort_mode, unsigned tag,
+      struct menu_dirwalk_list **out_list,
+      const struct menu_search_terms *search);
+
 /* Read an archive listing into the caller's empty header. Larger
  * sorts move to a task. Repeating a pending request polls or consumes
  * its result without reading the archive again. DONE transfers the
@@ -210,7 +239,7 @@ enum menu_dirwalk_status menu_dirwalk_request_listing(
       const char *dir, const char *ext,
       enum menu_dirwalk_sort sort_mode, unsigned tag,
       bool (*read_list)(struct menu_dirwalk_list*, const char*, const char*),
-      struct menu_dirwalk_list *out);
+      struct menu_dirwalk_list *out, const struct menu_search_terms *search);
 
 /**
  * menu_dirwalk_cancel:

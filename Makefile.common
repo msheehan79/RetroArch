@@ -250,6 +250,7 @@ OBJ += frontend/frontend_driver.o \
        core_instance.o \
        core_session.o \
        calendar_time.o \
+       nfc/nfc_reader.o \
        ui/ui_companion_driver.o \
        camera/camera_driver.o \
        record/record_driver.o \
@@ -344,6 +345,9 @@ OBJ += \
        gfx/video_driver.o \
        gfx/common/video_mode_select.o \
        gfx/video_views.o \
+       gfx/common/hdr_readback.o \
+       gfx/video_session_hw.o \
+       gfx/video_session_vulkan.o \
        gfx/video_screen_prefs.o \
        gfx/gfx_display.o \
        gfx/gfx_animation.o \
@@ -732,6 +736,9 @@ ifeq ($(HAVE_STDIN_CMD), 1)
 endif
 
 ifeq ($(HAVE_EMSCRIPTEN), 1)
+   ifeq ($(HAVE_MICROPHONE), 1)
+      OBJ += audio/drivers/web_microphone.o
+   endif
    OBJ += frontend/drivers/platform_emscripten.o \
           input/drivers/rwebinput_input.o \
           input/drivers_joypad/rwebpad_joypad.o \
@@ -1335,11 +1342,9 @@ ifeq ($(HAVE_SWITCH), 1)
    ifeq ($(HAVE_VULKAN), 1)
       OBJ += gfx/drivers_context/switch_vk_ctx.o
    endif
-   ifeq ($(TARGET), retroarch_switch)
-      ifeq ($(HAVE_DEKO3D), 1)
-         DEFINES += -DHAVE_DEKO3D
-         OBJ += gfx/drivers/deko3d.o
-      endif
+   ifeq ($(HAVE_DEKO3D), 1)
+      DEFINES += -DHAVE_DEKO3D
+      OBJ += gfx/drivers/deko3d.o
    endif
    OBJ += audio/drivers/switch_audio.o \
           input/drivers/switch_input.o \
@@ -1794,7 +1799,8 @@ ifeq ($(HAVE_METAL), 1)
    # it with a per-file -fobjc-arc override â€” ARC is the preferred mode
    # for the standalone object â€” but the griffin_objc.m unity TU may
    # compile it either way depending on the Xcode configuration.
-   OBJ += gfx/drivers/metal.o
+   OBJ += gfx/drivers/metal.o \
+          gfx/video_session_metal.o
    ifeq ($(HAVE_AVF), 1)
       OBJ += record/record_gpu_queue.o \
              record/record_audio_queue.o \
@@ -2235,6 +2241,10 @@ endif
 ifeq ($(HAVE_HLSL),1)
    DEFINES += -DHAVE_HLSL
    OBJ += gfx/drivers/d3d9hlsl.o
+   # Its precompiled programs, where no later Direct3D brings the catalog
+   ifeq ($(findstring 1, $(HAVE_D3D10) $(HAVE_D3D11) $(HAVE_D3D12)),)
+      OBJ += gfx/common/d3d_builtin.o
+   endif
 endif
 
 ifeq ($(HAVE_SLANG),1)
@@ -2251,6 +2261,11 @@ ifeq ($(HAVE_RSLC),1)
    OBJ += $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_front.o \
           $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_ir.o \
           $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_emit.o
+   # Metal's binary shader format, for the Metal driver
+   ifeq ($(HAVE_METAL),1)
+      DEFINES += -DRSLC_AIR
+      OBJ += $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_air.o
+   endif
 endif
 
 ifeq ($(HAVE_SHADERS_COMMON), 1)
@@ -2263,7 +2278,6 @@ ifeq ($(HAVE_VIDEO_WINDOWS), 1)
 endif
 
 ifeq ($(HAVE_OPENXR), 1)
-   NEED_CXX_LINKER = 1
    DEFINES += -DHAVE_OPENXR
    OBJ += gfx/common/openxr.o \
           gfx/video_xr.o \
@@ -2284,42 +2298,12 @@ ifeq ($(HAVE_OPENXR), 1)
       endif
    endif
    ifneq ($(findstring Win32,$(OS)),)
-      DEFINES += -DXR_OS_WINDOWS -DXR_USE_PLATFORM_WIN32
-   else ifneq ($(findstring Darwin,$(OS)),)
-      DEFINES += -DXR_OS_APPLE
-   else
-      DEFINES += -DXR_OS_LINUX
+      DEFINES += -DXR_USE_PLATFORM_WIN32
    endif
 
-   INCLUDE_DIRS += \
-      -I$(DEPS_DIR)/openxr/include \
-      -I$(DEPS_DIR)/openxr/src \
-      -I$(DEPS_DIR)/openxr/src/common \
-      -I$(DEPS_DIR)/openxr/src/loader
-
-   # Vendored Khronos OpenXR loader, built from the tree like every other
-   # dependency.  The Android-only pieces (android_utilities,
-   #) are pulled in by griffin on Android instead.
-   OPENXR_SOURCES := \
-      $(DEPS_DIR)/openxr/src/common/object_info.cpp \
-      $(DEPS_DIR)/openxr/src/common/filesystem_utils.cpp \
-      $(DEPS_DIR)/openxr/src/loader/api_layer_interface.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_core.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_init_data.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_json.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_instance.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_logger.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_logger_recorders.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_properties.cpp \
-      $(DEPS_DIR)/openxr/src/loader/manifest_file.cpp \
-      $(DEPS_DIR)/openxr/src/loader/runtime_interface.cpp \
-      $(DEPS_DIR)/openxr/src/loader/xr_generated_loader.cpp
-
-   OBJ += $(OPENXR_SOURCES:.cpp=.o)
-   OBJ += $(DEPS_DIR)/openxr/src/xr_generated_dispatch_table_core.o
-
-   # The vendored loader is C++17 and built without exceptions.
-   $(addprefix $(OBJDIR)/,$(OPENXR_SOURCES:.cpp=.o)): CXXFLAGS += -std=gnu++17 -fno-exceptions
+   # The OpenXR loader, built from the tree like every other dependency.
+   INCLUDE_DIRS += -I$(DEPS_DIR)/openxr/include
+   OBJ += $(DEPS_DIR)/openxr/src/openxr_loader.o
 endif
 
 # glslang and SPIRV-Cross are the system's, and only when configure
@@ -2610,6 +2594,11 @@ else
 endif
 endif
 
+ifeq ($(HAVE_NFC_LINUX), 1)
+   DEFINES += -DHAVE_NFC_LINUX
+   OBJ += nfc/drivers/nfc_linux.o
+endif
+
 ifeq ($(HAVE_CDROM), 1)
    ifeq ($(CDROM_DEBUG), 1)
       DEFINES += -DCDROM_DEBUG
@@ -2635,6 +2624,15 @@ endif
 ifeq ($(HAVE_RDDS), 1)
    DEFINES += -DHAVE_RDDS
    OBJ += $(LIBRETRO_COMM_DIR)/formats/dds/rdds.o
+endif
+
+ifeq ($(HAVE_RQR), 1)
+   DEFINES += -DHAVE_RQR
+   ifeq ($(HAVE_MENU), 1)
+      OBJ += menu/menu_qr.o
+   endif
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/qr/rqr.o \
+          $(LIBRETRO_COMM_DIR)/formats/qr/rqr_scan.o gfx/gfx_display_qr.o
 endif
 
 ifeq ($(HAVE_RPNG), 1)
@@ -3029,6 +3027,8 @@ ifeq ($(HAVE_NETWORKING), 1)
    DEFINES += -DHAVE_NETWORK_CMD
    OBJ += \
 	  network/netplay/netplay_frontend.o \
+	  network/netplay/netplay_link.o \
+	  $(LIBRETRO_COMM_DIR)/link/link_net.o \
 	  network/netplay/netplay_room_parse.o
 
    # RetroAchievements
@@ -3269,7 +3269,7 @@ ifeq ($(HAVE_COCOA), 1)
    ifeq ($(HAVE_RETROARCH_PLAYLIST_MANAGER), 1)
       OBJ += ui/drivers/cocoa/RetroArchPlaylistManager.o
    endif
-   LIBS += -framework Cocoa -framework AppKit -framework Foundation
+   LIBS += -framework Cocoa -framework AppKit -framework Foundation -framework ApplicationServices
 
    ifeq ($(HAVE_OPENGL), 1)
            DEFINES += -DGL_SILENCE_DEPRECATION

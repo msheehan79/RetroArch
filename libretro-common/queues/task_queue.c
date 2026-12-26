@@ -1213,9 +1213,12 @@ static unsigned retro_task_threaded_due_main(retro_task_t *task,
       retro_time_t *now);
 
 /* The running tasks gather() reports on after dropping running_lock;
- * main thread only, grown as needed and freed at deinit. */
-static retro_task_t **task_report    = NULL;
-static size_t         task_report_cap = 0;
+ * main thread only. Keep the first batch off the heap. The array
+ * is refilled each pass, so growth need not copy the initial slots. */
+#define TASK_REPORT_INITIAL 8
+static retro_task_t  *task_report_initial[TASK_REPORT_INITIAL];
+static retro_task_t **task_report     = task_report_initial;
+static size_t         task_report_cap = TASK_REPORT_INITIAL;
 
 static void retro_task_threaded_gather(void)
 {
@@ -1250,12 +1253,14 @@ static void retro_task_threaded_gather(void)
       if (want > task_report_cap && want <= (size_t)-1 / sizeof(*task_report))
       {
          retro_task_t **grown;
-         size_t cap = task_report_cap ? task_report_cap : 8;
-         if (task_report_cap && cap <= (size_t)-1 / sizeof(*grown) / 2)
+         size_t cap = task_report_cap;
+         if (cap <= (size_t)-1 / sizeof(*grown) / 2)
             cap *= 2;
          if (cap < want)
             cap = want;
-         grown = (retro_task_t**)realloc(task_report, cap * sizeof(*grown));
+         grown = (retro_task_t**)realloc(
+               task_report == task_report_initial ? NULL : task_report,
+               cap * sizeof(*grown));
          if (grown)
          {
             task_report     = grown;
@@ -2071,9 +2076,10 @@ static void retro_task_threaded_deinit(void)
    worker_thread   = NULL;
    worker_self     = NULL;
 
-   free(task_report);
-   task_report     = NULL;
-   task_report_cap = 0;
+   if (task_report != task_report_initial)
+      free(task_report);
+   task_report     = task_report_initial;
+   task_report_cap = TASK_REPORT_INITIAL;
 }
 
 static struct retro_task_impl impl_threaded = {
@@ -2157,16 +2163,46 @@ static void task_ep_leave(int e)
 struct task_str_node
 {
    struct task_str_node *next;
-   char                 *s;
+   retro_atomic_ptr_t    s;
 };
+/* A non-NULL string reserves the slot through both the published
+ * stack and the reader grace period. Never reset slots on a switch. */
+#define TASK_STR_SLOTS 8
+static struct task_str_node task_str_slots[TASK_STR_SLOTS];
 static retro_atomic_ptr_t    task_str_retired;
 static struct task_str_node *task_str_limbo[2] = { NULL, NULL };
+
+static TASK_NOINLINE void task_str_defer(char *s)
+{
+   struct task_str_node *node;
+   void                 *head;
+   unsigned i;
+
+   /* Try one reservation. A failed CAS goes directly to the heap. */
+   for (i = 0; i < TASK_STR_SLOTS; i++)
+      if (!retro_atomic_load_relaxed_ptr(&task_str_slots[i].s))
+         break;
+   if (i < TASK_STR_SLOTS
+         && retro_atomic_cas_ptr(&task_str_slots[i].s, NULL, s))
+      node = &task_str_slots[i];
+   else
+   {
+      /* On contention or a full pool use the heap. Out of memory,
+       * leak the string rather than wait for a reader. */
+      if (!(node = (struct task_str_node*)malloc(sizeof(*node))))
+         return;
+      retro_atomic_ptr_init(&node->s, s);
+   }
+   do
+   {
+      head       = retro_atomic_load_acquire_ptr(&task_str_retired);
+      node->next = (struct task_str_node*)head;
+   } while (!retro_atomic_cas_ptr(&task_str_retired, head, node));
+}
 
 /* After unpublishing: with no reader inside it goes now. */
 static void task_str_retire(char *s)
 {
-   struct task_str_node *node;
-   void                 *head;
    if (!s)
       return;
    retro_atomic_thread_fence_seq_cst();
@@ -2176,15 +2212,7 @@ static void task_str_retire(char *s)
       free(s);
       return;
    }
-   /* Out of memory, the string is leaked rather than waited on. */
-   if (!(node = (struct task_str_node*)malloc(sizeof(*node))))
-      return;
-   node->s = s;
-   do
-   {
-      head       = retro_atomic_load_acquire_ptr(&task_str_retired);
-      node->next = (struct task_str_node*)head;
-   } while (!retro_atomic_cas_ptr(&task_str_retired, head, node));
+   task_str_defer(s);
 }
 
 static void task_str_free_list(struct task_str_node *node)
@@ -2192,8 +2220,13 @@ static void task_str_free_list(struct task_str_node *node)
    while (node)
    {
       struct task_str_node *next = node->next;
-      free(node->s);
-      free(node);
+      void *s = retro_atomic_load_relaxed_ptr(&node->s);
+      /* The producer may reuse next as soon as we clear the slot. */
+      if ((uintptr_t)node - (uintptr_t)task_str_slots < sizeof(task_str_slots))
+         retro_atomic_store_release_ptr(&node->s, NULL);
+      else
+         free(node);
+      free(s);
       node = next;
    }
 }
@@ -5162,6 +5195,12 @@ unsigned task_get_text_gen(const retro_task_t *task)
 bool task_get_progress_snapshot(const retro_task_t *task,
       task_progress_snapshot_t *snapshot)
 {
+   return task_get_progress_snapshot_buffered(task, snapshot, NULL, 0);
+}
+
+bool task_get_progress_snapshot_buffered(const retro_task_t *task,
+      task_progress_snapshot_t *snapshot, char *title_buf, size_t capacity)
+{
    bool success = true;
    size_t len;
    const char *title;
@@ -5192,7 +5231,9 @@ bool task_get_progress_snapshot(const retro_task_t *task,
    if (title)
    {
       len = strlen(title) + 1;
-      if ((snapshot->title = (char*)malloc(len)))
+      snapshot->title = title_buf && len <= capacity
+            ? title_buf : (char*)malloc(len);
+      if (snapshot->title)
       {
          memcpy(snapshot->title, title, len);
          snapshot->title_len = len > UINT16_MAX ? UINT16_MAX : (uint16_t)(len - 1);
@@ -5215,7 +5256,8 @@ bool task_get_progress_snapshot(const retro_task_t *task,
 #endif
    if (!success)
    {
-      free(snapshot->title);
+      if (snapshot->title != title_buf)
+         free(snapshot->title);
       free(snapshot->error);
       snapshot->title     = NULL;
       snapshot->error     = NULL;

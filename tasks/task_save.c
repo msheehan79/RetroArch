@@ -51,6 +51,9 @@
 #include "../runloop.h"
 #include "../verbosity.h"
 #include "../autosave.h"
+#ifdef HAVE_MENU
+#include "../menu/menu_driver.h"
+#endif
 #include "tasks_internal.h"
 #ifdef HAVE_RUNAHEAD
 #include "../runahead.h"
@@ -297,6 +300,14 @@ static save_task_state_t *state_tasks_pending;
 
 static void content_load_and_save_state_cb(retro_task_t *task,
       void *task_data, void *user_data, const char *error);
+static retro_task_t *state_task_new(void)
+{
+   retro_task_t *task = task_init_with_state(sizeof(save_task_state_t));
+   if (task)
+      memset(task->state, 0, sizeof(save_task_state_t));
+   return task;
+}
+
 static bool task_push_save_state(const char *path, void *data, size_t len,
       bool autosave, bool first, int slot,
       retro_task_callback_t cb, void *user_data);
@@ -477,7 +488,6 @@ static void state_tasks_release(void)
                   msg_hash_to_str(MSG_FAILED_TO_SAVE_STATE_TO));
          task_free_title(task);
          state_task_return_spare(state);
-         free(state);
          free(task);
          if (!queued)
             continue;
@@ -619,7 +629,6 @@ static void undo_save_state_cb(retro_task_t *task,
 
    /* The undo took the backup with it at its push; whatever
     * undo_save_buf holds now is a later save's */
-   free(state);
    state_tasks_release();
 }
 
@@ -704,8 +713,7 @@ static void task_save_handler_finished(retro_task_t *task,
    state->fe_replay  = NULL;
    state->fe_cheevos = NULL;
 
-   /* The state itself is the callback's task_data, which frees it:
-    * nothing is allocated here, so the callback always has it. */
+   /* The task owns this state through its completion callback. */
    task_set_data(task, state);
 }
 
@@ -832,7 +840,7 @@ static void content_write_block_header(unsigned char* output, const char* header
    output[7] = ((len >> 24) & 0xFF);
 }
 
-static bool content_write_serialized_state(void* buffer,
+static bool content_write_serialized_state_blocks(void* buffer,
                                            rastate_size_info_t* size,
                                            bool rewind)
 {
@@ -972,6 +980,34 @@ static bool content_write_serialized_state_captured(void* buffer,
 
    content_write_block_header(output, RASTATE_END_BLOCK, 0);
    return true;
+}
+
+/* The main thread's writer, for a save and for rewind's state alike.
+ *
+ * Behind the menu the core has no input, in a state it writes as in
+ * its frame: a core that runs on to a point it can be saved at reads
+ * its pads from retro_serialize, and what is down then is the menu's -
+ * the press that picked Save State, or whatever is held while rewind
+ * takes its state of a core the menu does not pause. */
+static bool content_write_serialized_state(void* buffer,
+                                           rastate_size_info_t* size,
+                                           bool rewind)
+{
+#ifdef HAVE_MENU
+   bool ret;
+
+   if (     !(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE)
+         || input_driver_libretro_input_blocked())
+      return content_write_serialized_state_blocks(buffer, size, rewind);
+
+   input_driver_block_libretro_input(true);
+   ret              = content_write_serialized_state_blocks(buffer, size,
+         rewind);
+   input_driver_block_libretro_input(false);
+   return ret;
+#else
+   return content_write_serialized_state_blocks(buffer, size, rewind);
+#endif
 }
 
 bool content_serialize_state_rewind(void* buffer, size_t buffer_size)
@@ -1297,12 +1333,11 @@ static void task_save_handler(retro_task_t *task)
  **/
 static bool task_push_undo_save_state(const char *path, void *data, size_t len)
 {
-   retro_task_t       *task      = task_init();
-   save_task_state_t *state      = (save_task_state_t*)
-      calloc(1, sizeof(*state));
+   retro_task_t *task = state_task_new();
 
-   if (task && state)
+   if (task)
    {
+      save_task_state_t *state = (save_task_state_t*)task->state;
       settings_t *settings  = config_get_ptr();
 
       strlcpy(state->path, path, sizeof(state->path));
@@ -1318,7 +1353,6 @@ static bool task_push_undo_save_state(const char *path, void *data, size_t len)
          state->flags      |= SAVE_TASK_FLAG_MUTE;
 
       task->type            = TASK_TYPE_BLOCKING;
-      task->state           = state;
       task->handler         = task_save_handler;
       task->callback        = undo_save_state_cb;
       task->title           = strdup(msg_hash_to_str(MSG_UNDOING_SAVE_STATE));
@@ -1338,13 +1372,7 @@ static bool task_push_undo_save_state(const char *path, void *data, size_t len)
        * the caller */
       task_free_title(task);
       free(task);
-      task = NULL;
    }
-
-   if (state)
-      free(state);
-   if (task)
-      free(task);
 
    return false;
 }
@@ -1408,9 +1436,7 @@ static void task_load_handler_finished(retro_task_t *task,
    if (!task_get_error(task) && ((flg & RETRO_TASK_FLG_CANCELLED) > 0))
       task_set_error(task, strdup("Task canceled"));
 
-   /* The state, with the data read into it, is the callback's
-    * task_data, which frees both: nothing is allocated here, so the
-    * callback always has it. */
+   /* The callback borrows the task's state and takes the read buffer. */
    task_set_data(task, state);
 }
 
@@ -1926,7 +1952,6 @@ static void content_load_state_apply(retro_task_t *task,
 
       if (load_data->done_cb)
          load_data->done_cb(task, load_data->path, user_data, NULL);
-      free(load_data);
       return;
    }
 
@@ -1955,7 +1980,6 @@ static void content_load_state_apply(retro_task_t *task,
    if (load_data->done_cb)
       load_data->done_cb(task, load_data->path, user_data, NULL);
    free(buf);
-   free(load_data);
 
    return;
 
@@ -1971,9 +1995,16 @@ error:
       load_data->done_cb(task, load_data->path, user_data,
             error ? error : msg);
    }
+   /* A file that was read has its task say it was loaded; the state in
+    * it was not taken */
+   if (!error && !(load_data->flags & SAVE_TASK_FLAG_MUTE))
+   {
+      const char *_msg = msg_hash_to_str(MSG_FAILED_TO_LOAD_STATE);
+      runloop_msg_queue_push(_msg, strlen(_msg), 2, 180, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+   }
    if (buf)
       free(buf);
-   free(load_data);
 }
 
 static void content_load_state_cb(retro_task_t *task,
@@ -2002,17 +2033,13 @@ static void save_state_cb(retro_task_t *task,
    if (state->done_cb)
       state->done_cb(task, state->path, user_data, error);
 #ifdef HAVE_SCREENSHOTS
-   {
-      char               *path   = strdup(state->path);
-      if (state->flags & SAVE_TASK_FLAG_THUMBNAIL_ENABLE)
-         take_screenshot(config_get_ptr()->paths.directory_screenshot,
-               path, true,
-               state->flags & SAVE_TASK_FLAG_HAS_VALID_FB, false, true);
-      free(path);
-   }
+   /* The state a failed save left in place keeps its own thumbnail */
+   if (!error && (state->flags & SAVE_TASK_FLAG_THUMBNAIL_ENABLE))
+      take_screenshot(config_get_ptr()->paths.directory_screenshot,
+            state->path, true,
+            state->flags & SAVE_TASK_FLAG_HAS_VALID_FB, false, true);
 #endif
 
-   free(state);
    state_tasks_release();
 }
 
@@ -2080,11 +2107,15 @@ static bool task_push_save_state(const char *path, void *data, size_t len,
       retro_task_callback_t cb, void *user_data)
 {
    settings_t     *settings        = config_get_ptr();
-   retro_task_t       *task        = task_init();
-   save_task_state_t *state        = (save_task_state_t*)calloc(1, sizeof(*state));
+   retro_task_t *task = state_task_new();
+   save_task_state_t *state;
 
-   if (!task || !state)
-      goto error;
+   if (!task)
+   {
+      free(data);
+      return false;
+   }
+   state = (save_task_state_t*)task->state;
 
    strlcpy(state->path, path, sizeof(state->path));
    state->data                   = data;
@@ -2119,7 +2150,6 @@ static bool task_push_save_state(const char *path, void *data, size_t len,
       state->flags              |= SAVE_TASK_FLAG_MUTE;
 
    task->type                    = TASK_TYPE_BLOCKING;
-   task->state                   = state;
    task->handler                 = task_save_handler;
    task->callback                = save_state_cb;
    task->user_data               = user_data;
@@ -2136,30 +2166,12 @@ static bool task_push_save_state(const char *path, void *data, size_t len,
       save_state_tasks_pending++;
       return true;
    }
-   else
-   {
-      /* The hold is full. */
-      if (data)
-         free(data);
-      if (task->title)
-         task_free_title(task);
-      free(task);
-      free(state);
-   }
 
-   return false;
-
-error:
-   if (data)
-      free(data);
-   if (state)
-      free(state);
-   if (task)
-   {
-      if (task->title)
-         task_free_title(task);
-      free(task);
-   }
+   free(data);
+   free(state->fe_replay);
+   free(state->fe_cheevos);
+   task_free_title(task);
+   free(task);
    return false;
 }
 
@@ -2181,7 +2193,7 @@ static void content_load_and_save_state_cb(retro_task_t *task,
    bool               autosave;
    retro_task_callback_t done_cb;
 
-   path     = strdup(load_data->path);
+   path     = load_data->path;
    data     = load_data->undo_data;
    size     = load_data->undo_size;
    slot     = load_data->state_slot;
@@ -2204,7 +2216,6 @@ static void content_load_and_save_state_cb(retro_task_t *task,
       done_cb(NULL, path, user_data, msg);
    }
 
-   free(path);
    state_tasks_release();
 }
 
@@ -2224,14 +2235,11 @@ static bool task_push_load_and_save_state(const char *path, void *data,
 {
    retro_task_t      *task        = NULL;
    settings_t        *settings    = config_get_ptr();
-   save_task_state_t *state       = (save_task_state_t*)
-      calloc(1, sizeof(*state));
+   save_task_state_t *state;
 
-   if (!state)
+   if (!(task = state_task_new()))
       goto error;
-
-   if (!(task = task_init()))
-      goto error;
+   state = (save_task_state_t*)task->state;
 
    strlcpy(state->path, path, sizeof(state->path));
    if (load_to_backup_buffer)
@@ -2254,7 +2262,6 @@ static bool task_push_load_and_save_state(const char *path, void *data,
    if (!settings->bools.notification_show_save_state)
       state->flags             |= SAVE_TASK_FLAG_MUTE;
 
-   task->state                  = state;
    task->type                   = TASK_TYPE_BLOCKING;
    task->handler                = task_load_handler;
    task->callback               = content_load_and_save_state_cb;
@@ -2299,7 +2306,6 @@ error:
          task_free_title(task);
       free(task);
    }
-   free(state);
    return false;
 }
 
@@ -2331,10 +2337,7 @@ bool content_auto_save_state(const char *path)
       return false;
    }
 
-   _len = core_serialize_size();
-   if (_len == 0)
-      return false;
-
+   /* sized as it is written: the core is asked for its size once */
    serial_data = content_get_serialized_data(&_len);
    if (!serial_data)
       return false;
@@ -2420,10 +2423,6 @@ bool content_save_state_notify(const char *path, bool save_to_disk,
       return false;
    }
 
-   _len = core_serialize_size();
-   if (_len == 0)
-      return false;
-
    /* The undo snapshot is retaken on every state load, so this is the
     * hottest serialize the frontend does, and it is the one where the
     * destination can be kept between calls: nothing outside this
@@ -2495,6 +2494,11 @@ bool content_save_state_notify(const char *path, bool save_to_disk,
             (unsigned)_len,
             msg_hash_to_str(MSG_BYTES));
    }
+   /* The worker sizes the state it writes; a core with none is turned
+    * away here. The paths above size theirs as they write it, and the
+    * core is asked for its size once on each. */
+   else if (!(_len = core_serialize_size()))
+      return false;
 
    if (!save_state_disable_undo && path_is_valid(path))
    {
@@ -2610,11 +2614,9 @@ bool content_load_state_notify(const char *path,
       goto error;
    }
 
-   task  = task_init();
-   state = (save_task_state_t*)calloc(1, sizeof(*state));
-
-   if (!task || !state)
+   if (!(task = state_task_new()))
       goto error;
+   state = (save_task_state_t*)task->state;
 
    strlcpy(state->path, path, sizeof(state->path));
    if (load_to_backup_buffer)
@@ -2632,7 +2634,6 @@ bool content_load_state_notify(const char *path,
       state->flags             |= SAVE_TASK_FLAG_MUTE;
 
    task->type                   = TASK_TYPE_BLOCKING;
-   task->state                  = state;
    task->handler                = task_load_handler;
    task->callback               = content_load_state_cb;
    task->user_data              = user_data;
@@ -2656,39 +2657,18 @@ bool content_load_state_notify(const char *path,
        * nothing else frees what it holds. */
       task_free_title(task);
       free(task);
-      free(state);
       return false;
    }
 
    return true;
 
 error:
-   if (state)
-      free(state);
    if (task)
       free(task);
 
    return false;
 }
 
-bool content_rename_state(const char *origin, const char *dest)
-{
-   if (filestream_exists(dest))
-      filestream_delete(dest);
-
-   if (!filestream_rename(origin, dest))
-      return true;
-
-   RARCH_ERR("[State] Error renaming file \"%s\".\n", origin);
-   return false;
-}
-
-/*
-*
-* TODO/FIXME: Figure out when and where this should be called.
-* As it is, when e.g. closing Gambatte, we get the
-* same printf message 4 times.
-*/
 /* Anything still held when the content goes: the waits ahead of a
  * close run them, so this is only what a reset met without one. The
  * caller of each is told it did not happen. */
@@ -2721,7 +2701,6 @@ static void state_tasks_discard_held(void)
          free(state->undo_data);
          free(state->fe_replay);
          free(state->fe_cheevos);
-         free(state);
       }
       task_free_title(task);
       free(task);
@@ -2801,8 +2780,10 @@ bool content_undo_save_disabled(void)
  **/
 bool content_load_state_from_ram(void)
 {
-   bool ret        = false;
-   bool ramped     = false;
+   bool ret                  = false;
+   bool ramped               = false;
+   size_t num_blocks         = 0;
+   struct sram_block *blocks = NULL;
 
    if (!core_info_current_supports_savestate())
    {
@@ -2819,6 +2800,8 @@ bool content_load_state_from_ram(void)
          (unsigned)ram_buf.state_buf.size,
          msg_hash_to_str(MSG_BYTES));
 
+   blocks = content_backup_sram(&num_blocks);
+
    /* Same discontinuity as a load from disk, so the same bracket. See
     * audio_driver_jump_fade_begin(). */
    ramped = audio_driver_jump_fade_begin();
@@ -2829,6 +2812,8 @@ bool content_load_state_from_ram(void)
    ret = content_deserialize_state(ram_buf.state_buf.data, ram_buf.state_buf.size);
 
    audio_driver_jump_fade_end(ramped);
+
+   content_restore_sram(blocks, num_blocks);
 
    if (!ret)
    {
@@ -2858,36 +2843,42 @@ bool content_save_state_to_ram(void)
       return false;
    }
 
-   _len = core_serialize_size();
-   if (_len == 0)
-      return false;
-
-   RARCH_LOG("[State] %s, %u %s.\n",
-         msg_hash_to_str(MSG_SAVING_STATE),
-         (unsigned)_len,
-         msg_hash_to_str(MSG_BYTES));
-
-   if (save_state_disable_undo && ram_buf.state_buf.data)
+   if (save_state_disable_undo)
    {
-      /* Undo off means lack of memory, free before we alloc the new one */
-      free(ram_buf.state_buf.data);
-      ram_buf.state_buf.data     = NULL;
-      ram_buf.state_buf.capacity = 0;
+      /* Undo off means lack of memory: the state is written over the
+       * one held, in its allocation where that is large enough, and a
+       * state that could not be written leaves none. */
+      if (!(_len = content_serialize_reusing(&ram_buf.state_buf.data,
+                  &ram_buf.state_buf.capacity)))
+      {
+         free(ram_buf.state_buf.data);
+         ram_buf.state_buf.data     = NULL;
+         ram_buf.state_buf.capacity = 0;
+      }
    }
+   else if ((data = content_get_serialized_data(&_len)))
+   {
+      /* The state held stays until the new one is written */
+      free(ram_buf.state_buf.data);
+      ram_buf.state_buf.data     = data;
+      ram_buf.state_buf.capacity = _len;
+   }
+   else
+      _len = 0;
 
-   if (!(data = content_get_serialized_data(&_len)))
+   if (!_len)
    {
       RARCH_ERR("[State] %s.\n",
             msg_hash_to_str(MSG_FAILED_TO_SAVE_SRAM));
       return false;
    }
 
-   if (ram_buf.state_buf.data)
-      free(ram_buf.state_buf.data);
+   RARCH_LOG("[State] %s, %u %s.\n",
+         msg_hash_to_str(MSG_SAVING_STATE),
+         (unsigned)_len,
+         msg_hash_to_str(MSG_BYTES));
 
-   ram_buf.state_buf.data     = data;
    ram_buf.state_buf.size     = _len;
-   ram_buf.state_buf.capacity = _len;
    ram_buf.to_write_file      = true;
 
    return true;
@@ -2972,6 +2963,11 @@ bool content_save_state_automatic(retro_time_t now_us)
       return false;
    }
    
+   /* A save to the auto slot still being written has the temporary file
+    * this one would write: the next frame asks again */
+   if (content_state_file_in_use(savestate_path))
+      return false;
+
    /* Trigger the savestate */
    RARCH_LOG("[State] %s (automatic) to \"%s\".\n",
          msg_hash_to_str(MSG_SAVING_STATE),

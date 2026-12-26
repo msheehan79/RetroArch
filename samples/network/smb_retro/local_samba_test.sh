@@ -126,10 +126,18 @@ run "SMB 2.0.2, HMAC-SHA256 signing"        SMB2_02 default  0 'Sekret1!'
 run "SMB 2.1, HMAC-SHA256 signing"          SMB2_10 default  0 'Sekret1!'
 run "SMB 3.0, AES-CMAC signing"             SMB3_00 default  0 'Sekret1!'
 run "SMB 3.0.2, AES-CMAC signing"           SMB3_02 default  0 'Sekret1!'
-# 3.1.1 offers GMAC and CMAC: Samba's default list takes GMAC; a server
-# that allows only CMAC gets CMAC. smb_test checks which was chosen.
-export SMB_EXPECT_SIGN=2
-run "SMB 3.1.1, preauth + AES-GMAC signing" SMB3_11 default 0 'Sekret1!'
+# 3.1.1 offers GMAC and CMAC: a server that has GMAC takes it, one that
+# allows only CMAC gets CMAC. smb_test checks which was chosen. A Samba
+# whose GnuTLS cannot do GMAC leaves it out of its default list.
+if testparm -sv --suppress-prompt --parameter-name="server smb3 signing algorithms" \
+      $D/smb.conf 2>/dev/null | grep -q GMAC; then
+   export SMB_EXPECT_SIGN=2
+   run "SMB 3.1.1, preauth + AES-GMAC signing" SMB3_11 default 0 'Sekret1!'
+else
+   echo "skip: SMB 3.1.1, AES-GMAC signing: this Samba has no GMAC"
+   export SMB_EXPECT_SIGN=1
+   run "SMB 3.1.1, preauth + the server's default signing" SMB3_11 default 0 'Sekret1!'
+fi
 SIGN_ALGS=AES-128-CMAC; SMB_EXPECT_SIGN=1
 run "SMB 3.1.1, preauth + AES-CMAC signing (server allows no GMAC)" SMB3_11 default 0 'Sekret1!'
 SIGN_ALGS=; unset SMB_EXPECT_SIGN
@@ -168,11 +176,11 @@ cat > $D/smb.conf << EOC
 EOC
 }
 stop; port_free; guestconf; smbd -s $D/smb.conf -D
-i=0; while [ $i -lt 50 ] && ! $RUN ./smb_test$EXE 127.0.0.1 public nobody x RETRO >$D/out 2>&1; do
+i=0; while [ $i -lt 50 ] && ! SMB_GUEST=1 $RUN ./smb_test$EXE 127.0.0.1 public nobody x RETRO >$D/out 2>&1; do
    grep -q "bad signature" $D/out && break
    i=$((i + 1)); sleep 0.2
 done
-if $RUN ./smb_test$EXE 127.0.0.1 public nobody x RETRO >$D/out 2>&1; then
+if SMB_GUEST=1 $RUN ./smb_test$EXE 127.0.0.1 public nobody x RETRO >$D/out 2>&1; then
    echo "ok:   guest session (unsigned under mandatory signing)"
 else
    echo "FAIL: guest session: $(cat $D/out)"; exit 1

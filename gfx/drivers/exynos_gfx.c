@@ -47,6 +47,7 @@
 
 #include "../font_driver.h"
 #include "../video_views.h"
+#include "../video_frame_held.h"
 #ifdef HAVE_OVERLAY
 #include <formats/image.h>
 #endif
@@ -178,6 +179,11 @@ struct exynos_data
 
   /* parameters for blitting core fb to screen */
   unsigned blit_params[6];
+  /* Where in its buffer the frame starts */
+  unsigned frame_src_x;
+  unsigned frame_src_y;
+  /* The frame that buffer holds, for its redraws */
+  video_frame_held_t frame_held;
 
   /* bytes per pixel */
   unsigned bpp;
@@ -1094,7 +1100,13 @@ static int exynos_copy_frame(
    exynos_perf_memcpy(&pdata->perf, true);
 #endif
 
-   memcpy(pdata->buf[buf_type]->vaddr, frame, size);
+   /* A part of this buffer, lent, that the G2D cannot start from */
+   if (     (const uint8_t*)frame >= (const uint8_t*)pdata->buf[buf_type]->vaddr
+         && (const uint8_t*)frame <  (const uint8_t*)
+            pdata->buf[buf_type]->vaddr + pdata->buf[buf_type]->size)
+      memmove(pdata->buf[buf_type]->vaddr, frame, size);
+   else
+      memcpy(pdata->buf[buf_type]->vaddr, frame, size);
    src->stride = src_pitch;
 
 #if (EXYNOS_GFX_DEBUG_PERF == 1)
@@ -1102,6 +1114,17 @@ static int exynos_copy_frame(
 #endif
 
    return 0;
+}
+
+/* The frame starts at (@x, @y) of the image the G2D reads it from */
+static void exynos_frame_at(struct exynos_data *pdata, unsigned x,
+      unsigned y)
+{
+   struct g2d_image *src = pdata->src[EXYNOS_IMAGE_FRAME];
+   pdata->frame_src_x    = x;
+   pdata->frame_src_y    = y;
+   src->width            = x + pdata->blit_params[4];
+   src->height           = y + pdata->blit_params[5];
 }
 
 /* @w x @h pixels of @src turned @rot quarter turns counter-clockwise
@@ -1168,6 +1191,7 @@ static int exynos_turn_frame(struct exynos_data *pdata, const void *frame,
    }
    exynos_turn_copy((uint8_t*)pdata->turn->vaddr, stride,
          (const uint8_t*)frame, src_pitch, w, h, bpp, rot);
+   exynos_frame_at(pdata, 0, 0);
    src->buf_type = G2D_IMGBUF_GEM;
    src->bo[0]    = pdata->turn->handle;
    src->stride   = stride;
@@ -1183,16 +1207,34 @@ static int exynos_upload_frame(
 {
    const enum exynos_buffer_type
       buf_type           = defaults[EXYNOS_IMAGE_FRAME].buf_type;
-   const unsigned size   = src_pitch * pdata->blit_params[5];
+   struct exynos_bo *buf = pdata->buf[buf_type];
    struct g2d_image *src = pdata->src[EXYNOS_IMAGE_FRAME];
+   const uint8_t *base   = (const uint8_t*)buf->vaddr;
 
-   /* A frame the core rendered into the buffer it was lent is there */
-   if (frame == pdata->buf[buf_type]->vaddr && size <= pdata->buf[buf_type]->size)
+   exynos_frame_at(pdata, 0, 0);
+
+   /* A frame the core rendered into the buffer it was lent is there,
+    * and so is a part of it: the G2D starts from its corner */
+   if (     (const uint8_t*)frame >= base
+         && (const uint8_t*)frame <  base + buf->size)
    {
-      src->buf_type = G2D_IMGBUF_GEM;
-      src->bo[0]    = pdata->buf[buf_type]->handle;
-      src->stride   = src_pitch;
-      return 0;
+      const unsigned bpp = (src->color_mode & G2D_COLOR_FMT_MASK)
+         == G2D_COLOR_FMT_RGB565 ? 2 : 4;
+      const size_t off   = (size_t)((const uint8_t*)frame - base);
+      const size_t x     = off % src_pitch;
+      const size_t row   = (size_t)pdata->blit_params[4] * bpp;
+      if (     !(x % bpp) && x + row <= src_pitch
+            && off + (size_t)src_pitch * (pdata->blit_params[5] - 1) + row
+               <= buf->size)
+      {
+         src->buf_type = G2D_IMGBUF_GEM;
+         src->bo[0]    = buf->handle;
+         src->stride   = src_pitch;
+         exynos_frame_at(pdata, (unsigned)(x / bpp),
+               (unsigned)(off / src_pitch));
+         return 0;
+      }
+      return exynos_copy_frame(pdata, frame, src_pitch);
    }
    if (exynos_userptr_frame(pdata, frame, src_pitch))
       return 0;
@@ -1207,6 +1249,9 @@ static int exynos_scale_frame(struct exynos_data *pdata,
       unsigned dx, unsigned dy, unsigned dw, unsigned dh)
 {
    struct g2d_image *src = pdata->src[EXYNOS_IMAGE_FRAME];
+
+   sx += pdata->frame_src_x;
+   sy += pdata->frame_src_y;
 
 #if (EXYNOS_GFX_DEBUG_PERF == 1)
    exynos_perf_g2d(&pdata->perf, true);
@@ -1240,9 +1285,10 @@ static int exynos_scale_frame(struct exynos_data *pdata,
 static int exynos_blit_frame(
       struct exynos_data *pdata,
       const void *frame,
-      unsigned src_pitch)
+      unsigned src_pitch,
+      bool held)
 {
-   if (     exynos_upload_frame(pdata, frame, src_pitch) != 0
+   if (     (!held && exynos_upload_frame(pdata, frame, src_pitch) != 0)
          || exynos_scale_frame(pdata, frame, src_pitch, 0, 0,
             pdata->blit_params[4], pdata->blit_params[5],
             pdata->blit_params[0], pdata->blit_params[1],
@@ -1263,11 +1309,12 @@ static int exynos_blit_views(
       const void *frame,
       unsigned src_pitch,
       const video_views_map_t *map,
-      const video_views_layout_t *layout)
+      const video_views_layout_t *layout,
+      bool held)
 {
    unsigned i;
 
-   if (exynos_upload_frame(pdata, frame, src_pitch) != 0)
+   if (!held && exynos_upload_frame(pdata, frame, src_pitch) != 0)
       return -1;
    if (exynos_clear_buffer(pdata->g2d, pdata->dst) != 0)
       return -1;
@@ -2205,6 +2252,8 @@ static bool exynos_frame(void *data, const void *frame,
 
    if (frame)
    {
+      bool held;
+
       if (vid->dims != dims || vid->aspect_changed)
       {
          /* Sanity check on new dimension parameters. */
@@ -2225,17 +2274,20 @@ static bool exynos_frame(void *data, const void *frame,
 
          vid->dims           = dims;
          vid->aspect_changed = false;
+         vid->data->frame_held.held_src = NULL;
       }
 
       page = exynos_free_page(vid->data);
+      held = video_frame_held_is(&vid->data->frame_held, frame, dims, pitch,
+            video_info);
 
       if (vid->rotation)
       {
          struct exynos_data *pd = vid->data;
          /* The views are laid out for the frame unturned: drawn whole */
          exynos_views_frame(vid, NULL, dims, pitch, video_info, page);
-         if (     exynos_turn_frame(pd, frame, pitch, width, height,
-                     vid->rotation) != 0
+         if (     (!held && exynos_turn_frame(pd, frame, pitch, width,
+                     height, vid->rotation) != 0)
                || exynos_scale_frame(pd, NULL, pitch, 0, 0,
                      pd->blit_params[4], pd->blit_params[5],
                      pd->blit_params[0], pd->blit_params[1],
@@ -2245,11 +2297,12 @@ static bool exynos_frame(void *data, const void *frame,
       else if (exynos_views_frame(vid, frame, dims, pitch, video_info, page))
       {
          if (exynos_blit_views(vid->data, frame, pitch,
-                  &video_info->views, &video_info->views_layout) != 0)
+                  &video_info->views, &video_info->views_layout, held) != 0)
             goto fail;
       }
-      else if (exynos_blit_frame(vid->data, frame, pitch) != 0)
+      else if (exynos_blit_frame(vid->data, frame, pitch, held) != 0)
          goto fail;
+      video_frame_held_set(&vid->data->frame_held, frame, dims, pitch, video_info);
    }
 
    /* If at this point the dimension parameters are still zero, setup some  *
@@ -2309,6 +2362,7 @@ fail:
    /* Since we didn't manage to issue a pageflip to this page, set *
     * it to 'unused' again, and hope that it works next time.      */
    page->used = false;
+   vid->data->frame_held.held_src = NULL;
 
    return false;
 }
@@ -2438,6 +2492,8 @@ static bool exynos_get_current_software_framebuffer(void *data,
             fb->width * fb->height * bpp) != 0)
       return false;
    pdata->main_lent = true;
+   /* The core writes over what it holds */
+   pdata->frame_held.held_src = NULL;
    fb->data         = pdata->buf[EXYNOS_BUFFER_MAIN]->vaddr;
    fb->pitch        = fb->width * bpp;
    fb->format       = bpp == 4

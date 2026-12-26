@@ -68,11 +68,22 @@
 typedef struct scan_result
 {
    char *entry_path;       /* Full path to the ROM file */
-   /* entry_label owns the block containing all three strings. */
+   /* entry_label[-1] marks a path stored with the result strings. */
    char *entry_label;      /* Display label (usually game name) */
    char *db_crc;           /* CRC or serial identifier */
    char *db_name;          /* Database/playlist name (e.g., "Sega - Genesis.lpl") */
 } scan_result_t;
+
+/* Reference counts let M3U compaction release blocks whose results
+ * have all been removed, while retained string addresses stay stable. */
+typedef struct scan_result_strings
+{
+   struct scan_result_strings *next;
+   struct scan_result_strings *prev;
+   size_t capacity;
+   size_t available;
+   size_t live;
+} scan_result_strings_t;
 
 /* Result accumulation infrastructure */
 typedef struct scan_results
@@ -80,6 +91,7 @@ typedef struct scan_results
    scan_result_t *results; /* Dynamic array of results */
    size_t count;           /* Number of results */
    size_t capacity;        /* Allocated capacity */
+   scan_result_strings_t *strings;
 } scan_results_t;
 
 /* Helper functions for result accumulation */
@@ -88,6 +100,7 @@ static bool scan_results_init(scan_results_t *sr, size_t initial_capacity)
    sr->results = (scan_result_t*)malloc(initial_capacity * sizeof(scan_result_t));
    if (!sr->results)
       return false;
+   sr->strings  = NULL;
    sr->count    = 0;
    sr->capacity = initial_capacity;
    return true;
@@ -108,32 +121,100 @@ static bool scan_results_ensure_capacity(scan_results_t *sr)
    return true;
 }
 
-/* Takes ownership of entry_path, including on failure. M3U processing
- * can drop a path separately, but the other strings live together. */
-static bool scan_results_add_owned_path(scan_results_t *sr,
-   char *entry_path, const char *entry_label,
+/* Each record carries its block pointer before the ownership byte.
+ * memcpy permits records of arbitrary byte length without padding. */
+static char *scan_results_alloc_metadata(scan_results_t *sr, size_t bytes)
+{
+   scan_result_strings_t *block = sr->strings;
+   char *record;
+   size_t record_size;
+
+   if (bytes > (size_t)-1 - sizeof(block))
+      return NULL;
+   record_size = bytes + sizeof(block);
+   if (!block || block->available < record_size)
+   {
+      size_t capacity = block ? block->capacity : 256;
+      scan_result_strings_t *next;
+      if (capacity < 4096)
+         capacity *= 2;
+      if (capacity > 4096)
+         capacity = 4096;
+      if (capacity < record_size)
+         capacity = record_size;
+      if (capacity > (size_t)-1 - sizeof(*next))
+         return NULL;
+      next = (scan_result_strings_t*)malloc(sizeof(*next) + capacity);
+      if (!next && capacity > record_size)
+      {
+         capacity = record_size;
+         next = (scan_result_strings_t*)malloc(sizeof(*next) + capacity);
+      }
+      if (!next)
+         return NULL;
+      next->next = block;
+      next->prev = NULL;
+      next->capacity = next->available = capacity;
+      next->live = 0;
+      if (block)
+         block->prev = next;
+      sr->strings = block = next;
+   }
+   record = (char*)(block + 1) + block->capacity - block->available;
+   memcpy(record, &block, sizeof(block));
+   block->available -= record_size;
+   block->live++;
+   return record + sizeof(block);
+}
+
+static void scan_results_release_metadata(scan_results_t *sr,
+      scan_result_t *result)
+{
+   scan_result_strings_t *block;
+   memcpy(&block, result->entry_label - 1 - sizeof(block), sizeof(block));
+   if (--block->live)
+      return;
+   if (block->prev)
+      block->prev->next = block->next;
+   else
+      sr->strings = block->next;
+   if (block->next)
+      block->next->prev = block->prev;
+   free(block);
+}
+/* Copy borrowed paths into the metadata block, or take ownership of an
+ * existing path, including on failure. A header byte records ownership
+ * so M3U processing can discard paths before freeing result metadata. */
+static bool scan_results_add_internal(scan_results_t *sr,
+   char *entry_path, bool copy_path, const char *entry_label,
    const char *db_crc, const char *db_name)
 {
    scan_result_t *result;
    size_t label_len = strlen(entry_label) + 1;
    size_t crc_len   = strlen(db_crc) + 1;
    size_t name_len  = strlen(db_name) + 1;
+   size_t path_len = copy_path && entry_path ? strlen(entry_path) + 1 : 0;
    char *metadata;
 
    if (   !entry_path
        || label_len > (size_t)-1 - crc_len
        || label_len + crc_len > (size_t)-1 - name_len
+       || label_len + crc_len + name_len >= (size_t)-1 - path_len
        || !scan_results_ensure_capacity(sr)
-       || !(metadata = (char*)malloc(label_len + crc_len + name_len)))
+       || !(metadata = scan_results_alloc_metadata(sr, 1 + label_len + crc_len + name_len + path_len)))
    {
-      free(entry_path);
+      if (!copy_path)
+         free(entry_path);
       return false;
    }
 
    result              = &sr->results[sr->count];
-   result->entry_path  = entry_path;
-   result->entry_label = metadata;
-   result->db_crc      = metadata + label_len;
+   metadata[0] = copy_path;
+   result->entry_path  = copy_path ? metadata + 1 + label_len + crc_len + name_len : entry_path;
+   if (copy_path)
+      memcpy(result->entry_path, entry_path, path_len);
+   result->entry_label = metadata + 1;
+   result->db_crc      = result->entry_label + label_len;
    result->db_name     = result->db_crc + crc_len;
    memcpy(result->entry_label, entry_label, label_len);
    memcpy(result->db_crc, db_crc, crc_len);
@@ -146,11 +227,18 @@ static bool scan_results_add_owned_path(scan_results_t *sr,
    return true;
 }
 
+static void scan_result_drop_path(scan_result_t *result)
+{
+   if (!result->entry_label[-1])
+      free(result->entry_path);
+   result->entry_path = NULL;
+}
+
 static bool scan_results_add(scan_results_t *sr,
    const char *entry_path, const char *entry_label,
    const char *db_crc, const char *db_name)
 {
-   return scan_results_add_owned_path(sr, strdup(entry_path), entry_label,
+   return scan_results_add_internal(sr, (char*)entry_path, true, entry_label,
          db_crc, db_name);
 }
 
@@ -169,8 +257,8 @@ static void scan_results_free(scan_results_t *sr)
    size_t i;
    for (i = 0; i < sr->count; i++)
    {
-      free(sr->results[i].entry_path);
-      free(sr->results[i].entry_label);
+      scan_result_drop_path(&sr->results[i]);
+      scan_results_release_metadata(sr, &sr->results[i]);
    }
    if (sr->results)
       free(sr->results);
@@ -351,7 +439,7 @@ typedef struct database_state_handle
     * as well.  The shipped set is already over half that limit and
     * grows every release.  Allocated by
     * task_database_state_alloc_arrays(). */
-   int64_t *min_sizes;
+   int64_t *min_sizes; /* Owns the seven per-database tables. */
    int64_t *max_sizes;
    uint8_t *flags;
    /* One crc index per database, built the first time that database
@@ -718,6 +806,12 @@ typedef struct manual_scan_handle
    playlist_t *scan_write_playlist;
    bool scan_write_frees;
 } manual_scan_handle_t;
+
+struct manual_scan_task_state
+{
+   manual_scan_handle_t handle; /* task->state points to this first member */
+   manual_content_scan_task_config_t config;
+};
 
 enum scan_verdict
 {
@@ -1298,8 +1392,7 @@ static void task_database_iterate_m3u(
             /* and compacting the array later */
             if (result->entry_path)
             {
-               free(result->entry_path);
-               result->entry_path = NULL;
+               scan_result_drop_path(result);
             }
          }
       }
@@ -1317,8 +1410,7 @@ static void task_database_iterate_m3u(
       if (own && (   *_db->task_config->playlist_file
                   || string_is_equal(own->db_name, first_matched_db)))
       {
-         free(own->entry_path);
-         own->entry_path = NULL;
+         scan_result_drop_path(own);
       }
       if (!scan_results_add(&_db->scan_results, m3u_path, collapsed_title,
                             first_matched_crc, first_matched_db))
@@ -1347,7 +1439,7 @@ static void task_database_iterate_m3u(
             write_idx++;
          }
          else
-            free(_db->scan_results.results[i].entry_label);
+            scan_results_release_metadata(&_db->scan_results, &_db->scan_results.results[i]);
       }
       _db->scan_results.count = write_idx;
    }
@@ -1928,8 +2020,6 @@ static void scan_readers_unref(scan_readers_t *blk)
    if (blk->win)
       for (i = 0; i < blk->window; i++)
          task_database_members_free(blk->win[i].members);
-   free(blk->idents);
-   free(blk->paths);
    free(blk->win);
    free(blk);
 }
@@ -2087,8 +2177,6 @@ static void scan_reader_cleanup(retro_task_t *task)
    if (!rd->gone)
       scan_reader_leave(rd);
    scan_readers_unref(rd->blk);
-   free(rd);
-   task->state = NULL;
 }
 
 /* One call: a claim and the open, or one quantum of the file in hand.
@@ -2223,6 +2311,7 @@ static void scan_readers_start(retro_task_t *task,
 {
    scan_readers_t *blk;
    size_t          i;
+   size_t          bytes;
    unsigned        n = scan_readers_wanted();
    unsigned        r;
 
@@ -2233,14 +2322,24 @@ static void scan_readers_start(retro_task_t *task,
       return;
    retro_atomic_int_init(&blk->refs, 1);
    blk->window = n * SCAN_READER_DEPTH;
-   if (   !(blk->win    = (scan_slot_t*)calloc(blk->window,
-            sizeof(*blk->win)))
-       || !(blk->paths  = (char*)malloc(blk->window * PATH_MAX_LENGTH))
-       || !(blk->idents = (uint32_t*)calloc(n, sizeof(*blk->idents))))
+   /* Slot descriptors and reader IDs are initialized before publishing.
+    * Path bytes share their allocation and are filled by the scan. */
+   if (blk->window > ((size_t)-1 - n * sizeof(*blk->idents)) /
+         (sizeof(*blk->win) + PATH_MAX_LENGTH))
    {
       scan_readers_unref(blk);
       return;
    }
+   bytes = blk->window * (sizeof(*blk->win) + PATH_MAX_LENGTH)
+      + n * sizeof(*blk->idents);
+   if (!(blk->win = (scan_slot_t*)malloc(bytes)))
+   {
+      scan_readers_unref(blk);
+      return;
+   }
+   blk->idents = (uint32_t*)(blk->win + blk->window);
+   blk->paths = (char*)(blk->idents + n);
+   memset(blk->win, 0, blk->window * sizeof(*blk->win) + n * sizeof(*blk->idents));
    for (i = 0; i < blk->window; i++)
    {
       blk->win[i].path = blk->paths + i * PATH_MAX_LENGTH;
@@ -2260,18 +2359,16 @@ static void scan_readers_start(retro_task_t *task,
    retro_atomic_int_init(&blk->refs,   (int)n + 1);
    for (r = 0; r < n; r++)
    {
-      retro_task_t  *rt = NULL;
-      scan_reader_t *rd = (scan_reader_t*)calloc(1, sizeof(*rd));
+      retro_task_t *rt = task_init_with_state(sizeof(scan_reader_t));
+      scan_reader_t *rd;
 
-      if (!rd || !(rt = task_init()))
-      {
-         free(rd);
+      if (!rt)
          break;
-      }
+      rd = (scan_reader_t*)rt->state;
+      memset(rd, 0, sizeof(*rd));
       rd->blk              = blk;
       rt->handler          = scan_reader_handler;
       rt->cleanup          = scan_reader_cleanup;
-      rt->state            = rd;
       rt->parallel_workers = n;
       task_set_flags(rt, RETRO_TASK_FLG_PARALLEL
             | RETRO_TASK_FLG_DETACHABLE | RETRO_TASK_FLG_MUTE, true);
@@ -2279,7 +2376,6 @@ static void scan_readers_start(retro_task_t *task,
       /* A refused task is still ours. */
       if (!task_queue_push(rt))
       {
-         free(rd);
          free(rt);
          break;
       }
@@ -3129,7 +3225,9 @@ static bool task_database_result_add(manual_scan_handle_t *_db,
    char* db_crc                   = (db_crc_len <= sizeof(db_crc_buf))
       ? db_crc_buf
       : (char*)malloc(db_crc_len);
+   char entry_path_buf[512];
    char *entry_path_str;
+   size_t entry_path_size;
    char *hash                     = NULL;
    const char *db_ref             = db_playlist_base_str;
    const char         *db_path    =
@@ -3141,16 +3239,18 @@ static bool task_database_result_add(manual_scan_handle_t *_db,
    bool join_member  = member_len
          && path_len < PATH_MAX_LENGTH - 1;
 
-   /* Build the retained path once, with the same limit as the file
-    * browser. Include the member for the multidisk test below. */
+   /* Short paths are copied into result metadata after identification.
+    * Longer paths transfer their allocation. Keep the browser's limit. */
    if (path_len >= PATH_MAX_LENGTH)
       path_len = PATH_MAX_LENGTH - 1;
    if (!join_member)
       member_len = 0;
    else if (member_len > PATH_MAX_LENGTH - path_len - 2)
       member_len = PATH_MAX_LENGTH - path_len - 2;
-   if (!db_crc || !db_path || !(entry_path_str = (char*)malloc(
-               path_len + member_len + (join_member ? 2 : 1))))
+   entry_path_size = path_len + member_len + (join_member ? 2 : 1);
+   if (!db_crc || !db_path || !(entry_path_str =
+            entry_path_size <= sizeof(entry_path_buf) ? entry_path_buf
+            : (char*)malloc(entry_path_size)))
    {
       if (db_crc != db_crc_buf)
          free(db_crc);
@@ -3219,8 +3319,8 @@ static bool task_database_result_add(manual_scan_handle_t *_db,
 
    /* Accumulate result instead of immediately updating playlist */
 
-   if (!scan_results_add_owned_path(&_db->scan_results, entry_path_str,
-            entry_lbl, db_crc, db_ref))
+   if (!scan_results_add_internal(&_db->scan_results, entry_path_str,
+            entry_path_str == entry_path_buf, entry_lbl, db_crc, db_ref))
       RARCH_ERR("[Scanner] Failed to add result for: \"%s\".\n", entry_lbl);
 
    if (db_crc != db_crc_buf)
@@ -3360,6 +3460,9 @@ static bool task_database_state_alloc_arrays(
 {
    size_t i;
    size_t count;
+   size_t stride = 2 * sizeof(int64_t) + sizeof(uint8_t)
+      + sizeof(*db_state->crc_index) + sizeof(*db_state->serial_index)
+      + sizeof(*db_state->setfp_index) + sizeof(*db_state->claim_exts);
 
    if (!db_state || !db_state->list)
       return false;
@@ -3371,27 +3474,18 @@ static bool task_database_state_alloc_arrays(
    if (count == 0)
       return true;
 
-   db_state->min_sizes = (int64_t*)calloc(count, sizeof(int64_t));
-   db_state->max_sizes = (int64_t*)calloc(count, sizeof(int64_t));
-   db_state->flags     = (uint8_t*)calloc(count, sizeof(uint8_t));
-   db_state->crc_index = (database_info_crc_index_t**)
-      calloc(count, sizeof(*db_state->crc_index));
-   db_state->serial_index = (database_info_serial_index_t**)
-      calloc(count, sizeof(*db_state->serial_index));
-   db_state->setfp_index = (database_info_crc_index_t**)
-      calloc(count, sizeof(*db_state->setfp_index));
-   db_state->claim_exts = (char**)
-      calloc(count, sizeof(*db_state->claim_exts));
-   db_state->index_budget = task_database_index_budget();
-
-   if (   !db_state->min_sizes
-       || !db_state->max_sizes
-       || !db_state->flags
-       || !db_state->crc_index
-       || !db_state->serial_index
-       || !db_state->setfp_index
-       || !db_state->claim_exts)
+   /* Integer arrays precede pointer arrays, with byte flags last.
+    * min_sizes owns the block. Each table keeps its existing indexing. */
+   if (count > (size_t)-1 / stride ||
+         !(db_state->min_sizes = (int64_t*)calloc(count, stride)))
       return false;
+   db_state->max_sizes = db_state->min_sizes + count;
+   db_state->crc_index = (database_info_crc_index_t**)(db_state->max_sizes + count);
+   db_state->serial_index = (database_info_serial_index_t**)(db_state->crc_index + count);
+   db_state->setfp_index = (database_info_crc_index_t**)(db_state->serial_index + count);
+   db_state->claim_exts = (char**)(db_state->setfp_index + count);
+   db_state->flags = (uint8_t*)(db_state->claim_exts + count);
+   db_state->index_budget = task_database_index_budget();
 
    /* Which cores claim a database does not depend on the file being
     * scanned, so it is resolved once here for the whole scan. */
@@ -5545,8 +5639,8 @@ bool task_push_dbscan_known(const char *fullpath, bool is_dir,
 
 #endif
 
-/* Frees task handle + all constituent objects */
-static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
+/* Release resources owned separately from the task allocation. */
+static void manual_scan_release_resources(manual_scan_handle_t *manual_scan)
 {
    if (!manual_scan)
       return;
@@ -5554,12 +5648,6 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
 #ifdef SCAN_HAVE_READERS
    scan_readers_stop(manual_scan);
 #endif
-
-   if (manual_scan->task_config)
-   {
-      free(manual_scan->task_config);
-      manual_scan->task_config = NULL;
-   }
 
    /* A cancelled task can die mid-flush: close the playlist the
     * flush had open.  This must run before manual_scan->playlist is
@@ -5661,13 +5749,6 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
    /* Free accumulated scan results */
    scan_results_free(&manual_scan->scan_results);
 
-   if (manual_scan->playlist_directory)
-      free(manual_scan->playlist_directory);
-   manual_scan->playlist_directory = NULL;
-
-   free(manual_scan->cli_name);
-   manual_scan->cli_name = NULL;
-
 #ifdef HAVE_LIBRETRODB
    if (1)
    {
@@ -5709,7 +5790,6 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
             size_t ci;
             for (ci = 0; ci < db_count; ci++)
                database_info_crc_index_free(dbstate->crc_index[ci]);
-            free(dbstate->crc_index);
             dbstate->crc_index = NULL;
          }
          if (dbstate->serial_index)
@@ -5717,7 +5797,6 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
             size_t si;
             for (si = 0; si < db_count; si++)
                database_info_serial_index_free(dbstate->serial_index[si]);
-            free(dbstate->serial_index);
             dbstate->serial_index = NULL;
          }
          if (dbstate->setfp_index)
@@ -5725,7 +5804,6 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
             size_t fi;
             for (fi = 0; fi < db_count; fi++)
                database_info_crc_index_free(dbstate->setfp_index[fi]);
-            free(dbstate->setfp_index);
             dbstate->setfp_index = NULL;
          }
          if (dbstate->claim_exts)
@@ -5733,30 +5811,19 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
             size_t ce;
             for (ce = 0; ce < db_count; ce++)
                free(dbstate->claim_exts[ce]);
-            free(dbstate->claim_exts);
             dbstate->claim_exts = NULL;
          }
          if (dbstate->min_sizes)
             free(dbstate->min_sizes);
-         if (dbstate->max_sizes)
-            free(dbstate->max_sizes);
-         if (dbstate->flags)
-            free(dbstate->flags);
          dbstate->min_sizes = NULL;
          dbstate->max_sizes = NULL;
          dbstate->flags     = NULL;
       }
 
-      if (manual_scan->content_database_path)
-         free(manual_scan->content_database_path);
-      manual_scan->content_database_path = NULL;
       if (manual_scan->state.buf)
          free(manual_scan->state.buf);
    }
 #endif
-
-   free(manual_scan);
-   manual_scan = NULL;
 }
 
 static void cb_task_manual_content_scan(
@@ -5860,7 +5927,7 @@ static void task_manual_content_scan_free(retro_task_t *task)
 
    manual_scan = (manual_scan_handle_t*)task->state;
 
-   free_manual_content_scan_handle(manual_scan);
+   manual_scan_release_resources(manual_scan);
 }
 
 /* --- MANUAL_SCAN_BEGIN family ---------------------------------------
@@ -6006,6 +6073,30 @@ static bool manual_scan_smb_refused(manual_scan_handle_t *manual_scan)
 }
 #endif
 
+#ifdef HAVE_LIBRETRODB
+/* Group names are playlist stems; a specific selection replaces its
+ * existing extension. Build each result in the scan list's path block. */
+static bool manual_scan_append_database(struct scan_paths *list,
+      const char *dir, const char *name, bool replace_extension)
+{
+   const char *dot = replace_extension ? path_get_extension_mutable(name) : NULL;
+   size_t stem = dot ? (size_t)(dot - name) : strlen(name);
+   size_t cap = MIN(PATH_MAX_LENGTH, MIN(strlen(dir), PATH_MAX_LENGTH)
+         + MIN(stem, PATH_MAX_LENGTH) + sizeof("/.rdb"));
+   char *path = scan_paths_reserve(list, cap, 0);
+   size_t used;
+
+   if (!path)
+      return false;
+   used = fill_pathname_join(path, dir, "", cap);
+   stem = MIN(stem, cap - used - 1);
+   memcpy(path + used, name, stem);
+   used += stem;
+   strlcpy(path + used, ".rdb", cap - used);
+   return true;
+}
+#endif
+
 static bool manual_scan_begin_setup(retro_task_t *task,
       manual_scan_handle_t *manual_scan)
 {
@@ -6081,69 +6172,22 @@ static bool manual_scan_begin_setup(retro_task_t *task,
       {
          if (manual_scan->content_database_path && *manual_scan->content_database_path)
          {
-            if (manual_scan->group)
+            if (manual_scan->group || manual_scan->task_config->db_selection
+                  == MANUAL_CONTENT_SCAN_SELECT_DB_SPECIFIC)
             {
                size_t i;
-               size_t str_len     = PATH_MAX_LENGTH * sizeof(char);
-               char* rdb_fullpath = (char*)malloc(str_len);
-
-               if (!rdb_fullpath || !(dbstate->list = scan_paths_new()))
-               {
-                  free(rdb_fullpath);
+               size_t count = manual_scan->group ? manual_scan->group->size : 1;
+               if (!(dbstate->list = scan_paths_new()))
                   return true;
-               }
-               for (i = 0; i < manual_scan->group->size; i++)
+               for (i = 0; i < count; i++)
                {
-                  fill_pathname_join_special(rdb_fullpath,
-                        manual_scan->content_database_path,
-                        manual_scan->group->rows[i].path, str_len);
-                  strlcat(rdb_fullpath, ".rdb", str_len);
-                  scan_paths_append(dbstate->list, rdb_fullpath, 0);
+                  const char *name = manual_scan->group
+                        ? manual_scan->group->rows[i].path
+                        : manual_scan->task_config->database_name;
+                  if (!manual_scan_append_database(dbstate->list,
+                           manual_scan->content_database_path, name, !manual_scan->group))
+                     return true;
                }
-               free(rdb_fullpath);
-            }
-            else if (manual_scan->task_config->db_selection == MANUAL_CONTENT_SCAN_SELECT_DB_SPECIFIC)
-            {
-               size_t str_len     = PATH_MAX_LENGTH * sizeof(char);
-               char* rdb_name     = (char*)malloc(str_len);
-               char* rdb_fullpath = (char*)malloc(str_len);
-
-               /* Bail out if either heap allocation failed.
-                * fill_pathname and fill_pathname_join_special
-                * both call strlcpy on their destination buffer
-                * with no NULL guard, so proceeding with a NULL
-                * rdb_name / rdb_fullpath would segfault.  Free
-                * the one that did succeed (free(NULL) is a
-                * no-op so no conditional needed) before taking
-                * the task-finished exit. */
-               if (!rdb_name || !rdb_fullpath)
-               {
-                  free(rdb_name);
-                  free(rdb_fullpath);
-                  return true;
-               }
-
-               fill_pathname(rdb_name,
-                     manual_scan->task_config->database_name,
-                     ".rdb", str_len);
-
-               fill_pathname_join_special(rdb_fullpath,
-                     manual_scan->content_database_path,
-                     rdb_name, str_len);
-
-               dbstate->list = scan_paths_new();
-               if (!dbstate->list)
-               {
-                  /* Earlier code goto'd here without freeing
-                   * the two buffers above, leaking ~8 KiB on
-                   * this OOM path.  Free them explicitly. */
-                  free(rdb_name);
-                  free(rdb_fullpath);
-                  return true;
-               }
-               scan_paths_append(dbstate->list, rdb_fullpath, 0);
-               free(rdb_name);
-               free(rdb_fullpath);
             }
             else
             {
@@ -7398,35 +7442,53 @@ static bool task_manual_content_scan_push(
       const struct scan_paths *group,
       retro_task_callback_t user_cb, void *user_data)
 {
-   size_t _len;
+   size_t _len, dir_size, state_size;
+   size_t name_size = cli_name ? strlen(cli_name) + 1 : 0;
+#ifdef HAVE_LIBRETRODB
+   size_t db_size;
+#endif
    task_finder_data_t find_data;
    char task_title[128];
-   retro_task_t *task                = NULL;
-   manual_scan_handle_t *manual_scan = NULL;
-   settings_t *settings              = config_get_ptr();
-   const char *playlist_dir          = settings->paths.directory_playlist;
+   char *strings;
+   retro_task_t *task;
+   struct manual_scan_task_state *state;
+   manual_scan_handle_t *manual_scan;
+   settings_t *settings = config_get_ptr();
+   const char *playlist_dir = settings->paths.directory_playlist;
 
-   /* Sanity check */
-   if (!playlist_dir || !*playlist_dir)
+   if (!*playlist_dir)
       return false;
 
-   if (!(manual_scan = (manual_scan_handle_t*)
-         calloc(1, sizeof(manual_scan_handle_t))))
+   /* The worker needs its own snapshot of the directory settings and
+    * optional CLI name. Keep their bytes after the fixed task state. */
+   dir_size = strlen(playlist_dir) + 1;
+   state_size = sizeof(*state) + dir_size;
+#ifdef HAVE_LIBRETRODB
+   db_size = strlen(settings->paths.path_content_database) + 1;
+   state_size += db_size;
+#endif
+   if (name_size > SIZE_MAX - state_size ||
+         !(task = task_init_with_state(state_size + name_size)))
       return false;
-
-   /* Configure handle */
-   manual_scan->task_config         = NULL;
-   manual_scan->playlist            = NULL;
-   manual_scan->content_list        = NULL;
-   manual_scan->dat_file            = NULL;
-   manual_scan->playlist_size       = 0;
-   manual_scan->playlist_index      = 0;
-   manual_scan->content_list_index  = 0;
-   manual_scan->status              = MANUAL_SCAN_BEGIN;
-   manual_scan->m3u_index           = 0;
-
-   if (cli_name && !(manual_scan->cli_name = strdup(cli_name)))
-      goto error;
+   state = (struct manual_scan_task_state*)task->state;
+   memset(state, 0, sizeof(*state));
+   manual_scan = &state->handle;
+   manual_scan->task_config = &state->config;
+   manual_scan->status = MANUAL_SCAN_BEGIN;
+   strings = (char*)(state + 1);
+   manual_scan->playlist_directory = strings;
+   memcpy(strings, playlist_dir, dir_size);
+   strings += dir_size;
+#ifdef HAVE_LIBRETRODB
+   manual_scan->content_database_path = strings;
+   memcpy(strings, settings->paths.path_content_database, db_size);
+   strings += db_size;
+#endif
+   if (cli_name)
+   {
+      manual_scan->cli_name = strings;
+      memcpy(strings, cli_name, name_size);
+   }
 
    manual_scan->playlist_config.capacity            = COLLECTION_SIZE;
    manual_scan->playlist_config.old_format          = settings->bools.playlist_use_old_format;
@@ -7445,14 +7507,7 @@ static bool task_manual_content_scan_push(
    if (do_menu_refresh)
       manual_scan->flags |= DB_HANDLE_FLAG_DO_MENU_REFRESH;
 
-   manual_scan->content_database_path               = strdup(settings->paths.path_content_database);
 #endif
-   manual_scan->playlist_directory                  = strdup(playlist_dir);
-
-   /* > Get current manual content scan configuration */
-   if (!(manual_scan->task_config = (manual_content_scan_task_config_t*)
-         calloc(1, sizeof(manual_content_scan_task_config_t))))
-      goto error;
 
    if (!manual_content_scan_get_task_config(
          manual_scan->task_config, playlist_dir))
@@ -7516,10 +7571,6 @@ static bool task_manual_content_scan_push(
       manual_scan->playlist_config.path[0] = '\0';
    }
 
-   /* Create task */
-   if (!(task = task_init()))
-      goto error;
-
    /* > Get task title
     *
     * strlcpy() returns the length of its source, so _len can exceed
@@ -7542,7 +7593,6 @@ static bool task_manual_content_scan_push(
 
    /* > Configure task */
    task->handler                 = task_manual_content_scan_handler;
-   task->state                   = manual_scan;
    task->title                   = strdup(task_title);
    task->progress                = 0;
 #ifdef HAVE_LIBRETRODB
@@ -7557,15 +7607,13 @@ static bool task_manual_content_scan_push(
    task->cleanup                 = task_manual_content_scan_free;
    task->flags                  |= RETRO_TASK_FLG_ALTERNATIVE_LOOK;
 
-   /* > Push task */
-   task_queue_push(task);
-
-   return true;
+   if (task_queue_push(task))
+      return true;
 
 error:
-   /* Clean up handle */
-   free_manual_content_scan_handle(manual_scan);
-   manual_scan = NULL;
+   manual_scan_release_resources(manual_scan);
+   free(task->title);
+   free(task);
    RARCH_ERR("[Scanner] Task creation failed\n");
 
    return false;
@@ -7617,15 +7665,13 @@ enum dbscan_load_status
 typedef struct
 {
    playlist_config_t config; /* LOAD: the playlist */
-   char *dir;                /* DBS, LIST; a --scan-refresh's LOAD */
-   char *name;               /* LOAD: the name its lines give */
-   /* PATH, and a --scan-refresh's LOAD: the item as typed; that LOAD's
-    * playlist folder as configured.  Copies, as are the overrides'
-    * core and DAT: the worker reads nothing of the chain. */
-   char *arg;
-   char *pl_dir;
-   char *ov_core;
-   char *ov_dat;
+   char *dir;                /* LOAD: owned folder for case resolution */
+   char *name;               /* LOAD: transferable playlist name */
+   const char *directory;    /* settings snapshot in the task allocation */
+   /* Chain items stay alive and immutable until after the worker finishes. */
+   const char *arg;
+   const char *ov_core;
+   const char *ov_dat;
    char *path;               /* PATH: resolved, NULL when not there */
    char *detail;             /* LOAD: OUTSIDE's folder, for its line */
    manual_content_scan_fs_t *fs; /* PATH, LOAD: what the file system said */
@@ -8182,8 +8228,8 @@ static void dbscan_prep_handler(retro_task_t *task)
    if (!prep->begun)
    {
       prep->begun = true;
-      if (prep->dir && (prep->list = scan_paths_new()))
-         prep->iter = scan_paths_walk(prep->dir,
+      if (prep->directory && (prep->list = scan_paths_new()))
+         prep->iter = scan_paths_walk(prep->directory,
                prep->kind == DBSCAN_PREP_LIST ? "lpl" : "rdb",
                prep->include_hidden, false, false, prep->list);
    }
@@ -8202,7 +8248,7 @@ static void dbscan_prep_handler(retro_task_t *task)
             return;
       }
    }
-   prep->failed = r < 0 || (prep->dir && !prep->list);
+   prep->failed = r < 0 || (prep->directory && !prep->list);
    /* No listing, as dir_list_new() gives none. */
    if ((!prep->iter || r < 0) && prep->list)
    {
@@ -8253,7 +8299,7 @@ static void dbscan_prep_cb(retro_task_t *task, void *task_data,
    {
       if (chain->cli_output)
          fprintf(stderr, "out of memory\n");
-      dbscan_chain_fold(chain, prep->dir, TASK_DBSCAN_FAILED, NULL);
+      dbscan_chain_fold(chain, prep->directory, TASK_DBSCAN_FAILED, NULL);
    }
    dbscan_chain_next(chain);
 }
@@ -8327,7 +8373,7 @@ static void dbscan_prep_set_playlist(dbscan_prep_t *prep,
    playlist_config_set_path(&prep->config, path);
 }
 
-/* The playlist a --scan-refresh's @prep->arg names in @prep->pl_dir:
+/* The playlist a --scan-refresh's @prep->arg names in @prep->directory:
  * false, with the status set, when it names none there.  On the
  * load's worker, as the realpaths ask the file system. */
 static bool dbscan_prep_refresh_resolve(dbscan_prep_t *prep)
@@ -8344,7 +8390,7 @@ static bool dbscan_prep_refresh_resolve(dbscan_prep_t *prep)
    {
       if ((path = (char*)malloc(PATH_MAX_LENGTH)))
       {
-         fill_pathname_join_special(path, prep->pl_dir, arg,
+         fill_pathname_join_special(path, prep->directory, arg,
                PATH_MAX_LENGTH);
          if (!(   _len >= STRLEN_CONST(".lpl")
                && string_is_equal_case_insensitive(
@@ -8359,7 +8405,7 @@ static bool dbscan_prep_refresh_resolve(dbscan_prep_t *prep)
       return ok;
    }
    path = dbscan_chain_expand(arg);
-   dir  = dbscan_chain_expand(prep->pl_dir);
+   dir  = dbscan_chain_expand(prep->directory);
    want = (char*)malloc(PATH_MAX_LENGTH);
    if (path && dir && want)
    {
@@ -8844,10 +8890,9 @@ static void dbscan_load_cb(retro_task_t *task, void *task_data,
    dbscan_chain_next(chain);
 }
 
-static void dbscan_prep_state_free(dbscan_prep_t *prep)
+static void dbscan_prep_free(retro_task_t *task)
 {
-   if (!prep)
-      return;
+   dbscan_prep_t *prep = (dbscan_prep_t*)task->state;
    dir_list_iter_free(prep->iter);
    if (prep->list)
       scan_paths_free(prep->list);
@@ -8856,46 +8901,36 @@ static void dbscan_prep_state_free(dbscan_prep_t *prep)
    manual_content_scan_fs_free(prep->fs);
    free(prep->name);
    free(prep->dir);
-   free(prep->arg);
-   free(prep->pl_dir);
-   free(prep->ov_core);
-   free(prep->ov_dat);
    free(prep->path);
    free(prep->detail);
-   free(prep);
 }
 
-static void dbscan_prep_free(retro_task_t *task)
+static retro_task_t *dbscan_prep_new(enum dbscan_prep_kind kind,
+      const char *directory, const task_dbscan_item_t *item)
 {
-   dbscan_prep_state_free((dbscan_prep_t*)task->state);
-}
-
-/* Copies @item's core and DAT overrides into @prep, for its worker;
- * false out of memory. */
-static bool dbscan_prep_take_overrides(dbscan_prep_t *prep,
-      const task_dbscan_item_t *item)
-{
-   const manual_content_scan_overrides_t *ov = item->overrides;
-
-   if (!ov)
-      return true;
-   if (ov->core && !(prep->ov_core = strdup(ov->core)))
-      return false;
-   if (ov->dat && !(prep->ov_dat = strdup(ov->dat)))
-      return false;
-   return true;
-}
-
-/* Pushes a prep task for @prep; false, @prep freed, if it cannot. */
-static bool dbscan_chain_push_prep(dbscan_chain_t *chain,
-      dbscan_prep_t *prep, retro_task_callback_t cb)
-{
-   retro_task_t *task = prep ? task_init() : NULL;
-
+   size_t bytes = directory ? strlen(directory) + 1 : 0;
+   retro_task_t *task = task_init_with_state(sizeof(dbscan_prep_t) + bytes);
+   dbscan_prep_t *prep;
    if (!task)
+      return NULL;
+   prep = (dbscan_prep_t*)task->state;
+   memset(prep, 0, sizeof(*prep));
+   prep->kind = kind;
+   if (directory)
    {
-      dbscan_prep_state_free(prep);
-      return false;
+      char *copy = (char*)(prep + 1);
+      memcpy(copy, directory, bytes);
+      prep->directory = copy;
+   }
+   if (item)
+   {
+      if (kind == DBSCAN_PREP_PATH || directory)
+         prep->arg = item->arg;
+      if (item->overrides)
+      {
+         prep->ov_core = item->overrides->core;
+         prep->ov_dat = item->overrides->dat;
+      }
    }
    /* Silent: no title, no notifications.  Each handler by name, so the
     * thread-read audit takes them all as worker entries. */
@@ -8911,32 +8946,40 @@ static bool dbscan_chain_push_prep(dbscan_chain_t *chain,
          task->handler = dbscan_prep_handler;
          break;
    }
-   task->state     = prep;
-   task->user_data = chain;
-   task->callback  = cb;
-   task->cleanup   = dbscan_prep_free;
-   task_queue_push(task);
-   return true;
+   task->cleanup = dbscan_prep_free;
+   return task;
 }
 
-/* A load prep for the current item, its playlist not yet set: NULL
- * out of memory. */
-static dbscan_prep_t *dbscan_prep_load_new(dbscan_chain_t *chain)
+static bool dbscan_chain_push_prep(dbscan_chain_t *chain,
+      retro_task_t *task, retro_task_callback_t cb)
+{
+   if (!task)
+      return false;
+   task->user_data = chain;
+   task->callback  = cb;
+   if (task_queue_push(task))
+      return true;
+   dbscan_prep_free(task);
+   free(task);
+   return false;
+}
+
+/* The callback may transfer the playlist name to the chain. */
+static retro_task_t *dbscan_prep_load_new(dbscan_chain_t *chain, const char *directory)
 {
    settings_t *settings = config_get_ptr();
-   dbscan_prep_t *prep  = (dbscan_prep_t*)calloc(1, sizeof(*prep));
-
-   if (!prep)
+   retro_task_t *task = dbscan_prep_new(DBSCAN_PREP_LOAD, directory,
+         &chain->items[chain->next - 1]);
+   dbscan_prep_t *prep;
+   if (!task)
       return NULL;
-   prep->kind = DBSCAN_PREP_LOAD;
+   prep = (dbscan_prep_t*)task->state;
 #ifdef HAVE_SMBCLIENT
    prep->smb_down = chain->smb_down;
 #endif
-   if (   !(prep->name = (char*)malloc(NAME_MAX_LENGTH))
-       || !dbscan_prep_take_overrides(prep,
-            &chain->items[chain->next - 1]))
+   if (!(prep->name = (char*)malloc(NAME_MAX_LENGTH)))
    {
-      dbscan_prep_state_free(prep);
+      free(task);
       return NULL;
    }
    *prep->name = '\0';
@@ -8954,7 +8997,7 @@ static dbscan_prep_t *dbscan_prep_load_new(dbscan_chain_t *chain)
       prep->smb_root = chain->all_running && !chain->all_loaded;
 #endif
    }
-   return prep;
+   return task;
 }
 
 /* Loads a refresh-all's playlist at @path off the main thread;
@@ -8964,11 +9007,11 @@ static bool dbscan_chain_push_load(dbscan_chain_t *chain,
       const char *path, const char *label)
 {
    char name[NAME_MAX_LENGTH];
-   dbscan_prep_t *prep = dbscan_prep_load_new(chain);
+   retro_task_t *task = dbscan_prep_load_new(chain, NULL);
 
-   if (prep)
-      dbscan_prep_set_playlist(prep, path, false);
-   if (dbscan_chain_push_prep(chain, prep, dbscan_load_cb))
+   if (task)
+      dbscan_prep_set_playlist((dbscan_prep_t*)task->state, path, false);
+   if (dbscan_chain_push_prep(chain, task, dbscan_load_cb))
       return true;
    fill_pathname(name, path_basename(path), "", sizeof(name));
    if (!label)
@@ -8984,19 +9027,8 @@ static bool dbscan_chain_push_load(dbscan_chain_t *chain,
 static bool dbscan_chain_push_refresh(dbscan_chain_t *chain,
       const task_dbscan_item_t *item)
 {
-   dbscan_prep_t *prep = dbscan_prep_load_new(chain);
-
-   /* The worker finds the playlist: the realpaths ask the file
-    * system. */
-   if (   prep
-       && (   !(prep->arg    = strdup(item->arg))
-           || !(prep->pl_dir = strdup(
-                 config_get_ptr()->paths.directory_playlist))))
-   {
-      dbscan_prep_state_free(prep);
-      prep = NULL;
-   }
-   if (dbscan_chain_push_prep(chain, prep, dbscan_load_cb))
+   retro_task_t *task = dbscan_prep_load_new(chain, config_get_ptr()->paths.directory_playlist);
+   if (dbscan_chain_push_prep(chain, task, dbscan_load_cb))
       return true;
    dbscan_chain_refresh_error(chain, item->arg, "the scan could not start",
          NULL);
@@ -9025,22 +9057,12 @@ static void dbscan_path_cb(retro_task_t *task, void *task_data,
 static bool dbscan_chain_push_path(dbscan_chain_t *chain,
       const task_dbscan_item_t *item)
 {
-   dbscan_prep_t *prep = (dbscan_prep_t*)calloc(1, sizeof(*prep));
-
-   if (prep)
-   {
-      prep->kind = DBSCAN_PREP_PATH;
+   retro_task_t *task = dbscan_prep_new(DBSCAN_PREP_PATH, NULL, item);
 #ifdef HAVE_SMBCLIENT
-      prep->smb_down = chain->smb_down;
+   if (task)
+      ((dbscan_prep_t*)task->state)->smb_down = chain->smb_down;
 #endif
-      if (   !(prep->arg = strdup(item->arg))
-          || !dbscan_prep_take_overrides(prep, item))
-      {
-         dbscan_prep_state_free(prep);
-         prep = NULL;
-      }
-   }
-   if (dbscan_chain_push_prep(chain, prep, dbscan_path_cb))
+   if (dbscan_chain_push_prep(chain, task, dbscan_path_cb))
       return true;
    fprintf(stderr, "out of memory\n");
    dbscan_chain_fold(chain, item->arg, TASK_DBSCAN_FAILED, NULL);
@@ -9052,20 +9074,11 @@ static bool dbscan_chain_push_path(dbscan_chain_t *chain,
 static bool dbscan_chain_push_list(dbscan_chain_t *chain)
 {
    settings_t *settings = config_get_ptr();
-   dbscan_prep_t *prep  = (dbscan_prep_t*)calloc(1, sizeof(*prep));
-
-   if (prep)
-   {
-      prep->kind           = DBSCAN_PREP_LIST;
-      prep->include_hidden = settings->bools.show_hidden_files;
-      if (   *settings->paths.directory_playlist
-          && !(prep->dir = strdup(settings->paths.directory_playlist)))
-      {
-         free(prep);
-         prep = NULL;
-      }
-   }
-   return dbscan_chain_push_prep(chain, prep, dbscan_prep_cb);
+   const char *directory = settings->paths.directory_playlist;
+   retro_task_t *task = dbscan_prep_new(DBSCAN_PREP_LIST, *directory ? directory : NULL, NULL);
+   if (task)
+      ((dbscan_prep_t*)task->state)->include_hidden = settings->bools.show_hidden_files;
+   return dbscan_chain_push_prep(chain, task, dbscan_prep_cb);
 }
 
 /* Runs the refresh-all's playlist @i, in one scan with the later ones
@@ -9225,21 +9238,20 @@ bool task_push_dbscan_chain(task_dbscan_item_t *items, size_t count,
       void *user_data)
 {
    dbscan_chain_t *chain = NULL;
-   dbscan_prep_t *prep   = NULL;
-   settings_t *settings  = config_get_ptr();
+   retro_task_t *task = NULL;
+   const char *directory = NULL;
+   settings_t *settings = config_get_ptr();
 
    if (!task_dbscan_chain_can_start())
       goto error;
-   if (   !(chain = (dbscan_chain_t*)calloc(1, sizeof(*chain)))
-       || !(prep  = (dbscan_prep_t*)calloc(1, sizeof(*prep))))
-      goto error;
 #ifdef HAVE_LIBRETRODB
-   if (   *settings->paths.path_content_database
-       && !(prep->dir = strdup(settings->paths.path_content_database)))
-      goto error;
+   if (*settings->paths.path_content_database)
+      directory = settings->paths.path_content_database;
 #endif
-   prep->kind           = DBSCAN_PREP_DBS;
-   prep->include_hidden = settings->bools.show_hidden_files;
+   if (   !(chain = (dbscan_chain_t*)calloc(1, sizeof(*chain)))
+       || !(task = dbscan_prep_new(DBSCAN_PREP_DBS, directory, NULL)))
+      goto error;
+   ((dbscan_prep_t*)task->state)->include_hidden = settings->bools.show_hidden_files;
 
    chain->items      = items;
    chain->count      = count;
@@ -9252,13 +9264,13 @@ bool task_push_dbscan_chain(task_dbscan_item_t *items, size_t count,
       goto error;
 
    dbscan_chain_running = chain;
-   if (dbscan_chain_push_prep(chain, prep, dbscan_prep_cb))
+   if (dbscan_chain_push_prep(chain, task, dbscan_prep_cb))
       return true;
    dbscan_chain_running = NULL;
-   prep                 = NULL;
+   task = NULL;
 
 error:
-   dbscan_prep_state_free(prep);
+   free(task);
    if (chain)
       free(chain->saved);
    free(chain);

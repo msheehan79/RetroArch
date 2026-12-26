@@ -59,11 +59,28 @@ settings_t *config_get_ptr(void)
 
 stub_request_t stub_pending;
 bool           stub_has_pending;
+unsigned       stub_fail_start;
+stub_request_t *stub_queue;
+unsigned       stub_queued;
 
 static void *stub_record(const char *method, const char *url,
       const char *dest, const char *headers,
       retro_task_callback_t cb, void *user_data)
 {
+   if (stub_fail_start && !--stub_fail_start)
+      return NULL;
+   if (stub_queue)
+   {
+      stub_request_t *req = &stub_queue[stub_queued++];
+      memset(req, 0, sizeof(*req));
+      req->method    = method;
+      strlcpy(req->url, url ? url : "", sizeof(req->url));
+      strlcpy(req->dest, dest ? dest : "", sizeof(req->dest));
+      req->cb        = cb;
+      req->user_data = user_data;
+      strlcpy(req->headers, headers ? headers : "", sizeof(req->headers));
+      return req;
+   }
    /* The driver starts one request at a time and waits for its
     * answer, so one slot is enough; a second start before the answer
     * would be a driver bug the test reports. */
@@ -73,6 +90,7 @@ static void *stub_record(const char *method, const char *url,
    strlcpy(stub_pending.url, url ? url : "", sizeof(stub_pending.url));
    strlcpy(stub_pending.dest, dest ? dest : "", sizeof(stub_pending.dest));
    stub_pending.had_auth  = (headers != NULL);
+   strlcpy(stub_pending.headers, headers ? headers : "", sizeof(stub_pending.headers));
    stub_pending.cb        = cb;
    stub_pending.user_data = user_data;
    stub_has_pending       = true;
@@ -98,8 +116,33 @@ void *task_push_webdav_put_stream(const char *url,
       void *source_data, size_t len, bool suppress, const char *headers,
       retro_task_callback_t cb, void *user_data)
 {
-   (void)source; (void)rewind; (void)source_data; (void)len; (void)suppress;
+   /* Drained as the socket would, after some of it on a connection that
+    * the server had closed */
+   char   run[64];
+   size_t total = 0;
+   (void)suppress;
+   if (len > 1)
+      source(source_data, run, 1);
+   if (!rewind(source_data))
+      return NULL;
+   while (total < len)
+   {
+      int64_t got = source(source_data, run, len - total < sizeof(run) ? len - total : sizeof(run));
+      if (got <= 0)
+         break;
+      total += (size_t)got;
+   }
    return stub_record("PUT", url, NULL, headers, cb, user_data);
+}
+
+void *task_push_http_transfer_with_content(const char *url,
+      const char *method, const void *content, size_t content_len,
+      const char *content_type, bool mute, bool headers_accept_err,
+      const char *headers, retro_task_callback_t cb, void *user_data)
+{
+   (void)content; (void)content_len; (void)content_type; (void)mute;
+   (void)headers_accept_err;
+   return stub_record(method, url, NULL, headers, cb, user_data);
 }
 
 void *task_push_webdav_delete(const char *url, bool suppress,
@@ -111,10 +154,16 @@ void *task_push_webdav_delete(const char *url, bool suppress,
 
 /* A download to a staging file (cloud sync reads) is a GET
  * like any other here. */
+task_http_tap_t stub_tap;
+void          *stub_tap_data;
+
 void *task_push_http_download_staged_file(const char *url,
       const char *path, bool mute, const char *title, const char *headers,
+      task_http_tap_t tap, void *tap_data,
       retro_task_callback_t cb, void *user_data)
 {
+   stub_tap      = tap;
+   stub_tap_data = tap_data;
    (void)mute; (void)path; (void)title;
    return stub_record("GET", url, NULL, headers, cb, user_data);
 }
@@ -141,4 +190,11 @@ void *task_push_webdav_copy(const char *url, const char *dest,
 {
    (void)suppress;
    return stub_record("COPY", url, dest, headers, cb, user_data);
+}
+
+/* The server is gone, by the driver's word */
+unsigned stub_silences;
+void cloud_sync_silent(void)
+{
+   stub_silences++;
 }

@@ -467,12 +467,10 @@ typedef struct
    char theme_preset_path[PATH_MAX_LENGTH];       /* Must be a fixed length array... */
    char theme_dynamic_path[PATH_MAX_LENGTH];      /* Must be a fixed length array... */
    char last_theme_dynamic_path[PATH_MAX_LENGTH]; /* Must be a fixed length array... */
-   /* What rendering one entry needs. Here rather than in the loop that
-    * renders them: a menu_entry_t is 3872 bytes on its own, and with
-    * the sublabel buffer beside it the frame came to 5912 - past what
-    * this tree allows, on a function that runs every frame. One entry
-    * is rendered at a time. */
-   menu_entry_t render_entry;
+   /* Reuse the same view and title storage for each visible row. */
+   struct menu_row_view render_entry;
+   char row_title[MENU_LABEL_MAX_LENGTH];
+   struct menu_row_text row_fields;
    char render_sublabel_buf[MENU_LABEL_MAX_LENGTH];
    char menu_sublabel[MENU_LABEL_MAX_LENGTH];     /* Must be a fixed length array... */
 } rgui_t;
@@ -1351,7 +1349,7 @@ static void rgui_render_messagebox(
       bool heading,
       unsigned fb_dims);
 static int rgui_menu_entry_action(
-      void *userdata, menu_entry_t *entry,
+      void *userdata, struct menu_row_view *entry,
       size_t i, enum menu_action action);
 
 
@@ -6408,7 +6406,7 @@ static void rgui_diagram_rect(void *ctx, unsigned dims, int x, int y,
                ? argb32_to_pixel_platform_format(color) : (uint16_t)color);
 }
 
-static void rgui_picker_gradient(rgui_t *rgui, const menu_entry_t *entry,
+static void rgui_picker_gradient(rgui_t *rgui, const struct menu_row_view *entry,
       uint32_t preview, unsigned dims, unsigned left, unsigned top,
       unsigned width, unsigned height)
 {
@@ -6438,7 +6436,7 @@ static void rgui_picker_gradient(rgui_t *rgui, const menu_entry_t *entry,
  * the value. Leave another column blank between the two. */
 static void rgui_setting_scale(rgui_t *rgui, unsigned dims,
       unsigned value_x, unsigned y, unsigned count, unsigned mark,
-      bool choice, uint16_t color, const menu_entry_t *entry, uint32_t preview,
+      bool choice, uint16_t color, const struct menu_row_view *entry, uint32_t preview,
       float fraction)
 {
    unsigned i;
@@ -7289,6 +7287,7 @@ static void rgui_render(void *data, unsigned dims,
    menu_input_t *menu_input       = &menu_st->input_state;
    menu_list_t *menu_list         = menu_st->entries.list;
    menu_rows_t *rows;
+   rarch_setting_t *dropdown_setting = NULL;
    rgui_t *rgui                   = (rgui_t*)data;
    enum gfx_animation_ticker_type
          menu_ticker_type         = (enum gfx_animation_ticker_type)settings->uints.menu_ticker_type;
@@ -7592,11 +7591,11 @@ static void rgui_render(void *data, unsigned dims,
          else if (is_state_slot)
          {
             /* Fullscreen thumbnails replace the entry list. */
-            char *slot_title = rgui->render_entry.path;
+            char *slot_title = rgui->row_fields.path;
             slot_title[0] = '\0';
             menu_update_fullscreen_thumbnail_label(
                   slot_title,
-                  sizeof(rgui->render_entry.path),
+                  sizeof(rgui->row_fields.path),
                   (rgui->flags & RGUI_FLAG_IS_QUICK_MENU) ? true : false,
                   NULL);
             thumbnail_title = slot_title;
@@ -7879,7 +7878,7 @@ static void rgui_render(void *data, unsigned dims,
          menu_input_travel_t travel;
          bool input_travel = false;
          bool folder = false;
-         menu_entry_t *entry = &rgui->render_entry;
+         struct menu_row_view *entry = &rgui->render_entry;
          const char *badge;
          const char *entry_value;
          unsigned fixed_width;
@@ -7901,8 +7900,10 @@ static void rgui_render(void *data, unsigned dims,
          MENU_ENTRY_INITIALIZE((*entry));
          badge = i < rows->size && (rows->browser_sortable || rows->browser_preview)
                ? menu_cbs_get_file_badge(&rows->list[i], &entry->spacing) : NULL;
-         entry->flags |= MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                      | MENU_ENTRY_FLAG_BASELINE_ENABLED;
+         entry->rich_label = rgui->row_title;
+         entry->path_buffer = rgui->row_fields.path;
+         entry->value_buffer = rgui->row_fields.value;
+         entry->flags |= MENU_ENTRY_FLAG_BASELINE_ENABLED;
          if (!badge)
             entry->flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
          title = menu_entry_get_draw(entry, i, rows);
@@ -7912,8 +7913,6 @@ static void rgui_render(void *data, unsigned dims,
          fixed_width = (badge || entry->file_metadata) ? entry->spacing : 0;
          if (badge)
             entry_value = badge;
-         else if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-            entry_value      = entry->password_value;
          else
             entry_value      = entry->value;
 
@@ -8153,8 +8152,9 @@ static void rgui_render(void *data, unsigned dims,
                }
             }
             else
-               menu_dropdown_draw(entry, rgui, p_disp->framebuf_dims,
-                     cx, cy, 1, entry_color, entry_color, rgui_diagram_rect);
+               menu_dropdown_draw_row(entry, rgui, p_disp->framebuf_dims,
+                     cx, cy, 1, entry_color, entry_color, rgui_diagram_rect,
+                     &dropdown_setting);
          }
          else if (entry_value_type == RGUI_ENTRY_VALUE_CHECKMARK
                && menu_entry_is_dropdown(entry) && entry_title_max_len > 3
@@ -9867,13 +9867,11 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
    if (     (rgui->flags & RGUI_FLAG_IS_PLAYLIST)
          && (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL))
    {
-      char history_dir[DIR_MAX_LENGTH];
       const char *image = menu_media_selected_history_image(menu_st);
       if (image)
       {
-         fill_pathname_basedir(history_dir, image, sizeof(history_dir));
-         if (gfx_thumbnail_set_content_image(menu_st->thumbnail_path_data,
-                  history_dir, path_basename(image)))
+         if (gfx_thumbnail_set_content_image_path(
+                  menu_st->thumbnail_path_data, image))
          {
             strlcpy(menu_st->thumbnail_path_data->right_path,
                   menu_st->thumbnail_path_data->content_path,
@@ -10085,7 +10083,8 @@ static void rgui_update_menu_sublabel(rgui_t *rgui, menu_rows_t *list,
       size_t selection)
 {
    const menu_file_list_cbs_t *cbs;
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char sublabel[MENU_LABEL_MAX_LENGTH];
 
    rgui->menu_sublabel[0] = '\0';
    if (!list || selection >= list->size)
@@ -10096,7 +10095,7 @@ static void rgui_update_menu_sublabel(rgui_t *rgui, menu_rows_t *list,
       return;
 
    MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+   entry.sublabel_buffer = sublabel;
    menu_entry_get(&entry, 0, selection, list, true);
    if (*entry.sublabel)
    {
@@ -10634,7 +10633,7 @@ static int rgui_pointer_up(
       unsigned x, unsigned y, unsigned ptr,
       enum menu_input_pointer_gesture gesture,
       menu_file_list_cbs_t *cbs,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       unsigned action)
 {
    rgui_t *rgui               = (rgui_t*)data;
@@ -11175,7 +11174,7 @@ static void rgui_thumbnail_cycle_dupe(rgui_t *rgui)
 
 static enum menu_action rgui_parse_menu_entry_action(
       rgui_t *rgui,
-      menu_entry_t *entry,
+      struct menu_row_view *entry,
       enum menu_action action)
 {
    struct menu_state *menu_st  = menu_state_get_ptr();
@@ -11503,7 +11502,7 @@ static enum menu_action rgui_parse_menu_entry_action(
 
 /* Menu entry action callback */
 static int rgui_menu_entry_action(
-      void *userdata, menu_entry_t *entry,
+      void *userdata, struct menu_row_view *entry,
       size_t i, enum menu_action action)
 {
    rgui_t *rgui = (rgui_t*)userdata;

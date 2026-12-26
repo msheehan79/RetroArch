@@ -66,6 +66,7 @@
 
 #include "../../core.h"
 #include "../../configuration.h"
+#include "../../input/overlay_v2_builtin.h"
 #include "../../core_info.h"
 #include "../../core_session.h"
 #include "../../audio/audio_driver.h"
@@ -163,6 +164,7 @@ enum
    ACTION_OK_SET_PATH_OVERLAY,
    ACTION_OK_SET_PATH_OSK_OVERLAY,
    ACTION_OK_SET_PATH_VIDEO_FONT,
+   ACTION_OK_SET_PATH_NFC_TAG,
    ACTION_OK_SET_DIRECTORY,
    ACTION_OK_SHOW_WIMP,
    ACTION_OK_LOAD_CHEAT_FILE_APPEND,
@@ -413,6 +415,8 @@ static enum msg_hash_enums action_ok_dl_to_enum(unsigned lbl)
          return MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST;
       case ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST;
+      case ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_NEXT_SETTINGS_LIST;
       case ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST;
       case ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST:
@@ -453,6 +457,7 @@ static enum msg_hash_enums action_ok_dl_to_enum(unsigned lbl)
          return MENU_ENUM_LABEL_DEFERRED_OSK_OVERLAY_SETTINGS_LIST;
       case ACTION_OK_DL_OVERLAY_LIGHTGUN_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_OVERLAY_LIGHTGUN_SETTINGS_LIST;
+      case ACTION_OK_DL_OVERLAY_PARAMETERS_LIST:
       case ACTION_OK_DL_OVERLAY_EDITOR_LIST:
          return MENU_ENUM_LABEL_DEFERRED_OVERLAY_EDITOR_LIST;
       case ACTION_OK_DL_OVERLAY_MOUSE_SETTINGS_LIST:
@@ -827,6 +832,11 @@ int generic_action_ok_displaylist_push(
 
    menu_entries_get_last_stack(&menu_path, &menu_label, NULL, NULL, NULL);
 
+#ifdef HAVE_OVERLAY
+   if (action_type == ACTION_OK_DL_OVERLAY_EDITOR_LIST ||
+         action_type == ACTION_OK_DL_OVERLAY_PARAMETERS_LIST)
+      menu_st->overlay_canvas_pending = action_type == ACTION_OK_DL_OVERLAY_EDITOR_LIST;
+#endif
    switch (action_type)
    {
       case ACTION_OK_DL_BROWSE_URL_START:
@@ -1247,6 +1257,35 @@ int generic_action_ok_displaylist_push(
          p_dialog->current_type = (enum menu_dialog_type)type;
          p_dialog->pending_push = true;
          break;
+      case ACTION_OK_DL_PLAYLIST_VIEW_FOLDER:
+         info.type = FILE_TYPE_DIRECTORY;
+         info_label = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER_STR;
+         info.enum_idx = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER;
+         info.directory_ptr = idx;
+         info_path = label;
+         dl_type = DISPLAYLIST_GENERIC;
+         break;
+      case ACTION_OK_DL_PLAYLIST_VIEW_OPTIONS:
+         info_label = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS_STR;
+         info.enum_idx = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS;
+         info.directory_ptr = idx;
+         info_path = NULL;
+         dl_type = DISPLAYLIST_GENERIC;
+         break;
+      case ACTION_OK_DL_PLAYLIST_VIEW_SORT:
+         info_label = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT_STR;
+         info.enum_idx = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT;
+         info.directory_ptr = idx;
+         info_path = NULL;
+         dl_type = DISPLAYLIST_GENERIC;
+         break;
+      case ACTION_OK_DL_PLAYLIST_VIEW_GROUP:
+         info_label = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP_STR;
+         info.enum_idx = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP;
+         info.directory_ptr = idx;
+         info_path = NULL;
+         dl_type = DISPLAYLIST_GENERIC;
+         break;
       case ACTION_OK_DL_RPL_ENTRY:
          fill_pathname_expand_special(menu->deferred_path, label, sizeof(menu->deferred_path));
          info_label = MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR;
@@ -1289,6 +1328,13 @@ int generic_action_ok_displaylist_push(
          info_label         = MENU_ENUM_LABEL_OVERLAY_PRESET_STR;
          info.enum_idx      = MENU_ENUM_LABEL_OVERLAY_PRESET;
          dl_type            = DISPLAYLIST_FILE_BROWSER_SELECT_FILE;
+#ifdef HAVE_OVERLAY
+         if (type != FILE_TYPE_OVERLAY_BROWSE)
+         {
+            info_path = OVERLAY_V2_PICKER_PATH;
+            break;
+         }
+#endif
 
          {
             char expanded[PATH_MAX_LENGTH];
@@ -2001,18 +2047,18 @@ int generic_action_ok_displaylist_push(
             cheat_manager_copy_idx_to_working(type-MENU_SETTINGS_CHEAT_BEGIN);
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_IDX);
             if (setting)
-               setting->max = cheat_manager_get_size()-1;
+               setting->aux.range.max = cheat_manager_get_size()-1;
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_VALUE);
             if (setting)
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_RUMBLE_VALUE);
             if (setting)
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_ADDRESS_BIT_POSITION);
             if (setting)
             {
                int max_bit_position = cheat_manager_state.working_cheat.memory_search_size<3 ? 7 : 0;
-               setting->max = max_bit_position;
+               setting->aux.range.max = max_bit_position;
             }
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_ADDRESS);
             if (setting)
@@ -2026,13 +2072,13 @@ int generic_action_ok_displaylist_push(
          {
             rarch_setting_t *setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_SEARCH_EXACT);
             if (setting)
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_SEARCH_EQPLUS);
             if (setting)
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
             setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_SEARCH_EQMINUS);
             if (setting)
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
             ACTION_OK_DL_LBL(action_ok_dl_to_enum(action_type), DISPLAYLIST_GENERIC);
          }
 #endif
@@ -2064,6 +2110,7 @@ int generic_action_ok_displaylist_push(
       case ACTION_OK_DL_VIDEO_HDR_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_STEREO_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST:
+      case ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_SYNCHRONIZATION_SETTINGS_LIST:
@@ -2085,6 +2132,7 @@ int generic_action_ok_displaylist_push(
       case ACTION_OK_DL_ONSCREEN_NOTIFICATIONS_VIEWS_SETTINGS_LIST:
       case ACTION_OK_DL_ONSCREEN_OVERLAY_SETTINGS_LIST:
       case ACTION_OK_DL_OSK_OVERLAY_SETTINGS_LIST:
+      case ACTION_OK_DL_OVERLAY_PARAMETERS_LIST:
       case ACTION_OK_DL_OVERLAY_EDITOR_LIST:
       case ACTION_OK_DL_OVERLAY_LIGHTGUN_SETTINGS_LIST:
       case ACTION_OK_DL_OVERLAY_MOUSE_SETTINGS_LIST:
@@ -2274,6 +2322,7 @@ static const ok_dl_map_t ok_dl_map[] = {
    { MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS, ACTION_OK_DL_VIDEO_HDR_SETTINGS_LIST },
    { MENU_ENUM_LABEL_VIDEO_STEREO_SETTINGS, ACTION_OK_DL_VIDEO_STEREO_SETTINGS_LIST },
    { MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS, ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST },
+   { MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS, ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST },
    { MENU_ENUM_LABEL_VIDEO_HEADSET_SETTINGS, ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST },
    { MENU_ENUM_LABEL_VIDEO_DLSS_NR_SETTINGS, ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST },
    { MENU_ENUM_LABEL_VIDEO_OUTPUT_SETTINGS, ACTION_OK_DL_VIDEO_OUTPUT_SETTINGS_LIST },
@@ -2325,6 +2374,7 @@ static const ok_dl_map_t ok_dl_map[] = {
    { MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS, ACTION_OK_DL_ONSCREEN_OVERLAY_SETTINGS_LIST },
    { MENU_ENUM_LABEL_OVERLAY_LIGHTGUN_SETTINGS, ACTION_OK_DL_OVERLAY_LIGHTGUN_SETTINGS_LIST },
    { MENU_ENUM_LABEL_OVERLAY_EDITOR, ACTION_OK_DL_OVERLAY_EDITOR_LIST },
+   { MENU_ENUM_LABEL_OVERLAY_PARAMETERS, ACTION_OK_DL_OVERLAY_PARAMETERS_LIST },
    { MENU_ENUM_LABEL_OVERLAY_MOUSE_SETTINGS, ACTION_OK_DL_OVERLAY_MOUSE_SETTINGS_LIST },
    { MENU_ENUM_LABEL_OSK_OVERLAY_SETTINGS, ACTION_OK_DL_OSK_OVERLAY_SETTINGS_LIST },
    { MENU_ENUM_LABEL_MENU_SETTINGS, ACTION_OK_DL_MENU_SETTINGS_LIST },
@@ -3046,6 +3096,10 @@ static int generic_action_ok(const char *path,
          flush_char = MENU_ENUM_LABEL_DEFERRED_MANUAL_CONTENT_SCAN_LIST_STR;
          ret        = set_path_generic(menu_label, action_path);
          break;
+      case ACTION_OK_SET_PATH_NFC_TAG:
+         flush_char = MENU_ENUM_LABEL_CONTENT_SETTINGS_STR;
+         ret        = set_path_generic(menu_label, action_path);
+         break;
       case ACTION_OK_SET_PATH:
          flush_type = MENU_SETTINGS;
          ret        = set_path_generic(menu_label, action_path);
@@ -3096,6 +3150,21 @@ DEFAULT_ACTION_OK_SET(action_ok_set_path_audiofilter, ACTION_OK_SET_PATH_AUDIO_F
 DEFAULT_ACTION_OK_SET(action_ok_set_path_videofilter, ACTION_OK_SET_PATH_VIDEO_FILTER, MSG_UNKNOWN)
 DEFAULT_ACTION_OK_SET(action_ok_set_path_overlay,     ACTION_OK_SET_PATH_OVERLAY,      MSG_UNKNOWN)
 DEFAULT_ACTION_OK_SET(action_ok_set_path_osk_overlay, ACTION_OK_SET_PATH_OSK_OVERLAY,  MSG_UNKNOWN)
+
+#ifdef HAVE_OVERLAY
+static int action_ok_builtin_overlay(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   int ret;
+   if (entry_idx >= ARRAY_SIZE(overlay_builtin_pads))
+      return -1;
+   retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_OVERLAY_PRESET, NULL);
+   ret = set_path_generic(MENU_ENUM_LABEL_OVERLAY_PRESET_STR,
+         overlay_builtin_pads[entry_idx].path);
+   menu_entries_flush_stack(MENU_ENUM_LABEL_DEFERRED_ONSCREEN_OVERLAY_SETTINGS_LIST_STR, 0);
+   return ret;
+}
+#endif
 
 #ifdef HAVE_COMPRESSION
 static int action_ok_compressed_archive_push_overlay(const char *path,
@@ -3191,6 +3260,7 @@ static int action_ok_set_path_overlay_carchive(const char *path,
 #endif
 DEFAULT_ACTION_OK_SET(action_ok_set_path_video_font,  ACTION_OK_SET_PATH_VIDEO_FONT,   MSG_UNKNOWN)
 DEFAULT_ACTION_OK_SET(action_ok_set_path,             ACTION_OK_SET_PATH,              MSG_UNKNOWN)
+DEFAULT_ACTION_OK_SET(action_ok_set_path_nfc_tag,     ACTION_OK_SET_PATH_NFC_TAG,      MSG_UNKNOWN)
 DEFAULT_ACTION_OK_SET(action_ok_load_core,            ACTION_OK_LOAD_CORE,             MSG_UNKNOWN)
 DEFAULT_ACTION_OK_SET(action_ok_config_load,          ACTION_OK_LOAD_CONFIG_FILE,      MSG_UNKNOWN)
 DEFAULT_ACTION_OK_SET(action_ok_subsystem_add,        ACTION_OK_SUBSYSTEM_ADD,         MSG_UNKNOWN)
@@ -3280,37 +3350,34 @@ static int action_ok_file_load(const char *path,
    if (menu_label && *menu_label)
       setting = menu_setting_find(menu_label);
 
+   /* Its row is in the Quick Menu, not under Settings */
+   if (setting && setting->enum_idx == MENU_ENUM_LABEL_NFC_TAG)
+      return action_ok_set_path_nfc_tag(path, label, type, idx, entry_idx);
+
    if (setting && setting->type == ST_PATH)
       return action_ok_set_path(path, label, type, idx, entry_idx);
 
-   if (menu_path && *menu_path)
-      strlcpy(menu_path_new, menu_path, sizeof(menu_path_new));
-
-   if (menu_label && *menu_label)
-   {
-      if (
-               string_is_equal(menu_label,
+   if (menu_label && (string_is_equal(menu_label,
                MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN_DETECT_CORE_STR)
-            || string_is_equal(menu_label,
-               MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN_STR)
-         )
-      {
-         if (!menu)
-            return -1;
-         fill_pathname_join_special(menu_path_new,
-               menu->scratch2_buf, menu->scratch_buf,
-               sizeof(menu_path_new));
-      }
+            || string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN_STR)))
+   {
+      if (!menu)
+         return -1;
+      fill_pathname_join_special(menu_path_new,
+            menu->scratch2_buf, menu->scratch_buf, sizeof(menu_path_new));
+      menu_path = menu_path_new;
    }
+   else if (!menu_path)
+      menu_path = "";
 
    switch (type)
    {
       case FILE_TYPE_IN_CARCHIVE:
-         fill_pathname_join_delim(full_path_new, menu_path_new, path,
-               '#',sizeof(full_path_new));
+         fill_pathname_join_delim(full_path_new, menu_path, path,
+               '#', sizeof(full_path_new));
          break;
       default:
-         fill_pathname_join_special(full_path_new, menu_path_new, path,
+         fill_pathname_join_special(full_path_new, menu_path, path,
                sizeof(full_path_new));
          break;
    }
@@ -3343,7 +3410,6 @@ static bool playlist_entry_path_is_valid(const char *entry_path)
 static int action_ok_playlist_entry_collection(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
-   playlist_config_t playlist_config;
    char content_path[PATH_MAX_LENGTH];
    char content_label[NAME_MAX_LENGTH];
    char core_path[PATH_MAX_LENGTH];
@@ -3362,12 +3428,6 @@ static int action_ok_playlist_entry_collection(const char *path,
    const char *path_content_music_history = settings->paths.path_content_music_history;
    const char *path_content_video_history = settings->paths.path_content_video_history;
 
-   playlist_config.capacity               = COLLECTION_SIZE;
-   playlist_config.old_format             = settings->bools.playlist_use_old_format;
-   playlist_config.compress               = settings->bools.playlist_compression;
-   playlist_config.fuzzy_archive_match    = settings->bools.playlist_fuzzy_archive_match;
-   playlist_config_set_base_content_directory(&playlist_config, settings->bools.playlist_portable_paths ? settings->paths.directory_menu_content : NULL);
-
    content_path[0]  = '\0';
    content_label[0] = '\0';
    core_path[0]     = '\0';
@@ -3378,6 +3438,7 @@ static int action_ok_playlist_entry_collection(const char *path,
    /* Get playlist */
    if (!(tmp_playlist = playlist_get_cached()))
    {
+      playlist_config_t playlist_config;
       enum playlist_sort_mode current_sort_mode;
       /* If playlist is not cached, have to load
        * it here
@@ -3390,6 +3451,11 @@ static int action_ok_playlist_entry_collection(const char *path,
                                 || string_is_equal(menu->db_playlist_file, path_content_music_history)
                                 || string_is_equal(menu->db_playlist_file, path_content_video_history);
 
+      playlist_config.capacity               = COLLECTION_SIZE;
+      playlist_config.old_format             = settings->bools.playlist_use_old_format;
+      playlist_config.compress               = settings->bools.playlist_compression;
+      playlist_config.fuzzy_archive_match    = settings->bools.playlist_fuzzy_archive_match;
+      playlist_config_set_base_content_directory(&playlist_config, settings->bools.playlist_portable_paths ? settings->paths.directory_menu_content : NULL);
       playlist_config_set_path(&playlist_config, menu->db_playlist_file);
 
       if (!(tmp_playlist = playlist_init(&playlist_config)))
@@ -5889,7 +5955,7 @@ static void refresh_downloaded_bundle(unsigned enum_idx)
 static void cb_decompressed(retro_task_t *task,
       void *task_data, void *user_data, const char *err)
 {
-   decompress_task_data_t *dec = (decompress_task_data_t*)task_data;
+   const decompress_task_data_t *dec = (const decompress_task_data_t*)task_data;
 
    if (dec && !err)
    {
@@ -5925,9 +5991,6 @@ static void cb_decompressed(retro_task_t *task,
    {
       if (filestream_exists(dec->source_file))
          filestream_delete(dec->source_file);
-
-      free(dec->source_file);
-      free(dec);
    }
 }
 #endif
@@ -6161,13 +6224,12 @@ static int generic_action_ok_network(const char *path,
     * retries.  The nonblocking refresh is only left raised for a
     * transfer that will end it: no callback would ever clear it
     * otherwise, holding back every later menu refresh. */
-   if ((transf = (file_transfer_t*)calloc(1, sizeof(*transf))))
+   if ((transf = file_transfer_new(url_path, NULL)))
    {
       const file_transfer_t *prev = pending
          ? (const file_transfer_t*)*pending : NULL;
 
       transf->enum_idx = enum_idx;
-      strlcpy(transf->path, url_path, sizeof(transf->path));
 
       net_http_urlencode_full(url_path_encoded, url_path, sizeof(url_path_encoded));
 
@@ -6374,7 +6436,7 @@ void cb_generic_download(retro_task_t *task,
    file_transfer_t *transf    = (file_transfer_t*)user_data;
    settings_t *settings       = config_get_ptr();
    http_transfer_data_t *data = (http_transfer_data_t*)task_data;
-   bool streamed              = transf && *transf->sink_path;
+   bool streamed              = transf && transf->sink_path;
 
    if (!data || !transf)
       goto finish;
@@ -6613,7 +6675,9 @@ static int action_ok_download_generic(const char *path,
    char s[PATH_MAX_LENGTH];
    char s2[PATH_MAX_LENGTH];
    char s3[PATH_MAX_LENGTH];
-   file_transfer_t *transf      = NULL;
+   file_transfer_t *transf;
+   const char *sink_path       = NULL;
+   bool keep_zip               = false;
    /* The subdirectory where the file will be downloaded to. */
    const char *content_subdir   = NULL;
    bool suppress_msg            = false;
@@ -6696,46 +6760,51 @@ static int action_ok_download_generic(const char *path,
 
    fill_pathname_join_special(s2, s, path, sizeof(s2));
 
-   transf           = (file_transfer_t*)calloc(1, sizeof(*transf));
-   /* NULL-check transf: the ->enum_idx write and strlcpy(transf->
-    * path, ...) below NULL-deref on OOM.  Return 0 (same as the
-    * success path below) to leave the menu state unchanged; the
-    * user can re-trigger the download once memory is available. */
-   if (!transf)
-      return 0;
-   transf->enum_idx = enum_idx;
-
-   /* When there is a content sub-directory, prefix the local
-    * path with the same category path. Otherwise, just grab
-    * the path. */
-   if (content_subdir && *content_subdir)
-      fill_pathname_join_special(transf->path, content_subdir, path,
-            sizeof(transf->path));
-   else
-      strlcpy(transf->path, path, sizeof(transf->path));
-
    if (string_is_equal(path, s))
       net_http_urlencode_full(s3, s, sizeof(s3));
    else
       net_http_urlencode_full(s3, s2, sizeof(s3));
 
+   /* The encoded URL is in s3. Reuse s2 for the local name before
+    * reusing s, which may still contain content_subdir. */
+   if (content_subdir && *content_subdir)
+      fill_pathname_join_special(s2, content_subdir, path, sizeof(s2));
+   else
+      strlcpy(s2, path, sizeof(s2));
+
    /* Bundles go straight to disk as they arrive.  The destination is
     * resolved now rather than at completion; the extraction settings
     * still are (see cb_generic_download). */
 #ifdef HAVE_ASSET_MOUNTS
-   transf->keep_zip = settings->bools.keep_assets_in_zip &&
+   keep_zip = settings->bools.keep_assets_in_zip &&
          (enum_idx == MENU_ENUM_LABEL_CB_UPDATE_ASSETS ||
           enum_idx == MENU_ENUM_LABEL_CB_UPDATE_AUTOCONFIG_PROFILES);
    /* Switching off before restart still leaves a live mapping. Neither
     * the streaming sink nor its buffered fallback may truncate it. */
-   if (!transf->keep_zip)
+   if (!keep_zip)
    {
       if (enum_idx == MENU_ENUM_LABEL_CB_UPDATE_ASSETS && file_archive_mounted(0))
-         strlcpy_lit(transf->path, "assets-extract.zip", sizeof(transf->path));
+         strlcpy_lit(s2, "assets-extract.zip", sizeof(s2));
       if (enum_idx == MENU_ENUM_LABEL_CB_UPDATE_AUTOCONFIG_PROFILES && file_archive_mounted(1))
-         strlcpy_lit(transf->path, "autoconfig-extract.zip", sizeof(transf->path));
+         strlcpy_lit(s2, "autoconfig-extract.zip", sizeof(s2));
    }
-#ifndef __EMSCRIPTEN__
+#endif
+   if (download_streams_to_disk(enum_idx) && !keep_zip)
+   {
+      const char *dir_path = download_dir_for_transfer(enum_idx,
+            settings, s, sizeof(s));
+      if (dir_path && *dir_path)
+      {
+         fill_pathname_join_special(s, dir_path, s2, sizeof(s));
+         sink_path = s;
+      }
+   }
+
+   if (!(transf = file_transfer_new(s2, sink_path)))
+      return 0;
+   transf->enum_idx = enum_idx;
+   transf->keep_zip = keep_zip;
+#if defined(HAVE_ASSET_MOUNTS) && !defined(__EMSCRIPTEN__)
    if (transf->keep_zip)
    {
       char tag[128];
@@ -6750,51 +6819,42 @@ static int action_ok_download_generic(const char *path,
       }
    }
 #endif
-#endif
-   if (download_streams_to_disk(enum_idx) && !transf->keep_zip)
+   if (transf->sink_path)
    {
-      const char *dir_path = download_dir_for_transfer(enum_idx,
-            settings, s, sizeof(s));
+      size_t _len;
 
-      if (dir_path && *dir_path)
-      {
-         size_t _len;
-
-         fill_pathname_join_special(transf->sink_path, dir_path,
-               transf->path, sizeof(transf->sink_path));
-
-         /* The sink truncates its file when the task is pushed, so
-          * an archive still being extracted must not be the target. */
+      /* The sink truncates its file when the task is pushed, so
+       * an archive still being extracted must not be the target. */
 #ifdef HAVE_COMPRESSION
-         if (     path_is_compressed_file(transf->sink_path)
-               && task_check_decompress(transf->sink_path))
-         {
-            free(transf);
-            return 0;
-         }
+      if (     path_is_compressed_file(transf->sink_path)
+            && task_check_decompress(transf->sink_path))
+      {
+         free(transf);
+         return 0;
+      }
 #endif
 
-         strlcpy(s2, transf->sink_path, sizeof(s2));
-         path_basedir_wrapper(s2);
+      strlcpy(s2, transf->sink_path, sizeof(s2));
+      path_basedir_wrapper(s2);
 
-         if (path_mkdir(s2))
-         {
-            _len = strlcpy(s2, msg_hash_to_str(MSG_DOWNLOADING), sizeof(s2));
-            _len += strlcpy(s2 + _len, ": ", sizeof(s2) - _len);
-            strlcpy(s2 + _len, transf->path, sizeof(s2) - _len);
+      if (path_mkdir(s2))
+      {
+         _len = strlcpy(s2, msg_hash_to_str(MSG_DOWNLOADING), sizeof(s2));
+         _len += strlcpy(s2 + _len, ": ", sizeof(s2) - _len);
+         strlcpy(s2 + _len, transf->path, sizeof(s2) - _len);
 
-            if (task_push_http_download_file(s3, transf->sink_path,
-                     suppress_msg, s2, cb, transf))
-               return 0;
-         }
-
-         /* Could not stream; fall back to the in-memory transfer. */
-         transf->sink_path[0] = '\0';
+         if (task_push_http_download_file(s3, transf->sink_path,
+                  suppress_msg, s2, cb, transf))
+            return 0;
       }
+
+      /* Could not stream; fall back to the in-memory transfer. */
+      transf->sink_path = NULL;
    }
 
-   task_push_http_transfer_file(s3, suppress_msg,
-         msg_hash_to_str(enum_idx), cb, transf);
+   if (!task_push_http_transfer_file(s3, suppress_msg,
+            msg_hash_to_str(enum_idx), cb, transf))
+      free(transf);
    return 0;
 }
 
@@ -7189,7 +7249,7 @@ static int action_ok_add_running_content(enum event_command event,
    if (content_path && *content_path)
    {
       struct playlist_entry incoming = {0};
-      struct command_playlist_add add = { &incoming, destination };
+      struct command_playlist_add add;
       char core_name[NAME_MAX_LENGTH];
       char content_label[NAME_MAX_LENGTH];
       char core_path[PATH_MAX_LENGTH];
@@ -7272,6 +7332,8 @@ static int action_ok_add_running_content(enum event_command event,
       incoming.crc32     = (char*)crc32;
       incoming.db_name   = (char*)db_name;
 
+      add.entry         = &incoming;
+      add.playlist_path = destination;
       if (!command_event(event, &add))
          ret = -1;
    }
@@ -7317,7 +7379,7 @@ static int action_ok_add_selected_content(enum event_command event,
    if (entry->path && *entry->path)
    {
       struct playlist_entry incoming = {0};
-      struct command_playlist_add add = { &incoming, destination };
+      struct command_playlist_add add;
       char fallback_content_label[PATH_MAX_LENGTH];
       char core_display_name[NAME_MAX_LENGTH];
       char core_name[NAME_MAX_LENGTH];
@@ -7395,6 +7457,8 @@ static int action_ok_add_selected_content(enum event_command event,
       incoming.crc32   = entry->crc32;
       incoming.db_name = entry->db_name;
 
+      add.entry         = &incoming;
+      add.playlist_path = destination;
       if (!command_event(event, &add))
          ret = -1;
    }
@@ -8106,8 +8170,9 @@ static int action_ok_push_downloads_dir(const char *path,
 int action_ok_push_filebrowser_list_dir_select(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
-   menu_entry_t entry;
-   char current_value[PATH_MAX_LENGTH];
+   struct menu_row_view source;
+   char source_value[NAME_MAX_LENGTH];
+   const char *current_value;
 #if TARGET_OS_IPHONE
    char tmp[PATH_MAX_LENGTH];
 #endif
@@ -8119,24 +8184,23 @@ int action_ok_push_filebrowser_list_dir_select(const char *path,
       return -1;
 
    /* Start browsing from current directory */
-   current_value[0] = '\0';
    if (setting && setting->value.target.string)
-      strlcpy(current_value, setting->value.target.string, sizeof(current_value));
+      current_value = setting->value.target.string;
    else
    {
-      MENU_ENTRY_INITIALIZE(entry);
-      entry.flags    |= MENU_ENTRY_FLAG_VALUE_ENABLED;
-      menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
-      strlcpy(current_value, entry.value, sizeof(current_value));
+      MENU_ENTRY_INITIALIZE(source);
+      source.value_buffer = source_value;
+      source.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+      menu_entry_get(&source, 0, menu_st->selection_ptr, NULL, true);
+      current_value = source.value;
    }
 #if TARGET_OS_IPHONE
    fill_pathname_expand_special(tmp, current_value, sizeof(tmp));
    if (!path_is_directory(tmp))
-      current_value[0] = '\0';
 #else
    if (!path_is_directory(current_value))
-      current_value[0] = '\0';
 #endif
+      current_value = "";
    filebrowser_set_type(FILEBROWSER_SELECT_DIR);
    strlcpy(menu->filebrowser_label, label, sizeof(menu->filebrowser_label));
    return generic_action_ok_displaylist_push(
@@ -8240,7 +8304,7 @@ static int action_ok_push_dropdown_setting_uint_item_special(const char *path,
    if (!setting)
       return -1;
 
-   value = (unsigned)(idx + setting->offset_by);
+   value = (unsigned)(idx + setting->detail.offset_by);
 
    if (path && *path)
    {
@@ -8275,15 +8339,15 @@ static int generic_action_ok_dropdown_setting(const char *path, const char *labe
       case ST_INT:
          {
             int32_t i_min  = (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
-               ? (int32_t)setting->min : 0;
-            int32_t i_step = (int32_t)setting->step;
+               ? (int32_t)setting->aux.range.min : 0;
+            int32_t i_step = (int32_t)setting->data.number.step;
             int32_t value;
             if (i_step < 1)
                i_step = 1;
             value = i_min + (int32_t)idx * i_step;
             if (     (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
-                  && value > (int32_t)setting->max)
-               value = (int32_t)setting->max;
+                  && value > (int32_t)setting->aux.range.max)
+               value = (int32_t)setting->aux.range.max;
             setting_int_set(setting, value);
          }
          break;
@@ -8301,12 +8365,12 @@ static int generic_action_ok_dropdown_setting(const char *path, const char *labe
             if (setting->actions->repr)
             {
                float min = (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
-                  ? setting->min : 0.00f;
-               float val = min + ((float)idx * setting->step);
+                  ? setting->aux.range.min : 0.00f;
+               float val = min + ((float)idx * setting->data.number.step);
 
                if (     (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
-                     && (val > setting->max))
-                  val    = setting->max;
+                     && (val > setting->aux.range.max))
+                  val    = setting->aux.range.max;
                *setting->value.target.fraction = val;
             }
             else
@@ -8673,6 +8737,36 @@ static int action_ok_push_dropdown_item_playlist_left_thumbnail_mode(
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
    return generic_set_thumbnail_mode(PLAYLIST_THUMBNAIL_LEFT, idx);
+}
+
+static int action_ok_playlist_view_choice(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   playlist_t *playlist = playlist_get_cached();
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+   bool group = type == MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_GROUP;
+   if (!playlist)
+      return 0;
+   if (group)
+      playlist_set_view_group_mode(playlist, (enum playlist_view_group_mode)idx);
+   else
+      playlist_set_view_sort_mode(playlist, (enum playlist_view_sort_mode)idx);
+   playlist_write_file(playlist);
+   action_cancel_pop_default(NULL, NULL, 0, 0);
+   action_cancel_pop_default(NULL, NULL, 0, 0);
+   if (group && stack->size && string_is_equal(
+            stack->list[stack->size - 1].label,
+            MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER_STR))
+   {
+      size_t selection = menu_st->selection_ptr;
+      /* Leave the folder, including its search scope, in one pop. */
+      menu_entries_pop_stack(&selection, 0, true);
+   }
+   menu_st->selection_ptr = 0;
+   menu_st->flags &= ~MENU_ST_FLAG_PREVENT_POPULATE;
+   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   return 0;
 }
 
 static int action_ok_push_dropdown_item_playlist_sort_mode(
@@ -9418,6 +9512,32 @@ static int action_ok_playlist_left_thumbnail_mode(const char *path,
          ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_LEFT_THUMBNAIL_MODE);
 }
 
+int menu_action_ok_playlist_view_options(size_t idx)
+{
+   return generic_dropdown_box_list(idx, ACTION_OK_DL_PLAYLIST_VIEW_OPTIONS);
+}
+
+static int action_ok_playlist_view_folder(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   return generic_action_ok_displaylist_push(path, NULL, label, type,
+         idx, entry_idx, ACTION_OK_DL_PLAYLIST_VIEW_FOLDER);
+}
+
+static int action_ok_playlist_view_sort(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   return generic_action_ok_displaylist_push(path, NULL, label, type,
+         idx, entry_idx, ACTION_OK_DL_PLAYLIST_VIEW_SORT);
+}
+
+static int action_ok_playlist_view_group(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   return generic_action_ok_displaylist_push(path, NULL, label, type,
+         idx, entry_idx, ACTION_OK_DL_PLAYLIST_VIEW_GROUP);
+}
+
 static int action_ok_playlist_sort_mode(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
@@ -10064,7 +10184,7 @@ static int action_ok_delete_playlist(const char *path,
 {
    playlist_t       *playlist = playlist_get_cached();
    struct menu_state *menu_st = menu_state_get_ptr();
-   menu_entry_t entry;
+   struct menu_row_view entry;
 
    if (!playlist)
       return -1;
@@ -10655,6 +10775,9 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_LABEL_DISPLAY_MODE, action_ok_playlist_label_display_mode},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_RIGHT_THUMBNAIL_MODE,action_ok_playlist_right_thumbnail_mode},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_LEFT_THUMBNAIL_MODE,action_ok_playlist_left_thumbnail_mode},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER, action_ok_playlist_view_folder},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT, action_ok_playlist_view_sort},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP, action_ok_playlist_view_group},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_SORT_MODE,          action_ok_playlist_sort_mode},
 #ifdef HAVE_NETWORKING
          {MENU_ENUM_LABEL_UPDATE_CORE_INFO_FILES,              action_ok_update_core_info_files},
@@ -10859,6 +10982,9 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_LABEL_DISPLAY_MODE, action_ok_playlist_label_display_mode},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_RIGHT_THUMBNAIL_MODE,action_ok_playlist_right_thumbnail_mode},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_LEFT_THUMBNAIL_MODE,action_ok_playlist_left_thumbnail_mode},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER, action_ok_playlist_view_folder},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT, action_ok_playlist_view_sort},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP, action_ok_playlist_view_group},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_SORT_MODE,          action_ok_playlist_sort_mode},
          {MENU_ENUM_LABEL_MANUAL_CONTENT_SCAN_SYSTEM_NAME,     action_ok_manual_content_scan_system_name},
          {MENU_ENUM_LABEL_MANUAL_CONTENT_SCAN_CORE_NAME,       action_ok_manual_content_scan_core_name},
@@ -11036,6 +11162,10 @@ static int menu_cbs_init_bind_ok_compare_type(menu_file_list_cbs_t *cbs,
             break;
          case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_LEFT_THUMBNAIL_MODE:
             BIND_ACTION_OK(cbs, action_ok_push_dropdown_item_playlist_left_thumbnail_mode);
+            break;
+         case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_SORT:
+         case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_GROUP:
+            BIND_ACTION_OK(cbs, action_ok_playlist_view_choice);
             break;
          case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_SORT_MODE:
             BIND_ACTION_OK(cbs, action_ok_push_dropdown_item_playlist_sort_mode);
@@ -11379,6 +11509,14 @@ static int menu_cbs_init_bind_ok_compare_type(menu_file_list_cbs_t *cbs,
          case FILE_TYPE_VIDEO_FONT:
             BIND_ACTION_OK(cbs, action_ok_set_path_video_font);
             break;
+#ifdef HAVE_OVERLAY
+         case FILE_TYPE_OVERLAY_BUILTIN:
+            BIND_ACTION_OK(cbs, action_ok_builtin_overlay);
+            break;
+         case FILE_TYPE_OVERLAY_BROWSE:
+            BIND_ACTION_OK(cbs, action_ok_overlay_preset);
+            break;
+#endif
          case FILE_TYPE_OVERLAY:
             BIND_ACTION_OK(cbs, action_ok_set_path_overlay);
             break;

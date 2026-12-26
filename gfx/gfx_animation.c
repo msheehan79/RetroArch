@@ -1636,6 +1636,9 @@ typedef struct
    float font_scale;
    uint16_t capacity;     /* bytes reusable on eviction, zero for oversized blocks */
    bool has_vis;          /* laid out as drawn: see ticker_vis_t */
+   /* Short keys and their advances fit here. Visual layout always
+    * uses a separate, suitably aligned heap block. */
+   unsigned local[16];
 } ticker_wcache_entry_t;
 
 /* Every character of the entry's string is one byte, so a run of
@@ -1702,7 +1705,7 @@ static void ticker_wcache_entry_clear(ticker_wcache_entry_t *e)
       ticker_spacer_entry = NULL;
    if (e == ticker_period_entry)
       ticker_period_entry = NULL;
-   if (e->widths)
+   if (e->widths && e->widths != e->local)
       free(e->widths);
    memset(e, 0, sizeof(*e));
 }
@@ -1748,7 +1751,13 @@ static TICKER_NOINLINE void ticker_wcache_layout(
    if (prefix + hdr + extra > e->capacity)
    {
       size_t size = prefix + hdr + extra;
-      if (!(block = (unsigned*)realloc(e->widths, size)))
+      if (e->widths == e->local)
+      {
+         if (!(block = (unsigned*)malloc(size)))
+            return;
+         memcpy(block, e->local, prefix + e->len + 1);
+      }
+      else if (!(block = (unsigned*)realloc(e->widths, size)))
          return;
       e->widths   = block;
       e->str      = (char*)block + prefix;
@@ -1985,7 +1994,9 @@ static ticker_wcache_entry_t *ticker_wcache_get(
 
    /* Reuse similarly sized blocks while scrolling. Limit slack to
     * 64 bytes per way so one long title cannot pin a large allocation. */
-   if (size <= victim->capacity && victim->capacity - size <= 64)
+   if (size <= sizeof(victim->local))
+      widths = victim->local;
+   else if (size <= victim->capacity && victim->capacity - size <= 64)
    {
       widths = victim->widths;
       size   = victim->capacity;
@@ -2004,7 +2015,8 @@ static ticker_wcache_entry_t *ticker_wcache_get(
 
       if (glyph_width < 0)
       {
-         free(widths);
+         if (widths != victim->local)
+            free(widths);
          return NULL;
       }
 
@@ -2717,6 +2729,9 @@ static void ticker_lcache_flush(void)
       }
 }
 
+/* The line views of a layout the cache does not take, until the next one */
+static ticker_line_t ticker_line_scratch[GFX_LINE_TICKER_MAX_LINES];
+
 /* Owns source text and line views; oversized layouts use caller scratch. */
 static const ticker_lcache_entry_t *ticker_lcache_get(
       font_data_t *font, float font_scale, const char *str,
@@ -3252,8 +3267,7 @@ bool gfx_animation_line_ticker_smooth(gfx_animation_t *p_anim, gfx_animation_ctx
    bool fade_active               = false;
    int wideglyph_width            = 100;
 
-   ticker_line_t line_storage[GFX_LINE_TICKER_MAX_LINES];
-   const ticker_line_t *lines = line_storage;
+   const ticker_line_t *lines     = ticker_line_scratch;
    size_t num_lines               = 0;
 
    size_t (*word_wrap_func)(char *dst, size_t dst_size,
@@ -3371,8 +3385,8 @@ bool gfx_animation_line_ticker_smooth(gfx_animation_t *p_anim, gfx_animation_ctx
          if (num_lines >= GFX_LINE_TICKER_MAX_LINES)
             break;
 
-         line_storage[num_lines].start = p;
-         line_storage[num_lines].len   = (size_t)(nl - p);
+         ticker_line_scratch[num_lines].start = p;
+         ticker_line_scratch[num_lines].len   = (size_t)(nl - p);
          num_lines++;
 
          p = nl + 1;

@@ -10,7 +10,7 @@
  *                                  with status 200 and the whole file;
  *   200 (resource changed)      -> the file starts over with the new body;
  *   206 from the wrong offset   -> failure, partial file removed;
- *   no Accept-Ranges/validator  -> no resume at all (the old behaviour);
+ *   no Accept-Ranges/validator  -> the whole file is asked for again, once;
  *   drops again and again       -> at most three resumes, then failure.
  *
  * Before resume existed, every interrupted download failed outright and
@@ -88,7 +88,9 @@ static const struct step *g_script;
 static int    g_nsteps;
 static int    g_nreqs;
 static char   g_range[MAX_REQS][64];
-static char   g_ifrange[MAX_REQS][64];
+static char   g_ifrange[MAX_REQS][1024];
+static char   g_auth[MAX_REQS][64];
+static const char *g_etag = "\"v1\"";
 static char   g_accenc[MAX_REQS][64];
 static int    g_listen_fd = -1, g_port;
 static int    g_stop;
@@ -150,7 +152,7 @@ static void header_value(const char *req, const char *name, char *out, size_t si
 static void serve_one(int cs)
 {
    char   req[4096];
-   char   head[512];
+   char   head[2048];
    size_t got = 0, from = 0;
    const struct step *st = NULL;
    int    idx;
@@ -172,6 +174,7 @@ static void serve_one(int cs)
    {
       header_value(req, "Range", g_range[idx], sizeof(g_range[idx]));
       header_value(req, "If-Range", g_ifrange[idx], sizeof(g_ifrange[idx]));
+      header_value(req, "Authorization", g_auth[idx], sizeof(g_auth[idx]));
       header_value(req, "Accept-Encoding", g_accenc[idx], sizeof(g_accenc[idx]));
       if (!strncmp(g_range[idx], "bytes=", 6))
          from = strtoul(g_range[idx] + 6, NULL, 10);
@@ -188,10 +191,12 @@ static void serve_one(int cs)
       case S_FULL_DROP:
       case S_FULL_DROP_BARE:
          snprintf(head, sizeof(head),
-               "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n%s"
+               "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n%s%s%s"
                "Connection: close\r\n\r\n", BODY_LEN,
                st->kind == S_FULL_DROP
-               ? "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n" : "");
+               ? "Accept-Ranges: bytes\r\nETag: " : "",
+               st->kind == S_FULL_DROP ? g_etag : "",
+               st->kind == S_FULL_DROP ? "\r\n" : "");
          send_all(cs, head, strlen(head));
          send_body(cs, 0, st->cut, 1);
          break;
@@ -203,9 +208,9 @@ static void serve_one(int cs)
          snprintf(head, sizeof(head),
                "HTTP/1.1 206 Partial Content\r\nContent-Length: %lu\r\n"
                "Content-Range: bytes %lu-%u/%u\r\nAccept-Ranges: bytes\r\n"
-               "ETag: \"v1\"\r\nConnection: close\r\n\r\n",
+               "ETag: %s\r\nConnection: close\r\n\r\n",
                (unsigned long)(BODY_LEN - claim), (unsigned long)claim,
-               BODY_LEN - 1, BODY_LEN);
+               BODY_LEN - 1, BODY_LEN, g_etag);
          send_all(cs, head, strlen(head));
          send_body(cs, claim, st->kind == S_PARTIAL_DROP ? st->cut : BODY_LEN, 1);
          break;
@@ -355,6 +360,59 @@ static long file_matches(int seed, int *ok)
 /* Pushed as a caller's staging file (task_push_http_download_staged_file) */
 static int g_staged;
 
+/* What a tap on the download was handed */
+static int g_tap;
+static struct
+{
+   unsigned char *buf;       /* BODY_LEN bytes */
+   size_t    len;
+   int       restarts;
+   int       over;           /* handed more than the body holds */
+   int       late;           /* called once the callback had run */
+   int       threads;        /* called from more than one thread */
+   int       calls;
+   pthread_t thread;
+} g_tapped;
+
+static void tap_cb(void *tap_data, const void *data, size_t len)
+{
+   pthread_t self = pthread_self();
+   (void)tap_data;
+   pthread_mutex_lock(&g_lock);
+   if (g_obs.fired)
+      g_tapped.late = 1;
+   if (g_tapped.calls++ && !pthread_equal(g_tapped.thread, self))
+      g_tapped.threads = 1;
+   g_tapped.thread = self;
+   if (!data)
+   {
+      g_tapped.restarts++;
+      g_tapped.len = 0;
+   }
+   else if (len > BODY_LEN - g_tapped.len)
+      g_tapped.over = 1;
+   else
+   {
+      memcpy(g_tapped.buf + g_tapped.len, data, len);
+      g_tapped.len += len;
+   }
+   pthread_mutex_unlock(&g_lock);
+}
+
+/* Whether the tap was handed the body of pattern @seed, whole and in order */
+static int tapped_matches(int seed)
+{
+   size_t i;
+   if (g_tapped.len != BODY_LEN || g_tapped.over)
+      return 0;
+   for (i = 0; i < BODY_LEN; i++)
+      if (g_tapped.buf[i] != pat(i, seed))
+         return 0;
+   return 1;
+}
+/* The caller's own request headers */
+static const char *g_headers;
+
 static void *push(const char *label, const struct step *script, int n,
       int port)
 {
@@ -368,7 +426,12 @@ static void *push(const char *label, const struct step *script, int n,
    g_nreqs  = 0;
    memset(g_range, 0, sizeof(g_range));
    memset(g_ifrange, 0, sizeof(g_ifrange));
+   memset(g_auth, 0, sizeof(g_auth));
+   memset(g_accenc, 0, sizeof(g_accenc));
    memset(&g_obs, 0, sizeof(g_obs));
+   g_tapped.len      = 0;
+   g_tapped.restarts = g_tapped.over  = g_tapped.late = 0;
+   g_tapped.threads  = g_tapped.calls = 0;
    pthread_mutex_unlock(&g_lock);
 
    net_http_deinit();
@@ -376,9 +439,9 @@ static void *push(const char *label, const struct step *script, int n,
    snprintf(url, sizeof(url), "http://127.0.0.1:%d/file.bin", port);
    if (!(t = g_staged
          ? task_push_http_download_staged_file(url, g_path, true, NULL,
-               NULL, done_cb, NULL)
-         : task_push_http_download_file(url, g_path, true, NULL, done_cb,
-               NULL)))
+               g_headers, g_tap ? tap_cb : NULL, NULL, done_cb, NULL)
+         : task_push_http_download_file_with_headers(url, g_path, true, NULL,
+               g_headers, done_cb, NULL)))
       CHECK(0, "%s: push refused", label);
    return t;
 }
@@ -539,7 +602,10 @@ int main(void)
    static const struct step s_wrong[] = {
       { S_FULL_DROP, 300000 }, { S_PARTIAL_WRONG, 0 } };
    static const struct step s_bare[] = {
-      { S_FULL_DROP_BARE, 300000 }, { S_PARTIAL, 0 } };
+      { S_FULL_DROP_BARE, 300000 }, { S_FULL_NEW, 0 } };
+   static const struct step s_bare_twice[] = {
+      { S_FULL_DROP_BARE, 300000 }, { S_FULL_DROP_BARE, 200000 },
+      { S_FULL_NEW, 0 } };
    static const struct step s_flaky[] = {
       { S_FULL_DROP, 100000 }, { S_PARTIAL_DROP, 200000 },
       { S_PARTIAL_DROP, 300000 }, { S_PARTIAL_DROP, 400000 },
@@ -567,6 +633,8 @@ int main(void)
       return 1;
    }
    task_queue_init(true, NULL);
+   if (!(g_tapped.buf = (unsigned char*)malloc(BODY_LEN)))
+      return 1;
 
    run("chunked body across multiple span batches", s_chunked, 1);
    len = file_matches(2, &ok);
@@ -598,6 +666,8 @@ int main(void)
    remove(g_path);
 
    run("dropped twice, resumed twice", s_twice, 3);
+   CHECK(!strcmp(g_ifrange[1], "\"v1\"") && !strcmp(g_ifrange[2], "\"v1\""),
+         "two resumes: If-Range values %s and %s", g_ifrange[1], g_ifrange[2]);
    len = file_matches(1, &ok);
    CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok && nreqs() == 3
          && !strcmp(g_range[1], "bytes=200000-")
@@ -605,6 +675,38 @@ int main(void)
          "two resumes: err=%d len=%ld ok=%d requests=%d ranges '%s' '%s'",
          g_obs.had_error, len, ok, nreqs(), g_range[1], g_range[2]);
    remove(g_path);
+
+   /* Whatever the validator's length, it and the caller's headers go
+    * with every resumed request, and none runs into the next. */
+   for (g_staged = 0; g_staged < 2; g_staged++)
+   {
+      int i;
+      static char etag[602];
+      memset(etag, 'e', sizeof(etag) - 1);
+      etag[0] = etag[sizeof(etag) - 2] = '"';
+      g_etag    = etag;
+      g_headers = "Authorization: Bearer abc\r\n";
+      run(g_staged ? "long ETag and headers, staged file"
+            : "long ETag and headers", s_twice, 3);
+      len = file_matches(1, &ok);
+      CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok && nreqs() == 3,
+            "long ETag: err=%d len=%ld ok=%d requests=%d",
+            g_obs.had_error, len, ok, nreqs());
+      for (i = 0; i < 3; i++)
+      {
+         CHECK(!strcmp(g_auth[i], "Bearer abc"),
+               "request %d: Authorization '%s'", i, g_auth[i]);
+         CHECK(!strcmp(g_ifrange[i], i ? etag : ""),
+               "request %d: If-Range of %u bytes", i,
+               (unsigned)strlen(g_ifrange[i]));
+         CHECK(!strcmp(g_accenc[i], "identity"),
+               "request %d: Accept-Encoding '%s'", i, g_accenc[i]);
+      }
+      remove(g_path);
+   }
+   g_staged  = 0;
+   g_etag    = "\"v1\"";
+   g_headers = NULL;
 
    run("resource changed: 200 to the resume", s_changed, 2);
    len = file_matches(2, &ok);
@@ -619,11 +721,24 @@ int main(void)
          file_matches(1, &ok) < 0 && !path_is_valid(g_temp)
          ? "removed" : "left behind");
 
-   run("no Accept-Ranges, no validator", s_bare, 2);
-   CHECK(g_obs.had_error && nreqs() == 1 && file_matches(1, &ok) < 0
-         && !path_is_valid(g_temp),
-         "no validator: err=%d requests=%d (no resume may be tried)",
-         g_obs.had_error, nreqs());
+   for (g_staged = 0; g_staged < 2; g_staged++)
+   {
+      g_headers = "Authorization: Bearer abc\r\n";
+      run("no Accept-Ranges, no validator", s_bare, 2);
+      len = file_matches(2, &ok);
+      CHECK(!g_obs.had_error && g_obs.status == 200 && nreqs() == 2
+            && len == (long)BODY_LEN && ok && !g_range[1][0] && !g_ifrange[1][0]
+            && !strcmp(g_auth[1], "Bearer abc"),
+            "no validator: err=%d requests=%d len=%ld ok=%d range '%s' (all of "
+            "it again)", g_obs.had_error, nreqs(), len, ok, g_range[1]);
+      remove(g_path);
+      run("no Accept-Ranges, dropped twice", s_bare_twice, 3);
+      CHECK(g_obs.had_error && nreqs() == 2 && file_matches(2, &ok) < 0
+            && !path_is_valid(g_temp),
+            "no validator, twice: err=%d requests=%d", g_obs.had_error, nreqs());
+   }
+   g_staged  = 0;
+   g_headers = NULL;
 
    run("drops on every attempt", s_flaky, 5);
    CHECK(g_obs.had_error && nreqs() == 4 && file_matches(1, &ok) < 0
@@ -647,7 +762,7 @@ int main(void)
          "404 error page: %u bytes to the callback, %ld bytes written to disk",
          (unsigned)g_obs.body_len, g_written);
 
-   run_seeded_fail("existing file, dropped without resume", s_bare, 2, g_port);
+   run_seeded_fail("existing file, dropped without resume", s_bare_twice, 2, g_port);
 
    /* Bound but not listening: a connect is refused */
    dead_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -771,6 +886,66 @@ int main(void)
          path_is_valid(g_temp) ? "left behind" : "removed", g_renames);
    remove(g_path);
 
+   /* A tap is handed what the file is, on the thread the task runs on,
+    * and all of it before the callback */
+   g_tap = 1;
+   run("staging file, tapped", s_full, 1);
+   len = file_matches(2, &ok);
+   CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok && tapped_matches(2)
+         && !g_tapped.restarts,
+         "tapped: err=%d file %ld bytes ok=%d, tap %lu bytes %s, %d restarts",
+         g_obs.had_error, len, ok, (unsigned long)g_tapped.len,
+         tapped_matches(2) ? "the same" : "differing", g_tapped.restarts);
+   CHECK(!g_tapped.late && !g_tapped.threads
+         && !pthread_equal(g_tapped.thread, pthread_self()),
+         "tapped: %s the callback, from %s, %s",
+         g_tapped.late ? "after" : "before",
+         g_tapped.threads ? "several threads" : "one thread",
+         pthread_equal(g_tapped.thread, pthread_self())
+         ? "the caller's" : "the task's");
+   remove(g_path);
+
+   run("staging file, tapped, chunked", s_chunked, 1);
+   CHECK(!g_obs.had_error && tapped_matches(2) && !g_tapped.restarts,
+         "tapped chunked: err=%d, tap %lu bytes %s, %d restarts",
+         g_obs.had_error, (unsigned long)g_tapped.len,
+         tapped_matches(2) ? "the same" : "differing", g_tapped.restarts);
+   remove(g_path);
+
+   /* Resumed: the rest follows what it was handed already */
+   run("staging file, tapped, resumed", s_twice, 3);
+   len = file_matches(1, &ok);
+   CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok && nreqs() == 3
+         && tapped_matches(1) && !g_tapped.restarts,
+         "tapped resume: err=%d file ok=%d, %d requests, tap %lu bytes %s, "
+         "%d restarts", g_obs.had_error, ok, nreqs(),
+         (unsigned long)g_tapped.len,
+         tapped_matches(1) ? "the same" : "differing", g_tapped.restarts);
+   remove(g_path);
+
+   /* Started over with a changed file: told so, then handed the new one */
+   run("staging file, tapped, started over", s_changed, 2);
+   len = file_matches(2, &ok);
+   CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok && nreqs() == 2
+         && tapped_matches(2) && g_tapped.restarts == 1,
+         "tapped restart: err=%d file ok=%d, %d requests, tap %lu bytes %s, "
+         "%d restarts", g_obs.had_error, ok, nreqs(),
+         (unsigned long)g_tapped.len,
+         tapped_matches(2) ? "the same" : "differing", g_tapped.restarts);
+   remove(g_path);
+
+   /* Not handed what the file did not take */
+   memset(&vfs, 0, sizeof(vfs));
+   vfs.write = short_write;
+   set_vfs(&vfs);
+   run("staging file, tapped, write fails", s_full, 1);
+   set_vfs(NULL);
+   CHECK(g_obs.had_error && !g_tapped.len && !g_tapped.late,
+         "tapped write failure: err=%d, tap handed %lu bytes",
+         g_obs.had_error, (unsigned long)g_tapped.len);
+   remove(g_path);
+   g_tap = 0;
+
    /* A staging file whose write fails part way: removed */
    memset(&vfs, 0, sizeof(vfs));
    vfs.rename = refuse_rename;
@@ -846,6 +1021,7 @@ int main(void)
    close(g_listen_fd);
    net_http_deinit();
    remove(g_path);
+   free(g_tapped.buf);
 
    printf("\n%s (%d check%s, %d failure%s)\n",
          failures ? "FAILED" : "PASSED",

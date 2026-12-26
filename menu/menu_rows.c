@@ -82,14 +82,27 @@ typedef struct menu_string_store_block
    size_t used;
 } menu_string_store_block_t;
 
+/* VC8 rejects passing a pointer to a pointer-to-const to qsort or
+ * free. Keep the index mutable and the borrowed blocks read-only. */
+typedef struct menu_string_store_entry
+{
+   const menu_string_store_block_t *block;
+} menu_string_store_entry_t;
+
 struct menu_string_store
 {
    menu_string_store_block_t *head;
    struct menu_string_store *source;
-   const menu_string_store_block_t *source_hint;
+   struct menu_string_store *prefix; /* immutable tail of the block list */
+   /* Cache a source block while borrowing, otherwise a local block used
+    * by the row being cleared. Only the list owner updates this hint. */
+   const menu_string_store_block_t *block_hint;
+   menu_string_store_entry_t *source_index;
+   size_t source_count;
    uintptr_t source_lo, source_hi;
    char *shared_label;
    size_t block_size;   /* of the next block: doubles up to the max */
+   size_t max_block_size;
    /* Holders: the owner's one, plus one per menu_string_store_retain() */
    retro_atomic_int_t refs;
 };
@@ -144,8 +157,13 @@ char *menu_string_store_alloc(struct menu_string_store *strings, size_t want)
       block->next         = head;
       strings->head       = block;
       head                = block;
-      if (strings->block_size < MENU_STRING_STORE_BLOCK_MAX)
-         strings->block_size *= 2;
+      if (strings->block_size < strings->max_block_size)
+      {
+         if (strings->block_size > strings->max_block_size / 2)
+            strings->block_size = strings->max_block_size;
+         else
+            strings->block_size *= 2;
+      }
    }
    out         = MENU_STRING_STORE_DATA(head) + head->used;
    head->used += want;
@@ -167,20 +185,26 @@ static void menu_string_store_rewind(struct menu_string_store *strings)
 {
    menu_string_store_block_t *block;
    menu_string_store_block_t *keep = strings->head;
-   for (block = strings->head; block; block = block->next)
+   menu_string_store_block_t *stop = strings->prefix ? strings->prefix->head : NULL;
+   for (block = strings->head; block != stop; block = block->next)
       if (block->size > keep->size)
          keep = block;
    block = strings->head;
-   while (block)
+   while (block != stop)
    {
       menu_string_store_block_t *next = block->next;
       if (block != keep && block != (menu_string_store_block_t*)(strings + 1))
          free(block);
       block = next;
    }
+   menu_string_store_release(strings->prefix);
+   strings->prefix = NULL;
    menu_string_store_release(strings->source);
    strings->source = NULL;
-   strings->source_hint = NULL;
+   free(strings->source_index);
+   strings->source_index = NULL;
+   strings->source_count = 0;
+   strings->block_hint = NULL;
    strings->shared_label = NULL;
    strings->head = keep;
    if (keep)
@@ -212,11 +236,25 @@ struct menu_string_store *menu_string_store_new(size_t block_size)
    first->used = 0;
    first->size = initial;
    strings->source = NULL;
-   strings->source_hint = NULL;
+   strings->block_hint = NULL;
+   strings->source_index = NULL;
+   strings->source_count = 0;
    strings->shared_label = NULL;
+   strings->prefix = NULL;
    strings->head       = first;
    strings->block_size = block_size;
+   strings->max_block_size = MENU_STRING_STORE_BLOCK_MAX;
    retro_atomic_int_init(&strings->refs, 1);
+   return strings;
+}
+
+struct menu_string_store *menu_string_store_new_limited(size_t block_size,
+      size_t max_block_size)
+{
+   struct menu_string_store *strings = menu_string_store_new(block_size);
+   if (strings && max_block_size < strings->max_block_size)
+      strings->max_block_size = max_block_size < strings->block_size
+            ? strings->block_size : max_block_size;
    return strings;
 }
 
@@ -242,18 +280,21 @@ char *menu_string_store_dup_len(struct menu_string_store *strings,
    return out;
 }
 
-static bool menu_string_store_contains(const struct menu_string_store *strings,
-      const char *s)
+static const menu_string_store_block_t *menu_string_store_find_block(
+      const struct menu_string_store *strings, const char *s)
 {
    const menu_string_store_block_t *block;
    uintptr_t p = (uintptr_t)s;
-   /* Database rows can all point to the same label in an older block. */
-   if (s == strings->shared_label)
-      return true;
    for (block = strings->head; block; block = block->next)
       if (p - (uintptr_t)MENU_STRING_STORE_DATA(block) < block->size)
-         return true;
-   return false;
+         return block;
+   return NULL;
+}
+
+static bool menu_string_store_contains(const struct menu_string_store *strings,
+      const char *s)
+{
+   return s == strings->shared_label || menu_string_store_find_block(strings, s);
 }
 
 bool menu_string_store_has(const struct menu_string_store *strings,
@@ -270,20 +311,52 @@ bool menu_string_store_has(const struct menu_string_store *strings,
  * the same source block, even on a playlist with many blocks. */
 static bool menu_rows_borrowed(struct menu_string_store *strings, const char *s)
 {
-   const menu_string_store_block_t *block = strings->source_hint;
+   const menu_string_store_block_t *block = strings->block_hint;
    uintptr_t p = (uintptr_t)s;
    if (block && p - (uintptr_t)MENU_STRING_STORE_DATA(block) < block->size)
       return true;
    /* Reject generated titles outside the source range without a block walk. */
    if (p < strings->source_lo || p >= strings->source_hi)
       return false;
-   for (block = strings->source->head; block; block = block->next)
-      if (p - (uintptr_t)MENU_STRING_STORE_DATA(block) < block->size)
+   if (strings->source_index)
+   {
+      size_t lo = 0, hi = strings->source_count;
+      while (lo < hi)
       {
-         strings->source_hint = block;
-         return true;
+         size_t mid = lo + (hi - lo) / 2;
+         block = strings->source_index[mid].block;
+         if (p < (uintptr_t)MENU_STRING_STORE_DATA(block))
+            hi = mid;
+         else
+            lo = mid + 1;
       }
-   return false;
+      block = lo ? strings->source_index[lo - 1].block : NULL;
+      if (block && p - (uintptr_t)MENU_STRING_STORE_DATA(block) >= block->size)
+         block = NULL;
+   }
+   else
+      block = menu_string_store_find_block(strings->source, s);
+   if (block)
+      strings->block_hint = block;
+   return block != NULL;
+}
+
+struct menu_string_store *menu_string_store_freeze_prefix(
+      struct menu_string_store **store)
+{
+   struct menu_string_store *prefix = *store;
+   struct menu_string_store *next;
+   if (!prefix || prefix->prefix || prefix->source)
+      return NULL;
+   next = menu_string_store_new_limited(prefix->block_size, prefix->max_block_size);
+   if (!next)
+      return NULL;
+   /* Transfer the walk's reference. New allocations only modify blocks
+    * ahead of the snapshot, including oversized strings after the head. */
+   next->head->next = prefix->head;
+   next->prefix = prefix;
+   *store = next;
+   return prefix;
 }
 
 void menu_string_store_retain(struct menu_string_store *strings)
@@ -294,18 +367,21 @@ void menu_string_store_retain(struct menu_string_store *strings)
 
 void menu_string_store_release(struct menu_string_store *strings)
 {
-   menu_string_store_block_t *block;
+   menu_string_store_block_t *block, *stop;
    if (!strings || retro_atomic_fetch_sub_int(&strings->refs, 1) != 1)
       return;
+   stop = strings->prefix ? strings->prefix->head : NULL;
    block = strings->head;
-   while (block)
+   while (block != stop)
    {
       menu_string_store_block_t *next = block->next;
       if (block != (menu_string_store_block_t*)(strings + 1))
          free(block);
       block = next;
    }
+   menu_string_store_release(strings->prefix);
    menu_string_store_release(strings->source);
+   free(strings->source_index);
    free(strings);
 }
 
@@ -324,10 +400,22 @@ bool menu_rows_set_strings(menu_rows_t *list, size_t block_size)
    return list->strings != NULL;
 }
 
+static int menu_string_store_compare_blocks(const void *a, const void *b)
+{
+   const menu_string_store_block_t *left =
+         ((const menu_string_store_entry_t*)a)->block;
+   const menu_string_store_block_t *right =
+         ((const menu_string_store_entry_t*)b)->block;
+   uintptr_t x = (uintptr_t)MENU_STRING_STORE_DATA(left);
+   uintptr_t y = (uintptr_t)MENU_STRING_STORE_DATA(right);
+   return (x > y) - (x < y);
+}
+
 bool menu_rows_borrow_strings(menu_rows_t *list, struct menu_string_store *source)
 {
    struct menu_string_store *strings;
    const menu_string_store_block_t *block;
+   size_t count = 0, i = 0;
    if (!list || !source || source->source || !menu_rows_set_strings(list, 0))
       return false;
    strings = list->strings;
@@ -339,6 +427,7 @@ bool menu_rows_borrow_strings(menu_rows_t *list, struct menu_string_store *sourc
          || retro_atomic_load_acquire_int(&strings->refs) != 1)
       return false;
    menu_string_store_retain(source);
+   strings->block_hint = NULL;
    strings->source = source;
    strings->source_lo = (uintptr_t)-1;
    strings->source_hi = 0;
@@ -350,6 +439,22 @@ bool menu_rows_borrow_strings(menu_rows_t *list, struct menu_string_store *sourc
          strings->source_lo = lo;
       if (hi > strings->source_hi)
          strings->source_hi = hi;
+      count++;
+   }
+   /* A name-sorted directory can jump between many source blocks. Index
+    * larger stores by address; allocation failure keeps the linear path. */
+   if (count >= 8 && count <= (size_t)-1 / sizeof(*strings->source_index))
+   {
+      strings->source_index = (menu_string_store_entry_t*)
+            malloc(count * sizeof(*strings->source_index));
+      if (strings->source_index)
+      {
+         for (block = source->head; block; block = block->next)
+            strings->source_index[i++].block = block;
+         strings->source_count = count;
+         qsort(strings->source_index, count, sizeof(*strings->source_index),
+               menu_string_store_compare_blocks);
+      }
    }
    return true;
 }
@@ -394,8 +499,18 @@ static char *menu_rows_strdup(const menu_rows_t *list, const char *s)
 static bool menu_string_store_keeps(struct menu_string_store *strings,
       const char *s)
 {
-   return (strings->source && menu_rows_borrowed(strings, s))
-         || menu_string_store_contains(strings, s);
+   const menu_string_store_block_t *block;
+   if (strings->source)
+      return menu_rows_borrowed(strings, s) || menu_string_store_contains(strings, s);
+   if (s == strings->shared_label)
+      return true;
+   block = strings->block_hint;
+   if (block && (uintptr_t)s - (uintptr_t)MENU_STRING_STORE_DATA(block) < block->size)
+      return true;
+   block = menu_string_store_find_block(strings, s);
+   if (block)
+      strings->block_hint = block;
+   return block != NULL;
 }
 
 static INLINE void menu_rows_strfree(const menu_rows_t *list, char *s)
@@ -737,7 +852,8 @@ void menu_rows_set_alt_at_offset(menu_rows_t *list, size_t idx,
    if (!list || !alt)
       return;
    menu_rows_strfree(list, list->list[idx].alt);
-   list->list[idx].alt   = menu_rows_strdup(list, alt);
+   list->list[idx].alt = list->strings && alt == list->strings->shared_label
+         ? list->strings->shared_label : menu_rows_strdup(list, alt);
 }
 
 static int menu_rows_alt_cmp(const void *a_, const void *b_)

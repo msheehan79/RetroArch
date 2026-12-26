@@ -666,6 +666,29 @@ int main(void)
       fb.access_flags = RETRO_MEMORY_ACCESS_WRITE | RETRO_MEMORY_ACCESS_READ;
       CHECK(!exynos_get_current_software_framebuffer(v, &fb),
             "not lent to a core that reads its frame back");
+      /* Its borders cropped: a part of the loan, read where it lies */
+      fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
+      CHECK(exynos_get_current_software_framebuffer(v, &fb), "lent again");
+      for (y = 0; y < 224; y++)
+         for (x = 0; x < 256; x++)
+            ((uint32_t*)fb.data)[y * 256 + x] = (x < 8 || x >= 248 || y < 4
+                  || y >= 220) ? 0xff00ff : pattern_px(x, 255 - y);
+      m0 = memcpys;
+      frame(v, (uint32_t*)fb.data + 4 * 256 + 8, 240, 216,
+            (unsigned)fb.pitch, NULL, &vi);
+      s = screen(&pitch);
+      CHECK(memcpys == m0, "a part of the loan is not copied");
+      CHECK(s && (s[360 * pitch + 640] & 0xffffff)
+            == pattern_px(8 + 120, 255 - (4 + 108)),
+            "the part pushed reaches the screen");
+      {
+         bool border = false;
+         for (y = 0; s && y < 720; y++)
+            for (x = 0; x < 1280; x++)
+               if ((s[y * pitch + x] & 0xffffff) == 0xff00ff)
+                  border = true;
+         CHECK(!border, "and what was cropped does not");
+      }
       m0 = memcpys;
       frame(v, frame_px, 256, 224, 256 * 4, NULL, &vi);
       CHECK(memcpys == m0 + 1, "a frame of the core's own is copied");
@@ -678,6 +701,58 @@ int main(void)
    }
    if (failures == before)
       printf("   ok   the core renders into the buffer the G2D reads\n");
+
+   /* ---- the cached frame redrawn: read from where it was copied ---- */
+   before = failures;
+   {
+      static uint32_t own[256 * 224];
+      struct retro_framebuffer fb;
+      unsigned pitch, r;
+      const uint32_t *s;
+      for (r = 0; r < 2; r++)
+      {
+         exynos_set_rotation(v, r * 2);
+         for (i = 0; i < 256 * 224; i++)
+            own[i] = 0x112233;
+         frame(v, own, 256, 224, 1024, NULL, &vi);
+         for (i = 0; i < 256 * 224; i++)
+            own[i] = 0x445566;
+         vi.frame_repeat = true;
+         for (i = 0; i < 4; i++)
+         {
+            frame(v, own, 256, 224, 1024, NULL, &vi);
+            s = screen(&pitch);
+            CHECK(s && (s[360 * pitch + 640] & 0xffffff) == 0x112233,
+                  "redraw %u, turned %u: the frame was copied again", i, r * 2);
+         }
+         vi.frame_repeat = false;
+         frame(v, own, 256, 224, 1024, NULL, &vi);
+         s = screen(&pitch);
+         CHECK(s && (s[360 * pitch + 640] & 0xffffff) == 0x445566,
+               "a new frame at the same address is copied");
+      }
+      /* Turned back while paused */
+      exynos_set_rotation(v, 0);
+      vi.frame_repeat = true;
+      own[112 * 256 + 128] = own[111 * 256 + 127] = 0x778899;
+      frame(v, own, 256, 224, 1024, NULL, &vi);
+      s = screen(&pitch);
+      CHECK(s && (s[360 * pitch + 640] & 0xffffff) == 0x778899,
+            "a rotation changed takes the frame again");
+      /* The buffer it was in lent and written over */
+      memset(&fb, 0, sizeof(fb));
+      fb.width = 256; fb.height = 224;
+      fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
+      if (exynos_get_current_software_framebuffer(v, &fb))
+         memset(fb.data, 0, 1024 * 224);
+      frame(v, own, 256, 224, 1024, NULL, &vi);
+      s = screen(&pitch);
+      CHECK(s && (s[360 * pitch + 640] & 0xffffff) == 0x778899,
+            "so does its buffer lent to the core");
+      vi.frame_repeat = false;
+   }
+   if (failures == before)
+      printf("   ok   the cached frame redrawn is not copied again\n");
 
    /* ---- vsync off: no waits, a frame before the flip not shown ---- */
    before = failures;

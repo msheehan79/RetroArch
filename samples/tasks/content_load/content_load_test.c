@@ -2821,12 +2821,17 @@ static void session_menu_press(size_t i, enum menu_action action, bool wait_idle
 
 static void session_menu_press_path(size_t row, const char *path)
 {
-   struct menu_row *item = &session_menu_selection_buf()->list[row];
+   menu_rows_t *list = session_menu_selection_buf();
+   struct menu_row *item = &list->list[row];
    char *replacement = strdup(path);
    CHECK(replacement, "session picker limit: could not replace fixture row path");
    if (!replacement)
       return;
-   free(item->path);
+   /* The picker may borrow its filename from the directory walk.
+    * Only a standalone path (including a previous fixture) is ours. */
+   if (item->path && *item->path && item->path != item->label
+         && !menu_string_store_has(list->strings, item->path))
+      free(item->path);
    item->path = replacement;
    session_menu_press(row, MENU_ACTION_OK, false);
 }
@@ -2969,7 +2974,9 @@ static void session_menu_read_row(size_t i,
       char *sublabel_out, size_t sublabel_len)
 {
    menu_rows_t *buf = session_menu_selection_buf();
-   menu_entry_t *entry;
+   struct menu_row_view *entry;
+   struct menu_row_text fields;
+   char sublabel_text[MENU_LABEL_MAX_LENGTH];
    if (!buf || i >= buf->size)
    {
       if (value_out && value_len)
@@ -2978,14 +2985,16 @@ static void session_menu_read_row(size_t i,
          sublabel_out[0] = '\0';
       return;
    }
-   entry = (menu_entry_t*)calloc(1, sizeof(*entry));
+   entry = (struct menu_row_view*)calloc(1, sizeof(*entry));
    if (!entry)
       return;
+   entry->sublabel_buffer = sublabel_text;
    entry->enum_idx  = MSG_UNKNOWN;
+   entry->path_buffer = fields.path;
+   entry->value_buffer = fields.value;
    entry->flags    |= MENU_ENTRY_FLAG_PATH_ENABLED
                     | MENU_ENTRY_FLAG_LABEL_ENABLED
-                    | MENU_ENTRY_FLAG_VALUE_ENABLED
-                    | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+                    | MENU_ENTRY_FLAG_VALUE_ENABLED;
    menu_entry_get(entry, 0, i, NULL, true);
    if (value_out && value_len)
       strlcpy(value_out, entry->value, value_len);
@@ -2997,15 +3006,18 @@ static void session_menu_read_row(size_t i,
 static void session_menu_press(size_t i, enum menu_action action, bool wait_idle)
 {
    menu_rows_t *buf           = session_menu_selection_buf();
-   menu_entry_t *entry;
+   struct menu_row_view *entry;
+   struct menu_row_text fields;
    struct menu_state *menu_st = menu_state_get_ptr();
    if (!buf || i >= buf->size)
       return;
-   entry = (menu_entry_t*)calloc(1, sizeof(*entry));
+   entry = (struct menu_row_view*)calloc(1, sizeof(*entry));
    if (!entry)
       return;
    menu_st->selection_ptr     = i;
    entry->enum_idx            = MSG_UNKNOWN;
+   entry->path_buffer = fields.path;
+   entry->value_buffer = fields.value;
    entry->flags              |= MENU_ENTRY_FLAG_PATH_ENABLED
                               | MENU_ENTRY_FLAG_LABEL_ENABLED;
    menu_entry_get(entry, 0, i, NULL, false);
@@ -5557,14 +5569,16 @@ static bool accept_press_ok(const char *needle)
       const char *p = buf->list[i].path;
       if (p && strstr(p, needle))
       {
-         menu_entry_t entry;
+         char entry_path_text[NAME_MAX_LENGTH];
+         char entry_value_text[NAME_MAX_LENGTH];
+         struct menu_row_view entry;
          menu_st->selection_ptr = i;
          MENU_ENTRY_INITIALIZE(entry);
+         entry.path_buffer = entry_path_text;
+         entry.value_buffer = entry_value_text;
          entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
                       | MENU_ENTRY_FLAG_LABEL_ENABLED
-                      | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                      | MENU_ENTRY_FLAG_VALUE_ENABLED
-                      | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+                      | MENU_ENTRY_FLAG_VALUE_ENABLED;
          menu_entry_get(&entry, 0, i, NULL, true);
          menu_entry_action(&entry, i, MENU_ACTION_OK);
          return true;
@@ -7418,7 +7432,7 @@ static bool queued_message(const char *want)
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    bool found                  = false;
    const char *m;
-   while ((m = msg_queue_pull(&runloop_st->msg_queue)))
+   while ((m = runloop_notice_frame(&runloop_st->notices)))
       if (strstr(m, want))
          found = true;
    return found;

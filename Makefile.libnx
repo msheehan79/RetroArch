@@ -69,6 +69,7 @@ HAVE_RETRONFS = 1
 HAVE_RETROSMB = 1
 
 # RetroArch libnx useful flags
+HAVE_MICROPHONE ?= 1
 HAVE_THREADS = 1
 HAVE_PTHREADS = 1
 HAVE_FREETYPE = 0
@@ -166,7 +167,9 @@ ifeq ($(HAVE_OPENGL), 1)
 endif
 
 ifeq ($(HAVE_DEKO3D), 1)
-  LIBS := -ldeko3d $(LIBS)
+  # all of it: a core's calls to it are weak, which pulls nothing from an
+  # archive
+  LIBS := -Wl,--whole-archive -ldeko3d -Wl,--no-whole-archive $(LIBS)
 endif
 
 #---------------------------------------------------------------------------------
@@ -275,6 +278,10 @@ $(OUTPUT).nro	:	$(OUTPUT).elf
 endif
 
 $(OUTPUT).elf	:	$(OBJ)
+
+# An object is out of date when a header it reads is: enums and structs
+# laid out differently from one object to the next, otherwise
+-include $(DEPENDS)
 
 clean:
 	rm -f $(DEPENDS) $(OBJ) $(OUTPUT).pfs0 $(OUTPUT).nro $(OUTPUT).elf

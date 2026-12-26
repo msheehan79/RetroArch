@@ -31,6 +31,56 @@
 
 static int fails;
 
+/* Whether an operand from @p (before @end) or those it is indexed by is
+ * negated; @p moved past it */
+static int dx_operand_negated(const uint32_t **p, const uint32_t *end)
+{
+   uint32_t tok, dims, d;
+   int neg = 0;
+   if (*p >= end)
+      return 0;
+   tok = *(*p)++;
+   if (tok & 0x80000000u)
+   {
+      /* the extended operand token: a modifier (type 1), negate 1 or 3 */
+      if (*p < end && (**p & 0x3fu) == 1u && (((**p >> 6) & 0xffu) & 1u))
+         neg = 1;
+      (*p)++;
+   }
+   if (((tok >> 12) & 0xffu) == 4u)    /* an immediate: one or four words */
+   {
+      *p += (tok & 3u) == 1u ? 1 : 4;
+      return neg;
+   }
+   dims = (tok >> 20) & 3u;
+   for (d = 0; d < dims; d++)
+   {
+      const uint32_t rep = (tok >> (22 + 3 * d)) & 7u;
+      if (rep == 0u || rep == 3u)
+         (*p)++;
+      else if (rep == 1u || rep == 4u)
+         *p += 2;
+      if (rep >= 2u)
+         neg |= dx_operand_negated(p, end);
+   }
+   return neg;
+}
+
+/* Whether an instruction's sources (its operands after the first) from
+ * @p, past its opcode token, to @end are negated */
+static int dx_negates(const uint32_t *p, const uint32_t *end)
+{
+   int neg = 0, first = 1;
+   while (p < end)
+   {
+      const int n = dx_operand_negated(&p, end);
+      if (!first)
+         neg |= n;
+      first = 0;
+   }
+   return neg;
+}
+
 #define CHECK(cond) do { \
    if (!(cond)) { \
       fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
@@ -244,6 +294,26 @@ static const char vs_unnamed[] =
 
 /* Its layered pass-through geometry stage: the input instance sized by
  * the input primitive, the position and clip distances read from gl_in. */
+/* A geometry stage that reads its primitive's id (Cemu's streamout
+ * places a primitive's vertices by it): Direct3D's vPrim */
+static const char gs_primitive[] =
+   "#version 450\n"
+   "layout(triangles) in;\n"
+   "layout(triangle_strip, max_vertices = 3) out;\n"
+   "layout(location = 0) out vec4 v_out;\n"
+   "void main()\n"
+   "{\n"
+   "   int v;\n"
+   "   int base = gl_PrimitiveIDIn * 3;\n"
+   "   for (v = 0; v < 3; v++)\n"
+   "   {\n"
+   "      gl_Position = gl_in[v].gl_Position;\n"
+   "      v_out = vec4(float(base + v), float(gl_PrimitiveIDIn), 0.0, 1.0);\n"
+   "      EmitVertex();\n"
+   "   }\n"
+   "   EndPrimitive();\n"
+   "}\n";
+
 static const char gs_passthrough[] =
    "#version 450\n"
    "layout(triangles) in;\n"
@@ -358,6 +428,38 @@ static const char fs_shapes[] =
    "   col = a + b + e + f + vec4(u) + vec4(l, float(c.x), float(w + d.z));\n"
    "}\n";
 
+/* The same shapes as Direct3D has them: an integer texture is loaded,
+ * not sampled. */
+static const char fs_shapes_d3d[] =
+   "#version 450\n"
+   "layout(set = 1, binding = 0) uniform sampler1D s1;\n"
+   "layout(set = 1, binding = 1) uniform sampler3D s3;\n"
+   "layout(set = 1, binding = 2) uniform samplerCube sc;\n"
+   "layout(set = 1, binding = 3) uniform samplerCubeArray sca;\n"
+   "layout(set = 1, binding = 4) uniform usampler1D u1;\n"
+   "layout(set = 1, binding = 5) uniform sampler2DArray sa;\n"
+   "layout(location = 0) in vec4 uv;\n"
+   "layout(location = 0) out vec4 col;\n"
+   "void main()\n"
+   "{\n"
+   "   int  w  = textureSize(s1, 0) + textureQueryLevels(s1) + textureQueryLevels(sa);\n"
+   "   ivec3 d = textureSize(s3, 1) + textureSize(sca, 0);\n"
+   "   ivec2 c = textureSize(sc, 0);\n"
+   "   vec4 a  = texture(s1, uv.x) + texture(s1, uv.x, 0.5) + textureLod(s1, uv.x, 1.0)\n"
+   "           + textureOffset(s1, uv.x, 1) + textureLodOffset(s1, uv.x, 0.0, -1)\n"
+   "           + textureGrad(s1, uv.x, 0.1, 0.2) + texelFetch(s1, w - 1, 0);\n"
+   "   vec4 b  = texture(s3, uv.xyz) + textureLod(s3, uv.xyz, 2.0) + textureOffset(s3, uv.xyz, ivec3(1, 0, -1))\n"
+   "           + textureGrad(s3, uv.xyz, vec3(0.1), vec3(0.2)) + texelFetch(s3, d - 1, 0);\n"
+   "   vec4 e  = texture(sc, uv.xyz) + textureLod(sc, uv.xyz, 1.0) + textureGather(sc, uv.xyz, 2)\n"
+   "           + texture(sca, uv) + textureLod(sca, uv, 0.5) + textureGather(sca, uv)\n"
+   "           + textureGrad(sca, uv, vec3(0.1), vec3(0.2));\n"
+   "   vec4 f  = textureOffset(sa, uv.xyz, ivec2(1, 1)) + textureLodOffset(sa, uv.xyz, 1.0, ivec2(-1, 0))\n"
+   "           + textureGrad(sa, uv.xyz, vec2(0.1), vec2(0.2)) + textureGather(sa, uv.xyz, 1);\n"
+   "   vec2 l  = textureQueryLod(s1, uv.x) + textureQueryLod(s3, uv.xyz) + textureQueryLod(sa, uv.xy);\n"
+   "   uvec4 u = texelFetch(u1, 1, 0) + texelFetch(u1, 0, 0);\n"
+   "   col = a + b + e + f + vec4(u) + vec4(l, float(c.x), float(w + d.z));\n"
+   "}\n";
+
 static const char fs_shadow[] =
    "#version 450\n"
    "layout(set = 1, binding = 0) uniform sampler1DShadow h1;\n"
@@ -401,6 +503,35 @@ static const char fs_shadow_dx[] =
    "   float d = texture(hc, uv);\n"
    "   ivec3 s = ivec3(textureSize(h2, 0), textureSize(h1, 0));\n"
    "   col = vec4(a, b, c, d) + vec4(s, 0.0);\n"
+   "}\n";
+
+/* texels of a texture of each number of dimensions, at a level that is not
+ * zero: Direct3D reads the level from the address's last component whatever
+ * comes before it */
+static const char *const fs_fetch_level =
+   "#version 450\n"
+   "layout(set=1, binding=0) uniform sampler1D f1;\n"
+   "layout(set=1, binding=1) uniform sampler2D f2;\n"
+   "layout(set=1, binding=2) uniform sampler2DArray f2a;\n"
+   "layout(set=1, binding=3) uniform sampler3D f3;\n"
+   "layout(location=0) out vec4 col;\n"
+   "void main()\n"
+   "{\n"
+   "   ivec3 at = ivec3(gl_FragCoord.xyx);\n"
+   "   col = texelFetch(f1, at.x, 1) + texelFetch(f2, at.xy, 2)\n"
+   "       + texelFetch(f2a, at, 1) + texelFetch(f3, at, 2);\n"
+   "}\n";
+
+/* signed quotients and remainders of a negative dividend: Direct3D has
+ * them of unsigned integers alone, so the sign is put back, by ineg (a
+ * movc's negate is a float's, which flips the sign bit alone) */
+static const char *const fs_sdiv =
+   "#version 450\n"
+   "layout(location=0) flat in ivec2 v;\n"
+   "layout(location=0) out ivec4 col;\n"
+   "void main()\n"
+   "{\n"
+   "   col = ivec4(v.x / v.y, v.x % v.y, (v.x % 8 + 8) % 8, -v.x / 3);\n"
    "}\n";
 
 /* What a renderer's generated stages ask of Direct3D bytecode beyond
@@ -529,6 +660,107 @@ static const char cs_decode[] =
    "   if (all(lessThan(coords, u_dst_size)))\n"
    "      imageStore(output_image, ivec3(ivec2(coords), 0),\n"
    "                 vec4(unpackUnorm4x8(shared_temp[group].x).rgb, 1.0));\n"
+   "}\n";
+
+/* Members of a block's struct read in every field, under && and ?:,
+ * among loops and declarations: the bytecode's walks over an expression
+ * take a member's field for no node. */
+static const char fs_members[] =
+   "#version 450\n"
+   "struct S {\n"
+   "   float f0;\n"
+   "   float f1;\n"
+   "   float f2;\n"
+   "   float f3;\n"
+   "   float f4;\n"
+   "   float f5;\n"
+   "   float f6;\n"
+   "   float f7;\n"
+   "   float f8;\n"
+   "   float f9;\n"
+   "   float f10;\n"
+   "   float f11;\n"
+   "   float f12;\n"
+   "   float f13;\n"
+   "   float f14;\n"
+   "   float f15;\n"
+   "   float f16;\n"
+   "   float f17;\n"
+   "   float f18;\n"
+   "   float f19;\n"
+   "   float f20;\n"
+   "   float f21;\n"
+   "   float f22;\n"
+   "   float f23;\n"
+   "};\n"
+   "layout(std140, set = 0, binding = 1) uniform UB { S ub; };\n"
+   "layout(location = 0) out vec4 col;\n"
+   "void main()\n"
+   "{\n"
+   "   float acc = 0.0;\n"
+   "   for (int i0 = 0; i0 < 2; i0++) {\n"
+   "      float d0 = ub.f0; if (d0 > 0.0 && ub.f0 < ub.f0) acc += ub.f0 > 0.5 ? ub.f0 : d0; }\n"
+   "   for (int i1 = 0; i1 < 2; i1++) {\n"
+   "      float d1 = ub.f1; if (d1 > 0.0 && ub.f7 < ub.f13) acc += ub.f5 > 0.5 ? ub.f11 : d1; }\n"
+   "   for (int i2 = 0; i2 < 2; i2++) {\n"
+   "      float d2 = ub.f2; if (d2 > 0.0 && ub.f14 < ub.f2) acc += ub.f10 > 0.5 ? ub.f22 : d2; }\n"
+   "   for (int i3 = 0; i3 < 2; i3++) {\n"
+   "      float d3 = ub.f3; if (d3 > 0.0 && ub.f21 < ub.f15) acc += ub.f15 > 0.5 ? ub.f9 : d3; }\n"
+   "   for (int i4 = 0; i4 < 2; i4++) {\n"
+   "      float d4 = ub.f4; if (d4 > 0.0 && ub.f4 < ub.f4) acc += ub.f20 > 0.5 ? ub.f20 : d4; }\n"
+   "   for (int i5 = 0; i5 < 2; i5++) {\n"
+   "      float d5 = ub.f5; if (d5 > 0.0 && ub.f11 < ub.f17) acc += ub.f1 > 0.5 ? ub.f7 : d5; }\n"
+   "   for (int i6 = 0; i6 < 2; i6++) {\n"
+   "      float d6 = ub.f6; if (d6 > 0.0 && ub.f18 < ub.f6) acc += ub.f6 > 0.5 ? ub.f18 : d6; }\n"
+   "   for (int i7 = 0; i7 < 2; i7++) {\n"
+   "      float d7 = ub.f7; if (d7 > 0.0 && ub.f1 < ub.f19) acc += ub.f11 > 0.5 ? ub.f5 : d7; }\n"
+   "   for (int i8 = 0; i8 < 2; i8++) {\n"
+   "      float d8 = ub.f8; if (d8 > 0.0 && ub.f8 < ub.f8) acc += ub.f16 > 0.5 ? ub.f16 : d8; }\n"
+   "   for (int i9 = 0; i9 < 2; i9++) {\n"
+   "      float d9 = ub.f9; if (d9 > 0.0 && ub.f15 < ub.f21) acc += ub.f21 > 0.5 ? ub.f3 : d9; }\n"
+   "   for (int i10 = 0; i10 < 2; i10++) {\n"
+   "      float d10 = ub.f10;\n"
+   "      if (d10 > 0.0 && ub.f22 < ub.f10) acc += ub.f2 > 0.5 ? ub.f14 : d10; }\n"
+   "   for (int i11 = 0; i11 < 2; i11++) {\n"
+   "      float d11 = ub.f11;\n"
+   "      if (d11 > 0.0 && ub.f5 < ub.f23) acc += ub.f7 > 0.5 ? ub.f1 : d11; }\n"
+   "   for (int i12 = 0; i12 < 2; i12++) {\n"
+   "      float d12 = ub.f12;\n"
+   "      if (d12 > 0.0 && ub.f12 < ub.f12) acc += ub.f12 > 0.5 ? ub.f12 : d12; }\n"
+   "   for (int i13 = 0; i13 < 2; i13++) {\n"
+   "      float d13 = ub.f13;\n"
+   "      if (d13 > 0.0 && ub.f19 < ub.f1) acc += ub.f17 > 0.5 ? ub.f23 : d13; }\n"
+   "   for (int i14 = 0; i14 < 2; i14++) {\n"
+   "      float d14 = ub.f14;\n"
+   "      if (d14 > 0.0 && ub.f2 < ub.f14) acc += ub.f22 > 0.5 ? ub.f10 : d14; }\n"
+   "   for (int i15 = 0; i15 < 2; i15++) {\n"
+   "      float d15 = ub.f15;\n"
+   "      if (d15 > 0.0 && ub.f9 < ub.f3) acc += ub.f3 > 0.5 ? ub.f21 : d15; }\n"
+   "   for (int i16 = 0; i16 < 2; i16++) {\n"
+   "      float d16 = ub.f16;\n"
+   "      if (d16 > 0.0 && ub.f16 < ub.f16) acc += ub.f8 > 0.5 ? ub.f8 : d16; }\n"
+   "   for (int i17 = 0; i17 < 2; i17++) {\n"
+   "      float d17 = ub.f17;\n"
+   "      if (d17 > 0.0 && ub.f23 < ub.f5) acc += ub.f13 > 0.5 ? ub.f19 : d17; }\n"
+   "   for (int i18 = 0; i18 < 2; i18++) {\n"
+   "      float d18 = ub.f18;\n"
+   "      if (d18 > 0.0 && ub.f6 < ub.f18) acc += ub.f18 > 0.5 ? ub.f6 : d18; }\n"
+   "   for (int i19 = 0; i19 < 2; i19++) {\n"
+   "      float d19 = ub.f19;\n"
+   "      if (d19 > 0.0 && ub.f13 < ub.f7) acc += ub.f23 > 0.5 ? ub.f17 : d19; }\n"
+   "   for (int i20 = 0; i20 < 2; i20++) {\n"
+   "      float d20 = ub.f20;\n"
+   "      if (d20 > 0.0 && ub.f20 < ub.f20) acc += ub.f4 > 0.5 ? ub.f4 : d20; }\n"
+   "   for (int i21 = 0; i21 < 2; i21++) {\n"
+   "      float d21 = ub.f21;\n"
+   "      if (d21 > 0.0 && ub.f3 < ub.f9) acc += ub.f9 > 0.5 ? ub.f15 : d21; }\n"
+   "   for (int i22 = 0; i22 < 2; i22++) {\n"
+   "      float d22 = ub.f22;\n"
+   "      if (d22 > 0.0 && ub.f10 < ub.f22) acc += ub.f14 > 0.5 ? ub.f2 : d22; }\n"
+   "   for (int i23 = 0; i23 < 2; i23++) {\n"
+   "      float d23 = ub.f23;\n"
+   "      if (d23 > 0.0 && ub.f17 < ub.f11) acc += ub.f19 > 0.5 ? ub.f13 : d23; }\n"
+   "   col = vec4(acc);\n"
    "}\n";
 
 /* The bounding box: a coherent storage buffer, kept by atomics. */
@@ -821,6 +1053,13 @@ static const char fs_old_version[] =
 
 static enum rslc_stage cur_stage = RSLC_STAGE_FRAGMENT;
 
+/* A little-endian word at any byte offset. */
+static uint32_t le32(const uint8_t *p)
+{
+   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
+      | ((uint32_t)p[3] << 24);
+}
+
 static bool compile(const char *src, enum rslc_dst dst, unsigned version,
       struct rslc_opts *opts, struct rslc_result *res, char *err, size_t err_cap)
 {
@@ -967,6 +1206,111 @@ static unsigned count_op(const uint32_t *w, size_t n, uint32_t op, size_t *at)
       i += len;
    }
    return k;
+}
+
+/* --- the bitcode of a DXIL program, as rslc writes it: no abbreviations --- */
+
+struct bits
+{
+   const uint8_t *p;
+   size_t at, end;   /* in bits */
+};
+
+static uint32_t bits_fixed(struct bits *s, unsigned n)
+{
+   uint32_t v = 0;
+   unsigned i;
+   for (i = 0; i < n && s->at < s->end; i++, s->at++)
+      v |= (uint32_t)((s->p[s->at >> 3] >> (s->at & 7)) & 1) << i;
+   return v;
+}
+
+static uint32_t bits_vbr(struct bits *s, unsigned n)
+{
+   uint32_t v = 0, hi = 1u << (n - 1), w;
+   unsigned at = 0;
+   do
+   {
+      w = bits_fixed(s, n);
+      if (at < 32)
+         v |= (w & (hi - 1)) << at;
+      at += n - 1;
+   } while ((w & hi) && s->at < s->end);
+   return v;
+}
+
+/* How many instructions are marked dx.precise, and how many of those are
+ * not calls: an instruction is marked by its place in the function. */
+static bool dxil_marks(const uint8_t *p, size_t len, unsigned *marks, unsigned *off)
+{
+   static uint8_t code[65536];
+   struct bits s;
+   uint32_t ninst = 0, block[8], width[8], depth = 0, kind = ~0u;
+   s.p   = p;
+   s.at  = 32;
+   s.end = len * 8;
+   width[0] = 2;
+   block[0] = ~0u;
+   while (s.at < s.end)
+   {
+      uint32_t id = bits_fixed(&s, width[depth]);
+      if (id == 1)
+      {
+         if (depth == 7)
+            return false;
+         block[++depth] = bits_vbr(&s, 8);
+         width[depth]   = bits_vbr(&s, 4);
+         s.at = (s.at + 31) & ~(size_t)31;
+         bits_fixed(&s, 32);
+      }
+      else if (id == 0)
+      {
+         s.at = (s.at + 31) & ~(size_t)31;
+         if (!depth)
+            return false;
+         if (!--depth)
+            return true;
+      }
+      else if (id == 3)
+      {
+         uint32_t c = bits_vbr(&s, 6), n = bits_vbr(&s, 6), i, op[3] = { 0, 0, 0 };
+         for (i = 0; i < n && s.at < s.end; i++)
+         {
+            uint32_t v = bits_vbr(&s, 6);
+            if (i < 3)
+               op[i] = v;
+         }
+         if (block[depth] == 15 && c == 6)
+            kind = op[0];
+         else if (block[depth] == 12 && c != 1 && ninst < sizeof(code))
+            code[ninst++] = (uint8_t)c;
+         else if (block[depth] == 16 && c == 11)
+         {
+            (*marks)++;
+            if (op[1] != kind || op[0] >= ninst || code[op[0]] != 34)
+               (*off)++;
+         }
+      }
+      else
+         return false;
+   }
+   return false;
+}
+
+/* A DXIL container as Direct3D takes it: its own byte count. */
+static void write_dxil(const char *dir, const char *name, const struct rslc_result *res)
+{
+   char  path[1024];
+   FILE *f;
+   if (!dir || strlen(dir) + strlen(name) + 7 > sizeof(path))
+      return;
+   sprintf(path, "%s/%s.dxil", dir, name);
+   f = fopen(path, "wb");
+   CHECK(f != NULL);
+   if (!f)
+      return;
+   CHECK(fwrite(res->spirv, 1, res->spirv[6], f) == res->spirv[6]);
+   fclose(f);
 }
 
 static void write_spirv(const char *dir, const char *name, const struct rslc_result *res)
@@ -1497,12 +1841,14 @@ int main(int argc, char **argv)
          { "decode", cs_decode, RSLC_STAGE_COMPUTE, 5 },
          { "wide_line", gs_wide_line, RSLC_STAGE_GEOMETRY, 2 },
          { "passthrough", gs_passthrough, RSLC_STAGE_GEOMETRY, 2 },
+         { "primitive", gs_primitive, RSLC_STAGE_GEOMETRY, 2 },
          { "layer_frag", fs_layer, RSLC_STAGE_FRAGMENT, 0 },
          { "inline", fs_inline, RSLC_STAGE_FRAGMENT, 0 },
          /* the other sampler shapes, the compared lookups, a
           * multisampled texture read a sample at a time, a block member
           * at its stated offset and the stencil reference */
          { "shapes", fs_shapes, RSLC_STAGE_FRAGMENT, 0 },
+         { "shapes_d3d", fs_shapes_d3d, RSLC_STAGE_FRAGMENT, 0 },
          { "shadow_dx", fs_shadow_dx, RSLC_STAGE_FRAGMENT, 0 },
          { "fs_resolve_ms", fs_resolve_ms, RSLC_STAGE_FRAGMENT, 0 },
          { "member_offset", fs_member_offset, RSLC_STAGE_FRAGMENT, 0 },
@@ -1512,7 +1858,10 @@ int main(int argc, char **argv)
           * six clip distances and an invariant position */
          { "unsized_uniform", vs_unsized_uniform, RSLC_STAGE_VERTEX, 1 },
          { "dx_more", fs_dx_more, RSLC_STAGE_FRAGMENT, 0 },
-         { "dx_clip6", vs_dx_clip6, RSLC_STAGE_VERTEX, 1 }
+         { "dx_clip6", vs_dx_clip6, RSLC_STAGE_VERTEX, 1 },
+         { "members", fs_members, RSLC_STAGE_FRAGMENT, 0 },
+         { "fetch_level", fs_fetch_level, RSLC_STAGE_FRAGMENT, 0 },
+         { "sdiv", fs_sdiv, RSLC_STAGE_FRAGMENT, 0 }
       };
       unsigned i;
       for (i = 0; i < sizeof(dx) / sizeof(dx[0]); i++)
@@ -1542,7 +1891,8 @@ int main(int argc, char **argv)
             {
                const uint32_t *t = r.spirv + shex / 4 + 2;
                uint32_t words = t[1], k = 2;
-               unsigned big_cb = 0, flags_seen = 0;
+               unsigned big_cb = 0, flags_seen = 0, fetches = 0, prims = 0, prim_reads = 0, movcs = 0;
+               uint32_t before = 0, q;
                while (k < words)
                {
                   uint32_t op = t[k] & 0x7ffu;
@@ -1559,10 +1909,36 @@ int main(int argc, char **argv)
                      flags_seen++;
                      CHECK(!(t[k] & (1u << 11)) == (dx[i].src == vs_dx_clip6));
                   }
+                  /* ld: what goes before it is the level's move, into the
+                   * address's w and nothing else */
+                  if (op == 45 && dx[i].src == fs_fetch_level)
+                  {
+                     fetches++;
+                     CHECK(before && (t[before] & 0x7ffu) == 54 && ((t[before + 1] >> 4) & 15u) == 8u);
+                  }
+                  /* movc: no source negated (its negate is a float's) where
+                   * the program has no float to negate */
+                  if (op == 55 && dx[i].src == fs_sdiv)
+                  {
+                     movcs++;
+                     CHECK(!dx_negates(t + k + 1, t + k + len));
+                  }
+                  /* dcl_input vPrim (its operand of no components), and
+                   * vPrim read as one component */
+                  if (op == 95 && len == 2 && t[k + 1] == 0x0000b000u)
+                     prims++;
+                  else
+                     for (q = 1; q < len; q++)
+                        prim_reads += t[k + q] == 0x0000b001u;
+                  before = k;
                   if (!len)
                      break;
                   k += len;
                }
+               CHECK(prims == (dx[i].src == gs_primitive ? 1u : 0u));
+               CHECK((prim_reads != 0) == (dx[i].src == gs_primitive));
+               CHECK(fetches == (dx[i].src == fs_fetch_level ? 4u : 0u));
+               CHECK((movcs != 0) == (dx[i].src == fs_sdiv));
                CHECK(flags_seen == 1);
                CHECK(big_cb == (dx[i].src == vs_unsized_uniform ? 2u : 0u));
             }
@@ -1603,6 +1979,49 @@ int main(int argc, char **argv)
                }
             }
             rslc_result_free(&r, &o);
+         }
+         /* the same stage as DXIL: the container Direct3D 12 takes, of
+          * every stage but an integer texture sampled through a sampler,
+          * which Direct3D does not do; written out for the validator */
+         {
+            memset(&r, 0, sizeof(r));
+            CHECK(compile(dx[i].src, RSLC_DST_DXIL, 60, &o, &r, err, sizeof(err))
+                  || (dx[i].src == fs_shapes && strstr(err, "texture of integers")));
+            if (err[0] && !strstr(err, "texture of integers"))
+               fprintf(stderr, "%s dxil: %s\n", dx[i].name, err);
+            if (r.blob)
+               write_dxil(dir, dx[i].name, &r);
+            if (r.blob)
+            {
+               static const char *const tags[5] = { "SFI0", "ISG1", "OSG1", "PSV0", "DXIL" };
+               const uint8_t *b = (const uint8_t*)r.spirv;
+               uint32_t total = r.spirv[6], k, at;
+               CHECK(!memcmp(b, "DXBC", 4) && r.spirv[5] == 1 && (total + 3) / 4 == r.spirv_len);
+               CHECK(r.spirv[7] == 5);
+               for (k = 0; k < 5 && r.spirv[7] == 5; k++)
+                  CHECK(r.spirv[8 + k] + 8 <= total && !memcmp(b + r.spirv[8 + k], tags[k], 4));
+               if (r.spirv[7] == 5 && r.spirv[12] + 32 <= total)
+               {
+                  /* the program: its stage and model, its length, the
+                   * bitcode where it says, of the length it says */
+                  /* the parts are not padded: read at byte offsets */
+                  at = r.spirv[12] + 8;
+                  CHECK(le32(b + at) == ((dx[i].prog << 16) | 0x60u));
+                  CHECK(le32(b + at + 4) * 4 == le32(b + at - 4));
+                  CHECK(le32(b + at + 8) == 0x4C495844u && le32(b + at + 12) == 0x100);
+                  CHECK(le32(b + at + 16) == 16 && le32(b + at + 20) + 24 == le32(b + at - 4));
+                  CHECK(le32(b + at + 24) == 0xDEC04342u);
+                  /* with a position made invariant, and only then, the
+                   * arithmetic is marked to be done as written: marks
+                   * that are on calls, all of them */
+                  {
+                     unsigned marks = 0, off = 0;
+                     CHECK(dxil_marks(b + at + 24, le32(b + at + 20), &marks, &off));
+                     CHECK((marks != 0) == (dx[i].src == vs_dx_clip6) && !off);
+                  }
+               }
+               rslc_result_free(&r, &o);
+            }
          }
       }
       /* what Direct3D bytecode has no form of */

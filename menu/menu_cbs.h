@@ -87,6 +87,11 @@ enum
    ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_RIGHT_THUMBNAIL_MODE,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_LEFT_THUMBNAIL_MODE,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_SORT_MODE,
+   ACTION_OK_DL_PLAYLIST_VIEW_FOLDER,
+   ACTION_OK_DL_PLAYLIST_VIEW_OPTIONS,
+   ACTION_OK_DL_PLAYLIST_VIEW_SORT,
+   ACTION_OK_DL_PLAYLIST_VIEW_GROUP,
+
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_METHOD,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_USE_DB,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_DB_SELECT,
@@ -160,6 +165,7 @@ enum
    ACTION_OK_DL_VIDEO_HDR_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_STEREO_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_SCREEN_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
@@ -247,6 +253,7 @@ enum
    ACTION_OK_DL_OSK_OVERLAY_SETTINGS_LIST,
    ACTION_OK_DL_OVERLAY_LIGHTGUN_SETTINGS_LIST,
    ACTION_OK_DL_OVERLAY_EDITOR_LIST,
+   ACTION_OK_DL_OVERLAY_PARAMETERS_LIST,
    ACTION_OK_DL_OVERLAY_MOUSE_SETTINGS_LIST,
    ACTION_OK_DL_ONSCREEN_NOTIFICATIONS_SETTINGS_LIST,
    ACTION_OK_DL_ONSCREEN_NOTIFICATIONS_VIEWS_SETTINGS_LIST,
@@ -393,6 +400,16 @@ int menu_cbs_init_bind_get_string_representation(menu_file_list_cbs_t *cbs,
       const char *path, const char *label,
       unsigned type, size_t idx);
 
+struct core_option;
+
+/* Borrow a drawn row's sublabel or core option value. NULL means the
+ * caller must run the callback, which copies and truncates. */
+const char *menu_cbs_borrow_sublabel(const menu_file_list_cbs_t *cbs,
+      const struct core_option *option);
+
+const char *menu_cbs_core_option_value(const menu_file_list_cbs_t *cbs,
+      const struct core_option *option);
+
 bool menu_cbs_plain_playlist_value(const menu_file_list_cbs_t *cbs,
       unsigned *width, char *value, size_t len);
 
@@ -452,6 +469,8 @@ int menu_cbs_init_bind_select(menu_file_list_cbs_t *cbs,
 int menu_cbs_init_bind_scan(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
 
+const char *menu_cbs_plain_title(const char *label);
+
 int menu_cbs_init_bind_title(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
 
@@ -483,6 +502,8 @@ void cb_generic_download(retro_task_t *task,
 #ifdef HAVE_NETWORKING
 int action_ok_download_bundle(enum msg_hash_enums enum_idx);
 #endif
+
+int menu_action_ok_playlist_view_options(size_t idx);
 
 RETRO_END_DECLS
 

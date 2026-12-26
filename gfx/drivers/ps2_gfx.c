@@ -36,6 +36,7 @@
 #include "../../verbosity.h"
 
 #include "../gfx_display.h"
+#include "../video_frame_held.h"
 
 /* Generic tint color */
 #define GS_TEXT GS_SETREG_RGBA(0x80, 0x80, 0x80, 0x80)
@@ -114,6 +115,9 @@ typedef struct ps2_video
    /* Current scaling calculation result */
    int iDisplayWidth;
    int iDisplayHeight;
+
+   /* The frame coreTexture sent up, for its redraws */
+   video_frame_held_t frame_held;
 } ps2_video_t;
 
 static struct rm_mode rm_mode_table[NUM_RM_VMODES] = {
@@ -392,9 +396,15 @@ static void ps2_font_render_msg(
          y1 = a->height;
       }
 
-      for (j = y0; j < y1; j++)
-         memcpy(tex8 + (size_t)j * a->width + x0,
-                a->buffer + (size_t)j * a->width + x0, x1 - x0);
+      if (!x0 && x1 == a->width)
+      {
+         size_t offset = (size_t)y0 * a->width;
+         memcpy(tex8 + offset, a->buffer + offset, (size_t)(y1 - y0) * a->width);
+      }
+      else
+         for (j = y0; j < y1; j++)
+            memcpy(tex8 + (size_t)j * a->width + x0,
+                   a->buffer + (size_t)j * a->width + x0, x1 - x0);
 
       gsKit_TexManager_invalidate(ps2->gsGlobal, font->texture);
       font->atlas->dirty = false;
@@ -852,7 +862,14 @@ static bool ps2_frame(void *data, const void *frame,
          setupScalingMode(ps2, iTextureWidth, iTextureHeight, fDAR, bScaleInteger);
       }
 
-      gsKit_TexManager_invalidate(ps2->gsGlobal, tex);
+      /* Sent up again only when it is another frame */
+      if (     frame == RETRO_HW_FRAME_BUFFER_VALID
+            || !video_frame_held_is(&ps2->frame_held, frame, dims, pitch,
+               video_info))
+      {
+         gsKit_TexManager_invalidate(ps2->gsGlobal, tex);
+         video_frame_held_set(&ps2->frame_held, frame, dims, pitch, video_info);
+      }
    }
 
    /* Center texture on framebuffer */

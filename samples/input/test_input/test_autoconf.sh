@@ -188,6 +188,67 @@ assert_seen 'not configured'                  "P6 unknown device unconfigured on
    && pass "P6 identical index not rewritten for a no-match device" \
    || fail "P6 index churned on an unrecognised device"
 
+# Equal alternate-slot scores use the lower indexed file number even
+# when its tuple appears later in the index text.
+setup test_input_autoconf_unknown.ratst
+rm "$AUTOCONF"/*.cfg
+for pad in First Second; do
+   cat > "$AUTOCONF/$pad.cfg" <<CFG
+input_device_alt8 = "Completely Unknown Pad"
+input_device_display_name_alt8 = "$pad"
+CFG
+done
+touch -t 202001011200 "$AUTOCONF"/*.cfg
+run
+first=$(sed -n 's/^f0 = "\([^"]*\)\.cfg"$/\1/p' "$INDEX")
+case "$first" in
+   First|Second) ;;
+   *) fail "P6 missing indexed tie fixture";;
+esac
+# Force file 1's tuple ahead of file 0's, independent of writer order.
+awk '/^i0_8 = / {hold=$0; next} {print} END {print hold}' "$INDEX" > "$WORK/tie.index"
+mv "$WORK/tie.index" "$INDEX"
+run
+assert_seen "$first configured in port 1" "P6 sparse alternate tie uses the first indexed profile"
+
+# The parent file has no alternate keys of its own.
+setup test_input_autoconf_unknown.ratst
+cat > "$AUTOCONF/inherited.inc" <<CFG
+input_device_alt9 = "Completely Unknown Pad"
+input_device_display_name_alt9 = "Included alternate"
+CFG
+printf '#include "inherited.inc"\n' > "$AUTOCONF/inherited.cfg"
+touch -t 202001011200 "$AUTOCONF"/*.cfg
+run
+assert_seen 'Included alternate configured in port 1' "P6 cold scan honors an included alternate"
+run
+assert_seen 'Included alternate configured in port 1' "P6 warm verification honors an included alternate"
+
+# Cross both the directory and tuple budgets. Make the index understate
+# the only matching profile without changing the directory fingerprint.
+setup test_input_autoconf_unknown.ratst
+awk -v dir="$AUTOCONF" 'BEGIN {
+   for (i = 0; i < 720; i++) {
+      path = dir "/filler" i ".cfg"
+      print "input_device = \"Filler " i "\"" > path
+      close(path)
+   }
+}'
+cat > "$AUTOCONF/target.cfg" <<CFG
+input_device = "Completely Unknown Pad"
+input_device_display_name = "Large directory winner"
+CFG
+touch -t 202001011200 "$AUTOCONF"/*.cfg
+run
+run
+assert_seen 'Large directory winner configured' "P6 multi-slice warm lookup finds the winner"
+sed -i 's/Completely Unknown Pad/Stale pad/g' "$INDEX"
+run
+assert_seen 'Large directory winner configured' "P6 full scan recovers an understated index"
+grep -q 'Completely Unknown Pad' "$INDEX" \
+   && pass "P6 contradicted miss rebuilds the complete index" \
+   || fail "P6 contradicted miss left a stale index"
+
 # ---------------------------------------------------------------
 say "-- P7: input_phys ranking - matching phys outranks a bogus one"
 # TestpadP_phys and TestpadQ_physbogus carry identical vendor/product

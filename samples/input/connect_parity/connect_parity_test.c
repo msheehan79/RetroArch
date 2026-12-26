@@ -20,6 +20,7 @@
 
 #include "input/connect/joypad_connection.h"
 #include "input/include/gamepad.h"
+#include "input/include/input_pad_view.h"
 #include "input/common/sony_pad_output.h"
 #include "input/common/sony_pad_motion.h"
 #include <retro_timers.h>
@@ -92,9 +93,12 @@ static void view_check(const pad_connection_interface_t *ifc, void *dev)
    ifc->get_buttons(dev, &bits);
    if (memcmp(&bits, &v->buttons, sizeof(bits)))
       view_bad++;
-   for (k = 0; k < 32; k++)
+   /* Home/PS is also exposed as the menu toggle above the first word. */
+   for (k = 0; k < 256; k++)
       if (!!ifc->button(dev, (uint16_t)k) != !!BIT256_GET(v->buttons, k))
          view_bad++;
+   if (ifc->button(dev, 256) || ifc->button(dev, NO_BTN))
+      view_bad++;
    for (k = 0; k < INPUT_PAD_VIEW_AXES; k++)
       if (ifc->get_axis(dev, k) != v->axes[k])
          view_bad++;
@@ -216,6 +220,40 @@ static unsigned ps4_mismatches(void *dev, const struct ref_ps4 *r)
 
 static bool stub_is_bluetooth(void *handle) { (void)handle; return true; }
 
+static const pad_connection_interface_t *sony_changing_ifc;
+static void *sony_changing_pad;
+
+static void sony_change_during_send(void *handle, uint8_t *data, size_t len)
+{
+   stub_send_control(handle, data, len);
+   sony_changing_ifc->set_player(sony_changing_pad, 3);
+   sony_changing_ifc->set_rumble(sony_changing_pad, RETRO_RUMBLE_WEAK, 0x5500);
+}
+
+static void test_sony_output(const pad_connection_interface_t *ifc,
+      void *dev, uint8_t *packet, uint16_t len, enum sony_pad_model model)
+{
+   uint8_t want[SONY_PAD_REPORT_MAX];
+   unsigned count = sent_count;
+   size_t n = sony_pad_output_report(want, sizeof(want), model,
+         false, false, 0xab, 0x55, 3);
+   sony_changing_ifc = ifc;
+   sony_changing_pad = dev;
+   stub_hid.send_control = sony_change_during_send;
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0xab00);
+   deliver(ifc, dev, packet, len);
+   stub_hid.send_control = stub_send_control;
+   sony_changing_pad = NULL;
+   CHECK(sent_count == count + 1, "Sony %d: extra report during send", model);
+   deliver(ifc, dev, packet, len);
+   CHECK(sent_count == count + 2 && sent_len == n && !memcmp(sent, want, n),
+         "Sony %d: light or motor change during send lost", model);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0x5500);
+   deliver(ifc, dev, packet, len);
+   CHECK(sent_count == count + 2, "Sony %d: unchanged output resent", model);
+}
+
 static void test_ps4(void)
 {
    uint8_t p[64];
@@ -289,6 +327,7 @@ static void test_ps4(void)
             "ps4: rumble not sent as report 0x05");
       deliver(ifc, dev, p, 64);
       CHECK(sent_count == count + 2, "ps4: rumble sent again unchanged");
+      test_sony_output(ifc, dev, p, 64, SONY_PAD_DS4);
       ifc->deinit(dev);
 
       /* over Bluetooth: report 0x11, with its CRC; behind a stack's
@@ -473,6 +512,29 @@ static void test_wiiugca(void)
       ifc->set_rumble(pads[0], RETRO_RUMBLE_STRONG, 0);
       deliver(ifc, dev, p, REF_GCA_LEN);
       CHECK(sent_count == count + 2 && sent[1] == 0, "wiiugca: rumble not stopped");
+      /* A power or connection change can require a new report even
+       * when the core has made no further rumble calls. */
+      ifc->set_rumble(pads[0], RETRO_RUMBLE_WEAK, 1);
+      deliver(ifc, dev, p, REF_GCA_LEN);
+      count = sent_count;
+      p[1] = 0x10;
+      deliver(ifc, dev, p, REF_GCA_LEN);
+      CHECK(sent_count == count + 1 && !sent[1],
+            "wiiugca: lost motor power without stopping");
+      p[1] = 0x14;
+      deliver(ifc, dev, p, REF_GCA_LEN);
+      CHECK(sent_count == count + 2 && sent[1],
+            "wiiugca: restored power lost the pending request");
+      p[1] = 0x04;
+      deliver(ifc, dev, p, REF_GCA_LEN);
+      CHECK(sent_count == count + 3 && !sent[1],
+            "wiiugca: removed pad left its motor active");
+      /* A request arriving before the old slot retires is stale too. */
+      ifc->set_rumble(pads[0], RETRO_RUMBLE_STRONG, 1);
+      p[1] = 0x14;
+      deliver(ifc, dev, p, REF_GCA_LEN);
+      CHECK(sent_count == count + 3 && !sent[1],
+            "wiiugca: replacement inherited rumble");
    }
    for (i = 0; i < 4; i++)
       if (pads[i])
@@ -920,6 +982,12 @@ static void test_retrode(void)
    memset(joy, 0, sizeof(joy));
    for (i = 0; i < 4; i++)
       pads[i] = ifc->pad_init(dev, (int)i, &joy[i]);
+   CHECK(pads[0] && ifc->view(dev) == ifc->view(pads[0]),
+         "retrode: device must expose port one");
+   for (i = 0; i < 4; i++)
+      CHECK(pads[i] && ifc->joypad(dev, i) == &joy[i]
+            && !ifc->pad_init(dev, i, &joy[i]),
+            "retrode: binding port %u twice", i);
    srand(9);
    for (n = 0; n < 20000; n++)
    {
@@ -1198,6 +1266,7 @@ static void test_ps5(void)
    ifc->set_player(dev, 0);
    deliver(ifc, dev, p, (uint16_t)ps5_report(p, &st, 0));
    CHECK(ps5_sent_is(false, false, 0x80, 0xff, -1), "ps5: lit on no port");
+   test_sony_output(ifc, dev, p, (uint16_t)ps5_report(p, &st, 0), SONY_PAD_DUALSENSE);
    ifc->deinit(dev);
    /* told before its first report: that port lit, not its slot's */
    sent_count = 0;
@@ -1553,18 +1622,33 @@ static void test_switch_pro(void)
       deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
    /* told its port once ready: the lights as a command of their own,
     * port 5 as the console lights it; on no port, out */
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0xffff);
    ifc->set_player(dev, 5);
-   for (n = 0; n < 2; n++)
-      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
-   CHECK(sp_sent_command(0, 0x30, 0x09), "switch_pro: not relit for port 5");
    count = sent_count;
-   for (n = 0; n < 4; n++)
+   for (n = 0; n < 2 && sent_count == count; n++)
       deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
-   CHECK(sent_count == count, "switch_pro: lit again unchanged");
+   CHECK(sent_count == count + 1 && sp_sent_command(0, 0x30, 0x09)
+         && sent[3] == 200,
+         "switch_pro: missing motor or lights for port 5");
+   count = sent_count;
+   for (n = 0; n < 5; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent_count == count, "switch_pro: command rumble repeated early");
+   deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent_count == count + 1 && sent[0] == 0x10 && sent[3] == 200,
+         "switch_pro: command rumble not refreshed");
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0);
    ifc->set_player(dev, 0);
    for (n = 0; n < 2; n++)
       deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
    CHECK(sp_sent_command(0, 0x30, 0x00), "switch_pro: lit on no port");
+   CHECK(!memcmp(sent + 2, neutral, 8), "switch_pro: lights missed stop");
+   count = sent_count;
+   ifc->set_player(dev, 3);
+   ifc->set_player(dev, 0);
+   for (n = 0; n < 8; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent_count == count, "switch_pro: cancelled lights or stop repeated");
    CHECK(!strcmp(ifc->get_name(dev), "Pro Controller"), "switch_pro: misnamed");
 
    /* motion: nothing until a core asks; then the sensors turned on,
@@ -1943,6 +2027,8 @@ static void test_wiiupro(void)
             bad++;
       }
    }
+   for (k = 0; k < INPUT_PAD_VIEW_AXES; k++)
+      CHECK(!ifc->get_axis(dev, k), "wiiupro: unexpected stick input");
    CHECK(!bad, "wiiupro: %u reads disagree with the old handler", bad);
    CHECK(!touched, "wiiupro: the report was changed in %u of the handler's reads", touched);
    /* a report too short to hold the buttons is not read, nor another
@@ -2010,7 +2096,8 @@ static int16_t ref_ds3_axis(const uint8_t *report, uint32_t axis)
 }
 
 static unsigned set_reports;
-static uint8_t ds3_test_weak, ds3_test_strong;
+static uint8_t ds3_test_weak, ds3_test_strong, ds3_test_leds;
+static void *ds3_changing_pad;
 static int32_t stub_count_set_report(void *handle, uint8_t type, uint8_t id,
       uint8_t *data, size_t len)
 {
@@ -2018,10 +2105,20 @@ static int32_t stub_count_set_report(void *handle, uint8_t type, uint8_t id,
    if (type == HID_REPORT_OUTPUT)
    {
       set_reports++;
-      if (len >= 6)
+      CHECK(id == 1 && len == 49 && data[0] == 1 && data[2] == 255
+            && data[4] == 255 && data[11] == 255 && data[30] == 50
+            && !data[31] && !data[48], "ds3: malformed output");
+      if (len >= 11)
       {
+         ds3_test_leds   = data[10];
          ds3_test_weak   = data[3];
          ds3_test_strong = data[5];
+         if (ds3_changing_pad)
+         {
+            pad_connection_ps3.set_player(ds3_changing_pad, 3);
+            pad_connection_ps3.set_rumble(ds3_changing_pad, RETRO_RUMBLE_WEAK, 0xffff);
+            ds3_changing_pad = NULL;
+         }
       }
    }
    return (int32_t)len;
@@ -2047,6 +2144,10 @@ static void test_ds3(void)
    void *dev;
 
    stub_hid.get_report = stub_ds3_get_report;
+   stub_hid.set_report = NULL;
+   CHECK(!ifc->init(&dummy_connection, 0, &stub_hid),
+         "ds3: accepted missing set_report");
+   stub_hid.set_report = stub_set_report;
    dev                 = ifc->init(&dummy_connection, 0, &stub_hid);
    stub_hid.get_report = NULL;
    CHECK(dev != NULL, "ds3: no device");
@@ -2093,6 +2194,17 @@ static void test_ds3(void)
    deliver(ifc, dev, p, sizeof(p));
    CHECK(set_reports == 2 && !ds3_test_weak && ds3_test_strong == 0x7f,
          "ds3: weak motor did not stop");
+   ds3_changing_pad = dev;
+   ifc->set_player(dev, 0);
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 3 && !ds3_test_leds, "ds3: lights did not turn off");
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 4 && ds3_test_leds == 8 && ds3_test_weak
+         && ds3_test_strong == 0x7f, "ds3: change during send lost");
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0);
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0x7f00);
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 4, "ds3: unchanged output resent");
    stub_hid.set_report = stub_set_report;
    ifc->deinit(dev);
    /* ShanWan's: no output report at init; the converter's 7-byte
@@ -2137,6 +2249,48 @@ static void test_ds3(void)
 }
 
 /* ---- 8BitDo SN30 Pro: its reports' layout ---------------------- */
+
+static const pad_connection_interface_t *stopping_ifc;
+static void *stopping_pad;
+
+static void stop_during_send(void *handle, uint8_t *data, size_t len)
+{
+   stub_send_control(handle, data, len);
+   stopping_ifc->set_rumble(stopping_pad, RETRO_RUMBLE_STRONG, 0);
+   stopping_ifc->set_rumble(stopping_pad, RETRO_RUMBLE_WEAK, 0);
+}
+
+static void test_rumble_stop(const pad_connection_interface_t *ifc,
+      void *dev, uint8_t *packet, uint16_t len, unsigned strong, unsigned weak)
+{
+   unsigned count = sent_count;
+   stopping_ifc = ifc;
+   stopping_pad = dev;
+   stub_hid.send_control = stop_during_send;
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0x8100);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0x2200);
+   deliver(ifc, dev, packet, len);
+   stub_hid.send_control = stub_send_control;
+   stopping_pad = NULL;
+   CHECK(sent_count == count + 1 && sent[strong] && sent[weak],
+         "rumble: missing start for %u-byte input", len);
+   deliver(ifc, dev, packet, len);
+   CHECK(sent_count == count + 2 && !sent[strong] && !sent[weak],
+         "rumble: lost stop for %u-byte input", len);
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0xff00);
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0);
+   deliver(ifc, dev, packet, len);
+   CHECK(sent_count == count + 2, "rumble: duplicate stop for %u-byte input", len);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 1);
+   deliver(ifc, dev, packet, len);
+   if (ifc == &pad_connection_gamecube_pc)
+      CHECK(sent_count == count + 3 && sent[strong] && sent[weak],
+            "rumble: binary motor lost a low strength");
+   else
+      CHECK(sent_count == count + 2, "rumble: low byte changed motor output");
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0);
+   deliver(ifc, dev, packet, len);
+}
 
 static int32_t stub_8bitdo_feature(void *handle, uint8_t type, uint8_t id,
       uint8_t *data, size_t len)
@@ -2283,6 +2437,7 @@ static void test_8bitdo(void)
    ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0xC000);
    deliver(ifc, dev, p, 15);
    CHECK(sent_count == count + 1, "8bitdo: rumble sent again unchanged");
+   test_rumble_stop(ifc, dev, p, 15, 1, 2);
    ifc->deinit(dev);
 
    /* firmware with no mode for rumble: nothing sent */
@@ -2696,6 +2851,7 @@ static void test_sdl_pads(void)
    deliver(&pad_connection_gamecube_pc, dev, p, 9);
    CHECK(sent_count == count + 2 && sent[1] == 0 && sent[2] == 0,
          "sdl pads: the newer GameCube adapter's rumble not stopped once");
+   test_rumble_stop(&pad_connection_gamecube_pc, dev, p, 9, 1, 2);
    pad_connection_gamecube_pc.deinit(dev);
 
    /* the Switch Online N64 pad: at rest with no amplitude */
@@ -2942,6 +3098,7 @@ static void test_xid(void)
    ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0);
    deliver(ifc, dev, p, 20);
    CHECK(sent_count == count + 2 && !sent[3] && !sent[5], "xid: rumble not stopped");
+   test_rumble_stop(ifc, dev, p, 20, 3, 5);
    ifc->deinit(dev);
 
    /* found by its interface's class, whoever made it; not the DVD
@@ -2962,10 +3119,156 @@ static void test_xid(void)
          failures == had ? "pass" : "fail");
 }
 
+/* Exercise the shipping HID wrapper, including its fallback for a
+ * backend that only has per-binding reads. */
+static hid_driver_t state_driver;
+static input_pad_view_t state_pad;
+static unsigned handle_reads, state_reads, binding_reads;
+
+const hid_driver_t *input_hid_init_first(void)
+{
+   return &state_driver;
+}
+
+void *hid_driver_get_data(void)
+{
+   handle_reads++;
+   return &state_pad;
+}
+
+static int16_t state_button(void *data, unsigned pad, uint16_t key)
+{
+   binding_reads++;
+   return input_pad_view_button((const input_pad_view_t*)data, key);
+}
+
+static int16_t state_axis(void *data, unsigned pad, uint32_t axis)
+{
+   binding_reads++;
+   return input_pad_view_axis((const input_pad_view_t*)data, axis);
+}
+
+static int16_t state_mask(void *data, rarch_joypad_info_t *info,
+      const uint16_t *keys, const uint32_t *axes, unsigned port)
+{
+   state_reads++;
+   CHECK(data == &state_pad && info->joy_idx == 0 && port == 1,
+         "HID state: driver handle, pad or frontend port changed");
+   return input_pad_view_state((const input_pad_view_t*)data, info, keys, axes);
+}
+
+static void test_hid_state(void)
+{
+   rarch_joypad_info_t info = {0};
+   uint16_t keys[RARCH_FIRST_CUSTOM_BIND];
+   uint32_t axes[RARCH_FIRST_CUSTOM_BIND];
+   unsigned i;
+   int16_t mask;
+
+   state_driver.button = state_button;
+   state_driver.axis   = state_axis;
+   info.axis_threshold = 0.5f;
+   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+   {
+      keys[i] = i;
+      axes[i] = AXIS_NONE;
+   }
+   keys[1] = HAT_MAP(0, HAT_UP_MASK);
+   keys[2] = NO_BTN;
+   keys[3] = RARCH_MENU_TOGGLE;
+   axes[2] = AXIS_NEG(0);
+   axes[4] = AXIS_POS(1);
+   state_pad.hats = 1;
+   state_pad.axes[0] = -16385;
+   state_pad.axes[1] = 16384;
+   pad_view_set_buttons(&state_pad, 1, true);
+   CHECK(hid_joypad.init(NULL), "HID state: init");
+   mask = hid_joypad.state(&info, keys, axes, 1);
+   CHECK(mask == 15 && binding_reads, "HID state: fallback mask %d", mask);
+   hid_joypad.destroy();
+
+   state_driver.state = state_mask;
+   CHECK(hid_joypad.init(NULL), "HID state: reinit");
+   binding_reads = handle_reads = 0;
+   CHECK(hid_joypad.state(&info, keys, axes, 1) == mask,
+         "HID state: whole mask differs from per-binding reads");
+   CHECK(state_reads == 1 && handle_reads == 1 && !binding_reads,
+         "HID state: %u masks, %u handles, %u bindings",
+         state_reads, handle_reads, binding_reads);
+   pad_view_set_buttons(&state_pad, 0, false);
+   CHECK(hid_joypad.state(&info, keys, axes, 1) == 6,
+         "HID state: stale button or menu toggle");
+   state_reads = 0;
+   info.joy_idx = DEFAULT_MAX_PADS;
+   CHECK(!hid_joypad.state(&info, keys, axes, 1) && !state_reads,
+         "HID state: invalid pad reached backend");
+   hid_joypad.destroy();
+   info.joy_idx = 0;
+   CHECK(!hid_joypad.state(&info, keys, axes, 1) && !state_reads,
+         "HID state: read after teardown");
+}
+
+static void test_pad_lifetime(void)
+{
+   static const pad_connection_interface_t *const pads[] = {
+      &pad_connection_ps2adapter, &pad_connection_psxadapter,
+      &pad_connection_nesusb, &pad_connection_snesusb,
+      &pad_connection_kade, &pad_connection_dragonrise,
+      &pad_connection_ps4_hori_mini
+   };
+   unsigned i;
+   int handle;
+   for (i = 0; i < ARRAY_SIZE(pads); i++)
+   {
+      const pad_connection_interface_t *ifc = pads[i];
+      uint8_t packet[8];
+      input_bits_t buttons;
+      void *dev = ifc->init(&handle, 0, &stub_hid);
+      const input_pad_view_t *view;
+      unsigned j;
+      CHECK(dev, "pad %u: init failed", i);
+      if (!dev)
+         continue;
+      view = ifc->view(dev);
+      memset(packet, 0xff, sizeof(packet));
+      packet[1] = 1;
+      ifc->packet_handler(dev, packet, sizeof(packet));
+      ifc->get_buttons(dev, &buttons);
+      memset(packet, 0, sizeof(packet));
+      ifc->packet_handler(dev, packet, 1);
+      CHECK(buttons.data[0] && ifc->view(dev) == view
+            && !memcmp(&view->buttons, &buttons, sizeof(buttons)),
+            "pad %u: report storage reused or short report changed state", i);
+      view_check(ifc, dev);
+      ifc->deinit(dev);
+
+      dev = ifc->init(&handle, 0, &stub_hid);
+      CHECK(dev, "pad %u: reinit failed", i);
+      if (!dev)
+         continue;
+      view = ifc->view(dev);
+      for (j = 0; j < 256; j++)
+         CHECK(!BIT256_GET(view->buttons, j), "pad %u: stale key %u", i, j);
+      for (j = 0; j < INPUT_PAD_VIEW_AXES; j++)
+         CHECK(!view->axes[j], "pad %u: stale axis %u", i, j);
+      ifc->deinit(dev);
+   }
+}
+
 int main(void)
 {
    stub_hid.send_control = stub_send_control;
    stub_hid.set_report   = stub_set_report;
+   test_hid_state();
+   test_pad_lifetime();
+   {
+      input_bits_t bits;
+      input_bits_t empty;
+      memset(&bits, 0xff, sizeof(bits));
+      BIT256_CLEAR_ALL(empty);
+      pad_connection_ps4.get_buttons(NULL, &bits);
+      CHECK(!memcmp(&bits, &empty, sizeof(bits)), "ps4: stale buttons without a pad");
+   }
    test_ps4();
    test_wiiugca();
    test_xid();

@@ -135,6 +135,7 @@
 #include "location_driver.h"
 
 #include "runloop.h"
+#include "nfc/nfc_reader.h"
 #ifdef HAVE_VULKAN
 #include "gfx/common/vulkan_common.h"
 #endif
@@ -194,10 +195,13 @@
 #include "cheevos/cheevos_menu.h"
 #endif
 
+#if defined(HAVE_TRANSLATE) || defined(HAVE_RPNG)
+#include <formats/rpng.h>
+#endif
+
 #ifdef HAVE_TRANSLATE
 #include <encodings/base64.h>
 #include <formats/rbmp.h>
-#include <formats/rpng.h>
 #include <formats/rjson.h>
 #include "translation_defines.h"
 #endif
@@ -225,6 +229,7 @@
 #include "content.h"
 #include "core_info.h"
 #include "core_session.h"
+#include "gfx/video_session_hw.h"
 #include "dynamic.h"
 #include "defaults.h"
 #include "driver.h"
@@ -314,8 +319,6 @@
 #endif
 #include <systemd/sd-daemon.h>
 #endif
-
-#define _PSUPP(var, name, desc) printf("  %s:\n\t\t%s: %s\n", name, desc, var ? "yes" : "no")
 
 #ifdef HAVE_LAKKA
 static bool lakka_update_staged = false;
@@ -1640,6 +1643,7 @@ static void driver_adjust_system_rates(
    unsigned sync_plan                     = RUNLOOP_SYNC_VSYNC_HOLDS
          | (vrr_runloop_enable ? RUNLOOP_SYNC_EXACT_RATE : 0);
    bool audio_exact                       = false;
+   bool vsync_outruns                     = false;
 #ifdef HAVE_OPENXR
    unsigned headset_fit                   = video_timing_changed
       ? video_xr_pace_interval(video_st->headset_hz, (float)input_fps,
@@ -1712,6 +1716,14 @@ static void driver_adjust_system_rates(
             video_driver_thread_wrapper_active()
             && settings->bools.video_threaded_display_pacing,
             settings->bools.video_vsync);
+      /* Black frames and subframes are presents of their own that
+       * vsync holds; a headset that paces has its own interval */
+      vsync_outruns = !black_frame_insertion && shader_subframes <= 1
+            && !video_st->headset_interval
+            && !(video_st->headset_runloop_hz > 0.0f)
+            && runloop_sync_vsync_outruns(timing_skew_hz, (float)input_fps,
+                  (float)video_swap_interval, audio_max_timing_skew,
+                  vrr_runloop_enable);
 
       if (video_timing_changed
             && !(sync_plan & RUNLOOP_SYNC_WITHIN_SKEW) && !vrr_runloop_enable)
@@ -1753,6 +1765,7 @@ static void driver_adjust_system_rates(
       return;
 
    runloop_st->flags &= ~RUNLOOP_FLAG_FORCE_NONBLOCK;
+   runloop_st->vsync_outruns = vsync_outruns;
 
    if (!(sync_plan & RUNLOOP_SYNC_VSYNC_HOLDS))
    {
@@ -2042,9 +2055,18 @@ void drivers_init(
             if (hwr->context_reset)
                hwr->context_reset();
          }
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+         video_session_hw_context_reset(true);
+#endif
       }
-      else if (hwr->context_reset)
-         hwr->context_reset();
+      else
+      {
+         if (hwr->context_reset)
+            hwr->context_reset();
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+         video_session_hw_context_reset(false);
+#endif
+      }
 #ifdef HAVE_THREADS
       /* Taken for context_reset by video_thread_hw_bind_core_context;
        * the core's next run takes it again. */
@@ -2575,6 +2597,7 @@ static void retroarch_deinit_drivers(struct retro_callbacks *cbs)
          VIDEO_FLAG_USE_RGBA    |
          VIDEO_FLAG_HDR_SUPPORT | VIDEO_FLAG_CACHE_CONTEXT);
    video_driver_cache_context_ack_clear();
+   video_st->record_gpu_size            = 0;
    video_st->record_gpu_buffer          = NULL;
    video_st->current_video              = NULL;
    video_driver_cached_frame_invalidate();
@@ -2790,17 +2813,25 @@ void rarch_perf_register(struct retro_perf_counter *perf)
 
 /* Build the final, caller-owned option string as identifiers arrive. */
 static bool driver_options_append(char **options, size_t *used, size_t *capacity,
-      const char *name)
+      const char *name, char *storage, size_t storage_size)
 {
+   bool had_options = *options != NULL;
    size_t len = strlen(name);
    size_t need;
    if (*used > SIZE_MAX - 2 || len > SIZE_MAX - *used - 2)
       return false;
-   need = *used + (*options != NULL) + len + 1;
+   need = *used + had_options + len + 1;
+   if (!had_options && storage)
+   {
+      *options = storage;
+      *capacity = storage_size;
+   }
    if (need > *capacity)
    {
       size_t cap = *capacity <= SIZE_MAX / 2 ? *capacity * 2 : need;
       char *buf;
+      if (storage)
+         return false;
       if (cap < 64)
          cap = 64;
       if (cap < need)
@@ -2817,7 +2848,8 @@ static bool driver_options_append(char **options, size_t *used, size_t *capacity
    return true;
 }
 
-const char *char_list_new_special(enum driver_option_type type, void *data)
+static const char *char_list_special_build(enum driver_option_type type,
+      void *data, char *storage, size_t storage_size, size_t *written)
 {
    size_t used = 0, capacity = 0;
    char *options = NULL;
@@ -2837,7 +2869,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
                filtered = true;
                continue;
             }
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2846,7 +2878,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; camera_drivers[i]; i++)
          {
             const char *opt  = camera_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2856,7 +2888,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
             const char *opt  = ui_companion_wimp_find_ident(i);
             if (!opt)
                break;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2865,7 +2897,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; bluetooth_drivers[i]; i++)
          {
             const char *opt  = bluetooth_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2875,7 +2907,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; wifi_drivers[i]; i++)
          {
             const char *opt  = wifi_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2884,7 +2916,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; location_drivers[i]; i++)
          {
             const char *opt  = location_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2892,7 +2924,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; audio_drivers[i]; i++)
          {
             const char *opt  = audio_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2901,7 +2933,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; microphone_drivers[i]; i++)
          {
             const char *opt  = microphone_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2910,7 +2942,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; audio_resampler_driver_find_handle(i); i++)
          {
             const char *opt  = audio_resampler_driver_find_ident(i);
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2925,7 +2957,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
                filtered = true;
                continue;
             }
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2940,7 +2972,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
                filtered = true;
                continue;
             }
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2956,7 +2988,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
                filtered = true;
                continue;
             }
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
 #endif
@@ -2972,7 +3004,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
                filtered = true;
                continue;
             }
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2980,7 +3012,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; record_drivers[i]; i++)
          {
             const char *opt  = record_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2988,7 +3020,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; midi_driver_find_handle(i); i++)
          {
             const char *opt  = midi_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
          break;
@@ -2997,7 +3029,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
          for (i = 0; cloud_sync_drivers[i]; i++)
          {
             const char *opt  = cloud_sync_drivers[i]->ident;
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
          }
 #endif
@@ -3008,7 +3040,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
             FILE *zones_file;
             const char *opt  = DEFAULT_TIMEZONE;
 
-            if (!driver_options_append(&options, &used, &capacity, opt))
+            if (!driver_options_append(&options, &used, &capacity, opt, storage, storage_size))
                goto error;
 
             zones_file = popen("grep -v ^# /usr/share/zoneinfo/zone.tab | "
@@ -3026,7 +3058,7 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
                      if (zone_desc[--_len] == '\n')
                         zone_desc[_len] = '\0';
 
-                  if (*zone_desc && !driver_options_append(&options, &used, &capacity, zone_desc))
+                  if (*zone_desc && !driver_options_append(&options, &used, &capacity, zone_desc, storage, storage_size))
                   {
                      pclose(zones_file);
                      goto error;
@@ -3043,11 +3075,38 @@ const char *char_list_new_special(enum driver_option_type type, void *data)
    }
    /* A registry containing only the hidden null driver has an empty option string. */
    if (!options && filtered)
-      return strdup("");
+   {
+      if (!storage)
+         return strdup("");
+      if (!storage_size)
+         return NULL;
+      storage[0] = '\0';
+      if (written)
+         *written = 1;
+      return storage;
+   }
+   if (options && written)
+      *written = used + 1;
    return options;
 error:
-   free(options);
+   if (options != storage)
+      free(options);
    return NULL;
+}
+
+const char *char_list_new_special(enum driver_option_type type, void *data)
+{
+   return char_list_special_build(type, data, NULL, 0, NULL);
+}
+
+/* The caller owns storage and may fall back to char_list_new_special
+ * when the complete option string does not fit. */
+const char *char_list_special_into(enum driver_option_type type,
+      char *storage, size_t storage_size, size_t *written)
+{
+   if (!storage)
+      return NULL;
+   return char_list_special_build(type, NULL, storage, storage_size, written);
 }
 
 char *path_get_ptr(enum rarch_path_type type)
@@ -4122,6 +4181,21 @@ static bool core_session_netplay_refused(bool asked)
 }
 #endif
 
+/* Hardcore mode loads no state, nor one kept for undo. */
+static bool hardcore_load_refused(void)
+{
+#ifdef HAVE_CHEEVOS
+   if (rcheevos_hardcore_active())
+   {
+      const char *_msg = msg_hash_to_str(MSG_CHEEVOS_LOAD_STATE_PREVENTED_BY_HARDCORE_MODE);
+      runloop_msg_queue_push(_msg, strlen(_msg), 0, 180, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
+      return true;
+   }
+#endif
+   return false;
+}
+
 /* From the first packet: a state would move the consoles back without
  * the link's own state */
 static bool core_session_states_refused(void)
@@ -4133,6 +4207,71 @@ static bool core_session_states_refused(void)
    runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
          MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
    return true;
+}
+
+static void command_event_screen_layout_notice(const char *msg, size_t len)
+{
+   RARCH_LOG("[Video] %s\n", msg);
+   runloop_msg_queue_push(msg, len, 1, 180, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+}
+
+/* Why Swap Screens or Next Screen Layout changed nothing */
+static const char *command_event_screen_layout_refused(unsigned result)
+{
+   return msg_hash_to_str((result == VIDEO_LAYOUT_ONE_SCREEN)
+         ? MSG_SCREEN_LAYOUT_ONE_SCREEN
+         : (result == VIDEO_LAYOUT_SESSION)
+         ? MSG_SWAP_SCREENS_SESSION
+         : (result == VIDEO_LAYOUT_HEADSET)
+         ? MSG_SWAP_SCREENS_HEADSET
+         : (result == VIDEO_LAYOUT_ONE_EACH)
+         ? MSG_SCREEN_LAYOUT_ONE_EACH
+         : MSG_SCREEN_LAYOUT_NONE_TICKED);
+}
+
+static void command_event_screens_swap(void)
+{
+   unsigned result  = video_driver_screens_swap();
+   const char *_msg = (result == VIDEO_LAYOUT_DONE)
+      ? msg_hash_to_str(MSG_SCREENS_SWAPPED)
+      : command_event_screen_layout_refused(result);
+   command_event_screen_layout_notice(_msg, strlen(_msg));
+}
+
+static void command_event_screen_layout_next(const settings_t *settings)
+{
+   static const msg_hash_id_t names[VIDEO_SCREEN_LAYOUT_LAST] = {
+      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_VERTICAL,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HORIZONTAL,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_LARGE_SMALL,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HYBRID,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_SINGLE };
+   char msg[256];
+   size_t _len;
+   unsigned layout = VIDEO_SCREEN_LAYOUT_VERTICAL;
+   unsigned ticked =
+        (settings->bools.video_layout_next_vertical
+         ? 1u << VIDEO_SCREEN_LAYOUT_VERTICAL    : 0)
+      | (settings->bools.video_layout_next_horizontal
+         ? 1u << VIDEO_SCREEN_LAYOUT_HORIZONTAL  : 0)
+      | (settings->bools.video_layout_next_auto
+         ? 1u << VIDEO_SCREEN_LAYOUT_AUTO        : 0)
+      | (settings->bools.video_layout_next_large_small
+         ? 1u << VIDEO_SCREEN_LAYOUT_LARGE_SMALL : 0)
+      | (settings->bools.video_layout_next_hybrid
+         ? 1u << VIDEO_SCREEN_LAYOUT_HYBRID      : 0)
+      | (settings->bools.video_layout_next_single
+         ? 1u << VIDEO_SCREEN_LAYOUT_SINGLE      : 0);
+   unsigned result = video_driver_screen_layout_next(ticked, &layout);
+   if (result == VIDEO_LAYOUT_DONE)
+      _len = snprintf(msg, sizeof(msg), msg_hash_to_str(MSG_SCREEN_LAYOUT),
+            msg_hash_to_str((enum msg_hash_enums)names[layout]));
+   else
+      _len = strlcpy(msg, command_event_screen_layout_refused(result),
+            sizeof(msg));
+   command_event_screen_layout_notice(msg, _len);
 }
 
 bool command_event(enum event_command cmd, void *data)
@@ -4195,6 +4334,31 @@ bool command_event(enum event_command cmd, void *data)
          input_overlay_init();
 #endif
 	 break;
+      case CMD_EVENT_NFC_TAG:
+      {
+         settings_t *settings = config_get_ptr();
+         char *tag_path       = settings->paths.path_nfc_tag;
+         if (*tag_path && nfc_reader_place(tag_path))
+            break;
+         nfc_reader_remove();
+         if (*tag_path)
+         {
+            const char *_msg = msg_hash_to_str(MSG_NFC_TAG_INVALID);
+            *tag_path        = '\0';
+            runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                  MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+         }
+         break;
+      }
+      case CMD_EVENT_NFC_HARDWARE:
+#ifdef HAVE_NFC_LINUX
+         if (     config_get_ptr()->bools.nfc_hardware_reader
+               && (nfc_reader_flags() & NFC_READER_FLAG_REQUESTED))
+            nfc_reader_hw_start(&nfc_transport_linux);
+         else
+            nfc_reader_hw_stop();
+#endif
+         break;
       case CMD_EVENT_VIDEO_FILTER_INIT:
       {
 #ifdef HAVE_VIDEO_FILTER
@@ -4539,16 +4703,7 @@ bool command_event(enum event_command cmd, void *data)
 #endif
       case CMD_EVENT_LOAD_STATE:
          {
-#ifdef HAVE_CHEEVOS
-            if (rcheevos_hardcore_active())
-            {
-               const char *_msg = msg_hash_to_str(MSG_CHEEVOS_LOAD_STATE_PREVENTED_BY_HARDCORE_MODE);
-               runloop_msg_queue_push(_msg, strlen(_msg), 0, 180, true, NULL,
-                     MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
-               return false;
-            }
-#endif
-            if (core_session_states_refused())
+            if (hardcore_load_refused() || core_session_states_refused())
                return false;
 #ifdef HAVE_NETWORKING
             if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ALLOW_TIMESKIP, NULL))
@@ -4569,6 +4724,9 @@ bool command_event(enum event_command cmd, void *data)
          }
          break;
       case CMD_EVENT_UNDO_LOAD_STATE:
+         if (hardcore_load_refused())
+            return false;
+         /* fall-through */
       case CMD_EVENT_UNDO_SAVE_STATE:
       case CMD_EVENT_LOAD_STATE_FROM_RAM:
          if (core_session_states_refused())
@@ -7000,6 +7158,12 @@ bool command_event(enum event_command cmd, void *data)
                   MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
          }
          break;
+      case CMD_EVENT_SCREENS_SWAP:
+         command_event_screens_swap();
+         break;
+      case CMD_EVENT_SCREEN_LAYOUT_NEXT:
+         command_event_screen_layout_next(settings);
+         break;
       case CMD_EVENT_LASER_POINTER_TOGGLE:
          {
             char msg[256];
@@ -7531,6 +7695,9 @@ void main_exit(void *args)
    retroarch_ctl(RARCH_CTL_STATE_FREE,  NULL);
    global_free(p_rarch);
    task_queue_deinit();
+#if defined(HAVE_SCREENSHOTS) && defined(HAVE_RPNG)
+   rpng_encode_cache_free();
+#endif
 #if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
    gfx_music_player_reap();
 #endif
@@ -8013,229 +8180,224 @@ void libretro_free_system_info(struct retro_system_info *sysinfo)
    memset(sysinfo, 0, sizeof(*sysinfo));
 }
 
-#define _PSUPP_BUF(buf, len, var, name, desc) snprintf(buf + len, sizeof(buf) - len, "  %-15s - %s: %s", name, desc, var ? "yes\n" : "no\n")
+#define _PSUPP_ROW(var, name, desc) fprintf(stdout, "  %-15s - %s: %s", name, desc, var ? "yes\n" : "no\n")
 
 static void retroarch_print_features(void)
 {
-   size_t _len;
-   char buf[4096];
-
    frontend_driver_attach_console();
 
-   _len  = strlcpy_lit(buf, "Features:\n", sizeof(buf));
+   fputs("Features:\n", stdout);
 #ifdef HAVE_DYLIB
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_DYLIB,           "Dylib",           "External filter and plugin support");
+   _PSUPP_ROW(SUPPORTS_DYLIB,           "Dylib",           "External filter and plugin support");
 #endif
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_DYNAMIC,         "Dynamic",         "Dynamic run-time loading of libretro library");
+   _PSUPP_ROW(SUPPORTS_DYNAMIC,         "Dynamic",         "Dynamic run-time loading of libretro library");
 #ifdef HAVE_LIBRETRODB
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_LIBRETRODB,      "LibretroDB",      "LibretroDB support");
+   _PSUPP_ROW(SUPPORTS_LIBRETRODB,      "LibretroDB",      "LibretroDB support");
 #endif
 #ifdef HAVE_THREADS
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_THREAD,          "Threads",         "Threading support");
+   _PSUPP_ROW(SUPPORTS_THREAD,          "Threads",         "Threading support");
 #endif
 #ifdef HAVE_OVERLAY
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_OVERLAY,         "Overlay",         "Overlay support");
+   _PSUPP_ROW(SUPPORTS_OVERLAY,         "Overlay",         "Overlay support");
 #endif
 #ifdef HAVE_COMMAND
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_COMMAND,         "Command",         "Command interface support");
+   _PSUPP_ROW(SUPPORTS_COMMAND,         "Command",         "Command interface support");
 #endif
 #ifdef HAVE_NETWORK_CMD
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_NETWORK_COMMAND, "Network Command", "Network Command interface support");
+   _PSUPP_ROW(SUPPORTS_NETWORK_COMMAND, "Network Command", "Network Command interface support");
 #endif
 #ifdef HAVE_NETWORKGAMEPAD
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_NETWORK_GAMEPAD, "Network Gamepad", "Network Controller support");
+   _PSUPP_ROW(SUPPORTS_NETWORK_GAMEPAD, "Network Gamepad", "Network Controller support");
 #endif
 #ifdef HAVE_NETWORKING
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_NETPLAY,         "Netplay",         "Peer-to-peer netplay");
+   _PSUPP_ROW(SUPPORTS_NETPLAY,         "Netplay",         "Peer-to-peer netplay");
 #endif
 #ifdef HAVE_SSL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SSL,             "SSL",             "SSL Support");
+   _PSUPP_ROW(SUPPORTS_SSL,             "SSL",             "SSL Support");
 #endif
 #ifdef HAVE_CG
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_CG,              "Cg",              "Fragment/vertex shader driver");
+   _PSUPP_ROW(SUPPORTS_CG,              "Cg",              "Fragment/vertex shader driver");
 #endif
 #ifdef HAVE_GLSL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_GLSL,            "GLSL",            "Fragment/vertex shader driver");
+   _PSUPP_ROW(SUPPORTS_GLSL,            "GLSL",            "Fragment/vertex shader driver");
 #endif
 #ifdef HAVE_HLSL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_HLSL,            "HLSL",            "Fragment/vertex shader driver");
+   _PSUPP_ROW(SUPPORTS_HLSL,            "HLSL",            "Fragment/vertex shader driver");
 #endif
 #ifdef HAVE_SLANG
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SLANG,           "Slang",           "Fragment/vertex shader driver");
+   _PSUPP_ROW(SUPPORTS_SLANG,           "Slang",           "Fragment/vertex shader driver");
 #endif
 #ifdef HAVE_RPNG
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RPNG,            "RPNG",            "PNG (RPNG) image loading/encoding");
+   _PSUPP_ROW(SUPPORTS_RPNG,            "RPNG",            "PNG (RPNG) image loading/encoding");
 #endif
 #ifdef HAVE_RJPEG
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RJPEG,           "RJPEG",           "JPEG (RJPEG) image loading");
+   _PSUPP_ROW(SUPPORTS_RJPEG,           "RJPEG",           "JPEG (RJPEG) image loading");
 #endif
 #ifdef HAVE_RBMP
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RBMP,            "RBMP",            "BMP (RBMP) image loading/encoding");
+   _PSUPP_ROW(SUPPORTS_RBMP,            "RBMP",            "BMP (RBMP) image loading/encoding");
 #endif
 #ifdef HAVE_RTGA
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RTGA,            "RTGA",            "TGA (RTGA) image loading/encoding");
+   _PSUPP_ROW(SUPPORTS_RTGA,            "RTGA",            "TGA (RTGA) image loading/encoding");
 #endif
 #ifdef HAVE_RGIF
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RGIF,            "RGIF",            "GIF (RGIF) image loading");
+   _PSUPP_ROW(SUPPORTS_RGIF,            "RGIF",            "GIF (RGIF) image loading");
 #endif
 #ifdef HAVE_RWEBP
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RWEBP,           "RWEBP",           "WebP (RWEBP) image loading");
+   _PSUPP_ROW(SUPPORTS_RWEBP,           "RWEBP",           "WebP (RWEBP) image loading");
 #endif
 #ifdef HAVE_RDDS
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RDDS,            "RDDS",            "DDS (RDDS) image loading");
+   _PSUPP_ROW(SUPPORTS_RDDS,            "RDDS",            "DDS (RDDS) image loading");
 #endif
 #ifdef HAVE_SDL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SDL,             "SDL1",            "SDL1 input/audio/video drivers");
+   _PSUPP_ROW(SUPPORTS_SDL,             "SDL1",            "SDL1 input/audio/video drivers");
 #endif
 #ifdef HAVE_SDL2
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SDL2,            "SDL2",            "SDL2 input/audio/video drivers");
+   _PSUPP_ROW(SUPPORTS_SDL2,            "SDL2",            "SDL2 input/audio/video drivers");
 #endif
 #ifdef HAVE_SDL3
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SDL3,            "SDL3",            "SDL3 input/audio/video drivers");
+   _PSUPP_ROW(SUPPORTS_SDL3,            "SDL3",            "SDL3 input/audio/video drivers");
 #endif
 #ifdef HAVE_X11
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_X11,             "X11",             "X11 input/video drivers");
+   _PSUPP_ROW(SUPPORTS_X11,             "X11",             "X11 input/video drivers");
 #endif
 #ifdef HAVE_UDEV
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_UDEV,            "udev",            "udev/evdev input driver");
+   _PSUPP_ROW(SUPPORTS_UDEV,            "udev",            "udev/evdev input driver");
 #endif
 #ifdef HAVE_WAYLAND
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_WAYLAND,         "Wayland",         "Wayland input/video drivers");
+   _PSUPP_ROW(SUPPORTS_WAYLAND,         "Wayland",         "Wayland input/video drivers");
 #endif
 #ifdef HAVE_GDI
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_GDI,             "GDI",             "Video driver");
+   _PSUPP_ROW(SUPPORTS_GDI,             "GDI",             "Video driver");
 #endif
 #endif
 #ifdef HAVE_D3D8
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_D3D8,            "Direct3D 8",      "Video driver");
+   _PSUPP_ROW(SUPPORTS_D3D8,            "Direct3D 8",      "Video driver");
 #endif
 #ifdef HAVE_D3D9
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_D3D9,            "Direct3D 9",      "Video driver");
+   _PSUPP_ROW(SUPPORTS_D3D9,            "Direct3D 9",      "Video driver");
 #endif
 #ifdef HAVE_D3D10
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_D3D10,           "Direct3D 10",     "Video driver");
+   _PSUPP_ROW(SUPPORTS_D3D10,           "Direct3D 10",     "Video driver");
 #endif
 #ifdef HAVE_D3D11
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_D3D11,           "Direct3D 11",     "Video driver");
+   _PSUPP_ROW(SUPPORTS_D3D11,           "Direct3D 11",     "Video driver");
 #endif
 #ifdef HAVE_D3D12
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_D3D12,           "Direct3D 12",     "Video driver");
+   _PSUPP_ROW(SUPPORTS_D3D12,           "Direct3D 12",     "Video driver");
 #endif
 #ifdef HAVE_VULKAN
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_VULKAN,          "Vulkan",          "Video driver");
+   _PSUPP_ROW(SUPPORTS_VULKAN,          "Vulkan",          "Video driver");
 #endif
 #ifdef HAVE_METAL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_METAL,           "Metal",           "Video driver");
+   _PSUPP_ROW(SUPPORTS_METAL,           "Metal",           "Video driver");
 #endif
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGL1) || defined(HAVE_OPENGL_CORE)
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_OPENGL,          "OpenGL",          "Video driver");
+   _PSUPP_ROW(SUPPORTS_OPENGL,          "OpenGL",          "Video driver");
 #endif
 #if defined(HAVE_OPENGLES) || defined(HAVE_OPENGLES2) || defined(HAVE_OPENGLES3) || defined(HAVE_OPENGLES3_1) || defined(HAVE_OPENGLES3_2)
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_OPENGLES,        "OpenGLES",        "Video driver");
+   _PSUPP_ROW(SUPPORTS_OPENGLES,        "OpenGLES",        "Video driver");
 #endif
 #ifdef HAVE_XVIDEO
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_XVIDEO,          "XVideo",          "Video driver");
+   _PSUPP_ROW(SUPPORTS_XVIDEO,          "XVideo",          "Video driver");
 #endif
 #ifdef HAVE_EGL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_EGL,             "EGL",             "Video context driver");
+   _PSUPP_ROW(SUPPORTS_EGL,             "EGL",             "Video context driver");
 #endif
 #ifdef HAVE_KMS
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_KMS,             "KMS",             "Video context driver");
+   _PSUPP_ROW(SUPPORTS_KMS,             "KMS",             "Video context driver");
 #endif
 #ifdef HAVE_VG
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_VG,              "OpenVG",          "Video context driver");
+   _PSUPP_ROW(SUPPORTS_VG,              "OpenVG",          "Video context driver");
 #endif
 #ifdef HAVE_ALSA
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_ALSA,            "ALSA",            "Audio driver");
+   _PSUPP_ROW(SUPPORTS_ALSA,            "ALSA",            "Audio driver");
 #endif
 #ifdef HAVE_COREAUDIO
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_COREAUDIO,       "CoreAudio",       "Audio driver");
+   _PSUPP_ROW(SUPPORTS_COREAUDIO,       "CoreAudio",       "Audio driver");
 #endif
 #ifdef HAVE_JACK
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_JACK,            "JACK",            "Audio driver");
+   _PSUPP_ROW(SUPPORTS_JACK,            "JACK",            "Audio driver");
 #endif
 #ifdef HAVE_AL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_AL,              "OpenAL",          "Audio driver");
+   _PSUPP_ROW(SUPPORTS_AL,              "OpenAL",          "Audio driver");
 #endif
 #ifdef HAVE_SL
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SL,              "OpenSL",          "Audio driver");
+   _PSUPP_ROW(SUPPORTS_SL,              "OpenSL",          "Audio driver");
 #endif
 #ifdef HAVE_OSS
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_OSS,             "OSS",             "Audio driver");
+   _PSUPP_ROW(SUPPORTS_OSS,             "OSS",             "Audio driver");
 #endif
 #ifdef HAVE_PIPEWIRE
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_PIPEWIRE,        "PipeWire",        "Audio driver");
+   _PSUPP_ROW(SUPPORTS_PIPEWIRE,        "PipeWire",        "Audio driver");
 #endif
 #ifdef HAVE_PULSE
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_PULSE,           "PulseAudio",      "Audio driver");
+   _PSUPP_ROW(SUPPORTS_PULSE,           "PulseAudio",      "Audio driver");
 #endif
 #ifdef HAVE_ROAR
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_ROAR,            "RoarAudio",       "Audio driver");
+   _PSUPP_ROW(SUPPORTS_ROAR,            "RoarAudio",       "Audio driver");
 #endif
 #ifdef HAVE_RSOUND
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RSOUND,          "RSound",          "Audio driver");
+   _PSUPP_ROW(SUPPORTS_RSOUND,          "RSound",          "Audio driver");
 #endif
 #ifdef HAVE_DSOUND
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_DSOUND,          "DirectSound",     "Audio driver");
+   _PSUPP_ROW(SUPPORTS_DSOUND,          "DirectSound",     "Audio driver");
 #endif
 #ifdef HAVE_WASAPI
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_WASAPI,          "WASAPI",          "Audio driver");
+   _PSUPP_ROW(SUPPORTS_WASAPI,          "WASAPI",          "Audio driver");
 #endif
 #ifdef HAVE_XAUDIO
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_XAUDIO,          "XAudio2",         "Audio driver");
+   _PSUPP_ROW(SUPPORTS_XAUDIO,          "XAudio2",         "Audio driver");
 #endif
 #ifdef HAVE_CHD
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_CHD,             "CHD",             "CHD support");
+   _PSUPP_ROW(SUPPORTS_CHD,             "CHD",             "CHD support");
 #endif
 #ifdef HAVE_7ZIP
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_7ZIP,            "7zip",            "7zip support");
+   _PSUPP_ROW(SUPPORTS_7ZIP,            "7zip",            "7zip support");
 #endif
 #ifdef HAVE_ZLIB
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_ZLIB,            "zlib",            "zlib support");
+   _PSUPP_ROW(SUPPORTS_ZLIB,            "zlib",            "zlib support");
 #endif
 #ifdef HAVE_RZSTD
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_ZSTD,            "zstd",            "Zstandard support");
+   _PSUPP_ROW(SUPPORTS_ZSTD,            "zstd",            "Zstandard support");
 #endif
 #ifdef HAVE_RBZIP2
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_BZIP2,           "bzip2",           "bzip2 support");
+   _PSUPP_ROW(SUPPORTS_BZIP2,           "bzip2",           "bzip2 support");
 #endif
 #ifdef HAVE_RRAR
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_RAR,             "rar",             "RAR support");
+   _PSUPP_ROW(SUPPORTS_RAR,             "rar",             "RAR support");
 #endif
 #ifdef HAVE_FFMPEG
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_FFMPEG,          "FFmpeg",          "On-the-fly recording of gameplay with libavcodec");
+   _PSUPP_ROW(SUPPORTS_FFMPEG,          "FFmpeg",          "On-the-fly recording of gameplay with libavcodec");
 #endif
 #ifdef HAVE_MPV
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_MPV,             "mpv",             "Cross-platform media player");
+   _PSUPP_ROW(SUPPORTS_MPV,             "mpv",             "Cross-platform media player");
 #endif
 #ifdef HAVE_SDL_IMAGE
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_SDL_IMAGE,       "SDL_image",       "SDL_image image loading");
+   _PSUPP_ROW(SUPPORTS_SDL_IMAGE,       "SDL_image",       "SDL_image image loading");
 #endif
 #ifdef HAVE_CORETEXT
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_CORETEXT,        "CoreText",        "TTF font rendering driver");
+   _PSUPP_ROW(SUPPORTS_CORETEXT,        "CoreText",        "TTF font rendering driver");
 #endif
 #ifdef HAVE_FREETYPE
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_FREETYPE,        "FreeType",        "TTF font rendering driver");
+   _PSUPP_ROW(SUPPORTS_FREETYPE,        "FreeType",        "TTF font rendering driver");
 #endif
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_STBFONT,         "STB TrueType",    "TTF font rendering driver");
+   _PSUPP_ROW(SUPPORTS_STBFONT,         "STB TrueType",    "TTF font rendering driver");
 #ifdef HAVE_V4L2
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_V4L2,            "Video4Linux2",    "Camera driver");
+   _PSUPP_ROW(SUPPORTS_V4L2,            "Video4Linux2",    "Camera driver");
 #endif
 #ifdef HAVE_LIBUSB
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_LIBUSB,          "libusb",          "libusb support");
+   _PSUPP_ROW(SUPPORTS_LIBUSB,          "libusb",          "libusb support");
 #endif
 #ifdef HAVE_COCOA
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_COCOA,           "Cocoa",           "Cocoa UI companion support (for OSX and/or iOS)");
+   _PSUPP_ROW(SUPPORTS_COCOA,           "Cocoa",           "Cocoa UI companion support (for OSX and/or iOS)");
 #endif
 #ifdef HAVE_QT
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_QT,              "Qt",              "Qt UI companion support");
+   _PSUPP_ROW(SUPPORTS_QT,              "Qt",              "Qt UI companion support");
 #endif
 #ifdef HAVE_QT6
-   _len += _PSUPP_BUF(buf, _len, SUPPORTS_QT6,             "Qt6",             "Qt 6.x support");
+   _PSUPP_ROW(SUPPORTS_QT6,             "Qt6",             "Qt 6.x support");
 #endif
-
-   fputs(buf, stdout);
 }
 
 static void retroarch_print_version(void)
@@ -10058,7 +10220,7 @@ static bool retroarch_parse_input_and_config(
                   (unsigned)(argc - optind));
       }
       else
-         runloop_path_set_special(argv + optind, argc - optind);
+         runloop_path_set_special((const char *const*)(argv + optind), argc - optind);
 
       /* Register that content has been set via the
        * command line interface */
@@ -10145,13 +10307,15 @@ static void retroarch_validate_cpu_features(void)
  *
  * @return true on success, otherwise false if there was an error.
  **/
-/* Runtime savestate probe for core_info. A running core that reports a
- * nonzero serializable size can save/load state even if its info file
- * declares otherwise; core_info.c consults this via a registered seam so
- * it need not depend on the runloop/retroarch backend directly. */
+/* Runtime savestate probe for core_info. A core that reports a nonzero
+ * serializable size can save/load state even if its info file declares
+ * otherwise; core_info.c consults this via a registered seam so it need
+ * not depend on the runloop/retroarch backend directly. Asked from the
+ * moment content is loaded: the rewind buffer is made before the first
+ * frame, when RUNLOOP_FLAG_CORE_RUNNING is not up yet. */
 static bool retroarch_core_info_savestate_probe(void)
 {
-   return (runloop_get_flags() & RUNLOOP_FLAG_CORE_RUNNING)
+   return runloop_content_loaded()
          && core_serialize_size() > 0;
 }
 

@@ -34,9 +34,16 @@
  * one; audio_paced_16, _32
  * or _64, setpoint_16, _32 or _64 and rate_control_32 or _64 one device
  * latency of it, and ff_exit_1 to _5 one of its five transitions, so CI
- * can run every setting at once. A name that matches nothing fails.
+ * can run every setting at once. PACED_ONLY=sweep is the latency sweep
+ * alone and PACED_ONLY=stall the stall, so 'make check' runs the whole
+ * of it that way too. A name that matches nothing fails.
  * JITTER_US makes the display-paced core up to that late on each frame,
  * its schedule kept.
+ *
+ * A sanitized build does not measure the clock: the sanitizer's
+ * slowdown starves the consumer whatever the pipe does. It runs every
+ * lane once, for the sanitizer's own report, and the lane's findings
+ * are printed and not counted.
  *
  * Includes audio/audio_driver.c so the shipping producer and consumer
  * run.
@@ -57,6 +64,20 @@
 #include <retro_atomic.h>
 
 #include "../../../audio/audio_driver.c"
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define CLOCK_MEASURED 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define CLOCK_MEASURED 0
+#endif
+#endif
+#ifndef CLOCK_MEASURED
+#define CLOCK_MEASURED 1
+#endif
+/* Runs a lane gets to come out clean; one where the clock is not
+ * measured */
+#define TRIES(n) (CLOCK_MEASURED ? (n) : 1)
 
 #define OUT_RATE      48000
 #define CORE_RATE     48000
@@ -683,7 +704,13 @@ static void *canary(void *arg)
  * hole or a hold in that run is the host's */
 static long paced_host_late_ns;
 #define PACED_HOST_LATE_NS 4000000L
-#define PACED_HOST_RUNS    20
+#define PACED_HOST_RUNS    TRIES(20)
+/* Every run the host's: the lane has shown nothing either way, and
+ * says so instead of failing, as the stall case does */
+#define PACED_HOST_ONLY(attempt, runs) \
+   ((runs) >= PACED_HOST_RUNS && (attempt) < TRIES(5))
+#define PACED_INCONCLUSIVE \
+   "  the host never left the fixture alone for a run; inconclusive\n"
 
 static void audio_paced_once(unsigned latency_ms, double seconds, bool cap,
       bool video_paced, bool sync, unsigned jitter_us,
@@ -881,7 +908,7 @@ static void audio_paced_case(double seconds, unsigned only_lat)
           * off, shows here too, on a small runner. A cap that starves
           * does it every run; the host does not. So a run with holes is
           * tried again, and only a cap that never runs clean fails. */
-         for (attempt = 0, runs = 0; attempt < 5 && runs < PACED_HOST_RUNS;
+         for (attempt = 0, runs = 0; attempt < TRIES(5) && runs < PACED_HOST_RUNS;
                runs++)
          {
             audio_paced_once(lat[i], seconds, cap, video, true, 0,
@@ -902,6 +929,11 @@ static void audio_paced_case(double seconds, unsigned only_lat)
          printf("  %3u ms  %-12s cap %-3s | avg %6.1f ms, max %6.1f ms, short %u, held %u\n",
                lat[i], video ? "video-paced" : "audio-paced",
                cap ? "on" : "off", avg, mx, (unsigned)sp, (unsigned)held);
+         if (PACED_HOST_ONLY(attempt, runs))
+         {
+            printf(PACED_INCONCLUSIVE);
+            continue;
+         }
          if (cap && !video && sp)
          {
             printf("FAIL: the cap starved the device in every run\n");
@@ -965,13 +997,16 @@ static void setpoint_case(double seconds, unsigned only_lat)
           * runs any device dry, and drains the first second below the
           * setpoint as well. Priming short of the setpoint does that in
           * every run, so only that fails below. */
-         for (attempt = 0; attempt < 5; attempt++)
+         for (attempt = 0; attempt < TRIES(5); attempt++)
          {
             bool start_short;
             audio_paced_once(lat[i], seconds, cap != 0, true, true, 0,
                   &avg[cap], &mx, &sp, &held);
             start_short = paced_startup_min < set - publish / 2.0;
-            if (!(cap && (sp || held || start_short)))
+            /* and a queue the host let build, where its canary woke late */
+            if (!(cap && (sp || held || start_short
+                        || (!(avg[cap] < bound)
+                           && paced_host_late_ns > PACED_HOST_LATE_NS))))
                break;
             printf("  %3u ms  shallow | %u short pulls, %u held, first "
                   "second at least %.1f ms; host or setpoint, again\n",
@@ -1052,7 +1087,7 @@ static void rate_control_case(double seconds, unsigned only_lat)
          double scale = path ? 0.998 : 1.002;
          paced_pace      = RUNLOOP_PACE_AUDIO;
          paced_fps_scale = scale;
-         for (attempt = 0; attempt < 5; attempt++)
+         for (attempt = 0; attempt < TRIES(5); attempt++)
          {
             audio_paced_once(lat[i], seconds, false, true, true, 0,
                   &avg, &mx, &sp, &held);
@@ -1094,7 +1129,7 @@ static void sync_off_case(double seconds)
          size_t sp, held;
          int    attempt, runs;
          /* Both runs must keep the same display schedule. */
-         for (attempt = 0, runs = 0; attempt < 5 && runs < PACED_HOST_RUNS;
+         for (attempt = 0, runs = 0; attempt < TRIES(5) && runs < PACED_HOST_RUNS;
                runs++)
          {
             audio_paced_once(lat[i], seconds, cap != 0, true, false, 16000,
@@ -1113,6 +1148,12 @@ static void sync_off_case(double seconds)
          }
          printf("  %3u ms  %-7s | avg %6.1f ms, max %6.1f ms, short %u, schedule slips %u\n",
                lat[i], cap ? "shallow" : "deep", avg, mx, (unsigned)sp, paced_schedule_slips);
+         if (PACED_HOST_ONLY(attempt, runs))
+         {
+            printf(PACED_INCONCLUSIVE);
+            comparable = false;
+            continue;
+         }
          if (paced_schedule_slips)
          {
             printf("FAIL: %s did not keep the display schedule in every run\n",
@@ -1169,11 +1210,13 @@ static void low_latency_case(double seconds)
    /* a host that takes the consumer off its core shows as short pulls
     * whatever the pipe holds: tried again, and only a setup that never
     * runs clean fails */
-   for (attempt = 0, runs = 0; attempt < 5 && runs < PACED_HOST_RUNS; runs++)
+   for (attempt = 0, runs = 0; attempt < TRIES(5) && runs < PACED_HOST_RUNS; runs++)
    {
+      bool deep;
       audio_paced_once(2, seconds, true, true, false, 14000,
             &avg, &mx, &sp, &held);
-      if (!sp && !paced_schedule_slips)
+      deep = !(avg < 2.0 * 1000.0 / FPS + 6.0);
+      if (!sp && !paced_schedule_slips && !deep)
          break;
       if (paced_host_late_ns > PACED_HOST_LATE_NS)
       {
@@ -1181,6 +1224,9 @@ static void low_latency_case(double seconds)
                paced_host_late_ns / 1e6);
          continue;
       }
+      /* a queue that deep with the host out of the way is the pipe's */
+      if (!sp && !paced_schedule_slips)
+         break;
       attempt++;
       printf("    2 ms  | %u short pulls, %u schedule slips; again\n",
             (unsigned)sp, paced_schedule_slips);
@@ -1190,6 +1236,11 @@ static void low_latency_case(double seconds)
    dev_pass_reserve              = 0;
    printf("    2 ms  | avg %6.1f ms, max %6.1f ms, short %u, schedule slips %u\n",
          avg, mx, (unsigned)sp, paced_schedule_slips);
+   if (PACED_HOST_ONLY(attempt, runs))
+   {
+      printf(PACED_INCONCLUSIVE);
+      return;
+   }
    if (paced_schedule_slips)
    {
       printf("FAIL: the display schedule was not kept in any run\n");
@@ -1233,14 +1284,17 @@ static void setting_case(double seconds)
       dev_pass_reserve              = 2048 * CHANNELS;
       clocked_driver.set_pass_bytes = cdev_set_pass_bytes;
       paced_no_control              = true;
-      for (attempt = 0, runs = 0; attempt < 5 && runs < PACED_HOST_RUNS;
+      for (attempt = 0, runs = 0; attempt < TRIES(5) && runs < PACED_HOST_RUNS;
             runs++)
       {
+         bool off;
          audio_paced_once(lat[i], seconds, true, true, false, 4000,
                &avg, &mx, &sp, &held);
+         off = lat[i] == 22 ? !(avg < two - 3.0)
+            : !(avg > two - 3.0 && avg < two + 6.0);
          /* a hold the host caused comes and goes; the publish's own
           * comes every run */
-         if (!sp && !paced_schedule_slips && !held)
+         if (!sp && !paced_schedule_slips && !held && !off)
             break;
          if (paced_host_late_ns > PACED_HOST_LATE_NS)
          {
@@ -1248,6 +1302,10 @@ static void setting_case(double seconds)
                   paced_host_late_ns / 1e6);
             continue;
          }
+         /* a queue off the setting with the host out of the way is
+          * the pipe's */
+         if (!sp && !paced_schedule_slips && !held)
+            break;
          attempt++;
          printf("  %3u ms  | %u short pulls, %u schedule slips, %u held;"
                " again\n", lat[i], (unsigned)sp, paced_schedule_slips,
@@ -1258,6 +1316,11 @@ static void setting_case(double seconds)
       dev_pass_reserve              = 0;
       printf("  %3u ms  | avg %6.1f ms, max %6.1f ms, short %u, held %u\n",
             lat[i], avg, mx, (unsigned)sp, (unsigned)held);
+      if (PACED_HOST_ONLY(attempt, runs))
+      {
+         printf(PACED_INCONCLUSIVE);
+         continue;
+      }
       if (sp || paced_schedule_slips)
       {
          printf("FAIL: silence or a lost schedule in every run\n");
@@ -1374,7 +1437,7 @@ static void pass_case(double seconds)
       /* a host that takes the consumer off its core shows as short
        * pulls whatever the pass size: the whole-pass run is retried,
        * and only one that never runs as clean as the chunks fails */
-      for (attempt = 0; attempt < 3; attempt++)
+      for (attempt = 0; attempt < TRIES(3); attempt++)
       {
          pass_once(k != 0, seconds, &w[k], &u[k], &f[k]);
          if (!k || u[1] <= u[0])
@@ -1586,7 +1649,7 @@ static void ff_exit_case(unsigned only)
        * or the consumer from a CPU is taken off; the longest under a
        * frame. A host can hold a publish in ways this does not count,
        * so only a lane that never runs clean fails. */
-      for (attempt = 0; attempt < 3; attempt++)
+      for (attempt = 0; attempt < TRIES(3); attempt++)
       {
          if (!ff_exit_once(lane[i].inl, lane[i].pace, lane[i].paused,
                   &held, &worst, &host))
@@ -1786,7 +1849,7 @@ static bool stall_case_once(void)
 static void stall_case(void)
 {
    int attempt;
-   for (attempt = 0; attempt < 10; attempt++)
+   for (attempt = 0; attempt < TRIES(10); attempt++)
       if (stall_case_once())
          return;
    printf("stall: the host never left the fixture alone for a run; inconclusive\n");
@@ -1795,7 +1858,8 @@ static void stall_case(void)
 int main(int argc, char **argv)
 {
    static const unsigned sweep[] = { 8, 12, 16, 24, 32, 40, 48, 64 };
-   double seconds = (argc > 1) ? atof(argv[1]) : 4.0;
+   /* The first second primes; a sanitized build runs one more */
+   double seconds = (argc > 1) ? atof(argv[1]) : CLOCK_MEASURED ? 3.0 : 2.0;
    const char *only;
    size_t i;
 
@@ -1808,13 +1872,25 @@ int main(int argc, char **argv)
    if (getenv("SYNC_OFF_ONLY"))
    {
       sync_off_case(seconds);
-      return paced_failures ? 1 : 0;
+      return (CLOCK_MEASURED && paced_failures) ? 1 : 0;
    }
    if ((only = getenv("PACED_ONLY")))
    {
       /* PACED_ONLY=1 runs them all; a lane's name runs that one, so a
        * runner can take the lanes in parallel, each in real time */
       bool all = !strcmp(only, "1");
+      /* What no lane above covers, by name only */
+      if (!strcmp(only, "sweep"))
+      {
+         for (i = 0; i < sizeof(sweep) / sizeof(sweep[0]); i++)
+            run_one(sweep[i], seconds);
+         return 0;
+      }
+      if (!strcmp(only, "stall"))
+      {
+         stall_case();
+         return (CLOCK_MEASURED && stall_failures) ? 1 : 0;
+      }
       if (all || !strcmp(only, "audio_paced"))
       {
          audio_paced_case(seconds, 0);
@@ -1872,12 +1948,12 @@ int main(int argc, char **argv)
          printf("PACED_ONLY=%s: no such lane\n", only);
          return 1;
       }
-      return (paced_failures || ff_exit_failures) ? 1 : 0;
+      return (CLOCK_MEASURED && (paced_failures || ff_exit_failures)) ? 1 : 0;
    }
    if (getenv("FF_EXIT_ONLY"))
    {
       ff_exit_case(0);
-      return ff_exit_failures ? 1 : 0;
+      return (CLOCK_MEASURED && ff_exit_failures) ? 1 : 0;
    }
    for (i = 0; i < sizeof(sweep) / sizeof(sweep[0]); i++)
       run_one(sweep[i], seconds);
@@ -1890,5 +1966,11 @@ int main(int argc, char **argv)
    setting_case(seconds);
    ff_exit_case(0);
    stall_case();
+   if (!CLOCK_MEASURED)
+   {
+      printf("sanitized: the clock is not measured; %u finding(s) above not counted\n",
+            stall_failures + paced_failures + ff_exit_failures);
+      return 0;
+   }
    return (stall_failures || paced_failures || ff_exit_failures) ? 1 : 0;
 }

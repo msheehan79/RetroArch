@@ -57,6 +57,11 @@ static INLINE void d3d9_tex_unlock(LPDIRECT3DTEXTURE9 tex, UINT level,
    (void)wrote;
    IDirect3DTexture9_UnlockRect(tex, level);
 }
+
+static INLINE void d3d9_tex_release(LPDIRECT3DTEXTURE9 tex)
+{
+   IDirect3DTexture9_Release(tex);
+}
 #else
 /* What an SDK older than Vista leaves out: the device's Ex interface,
  * asked for by its IID, and the mode CreateDeviceEx takes for a full
@@ -214,6 +219,17 @@ static INLINE LPDIRECT3DTEXTURE9 d3d9_tex_twin(LPDIRECT3DTEXTURE9 tex)
    return (LPDIRECT3DTEXTURE9)twin;
 }
 
+/* Lets go of a texture of d3d9_tex_create. With its last holder the twin
+ * goes first: a texture still bound outlives its release, and would keep
+ * a twin that holds the device. */
+static INLINE void d3d9_tex_release(LPDIRECT3DTEXTURE9 tex)
+{
+   IDirect3DTexture9_AddRef(tex);
+   if (IDirect3DTexture9_Release(tex) == 1)
+      IDirect3DTexture9_FreePrivateData(tex, &d3d9_tex_twin_guid);
+   IDirect3DTexture9_Release(tex);
+}
+
 /* As IDirect3DTexture9_LockRect, on the twin where there is one, which
  * takes no hint meant for a resource the GPU reads */
 static INLINE HRESULT d3d9_tex_lock(LPDIRECT3DTEXTURE9 tex, UINT level,
@@ -271,5 +287,16 @@ static INLINE DWORD d3d9_vbuf_rewrite_flags(LPDIRECT3DVERTEXBUFFER9 vb)
 }
 
 #endif
+
+/* Before the driver lets go of its textures: none left bound. A bound
+ * one outlives its release, its twin with it, and the twin holds the
+ * device: that would never go, nor what it has of the display's memory. */
+static INLINE void d3d9_tex_unbind_all(LPDIRECT3DDEVICE9 dev)
+{
+   DWORD i;
+   if (dev)
+      for (i = 0; i < 16; i++)
+         IDirect3DDevice9_SetTexture(dev, i, NULL);
+}
 
 #endif

@@ -68,6 +68,7 @@
 #include "../../../core_info.h"
 #include "../../../database_info.h"
 #include "../../../tasks/tasks_internal.h"
+#include "../../../tasks/task_database_cue.h"
 #include "../../../manual_content_scan.h"
 #include "../../../list_special.h"
 #include "../../../configuration.h"
@@ -1159,6 +1160,7 @@ static retro_atomic_int_t pushes_ok;
 /* The chain's untitled steps: the prep_cancel_at'th pushed (from 1) is
  * cancelled once its playlist-folder walk or playlist load begins.
  * Set only between runs. */
+static retro_atomic_int_t prep_refuse_in;
 static unsigned      prep_cancel_at;
 static unsigned      prep_pushes;
 static retro_task_t *prep_cancel_task;
@@ -1190,6 +1192,9 @@ bool __wrap_task_queue_push(retro_task_t *task)
 #endif
    if (!(task_get_flags(task) & RETRO_TASK_FLG_PARALLEL))
    {
+      if (!task->title && retro_atomic_load_acquire_int(&prep_refuse_in) > 0
+            && retro_atomic_fetch_add_int(&prep_refuse_in, -1) == 1)
+         return false;
       if (task->title)
          strlcpy(pushed_title, task->title, sizeof(pushed_title));
       if (   prep_cancel_at && !task->title
@@ -12313,17 +12318,25 @@ playlist_parse_t *__wrap_playlist_parse_begin_header(
    return __real_playlist_parse_begin_header(config);
 }
 
-/* Linked with --wrap: the task_init() this counts down to fails, as
- * out of memory. */
+/* Fail the selected task allocation, including tasks with embedded state. */
 static retro_atomic_int_t task_init_fail_in;
+
+static bool fail_task_allocation(void)
+{
+   return retro_atomic_load_acquire_int(&task_init_fail_in) > 0
+         && retro_atomic_fetch_add_int(&task_init_fail_in, -1) == 1;
+}
 
 retro_task_t *__real_task_init(void);
 retro_task_t *__wrap_task_init(void)
 {
-   if (   retro_atomic_load_acquire_int(&task_init_fail_in) > 0
-       && retro_atomic_fetch_add_int(&task_init_fail_in, -1) == 1)
-      return NULL;
-   return __real_task_init();
+   return fail_task_allocation() ? NULL : __real_task_init();
+}
+
+retro_task_t *__real_task_init_with_state(size_t size);
+retro_task_t *__wrap_task_init_with_state(size_t size)
+{
+   return fail_task_allocation() ? NULL : __real_task_init_with_state(size);
 }
 
 /* Writes @lpl with one entry, @entry, and unless @dir is NULL a scan
@@ -13409,6 +13422,18 @@ static void refresh_lane(const char *root, const char *pl_dir,
    check(   ran && chain_saw(0, none_pl, TASK_DBSCAN_FAILED, -1)
          && chain_totals.failed == 1 && !chain_totals.ran
          && file_contains(err, "out of memory"), what, err);
+
+   /* Reject the listing after the database prep has started the chain. */
+   if (!(items = (task_dbscan_item_t*)calloc(1, sizeof(*items))))
+      goto fixture;
+   refresh_item(&items[0], TASK_DBSCAN_ITEM_REFRESH_ALL, NULL);
+   retro_atomic_store_release_int(&prep_refuse_in, 2);
+   ran = refresh_run(items, 1, out, err, true);
+   retro_atomic_store_release_int(&prep_refuse_in, 0);
+   sprintf(what, "refresh %s: queue refuses the listing", q);
+   check(ran && chain_saw(0, none_pl, TASK_DBSCAN_FAILED, -1)
+         && chain_totals.failed == 1 && !task_dbscan_chain_is_running(),
+         what, err);
 
    /* The listing fails part way. */
    if (!(items = (task_dbscan_item_t*)calloc(1, sizeof(*items))))
@@ -15243,6 +15268,67 @@ restore:
 }
 #endif
 
+static void check_serial_track_bounds(const char *path)
+{
+   uint8_t image[64] = {0};
+   char serial[64];
+   uint64_t file_size;
+   /* The track starts eight bytes into the file. The Wii magic is at
+    * byte 24 of the track and ends at byte 28. */
+   memcpy(image + 8, "RMCE01", 6);
+   memcpy(image + 32, "\x5d\x1c\x9e\xa3", 4);
+   if (!write_bytes(path, image, sizeof(image)))
+   {
+      check(0, "serial track fixture", path);
+      return;
+   }
+   check(intfstream_file_get_serial(path, 8, 28, serial, sizeof(serial), &file_size)
+         && !strcmp(serial, "RMCE01") && file_size == sizeof(image),
+         "serial probe reads relative to track start", NULL);
+   check(!intfstream_file_get_serial(path, 8, 27, serial, sizeof(serial), &file_size),
+         "serial probe stops at track end", "last magic byte belongs to the next track");
+}
+
+static void check_ps_serial_windows(const char *path)
+{
+   static const struct
+   {
+      unsigned offset;
+      const char *magic;
+      const char *id;
+      const char *expected;
+   } cases[] = {
+      {0x24f8, "Sony Computer ", "SLUS_123.45", "SLUS-12345"},
+      {0x8008, "PLAYSTATION", "SLPS_02.261", "SLPS-02261"},
+      {0x8008, "PSP GAME", "ULUS-12345", "ULUS-12345"}
+   };
+   static uint8_t image[40000];
+   uint64_t size;
+   char serial[64];
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(cases); i++)
+   {
+      memset(image, 0, sizeof(image));
+      memcpy(image + cases[i].offset, cases[i].magic, strlen(cases[i].magic));
+      memcpy(image + 3070, cases[i].id, strlen(cases[i].id));
+      check(write_bytes(path, image, sizeof(image))
+            && intfstream_file_get_serial(path, 0, sizeof(image), serial, sizeof(serial), &size)
+            && !strcmp(serial, cases[i].expected),
+            "serial split across two reads", cases[i].id);
+   }
+   memset(image, 0, sizeof(image));
+   memcpy(image + 0x24f8, "Sony Computer ", 14);
+   memcpy(image + 32, "SLUS_123.45", 11);
+   memcpy(image + 2000, "SYSTEM.CNF", 10);
+   memcpy(image + 6141, "cdrom:", 6);
+   memset(image + 6147, '\\', 3200);
+   memcpy(image + 9347, "psx.exe", 7);
+   check(write_bytes(path, image, sizeof(image))
+         && !intfstream_file_get_serial(path, 0, sizeof(image), serial, sizeof(serial), &size)
+         && !strcmp(serial, "PSX.EXE"),
+         "boot executable overrides an earlier serial across reads", NULL);
+}
+
 int main(int argc, char **argv)
 {
    const char *root = (argc > 1) ? argv[1] : "/tmp";
@@ -15295,6 +15381,10 @@ int main(int argc, char **argv)
 #endif
 
    printf("scanner end-to-end test (dir: %s)\n\n", root);
+
+   sprintf(p, "%s/serial-bounds.bin", root);
+   check_serial_track_bounds(p);
+   check_ps_serial_windows(p);
 
    sprintf(db_dir,   "%s/scan_db",       root);
    sprintf(core_dir, "%s/scan_cores",    root);

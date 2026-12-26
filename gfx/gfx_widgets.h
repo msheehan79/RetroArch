@@ -81,6 +81,13 @@ enum gfx_widgets_icon
 
    MENU_WIDGETS_ICON_ACHIEVEMENT,
 
+   /* Volume has its own text fallback and never gates queue layout. */
+   MENU_WIDGETS_ICON_QUEUE_END,
+   MENU_WIDGETS_ICON_VOLUME_MED = MENU_WIDGETS_ICON_QUEUE_END,
+   MENU_WIDGETS_ICON_VOLUME_MAX,
+   MENU_WIDGETS_ICON_VOLUME_MIN,
+   MENU_WIDGETS_ICON_VOLUME_MUTE,
+
    MENU_WIDGETS_ICON_LAST
 };
 
@@ -307,9 +314,6 @@ typedef struct dispgfx_widget
    float backdrop_orig[16];
    float msg_queue_bg[16];
    float pure_white[16];
-#ifdef HAVE_TRANSLATE
-   unsigned ai_service_overlay_dims;
-#endif
 
    uint8_t flags;
    /* Kept next to 'flags' rather than at the end of the struct.  It is
@@ -412,9 +416,6 @@ struct gfx_widget
 float gfx_widgets_get_thumbnail_scale_factor(
       unsigned dst_dims, unsigned image_dims);
 
-void gfx_widgets_load_monochrome(gfx_surface_t **slots,
-      const char *const *names, size_t count, const char *dir);
-
 void gfx_widgets_draw_icon(
       void *userdata,
       void *data_disp,
@@ -507,7 +508,7 @@ void gfx_widget_state_slot_show(void *data,
 #ifdef HAVE_TRANSLATE
 bool gfx_widgets_ai_service_overlay_load(
       char* buffer, unsigned buffer_len,
-      enum image_type_enum image_type);
+      enum image_type_enum image_type, bool replace);
 
 void gfx_widgets_ai_service_overlay_unload(void);
 

@@ -72,8 +72,15 @@ typedef struct
    EGLint ctx_attribs[32];
    bool ctx_attribs_ok;
 
+   /* Set by a context driver, before the display is opened, whose native
+    * display is still there after it is freed: the contexts of a core that
+    * wants its own kept can then outlive the video (egl_destroy). */
+   bool keeps_display;
+
    /* egl "private" */
    bool use_hw_ctx;
+   /* ctx is the last video's, and not known to be good yet */
+   bool ctx_kept;
 } egl_ctx_data_t;
 
 extern bool g_egl_inited;
@@ -85,7 +92,13 @@ extern unsigned g_egl_minor;
 
 void egl_destroy_gl_dll(void);
 
-void egl_destroy(egl_ctx_data_t *egl);
+/* Returns whether its contexts were kept for the next video, and with them
+ * the display they are on */
+bool egl_destroy(egl_ctx_data_t *egl);
+
+/* Lets go of contexts kept for the next video (keeps_display), before the
+ * native display they are on is closed after all */
+void egl_release_kept(void);
 
 gfx_ctx_proc_t egl_get_proc_address(const char *symbol);
 

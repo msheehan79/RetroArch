@@ -62,6 +62,7 @@ struct rsmb_stat
 {
    uint64_t size;
    uint64_t mtime;      /* seconds since 1970 */
+   uint32_t mtime_nsec; /* and what is left, in the 100 ns the server keeps */
    int      is_dir;
 };
 
@@ -84,6 +85,14 @@ void rsmb_set_domain(struct rsmb_ctx *c, const char *domain);
  * default of 10. */
 /* TCP port; 0 (the default) means 445. */
 void rsmb_set_port(struct rsmb_ctx *c, uint16_t port);
+/* Whether the connection was there, and then lost: a server that is off or
+ * is not found, and one that said no, may as well not be asked again. */
+int rsmb_was_cut(const struct rsmb_ctx *c);
+/* The session of a context whose connection was lost, for the next one to
+ * tell the server at rsmb_connect(): what that has open, and locks others
+ * out of, is closed without waiting for the server to miss it. */
+uint64_t rsmb_get_session(const struct rsmb_ctx *c);
+void rsmb_set_previous(struct rsmb_ctx *c, uint64_t session);
 /**
  * rsmb_set_kerberos:
  * @realm    : the Kerberos realm ("EXAMPLE.COM"); NULL or "" turns
@@ -135,10 +144,62 @@ int64_t rsmb_read(struct rsmb_ctx *c, struct rsmb_file *f, void *buf, size_t len
 void rsmb_set_readahead(struct rsmb_ctx *c, uint32_t bytes);
 uint32_t rsmb_get_readahead(const struct rsmb_ctx *c);
 int64_t rsmb_write(struct rsmb_ctx *c, struct rsmb_file *f, const void *buf, size_t len);
+/**
+ * rsmb_write_place:
+ * @len     : how much there is to write; how much of it goes there
+ *
+ * Writing without a buffer and without waiting for each answer. Returns
+ * where in the next message its content is to go, for the caller to fill;
+ * rsmb_write_send() then sends @len octets of it to where @f is, and moves
+ * that on. Several are under way together. rsmb_write_wait() says what came
+ * of all since the last one, and so does closing the file: nothing but
+ * these may be asked of @c before. 0, or -1: rsmb_write() from the start may
+ * do. Or -2: the server does not answer. NULL when this is not to be had or
+ * one has failed, and rsmb_write_wait() is next.
+ **/
+uint8_t *rsmb_write_place(struct rsmb_ctx *c, struct rsmb_file *f, size_t *len);
+int rsmb_write_send(struct rsmb_ctx *c, struct rsmb_file *f, size_t len);
+int rsmb_write_wait(struct rsmb_ctx *c);
 /* whence: 0 set, 1 cur, 2 end. Returns the new position or -1. */
 int64_t rsmb_seek(struct rsmb_ctx *c, struct rsmb_file *f, int64_t off, int whence);
 int64_t rsmb_tell(const struct rsmb_file *f);
 int rsmb_close(struct rsmb_ctx *c, struct rsmb_file *f);
+/* And says what the file is then, for no request more: 0, or 1 when it is
+ * closed and the server did not say. */
+int rsmb_close_stat(struct rsmb_ctx *c, struct rsmb_file *f,
+      struct rsmb_stat *st);
+/**
+ * rsmb_open_read:
+ *
+ * Opens the file at @path to read it, and brings its size and date into
+ * @st and the first of its content along, for one round trip: *@len octets
+ * at *@data, which are the connection's and good until the next call on
+ * it, other than rsmb_close_later(). They are the whole of a small file. A
+ * rsmb_read() goes on after them.
+ *
+ * Returns: the file; or NULL, with *@error -ENOENT or -1.
+ **/
+struct rsmb_file *rsmb_open_read(struct rsmb_ctx *c, const char *path,
+      struct rsmb_stat *st, const uint8_t **data, size_t *len, int *error);
+/* Closes a file that was read, and does not wait for it */
+void rsmb_close_later(struct rsmb_ctx *c, struct rsmb_file *f);
+/**
+ * rsmb_put_begin:
+ * @path    : the file, made or replaced
+ * @len     : its size, up to RSMB_PUT_MAX
+ *
+ * Writes a whole file with one message. Returns where its content is to
+ * go, @len octets of the message itself, for the caller to fill before
+ * rsmb_put_end() sends it: nothing else may be asked of @c between the
+ * two. It may be left at that, too. NULL when the file is too large.
+ *
+ * rsmb_put_end() returns 0 with @st what the file is then; 1 when the
+ * server did not say; -ENOENT when there is no directory for it; -ENOSYS
+ * when it is to be written with rsmb_open() and the others; or -1.
+ **/
+#define RSMB_PUT_MAX (64 * 1024)
+uint8_t *rsmb_put_begin(struct rsmb_ctx *c, const char *path, size_t len);
+int rsmb_put_end(struct rsmb_ctx *c, struct rsmb_stat *st);
 /* Sets the end of file. */
 int rsmb_ftruncate(struct rsmb_ctx *c, struct rsmb_file *f, uint64_t size);
 /* Per-request I/O limits negotiated with the server. */
@@ -146,13 +207,30 @@ uint32_t rsmb_max_read(const struct rsmb_ctx *c);
 uint32_t rsmb_max_write(const struct rsmb_ctx *c);
 
 int rsmb_stat(struct rsmb_ctx *c, const char *path, struct rsmb_stat *st);
+/* These return 0, -ENOENT when there is no such file or directory,
+ * -EEXIST when the new name is taken, and -1 for any other failure. */
 int rsmb_unlink(struct rsmb_ctx *c, const char *path);
 int rsmb_mkdir(struct rsmb_ctx *c, const char *path);
-int rsmb_rename(struct rsmb_ctx *c, const char *from, const char *to);
+/* A new directory that is there until this is closed, or the connection
+ * goes: the server removes it then. NULL with @error as above. */
+struct rsmb_file *rsmb_mkdir_held(struct rsmb_ctx *c, const char *path,
+      int *error);
+/* With @replace a file at @to is replaced, in one step on the server:
+ * there is no moment without a file of that name. */
+int rsmb_rename(struct rsmb_ctx *c, const char *from, const char *to,
+      int replace);
+/* A copy of the file at @from as @to, made by the server: none of it
+ * comes over. It keeps the date of the file, and never replaces one. A
+ * copy that is not finished is not left behind. -ENOSYS when the server
+ * answers but cannot. */
+int rsmb_copy(struct rsmb_ctx *c, const char *from, const char *to);
 
 struct rsmb_dir *rsmb_opendir(struct rsmb_ctx *c, const char *path);
 /* NULL at the end; "." and ".." are skipped. */
 const struct rsmb_dirent *rsmb_readdir(struct rsmb_ctx *c, struct rsmb_dir *d);
+/* Whether rsmb_readdir() came to the end, once it has returned NULL; if
+ * not, there may be more. */
+int rsmb_dir_ended(const struct rsmb_dir *d);
 void rsmb_closedir(struct rsmb_ctx *c, struct rsmb_dir *d);
 
 /* One share as SRVSVC reports it. */

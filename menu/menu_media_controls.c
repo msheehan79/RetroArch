@@ -628,6 +628,16 @@ bool menu_media_controls_action(
          || media->controls.target.image)
       && (action == MENU_ACTION_UP || action == MENU_ACTION_DOWN
          || action == MENU_ACTION_LEFT || action == MENU_ACTION_RIGHT);
+   /* Home belongs to the spread reader. Browser row zero may be "..".
+    * Documents already have their own page boundary handler. */
+   if (action == MENU_ACTION_SCROLL_HOME && media->fullscreen
+         && !media->settings_open && media->controls.target.spread_active
+         && media->controls.target.scroll_spread && !media->controls.target.document_boundary
+         && !menu_input_dialog_get_display_kb())
+   {
+      media->controls.target.scroll_spread(media->controls.target.user, GFX_SPREAD_HOME);
+      return true;
+   }
    if (media->fullscreen && !media->settings_open && !media->controls.row_focus &&
        media->controls.target.spread_active && media->controls.target.scroll_spread &&
        !menu_input_dialog_get_display_kb() && (action==MENU_ACTION_UP || action==MENU_ACTION_DOWN ||
@@ -642,6 +652,13 @@ bool menu_media_controls_action(
          && !menu_input_dialog_get_display_kb())
    {
       gfx_media_controls_t *c = &media->controls;
+      /* RetroPad X uses the same dual view toggle as the toolbar. */
+      if (action == MENU_ACTION_SEARCH && c->target.spread)
+      {
+         if (c->target.spread(c->target.user, c->target.source_path))
+            c->row_focus = false;
+         return true;
+      }
       /* Consume Home/End even at the boundary, before the file list
        * can move its selection and discard the open document. */
       if (c->target.document_boundary &&
@@ -652,6 +669,15 @@ bool menu_media_controls_action(
       }
       if (action == MENU_ACTION_LEFT || action == MENU_ACTION_RIGHT)
       {
+         /* A file spread owns horizontal navigation even at its ends.
+          * Falling through would load a single image from the browser. */
+         if (!c->row_focus && c->target.spread_active
+               && c->target.scroll_spread && !c->target.document_page)
+         {
+            c->target.scroll_spread(c->target.user,
+                  action == MENU_ACTION_RIGHT ? 1.0f : -1.0f);
+            return true;
+         }
          if (!c->row_focus)
             return c->target.document_page &&
                   c->target.document_page(c->target.user, action == MENU_ACTION_RIGHT);
@@ -726,8 +752,7 @@ bool menu_media_controls_action(
    /* Still images keep the viewer's directional file navigation. */
    if (image_navigation)
       return false;
-   /* A picture's toolbar holds Shaders alone: confirm on it is the
-    * only key that is not the viewer's. */
+   /* Leave unhandled picture actions to the viewer. */
    if (media->controls.target.image)
    {
       if (action == MENU_ACTION_CANCEL || action == MENU_ACTION_SELECT)

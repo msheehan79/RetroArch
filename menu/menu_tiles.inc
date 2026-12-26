@@ -1610,7 +1610,9 @@ static int menu_tiles_item_action(enum menu_action action)
    menu_tile_sort_t *panel = &tiles.sort;
    menu_rows_t *list;
    const char *path;
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char action_label[MENU_LABEL_MAX_LENGTH];
+   char action_path[NAME_MAX_LENGTH];
    size_t index = menu_state_get_ptr()->selection_ptr;
    unsigned count = panel->actions;
    tiles_press = -1;
@@ -1657,8 +1659,10 @@ static int menu_tiles_item_action(enum menu_action action)
          return 0;
       }
       MENU_ENTRY_INITIALIZE(entry);
+      entry.path_buffer = action_path;
       entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
       menu_entry_get(&entry, 0, index, NULL, true);
+      menu_entry_keep_label(&entry, action_label);
       return menu_entry_action(&entry, index, panel->focus ? MENU_ACTION_INFO : MENU_ACTION_OK);
    }
    return 0;
@@ -1975,7 +1979,9 @@ static int menu_tiles_jump(struct menu_state *st, const char *path, int index)
 /* Share the visible header actions between pointer and D-pad input. */
 static int menu_tiles_header_action(struct menu_state *st, const char *path, int hit)
 {
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char action_label[MENU_LABEL_MAX_LENGTH];
+   char action_path[NAME_MAX_LENGTH];
    if (hit <= TILE_PATH_HIT)
    {
       int index = TILE_PATH_HIT-hit;
@@ -2003,8 +2009,10 @@ static int menu_tiles_header_action(struct menu_state *st, const char *path, int
    else if (hit != -3)
       return 0;
    MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = action_path;
    entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
    menu_entry_get(&entry, 0, st->selection_ptr, NULL, true);
+   menu_entry_keep_label(&entry, action_label);
    return menu_entry_action(&entry, st->selection_ptr, MENU_ACTION_CANCEL);
 }
 
@@ -2089,7 +2097,9 @@ static bool menu_tiles_handle_pointer(int x, int y, unsigned dims, bool down,
    bool caught = false;
    menu_rows_t *list;
    const char *path;
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char action_label[MENU_LABEL_MAX_LENGTH];
+   char action_path[NAME_MAX_LENGTH];
    if (!tiles.available || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims)
          || !menu_tiles_context(&list, &path))
       return false;
@@ -2331,8 +2341,10 @@ static bool menu_tiles_handle_pointer(int x, int y, unsigned dims, bool down,
       }
    }
    MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = action_path;
    entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
    menu_entry_get(&entry, 0, st->selection_ptr, NULL, true);
+   menu_entry_keep_label(&entry, action_label);
    *result = menu_entry_action(&entry, st->selection_ptr, MENU_ACTION_OK);
    return true;
 }
@@ -2829,7 +2841,10 @@ bool menu_tiles_update(struct menu_media_controls *media, unsigned dims, bool fu
             : (!name || !*name || fill_pathname_join(full, path, name, sizeof(full)) >= sizeof(full)
                || !gfx_thumbnail_has_file(thumb, full)))
       {
-         if (!thumb->document)
+         /* A picker over the viewer leaves its movie playing */
+         if (media->settings_open && !thumb->document)
+            gfx_thumbnail_animate(thumb, menu_driver_get_current_time());
+         else if (!thumb->document)
             gfx_thumbnail_reset(thumb);
          continue;
       }
@@ -3076,13 +3091,11 @@ static void menu_tiles_viewport(video_frame_info_t *info, bool begin)
    gfx_display_t *disp = disp_get_ptr();
    video_driver_state_t *video = video_state_get_ptr();
    if (!begin)
-   {
-      gfx_display_flush_batch(disp);
-      if (disp->dispctx->blend_end) disp->dispctx->blend_end(info->userdata);
-   }
+      gfx_display_blend_end(disp->dispctx, info->userdata);
    if (video->current_video && video->current_video->set_viewport)
       video->current_video->set_viewport(video->data, info->dims, begin, !begin);
-   if (begin && disp->dispctx->blend_begin) disp->dispctx->blend_begin(info->userdata);
+   if (begin)
+      gfx_display_blend_begin(disp->dispctx, info->userdata);
 }
 
 typedef struct menu_tile_icons
@@ -3122,9 +3135,14 @@ static void menu_tiles_surface(video_frame_info_t *info, int x, int y,
    if (tiles_theme->draw_highlight && radius > 0)
    {
       gfx_display_t *disp = disp_get_ptr();
-      gfx_display_flush_batch(disp);
-      gfx_display_blend_begin(disp->dispctx,info->userdata);
+      /* The viewport owns blending for tiles and the list overlay.
+       * Breadcrumbs may also draw outside that group. */
+      bool own_blend = !disp->blend_on;
+      if (own_blend)
+         gfx_display_blend_begin(disp->dispctx, info->userdata);
       tiles_theme->draw_highlight(tiles_theme->userdata,info,x,y,w,h,radius,rgb);
+      if (own_blend)
+         gfx_display_blend_end(disp->dispctx, info->userdata);
    }
    else
       menu_tile_rect(info,x,y,w,h,rgb);
@@ -3377,8 +3395,6 @@ static void menu_tiles_draw_tip(video_frame_info_t *info,
       return;
    menu_tiles_surface(info,tip->x,tip->y,tip->width+2*tip->pad,
          tip->rows*tip->line+2*tip->pad,tip->pad,color >> 8);
-   if (!tiles_view.grid)
-      gfx_display_blend_end(disp_get_ptr()->dispctx,info->userdata);
    for (row = 0; row < tip->rows; row++)
    {
       gfx_display_draw_text(font,text,tip->x+tip->pad,
@@ -3505,8 +3521,6 @@ bool menu_tiles_draw_path(const font_data_t *font, video_frame_info_t *info,
          unsigned fill = menu_tiles_mix_color(tiles_theme->header,color >> 8,level/10);
          menu_tiles_surface(info,left,bar->y+pad,chip_width[i],height,
                MIN(height,chip_width[i])/2,fill);
-         if (!tiles_view.grid)
-            gfx_display_blend_end(disp_get_ptr()->dispctx,info->userdata);
       }
       gfx_display_draw_text(font,text[i],left+pad,baseline,dims,
             current || hover || level ? color : (color & 0xFFFFFF00) | 0xC0,
@@ -3669,9 +3683,6 @@ static void menu_tiles_draw_sort(video_frame_info_t *info)
          if (!tiles_view.sort.actions && index == MENU_BROWSER_SORT_LAST && t->draw_switch && r >= 20)
          {
             unsigned size = r*4/5;
-            gfx_display_t *disp = disp_get_ptr();
-            gfx_display_flush_batch(disp);
-            gfx_display_blend_begin(disp->dispctx,info->userdata);
             label_width -= p + p/2;
             t->draw_switch(t->userdata,info,box.x+box.width-r-p/2,
                   y+(r-(int)size)/2,size,checked,&tiles_sort_progress);

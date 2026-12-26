@@ -77,6 +77,8 @@ static struct retro_savestate_lifetime serialization_interface;
 static enum retro_execution_phase serialization_phase_value;
 static bool serialization_managed;
 static bool serialization_secondary_logged;
+/* Preemptive Frames' last load was refused */
+static bool preempt_load_refused;
 
 enum retro_execution_phase runahead_get_execution_phase(void)
 {
@@ -514,17 +516,21 @@ static char *get_tmpdir_alloc(const char *override_dir)
    path[plen - 1]     = 0;
    GetTempPath(plen, path);
 #else
-   DWORD plen         = GetTempPathW(0, NULL) + 1;
-   wchar_t *wide_str  = (wchar_t*)malloc(plen * sizeof(wchar_t));
-
-   if (!wide_str)
-      return NULL;
-
-   wide_str[plen - 1] = 0;
-   GetTempPathW(plen, wide_str);
-
-   path               = utf16_to_utf8_string_alloc(wide_str);
-   free(wide_str);
+   wchar_t local[MAX_PATH];
+   wchar_t *wide = local;
+   DWORD capacity = MAX_PATH;
+   DWORD units = GetTempPathW(capacity, wide);
+   if (units >= capacity)
+   {
+      capacity = units;
+      if (!(wide = (wchar_t*)calloc(capacity, sizeof(*wide))))
+         return NULL;
+      units = GetTempPathW(capacity, wide);
+   }
+   if (units && units < capacity)
+      path = utf16_to_utf8_string_alloc(wide);
+   if (wide != local)
+      free(wide);
 #endif
 #else
    const char *src    = NULL;
@@ -1286,6 +1292,30 @@ static void runahead_copy_reset(bool delete_file)
    runahead_console_copy_reset(CORE_INSTANCE_SHADOW_SLOT, delete_file);
 }
 
+#if defined(RUNAHEAD_INSTANCE_LOAD) && defined(__GLIBC__)
+/* A console whose core draws with OpenGL: with glibc an instance is in a
+ * namespace of its own */
+static bool runahead_console_needs_copy(unsigned slot)
+{
+   if (slot == CORE_INSTANCE_SHADOW_SLOT)
+      return false;
+   switch (video_driver_get_hw_context()->context_type)
+   {
+      case RETRO_HW_CONTEXT_OPENGL:
+      case RETRO_HW_CONTEXT_OPENGL_CORE:
+      case RETRO_HW_CONTEXT_OPENGLES2:
+      case RETRO_HW_CONTEXT_OPENGLES3:
+      case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+         return true;
+      default:
+         break;
+   }
+   return false;
+}
+#elif defined(RUNAHEAD_INSTANCE_LOAD)
+#define runahead_console_needs_copy(slot) false
+#endif
+
 /* Main thread. Polls / advances the async copy:
  * - no result and no task -> push the task, report PENDING
  * - task in flight        -> PENDING
@@ -1354,8 +1384,12 @@ static enum runahead_copy_status runahead_console_copy_poll(unsigned slot,
          }
 #endif
 #ifdef RUNAHEAD_INSTANCE_LOAD
-         h->instance     = core_load_check_instance_file(core_path,
-               &h->instance_path);
+         /* An instance has libraries of its own as well, libGL with them:
+          * a core that calls that one directly has no context there. The
+          * copy shares the frontend's. */
+         if (!runahead_console_needs_copy(slot))
+            h->instance  = core_load_check_instance_file(core_path,
+                  &h->instance_path);
          h->primary_run  = primary_run;
 #else
          (void)primary_run;
@@ -1386,6 +1420,11 @@ static enum runahead_copy_status runahead_console_copy_poll(unsigned slot,
    runahead_copy_slot_path[slot] = NULL;
    *out_lib                      = runahead_copy_slot_lib[slot];
    runahead_copy_slot_lib[slot]  = NULL;
+#ifdef RUNAHEAD_INSTANCE_LOAD
+   /* no copy: an instance, loaded by the task's thread */
+   if (*out_lib && !*out_path)
+      core_load_file_instance_adopt(*out_lib);
+#endif
    runahead_console_copy_reset(slot, false);
    return RUNAHEAD_COPY_READY;
    /* note: the generation bump in the reset above also invalidates
@@ -2611,6 +2650,8 @@ bool preempt_init(void *data)
       audio_driver_frame_end();
    }
 
+   preempt_load_refused = false;
+
    /* Allocate - same 'frames' setting as runahead */
    if ((_msg = preempt_allocate(runloop_st, run_ahead_frames)))
       goto error;
@@ -2790,9 +2831,22 @@ static bool preempt_run_impl(preempt_t *preempt, void *data)
       if (!serialization_load(
             preempt->buffer[preempt->start_ptr], preempt->state_size))
       {
+         /* A core may refuse the states from before a change it cannot go
+          * back across, as a map it has loaded since: they are dropped,
+          * and this frame runs with no replay. Refused again with none
+          * loaded in between, it takes no states. */
+         if (!preempt_load_refused && !serialization_interface.release)
+         {
+            AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_SUSPENDED);
+            video_state_get_ptr()->main_flags |=  VIDEO_FLAG_ACTIVE;
+            preempt_load_refused = true;
+            preempt->frame_count  = 0;
+            goto run;
+         }
          _msg = msg_hash_to_str(MSG_PREEMPT_FAILED_TO_LOAD_STATE);
          goto error;
       }
+      preempt_load_refused = false;
 
       /* The frames since start_ptr again, with the input that changed:
        * kept in place of their first run. */
@@ -2827,6 +2881,7 @@ static bool preempt_run_impl(preempt_t *preempt, void *data)
          goto error;
    }
 
+run:
    serialization_phase_value = RETRO_EXECUTION_PHASE_RETAINED;
    /* Save current state and set start_ptr to oldest state. A rewind
     * push left for this point serializes it for both; a managed state
@@ -2881,9 +2936,115 @@ void runahead_clear_variables(void *data)
    runloop_st->runahead_last_frame_count  = 0;
 }
 
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+static void runahead_session_msg(enum msg_hash_enums msg, unsigned duration)
+{
+   const char *_msg = msg_hash_to_str(msg);
+   runloop_msg_queue_push(_msg, strlen(_msg), 0, duration, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   RARCH_WARN("[Run-Ahead] %s\n", _msg);
+}
+
+static bool runahead_session_create(runloop_state_t *runloop_st, bool hide)
+{
+   if (!core_info_current_supports_runahead())
+   {
+      runahead_err(runloop_st);
+      RARCH_WARN("[Run-Ahead] %s\n", msg_hash_to_str(
+               MSG_RUNAHEAD_CORE_DOES_NOT_SUPPORT_RUNAHEAD));
+      return false;
+   }
+   if (!runahead_savestate_info_init(runloop_st, core_session_ahead_size()))
+   {
+      runahead_err(runloop_st);
+      if (hide)
+         RARCH_WARN("[Run-Ahead] %s\n", msg_hash_to_str(
+                  MSG_RUNAHEAD_CORE_DOES_NOT_SUPPORT_SAVESTATES));
+      else
+         runahead_session_msg(MSG_RUNAHEAD_CORE_DOES_NOT_SUPPORT_SAVESTATES,
+               2 * 60);
+      return false;
+   }
+   if (video_state_get_ptr()->main_flags & VIDEO_FLAG_ACTIVE)
+      video_driver_modify_disp_flags(VIDEO_FLAG_RUNAHEAD_IS_ACTIVE, 0);
+   else
+      video_driver_modify_disp_flags(0, VIDEO_FLAG_RUNAHEAD_IS_ACTIVE);
+   runahead_add_closing_hooks(runloop_st);
+   return true;
+}
+
+/* Every console and the link between them run ahead together and are put
+ * back together. One instance of each: a second one of every console
+ * would need a link of its own beside the first. */
+static bool runahead_run_session(runloop_state_t *runloop_st, int count,
+      bool hide)
+{
+   retro_ctx_serialize_info_t *info = &runloop_st->runahead_savestate_info;
+   video_driver_state_t *video_st   = video_state_get_ptr();
+   audio_driver_state_t *audio_st   = audio_state_get_ptr();
+   bool advanced                    = false;
+   int i;
+
+   video_screen_images_show_main();
+   if (     count <= 0
+         || !core_session_up()
+         || !(runloop_st->flags & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE)
+         || (     !(runloop_st->flags & RUNLOOP_FLAG_RUNAHEAD_SAVE_STATE_SIZE_KNOWN)
+               && !runahead_session_create(runloop_st, hide)))
+      return core_run();
+
+   for (i = 0; i <= count; i++)
+   {
+      if (i < count)
+      {
+         AUDIO_FLAGS_SET(audio_st, AUDIO_FLAG_SUSPENDED);
+         video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
+      }
+      serialization_phase_value = i
+            ? RETRO_EXECUTION_PHASE_SPECULATIVE : RETRO_EXECUTION_PHASE_RETAINED;
+      if (i)
+         core_run_session_ahead();
+      else
+         advanced = core_run();
+      if (i < count)
+      {
+         RUNAHEAD_VIDEO_RESTORE(video_st);
+         AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_SUSPENDED);
+      }
+      if (i)
+         continue;
+      /* closing, or linked by packets from this frame on: no state */
+      if (!advanced || core_session_linked())
+         return advanced;
+      if (!core_session_ahead_save(info->data, info->size))
+      {
+         runahead_err(runloop_st);
+         runahead_session_msg(MSG_RUNAHEAD_FAILED_TO_SAVE_STATE, 3 * 60);
+         return advanced;
+      }
+   }
+
+   serialization_phase_value = RETRO_EXECUTION_PHASE_RETAINED;
+   if (!core_session_ahead_load(info->data_const, info->size))
+   {
+      runahead_err(runloop_st);
+      runahead_session_msg(MSG_RUNAHEAD_FAILED_TO_LOAD_STATE, 3 * 60);
+   }
+   return advanced;
+}
+#endif
+
 bool runahead_run(void *data, int count, bool hide, bool secondary)
 {
    bool result;
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+   if (core_session_pending())
+   {
+      result = runahead_run_session((runloop_state_t*)data, count, hide);
+      serialization_phase_value = RETRO_EXECUTION_PHASE_RETAINED;
+      return result;
+   }
+#endif
    /* Managed states belong to one core instance. */
    if (secondary && serialization_interface.release)
    {

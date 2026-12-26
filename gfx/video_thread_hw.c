@@ -44,8 +44,9 @@
 #include <libretro_d3d11.h>
 #include "common/d3d11_hw_interface.h"
 #endif
-/* The d3d9_hlsl driver's, which is the one with the interface */
-#if defined(HAVE_D3D9) && defined(HAVE_HLSL) && !defined(_XBOX)
+/* The d3d9_hlsl and d3d9_cg drivers' */
+#if defined(HAVE_D3D9) && (defined(HAVE_HLSL) || defined(HAVE_CG)) \
+   && !defined(_XBOX)
 #define VIDEO_THREAD_HW_D3D9 1
 #include <libretro_d3d9.h>
 #endif
@@ -54,9 +55,14 @@
 #include <libretro_deko3d.h>
 #endif
 
+#ifdef HAVE_METAL
+#include <CoreFoundation/CFBase.h>
+#include <libretro_metal.h>
+#endif
+
 #if defined(HAVE_VULKAN) || defined(HAVE_D3D12) || defined(HAVE_D3D11) \
    || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D) \
-   || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   || defined(HAVE_METAL) || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 #define VIDEO_THREAD_HW_ANY 1
 #endif
 
@@ -117,6 +123,11 @@ typedef struct
    bool             dk_has_image;
    bool             dk_has_acquire;
 #endif
+#ifdef HAVE_METAL
+   /* Metal: the core's texture for the slot, read where it is, with a
+    * reference until the slot is given another. */
+   CFTypeRef        metal_texture;
+#endif
    /* Armed by the video thread after every frame it drives the driver
     * with from this slot, and by the core's thread behind a frame it
     * took back; the next user of the slot waits it first. Handed
@@ -140,6 +151,7 @@ enum hw_api
    HW_API_D3D11,
    HW_API_D3D9,
    HW_API_DEKO3D,
+   HW_API_METAL,
    HW_API_GL
 };
 
@@ -432,7 +444,7 @@ static void hw_set_signal_semaphore(void *handle, VkSemaphore semaphore)
 
 #if defined(HAVE_VULKAN) || defined(HAVE_D3D11) || defined(HAVE_D3D12) \
    || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D) \
-   || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   || defined(HAVE_METAL) || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 /* --- slots that are the core's own texture -----------------------------
  * Vulkan, libretro_d3d12.h version 2 and libretro_d3d11.h version 3:
  * nothing is copied into the slot, the driver reads the core's image or
@@ -465,10 +477,11 @@ static bool hw_slot_queued(const thread_video_t *thr, unsigned i, int st)
 }
 
 #if defined(HAVE_D3D11) || defined(HAVE_D3D12) || defined(VIDEO_THREAD_HW_D3D9) \
-   || defined(HAVE_DEKO3D) || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   || defined(HAVE_DEKO3D) || defined(HAVE_METAL) \
+   || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 /* The wait itself, for any slot that is the core's own texture: parks
  * on the ring until the word has moved and the slot is no longer
- * named. */
+ * named; on Apple in slices, for the reason hw_wait_slot has. */
 static void hw_wait_queued(hw_ring_t *ring, unsigned i)
 {
    thread_video_t *thr = ring->thr;
@@ -484,22 +497,35 @@ static void hw_wait_queued(hw_ring_t *ring, unsigned i)
          retro_eventcount_cancel_wait(&thr->frame.ring);
          continue;
       }
+#ifdef __APPLE__
+      retro_eventcount_commit_wait_timeout(&thr->frame.ring, key, 1000);
+      video_thread_main_pump();
+#else
       retro_eventcount_commit_wait(&thr->frame.ring, key);
+#endif
    }
 }
 #endif
 
-#ifdef HAVE_VULKAN
+#if defined(HAVE_VULKAN) || defined(HAVE_METAL)
+/* Whether the core runs ahead of a slow presenter, taking queued frames
+ * back, instead of waiting for it: where a frame that is never drawn
+ * leaves nothing behind that something else would have to wait for. */
+static bool hw_runs_ahead(const hw_ring_t *ring)
+{
+   return ring->api == HW_API_VULKAN || ring->api == HW_API_METAL;
+}
+
 /* The slot the core renders into after `published`. The frame being
  * drawn names the slot last presented, and so does every dupe and
  * software frame drawn after it (video_thread_hw_dupe_slot), so the
  * core takes the third slot. A frame queued on it that the video
  * thread has not claimed is taken back, as the push replaces one
- * (video_thread_ring_pick), and its semaphores waited: the core runs
+ * (video_thread_ring_pick), and on Vulkan its semaphores waited: the core runs
  * ahead of a slow presenter instead of waiting for it. Only a claim
  * seen halfway - the ring word moved, the slot last presented not yet -
  * is waited out; the claim stores both before it notifies. */
-static unsigned hw_vk_next_slot(hw_ring_t *ring, unsigned published,
+static unsigned hw_ahead_next_slot(hw_ring_t *ring, unsigned published,
       unsigned *taken_back)
 {
    thread_video_t *thr = ring->thr;
@@ -832,6 +858,75 @@ static void hw_dk3d_set_image(void *handle,
 }
 #endif /* HAVE_DEKO3D */
 
+#ifdef HAVE_METAL
+/* --- Metal -------------------------------------------------------------
+ * The core renders into a texture per sync index, on the driver's own
+ * queue. Work there runs in the order it was committed, so once the video
+ * thread has committed its read of a slot the core may render into the
+ * slot's texture: the slot's fence says that and no more. */
+
+static void hw_metal_slot_release(hw_slot_t *s)
+{
+   if (s->metal_texture)
+      CFRelease(s->metal_texture);
+   s->metal_texture = NULL;
+}
+
+/* What a core is handed under the wrapper, and the wrapper its handle
+ * points at: static as hw_vk_core_iface is, for a core that keeps its
+ * context. Two of them, as the driver has two: when it comes back with its
+ * other one, on another device, so does the wrapper, and the core is reset. */
+static struct retro_hw_render_interface_metal hw_metal_core_iface[2];
+static unsigned hw_metal_core_front;
+static thread_video_t *hw_metal_thr;
+static const struct retro_hw_render_interface *hw_metal_real;
+
+static hw_ring_t *hw_metal_ring(void *handle)
+{
+   return hw_ring_of(*(thread_video_t**)handle);
+}
+
+static unsigned hw_metal_get_sync_index(void *handle)
+{
+   hw_ring_t *ring = hw_metal_ring(handle);
+   return ring ? ring->index : 0;
+}
+
+static unsigned hw_metal_get_sync_index_mask(void *handle)
+{
+   (void)handle;
+   return (1u << VIDEO_THREAD_HW_RING) - 1;
+}
+
+/* Until no queued frame names the slot and the read of the one that did
+ * has been committed */
+static void hw_metal_wait_sync_index(void *handle)
+{
+   hw_ring_t *ring = hw_metal_ring(handle);
+   if (!ring)
+      return;
+   hw_wait_queued(ring, ring->index);
+   hw_wait_slot(ring, ring->index);
+}
+
+/* The slot is what the video thread installs from: not rewritten while a
+ * queued frame still names it */
+static void hw_metal_set_texture(void *handle, void *texture)
+{
+   hw_ring_t *ring = hw_metal_ring(handle);
+   hw_slot_t *s;
+   if (!ring)
+      return;
+   s = &ring->slot[ring->index];
+   if (s->metal_texture == (CFTypeRef)texture)
+      return;
+   hw_wait_queued(ring, ring->index);
+   hw_metal_slot_release(s);
+   if (texture)
+      s->metal_texture = CFRetain((CFTypeRef)texture);
+}
+#endif /* HAVE_METAL */
+
 /* --- the wrapper's side ---------------------------------------------- */
 
 static bool hw_ring_setup(thread_video_t *thr, hw_ring_t **out)
@@ -877,7 +972,8 @@ bool video_thread_get_hw_render_interface(void *data,
    thread_video_t *thr = (thread_video_t*)data;
    const struct retro_hw_render_interface *real = NULL;
 #if defined(HAVE_VULKAN) || defined(HAVE_D3D12) || defined(HAVE_D3D11) \
-   || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D)
+   || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D) \
+   || defined(HAVE_METAL)
    hw_ring_t *ring;
 #endif
 
@@ -1070,6 +1166,35 @@ bool video_thread_get_hw_render_interface(void *data,
          ring->iface.dk3d.get_sync_index_mask = hw_dk3d_get_sync_index_mask;
          ring->iface.dk3d.wait_sync_index     = hw_dk3d_wait_sync_index;
          *iface = (const struct retro_hw_render_interface*)&ring->iface.dk3d;
+         return true;
+#endif
+#ifdef HAVE_METAL
+      case RETRO_HW_RENDER_INTERFACE_METAL:
+         if (!thr->poke->hw_ring_install)
+            return false;
+         if (!hw_ring_setup(thr, &ring))
+            return false;
+         ring->api                             = HW_API_METAL;
+         ring->real                            = real;
+         if (hw_metal_real != real)
+         {
+            hw_metal_real        = real;
+            hw_metal_core_front ^= 1;
+         }
+         hw_metal_thr = thr;
+         {
+            /* The device and the queue, which any thread may commit to,
+             * pass through */
+            struct retro_hw_render_interface_metal *core =
+               &hw_metal_core_iface[hw_metal_core_front];
+            *core = *(const struct retro_hw_render_interface_metal*)real;
+            core->handle              = &hw_metal_thr;
+            core->set_texture         = hw_metal_set_texture;
+            core->get_sync_index      = hw_metal_get_sync_index;
+            core->get_sync_index_mask = hw_metal_get_sync_index_mask;
+            core->wait_sync_index     = hw_metal_wait_sync_index;
+            *iface = (const struct retro_hw_render_interface*)core;
+         }
          return true;
 #endif
       default:
@@ -1283,6 +1408,10 @@ int video_thread_hw_publish(thread_video_t *thr, unsigned *taken_back)
    if (ring->api == HW_API_DEKO3D && !ring->slot[published].dk_has_image)
       return -1;
 #endif
+#ifdef HAVE_METAL
+   if (ring->api == HW_API_METAL && !ring->slot[published].metal_texture)
+      return -1;
+#endif
    if (ring->api == HW_API_GL)
    {
       /* Fence the core's rendering into the slot, on its context. */
@@ -1319,21 +1448,21 @@ int video_thread_hw_publish(thread_video_t *thr, unsigned *taken_back)
 #endif
    if (!stay)
       ring->index = (ring->index + 1) % VIDEO_THREAD_HW_RING;
-#ifdef HAVE_VULKAN
-   if (ring->api == HW_API_VULKAN)
-      ring->index = hw_vk_next_slot(ring, published, taken_back);
+#if defined(HAVE_VULKAN) || defined(HAVE_METAL)
+   if (hw_runs_ahead(ring))
+      ring->index = hw_ahead_next_slot(ring, published, taken_back);
+   else
 #endif
    /* A dupe still queued in the frame ring, or being drawn, re-reads
     * the slot last presented. If that is the slot the core takes next,
     * its fence does not cover the dupe's read yet (the video thread
     * re-signals it only once the dupe is drawn), so wait for the dupe
     * to clear the ring first. Bounded: on a stalled presenter the core
-    * proceeds as it did before this wait existed. Vulkan never takes
-    * that slot. */
+    * proceeds as it did before this wait existed. Vulkan and Metal
+    * never take that slot. */
    {
       int st = retro_atomic_load_acquire_int(&thr->frame.state);
-      if (     ring->api != HW_API_VULKAN
-            && (int)ring->index
+      if (     (int)ring->index
             == retro_atomic_load_acquire_int(&ring->last_presented)
             && hw_dupe_queued(thr, st))
       {
@@ -1462,6 +1591,12 @@ void video_thread_hw_before_frame(thread_video_t *thr, int hw_slot,
          s->dk_has_acquire = false;
          break;
       }
+#endif
+#ifdef HAVE_METAL
+      case HW_API_METAL:
+         thr->poke->hw_ring_install(thr->driver_data,
+               ring->slot[hw_slot].metal_texture, NULL, 0, 0, NULL, 0);
+         break;
 #endif
       case HW_API_GL:
          thr->poke->hw_ring_present_slot(thr->driver_data, (unsigned)hw_slot);
@@ -1677,6 +1812,10 @@ void video_thread_hw_free(thread_video_t *thr)
    if (hw_vk_thr == thr)
       hw_vk_thr = NULL;
 #endif
+#ifdef HAVE_METAL
+   if (hw_metal_thr == thr)
+      hw_metal_thr = NULL;
+#endif
    if (!ring)
       return;
    for (i = 0; i < VIDEO_THREAD_HW_RING; i++)
@@ -1703,6 +1842,10 @@ void video_thread_hw_free(thread_video_t *thr)
 #ifdef HAVE_D3D11
       if (ring->api == HW_API_D3D11)
          hw_d3d11_slot_release_direct(s);
+#endif
+#ifdef HAVE_METAL
+      if (ring->api == HW_API_METAL)
+         hw_metal_slot_release(s);
 #endif
    }
    if (ring->core_ctx && thr->poke && thr->poke->hw_ring_context_free)
@@ -1853,11 +1996,16 @@ bool video_thread_hw_allowed(void)
 #endif
 #ifdef VIDEO_THREAD_HW_D3D9
       case RETRO_HW_CONTEXT_D3D9:
-         return string_is_equal(settings->arrays.video_driver, "d3d9_hlsl");
+         return string_is_equal(settings->arrays.video_driver, "d3d9_hlsl")
+             || string_is_equal(settings->arrays.video_driver, "d3d9_cg");
 #endif
 #ifdef HAVE_DEKO3D
       case RETRO_HW_CONTEXT_DEKO3D:
          return string_is_equal(settings->arrays.video_driver, "deko3d");
+#endif
+#ifdef HAVE_METAL
+      case RETRO_HW_CONTEXT_METAL:
+         return string_is_equal(settings->arrays.video_driver, "metal");
 #endif
       default:
          return false;

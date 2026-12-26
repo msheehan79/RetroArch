@@ -128,8 +128,8 @@ static bool sdl3_init_renderer(sdl3_video_t *vid)
       vid->flags |= SDL3_FLAG_NATIVE_RGBA4444;
 
    /* Try setting vsync in order to determine whether or not it's supported. */
-   if (SDL_SetRenderVSync(vid->renderer, SDL_RENDERER_VSYNC_ADAPTIVE))
-      vid->flags |= SDL3_FLAG_ADAPTIVE_VSYNC;
+   vid->adaptive_vsync_cap = SDL_SetRenderVSync(vid->renderer,
+         SDL_RENDERER_VSYNC_ADAPTIVE);
 
    /* The largest interval the renderer takes, found the same way, so
     * auto swap interval never picks one presented at 1. */
@@ -145,7 +145,7 @@ static bool sdl3_init_renderer(sdl3_video_t *vid)
          SDL_RENDERER_VSYNC_DISABLED;
    if (     vsync == 1
          && vid->video.adaptive_vsync
-         && (vid->flags & SDL3_FLAG_ADAPTIVE_VSYNC))
+         && vid->adaptive_vsync_cap)
       vsync = SDL_RENDERER_VSYNC_ADAPTIVE;
 
    if (!SDL_SetRenderVSync(vid->renderer, vsync) && vsync != SDL_RENDERER_VSYNC_DISABLED)
@@ -256,7 +256,7 @@ static void sdl3_refresh_input_size(sdl3_video_t *vid, bool menu, bool rgb32,
 /* Upload pixels into a streaming texture through SDL_LockTexture -
  * the documented fast path. SDL_UpdateTexture on a STREAMING texture
  * routes through an extra internal staging copy per call. */
-static void sdl3_stream_upload(sdl3_tex_t *target, const void *src,
+static bool sdl3_stream_upload(sdl3_tex_t *target, const void *src,
       size_t src_pitch)
 {
    void *dst = NULL;
@@ -267,10 +267,10 @@ static void sdl3_stream_upload(sdl3_tex_t *target, const void *src,
    uint8_t *out;
 
    if (!target->tex || !src)
-      return;
+      return false;
 
    if (!SDL_LockTexture(target->tex, NULL, &dst, &dst_pitch))
-      return;
+      return false;
 
    /* Copy only the bytes a row actually uses; either pitch may be
     * padded past width * bpp. */
@@ -299,6 +299,7 @@ static void sdl3_stream_upload(sdl3_tex_t *target, const void *src,
       }
 
    SDL_UnlockTexture(target->tex);
+   return true;
 }
 
 static void sdl3_menu_lend_close(sdl3_video_t *vid)
@@ -1227,6 +1228,7 @@ static bool sdl3_get_current_software_framebuffer(void *data,
          vid->sw_lend.scratch      = tmp;
          vid->sw_lend.scratch_size = size;
       }
+      vid->frame_held.held_src = NULL;
       sdl3_refresh_input_size(vid, false, vid->video.rgb32,
             fb->width, fb->height);
       if (     !vid->frame.tex
@@ -1311,12 +1313,13 @@ static bool sdl3_gfx_frame(void *data, const void *frame,
       /* Kept for the viewport readback to draw again */
       unsigned i;
       vid->views.map    = video_info->views;
-      vid->views.layout = video_info->views_layout;
+      video_views_layout_copy(&vid->views.layout, &video_info->views_layout);
       vid->views.dims   = video_info->dims;
       vid->views.blend  = views_blend;
       for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
          vid->views.drawn[i] = view_chains[i];
       vid->views.picks  = view_picks;
+      vid->frame_held.held_src = NULL;
       sdl3_views_render(vid);
       sdl3_refresh_renderer(vid);
       if (frame)
@@ -1325,10 +1328,16 @@ static bool sdl3_gfx_frame(void *data, const void *frame,
    else
    {
       bool in_place = frame && sdl3_sw_lend_take(vid, &frame, dims, &pitch);
-      if (frame && !in_place)
+      if (in_place)
+         vid->frame_held.held_src = NULL;
+      else if (frame && (!vid->frame.tex
+               || !video_frame_held_is(&vid->frame_held, frame, dims, pitch,
+                  video_info)))
       {
          sdl3_refresh_input_size(vid, false, vid->video.rgb32, width, height);
-         sdl3_stream_upload(&vid->frame, frame, pitch);
+         video_frame_held_set(&vid->frame_held,
+               sdl3_stream_upload(&vid->frame, frame, pitch)
+               ? frame : NULL, dims, pitch, video_info);
       }
 
       sdl3_blit_frame(vid);
@@ -1734,7 +1743,7 @@ static uint32_t sdl3_get_flags(void *data)
    /* Advertising this makes the Adaptive VSync setting visible in the
     * menu, which is what routes adaptive_vsync_enabled into
     * sdl3_gfx_set_nonblock_state. */
-   if (vid && (vid->flags & SDL3_FLAG_ADAPTIVE_VSYNC))
+   if (vid && vid->adaptive_vsync_cap)
       BIT32_SET(flags, GFX_CTX_FLAGS_ADAPTIVE_VSYNC);
    /* The viewport readback redraws the core's frame alone, so a GPU
     * recording never holds the menu or messages. */
@@ -2948,6 +2957,14 @@ static void sdl3_get_overlay_interface(void *data,
 }
 #endif /* HAVE_OVERLAY */
 
+/* On the wrapper's thread, of the frame its texture still holds */
+static bool sdl3_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   *bottom_up = !bgrx;
+   return sdl3_gfx_redraw_and_capture((sdl3_video_t*)data, buffer, bgrx);
+}
+
 static video_poke_interface_t sdl3_video_poke_interface = {
    sdl3_get_flags,
    sdl3_load_texture,
@@ -3009,7 +3026,7 @@ static video_poke_interface_t sdl3_video_poke_interface = {
    NULL, /* get_device */
    NULL, /* import_texture */
    NULL, /* get_last_present_sync */
-   NULL, /* record_read */
+   sdl3_record_read,
    NULL, /* import_movie_frame */
    sdl3_get_menu_framebuffer,
 #ifdef HAVE_THREADS

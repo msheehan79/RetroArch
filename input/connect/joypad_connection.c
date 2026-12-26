@@ -32,7 +32,8 @@
 #endif
 
 #define CONNECTION_LIVE 1
-#define CONNECTION_USER 2
+#define CONNECTION_IDLE 2
+#define CONNECTION_USER 4
 
 #ifdef HAVE_THREADS
 /* Where a slot being retired waits for its last reader, who wakes it.
@@ -76,16 +77,36 @@ void pad_connection_release(joypad_connection_t *joyconn)
    slot_leave(joyconn);
 }
 
-/* Preserve rejected readers still leaving a closed slot. */
+/* Publish capabilities with admission, preserving rejected readers
+ * still leaving the closed slot. All registration paths inherit the
+ * player saved for this slot, including changes made during setup. */
 static void slot_publish(joypad_connection_t *joyconn)
 {
-   (void)retro_atomic_fetch_or_int(&joyconn->gate, CONNECTION_LIVE);
+   pad_connection_interface_t *iface = joyconn->iface;
+   int flags = CONNECTION_LIVE;
+   int told = 0;
+   if (iface && iface->idle)
+      flags |= CONNECTION_IDLE;
+   if (iface && iface->set_player && joyconn->connection)
+   {
+      told = retro_atomic_load_acquire_int(&joyconn->player);
+      if (told)
+         iface->set_player(joyconn->connection, (unsigned)(told - 1));
+   }
+   joyconn->connected = true;
+   (void)retro_atomic_fetch_or_int(&joyconn->gate, flags);
+   if (iface && iface->set_player && joyconn->connection)
+   {
+      int current = retro_atomic_load_acquire_int(&joyconn->player);
+      if (current && current != told)
+         iface->set_player(joyconn->connection, (unsigned)(current - 1));
+   }
 }
 
 /* No new reader goes in; returns once none is inside. */
 static void slot_retire(joypad_connection_t *joyconn)
 {
-   (void)retro_atomic_fetch_and_int(&joyconn->gate, ~CONNECTION_LIVE);
+   (void)retro_atomic_fetch_and_int(&joyconn->gate, ~(CONNECTION_LIVE | CONNECTION_IDLE));
 #ifdef HAVE_THREADS
    while (retro_atomic_load_acquire_int(&joyconn->gate))
    {
@@ -688,18 +709,15 @@ static joypad_connection_entry_t pad_map[] = {
    { 0, 0}
 };
 
-static bool joypad_is_end_of_list(joypad_connection_t *pad)
-{
-   return pad
-      && !pad->connected
-      && !pad->iface
-      &&  (pad->data == (void *)0xdeadbeef);
-}
-
 /* claimed: free, taken, or the list's end marker */
 #define SLOT_FREE  0
 #define SLOT_TAKEN 1
 #define SLOT_END   2
+
+static bool joypad_is_end_of_list(joypad_connection_t *pad)
+{
+   return retro_atomic_load_acquire_int(&pad->claimed) == SLOT_END;
+}
 
 static bool slot_claim(joypad_connection_t *joyconn)
 {
@@ -776,10 +794,6 @@ joypad_connection_t *pad_connection_init(unsigned pads)
       retro_atomic_int_init(&conn->gate, 0);
       retro_atomic_int_init(&conn->claimed, 0);
       retro_atomic_int_init(&conn->player, 0);
-
-      conn->connected            = false;
-      conn->iface                = NULL;
-      conn->data                 = NULL;
    }
 
    pad_connection_mark_end(&joyconn[pads]);
@@ -807,23 +821,22 @@ joypad_connection_entry_t *find_connection_entry(uint16_t vid, uint16_t pid, con
 {
    unsigned i;
    const bool has_name = name && *name;
-   size_t name_len     = strlen(name);
+   const bool wii = vid == VID_NINTENDO && pid == PID_NINTENDO_PRO;
+   const bool truncated = wii && has_name && strlen(name) < 19;
 
    for (i = 0; pad_map[i].name != NULL; i++)
    {
-      char *name_match = NULL;
+      if (pad_map[i].vid != vid || pad_map[i].pid != pid)
+         continue;
+
       /* The Wii Pro Controller and WiiU Pro controller have
        * the same VID/PID, so we have to use the
        * descriptor string to differentiate them. */
-      if (     pad_map[i].vid == VID_NINTENDO
-            && pad_map[i].pid == PID_NINTENDO_PRO
-            && pad_map[i].vid == vid
-            && pad_map[i].pid == pid)
+      if (wii)
       {
-         name_match = has_name
-            ? (char*)strstr(pad_map[i].name, name)
-            : NULL;
-         if (has_name && name_len < 19)
+         if (!has_name)
+            continue;
+         if (truncated)
          {
             /* Wii U: Argument 'name' may be truncated. This is not enough for a reliable name match! */
             RARCH_ERR("[Joypad] find_connection_entry(0x%04x,0x%04x): device name '%s' too short: assuming controller '%s'.\n",
@@ -840,7 +853,6 @@ joypad_connection_entry_t *find_connection_entry(uint16_t vid, uint16_t pid, con
        * chip does; any other on the id is read from its report
        * descriptor. With no name to go by, it is taken as before. */
       if (     pad_map[i].iface == &pad_connection_nesusb
-            && pad_map[i].vid == vid && pad_map[i].pid == pid
             && has_name
             && !string_is_equal(name, pad_map[i].name)
             && !joypad_connection_is_nes_clone_name(name))
@@ -860,8 +872,7 @@ joypad_connection_entry_t *find_connection_entry(uint16_t vid, uint16_t pid, con
                   "ShanWan")))
          continue;
 
-      if (name_match || (pad_map[i].vid == vid && pad_map[i].pid == pid))
-         return &pad_map[i];
+      return &pad_map[i];
    }
 
    return NULL;
@@ -883,16 +894,32 @@ static int joypad_to_slot(joypad_connection_t *haystack,
    return -1;
 }
 
-void legacy_pad_connection_pad_deregister(joypad_connection_t *pad_list, pad_connection_interface_t *iface, void *pad_data)
+static void slot_disconnect(joypad_connection_t *pad, unsigned slot,
+      pad_connection_interface_t *iface)
+{
+   slot_retire(pad);
+   input_autoconfigure_disconnect(slot,
+         iface && iface->get_name ? iface->get_name(pad->connection) : NULL);
+   if (iface && iface->multi_pad && iface->pad_deinit)
+      iface->pad_deinit(pad->connection);
+   slot_clear(pad);
+}
+
+static void legacy_pad_connection_pad_deregister(joypad_connection_t *pad_list,
+      pad_connection_interface_t *iface, void *pad_data)
 {
    int i;
    for (i = 0; !joypad_is_end_of_list(&pad_list[i]); i++)
    {
-      if (pad_list[i].connection == pad_data)
+      bool match;
+      if (!(retro_atomic_load_acquire_int(&pad_list[i].gate) & CONNECTION_LIVE)
+            || !pad_connection_acquire(&pad_list[i]))
+         continue;
+      match = pad_list[i].connection == pad_data;
+      pad_connection_release(&pad_list[i]);
+      if (match)
       {
-         slot_retire(&pad_list[i]);
-         input_autoconfigure_disconnect(i, iface ? iface->get_name(pad_data) : NULL);
-         slot_clear(&pad_list[i]);
+         slot_disconnect(&pad_list[i], i, iface);
          return;
       }
    }
@@ -909,20 +936,48 @@ void pad_connection_pad_deregister(joypad_connection_t *joyconn,
       return;
    }
 
+   if (!iface->joypad)
+      return;
    for (i = 0; i < iface->max_pad; i++)
    {
       int slot = joypad_to_slot(joyconn, iface->joypad(pad_data, i));
       if (slot >= 0)
-      {
-         slot_retire(&joyconn[slot]);
-         input_autoconfigure_disconnect(slot, iface->get_name(joyconn[slot].connection));
-         iface->pad_deinit(joyconn[slot].connection);
-         slot_clear(&joyconn[slot]);
-      }
+         slot_disconnect(&joyconn[slot], slot, iface);
    }
 }
 
-
+/* A caller-supplied slot is already claimed. On failure it remains
+ * available to the caller, while an automatic claim goes back. */
+static bool slot_bind(joypad_connection_t *list, pad_connection_interface_t *iface,
+      void *device_data, void *handle, input_device_driver_t *input_driver,
+      int index, int reserved)
+{
+   int slot = reserved == SLOT_AUTO
+      ? pad_connection_find_vacant_pad(list) : reserved;
+   joypad_connection_t *pad;
+   void *connection = device_data;
+   if (slot < 0)
+      return false;
+   pad = &list[slot];
+   if (iface->multi_pad)
+   {
+      connection = iface->pad_init(device_data, index, pad);
+      if (!connection)
+      {
+         if (reserved == SLOT_AUTO)
+            pad_connection_release_slot(pad);
+         return false;
+      }
+   }
+   pad->connection   = connection;
+   pad->data         = handle;
+   pad->iface        = iface;
+   pad->input_driver = input_driver;
+   slot_publish(pad);
+   RARCH_LOG("[Joypad] Connecting pad to slot %d.\n", slot);
+   input_pad_connect(slot, input_driver);
+   return true;
+}
 
 void pad_connection_pad_refresh(joypad_connection_t *joyconn,
       pad_connection_interface_t *iface,
@@ -933,7 +988,8 @@ void pad_connection_pad_refresh(joypad_connection_t *joyconn,
    int8_t state;
    joypad_connection_t *joypad;
 
-   if (!iface->multi_pad || iface->max_pad < 1)
+   if (!iface || !iface->multi_pad || iface->max_pad < 1
+         || !iface->status || !iface->pad_init)
       return;
 
    for (i = 0; i < iface->max_pad; i++)
@@ -944,29 +1000,16 @@ void pad_connection_pad_refresh(joypad_connection_t *joyconn,
          /* The pad slot is bound to a joypad
             that's no longer connected */
          case PAD_CONNECT_BOUND:
+            if (!iface->joypad)
+               break;
             joypad = iface->joypad(device_data, i);
             slot   = joypad_to_slot(joyconn, joypad);
-            slot_retire(joypad);
-            input_autoconfigure_disconnect(slot,
-                  iface->get_name(joypad->connection));
-
-            iface->pad_deinit(joypad->connection);
-            slot_clear(joypad);
+            if (slot >= 0)
+               slot_disconnect(joypad, slot, iface);
             break;
-            /* The joypad is connected but has not been bound */
          case PAD_CONNECT_READY:
-            if ((slot = pad_connection_find_vacant_pad(joyconn)) >= 0)
-            {
-               joypad               = &joyconn[slot];
-               joypad->connection   = iface->pad_init(device_data,
-                                      i, joypad);
-               joypad->data         = handle;
-               joypad->iface        = iface;
-               joypad->input_driver = input_driver;
-               joypad->connected    = true;
-               slot_publish(joypad);
-               input_pad_connect(slot, input_driver);
-            }
+            slot_bind(joyconn, iface, device_data, handle, input_driver,
+                  i, SLOT_AUTO);
             break;
          default:
 #ifndef NDEBUG
@@ -1001,58 +1044,34 @@ void pad_connection_pad_register(joypad_connection_t *joyconn,
       int status = iface->multi_pad
          ? iface->status(device_data, i)
          : PAD_CONNECT_READY;
-      if (status == PAD_CONNECT_READY)
-      {
-         void *connection = NULL;
-         int found_slot   = (slot == SLOT_AUTO)
-            ? pad_connection_find_vacant_pad(joyconn)
-            : slot;
-         if (found_slot < 0)
-            continue;
-         if (iface->multi_pad)
-            connection = iface->pad_init(device_data, i,
-                  &joyconn[found_slot]);
-         else
-            connection = device_data;
-
-         joyconn[found_slot].iface        = iface;
-         joyconn[found_slot].data         = handle;
-         joyconn[found_slot].connection   = connection;
-         joyconn[found_slot].input_driver = input_driver;
-         joyconn[found_slot].connected    = true;
-         slot_publish(&joyconn[found_slot]);
-
-         RARCH_LOG("[Joypad] Connecting pad to slot %d.\n", found_slot);
-         input_pad_connect(found_slot, input_driver);
-      }
+      /* A reservation belongs to just the first successful port. */
+      if (status == PAD_CONNECT_READY
+            && slot_bind(joyconn, iface, device_data, handle, input_driver,
+               i, slot))
+         slot = SLOT_AUTO;
    }
 }
 
-int32_t pad_connection_pad_init_entry(joypad_connection_t *joyconn,
+static int32_t pad_connection_start(joypad_connection_t *joyconn,
       joypad_connection_entry_t *entry,
       void *data, hid_driver_t *driver)
 {
-   joypad_connection_t *conn = NULL;
+   joypad_connection_t *conn;
    int pad  = pad_connection_find_vacant_pad(joyconn);
-   int told = -1; /* the player its pad was given; -1 for none to give */
 
    if (pad < 0)
       return -1;
-   /* Another program reads it and stands in for it (Steam Input) */
-   if (entry && input_device_ignored(entry->vid, entry->pid))
-      return -1;
-
-   if (!(conn = &joyconn[pad]))
-      return -1;
+   conn = &joyconn[pad];
 
    if (entry)
    {
-      conn->iface      = entry->iface;
-      conn->connection = conn->iface->init(data, pad, driver);
-      if (conn->connection && conn->iface->set_player)
-         told = retro_atomic_load_acquire_int(&conn->player);
-      if (told > 0)
-         conn->iface->set_player(conn->connection, (unsigned)(told - 1));
+      conn->connection = entry->iface->init(data, pad, driver);
+      if (!conn->connection)
+      {
+         pad_connection_release_slot(conn);
+         return -1;
+      }
+      conn->iface = entry->iface;
    }
    else
    {
@@ -1062,28 +1081,27 @@ int32_t pad_connection_pad_init_entry(joypad_connection_t *joyconn,
       conn->iface      = NULL;
    }
    conn->data          = data;
-   conn->connected     = true;
    slot_publish(conn);
-   /* told while it started, before the frontend could reach it */
-   if (     told >= 0
-         && retro_atomic_load_acquire_int(&conn->player) != told)
-   {
-      told = retro_atomic_load_acquire_int(&conn->player);
-      if (told)
-         conn->iface->set_player(conn->connection, (unsigned)(told - 1));
-   }
-
    return pad;
+}
+
+int32_t pad_connection_pad_init_entry(joypad_connection_t *joyconn,
+      joypad_connection_entry_t *entry,
+      void *data, hid_driver_t *driver)
+{
+   if (entry && input_device_ignored(entry->vid, entry->pid))
+      return -1;
+   return pad_connection_start(joyconn, entry, data, driver);
 }
 
 int32_t pad_connection_pad_init(joypad_connection_t *joyconn,
    const char *name, uint16_t vid, uint16_t pid,
    void *data, hid_driver_t *driver)
 {
-   joypad_connection_entry_t *entry = find_connection_entry(vid, pid, name);
    if (input_device_ignored(vid, pid))
       return -1;
-   return pad_connection_pad_init_entry(joyconn, entry, data, driver);
+   return pad_connection_start(joyconn, find_connection_entry(vid, pid, name),
+         data, driver);
 }
 
 void pad_connection_pad_deinit(joypad_connection_t *joyconn,
@@ -1096,19 +1114,17 @@ void pad_connection_pad_deinit(joypad_connection_t *joyconn,
 
    if (joyconn->iface)
    {
-      joyconn->iface->set_rumble(joyconn->connection,
-            RETRO_RUMBLE_STRONG, 0);
-      joyconn->iface->set_rumble(joyconn->connection,
-            RETRO_RUMBLE_WEAK, 0);
+      if (joyconn->iface->set_rumble)
+      {
+         joyconn->iface->set_rumble(joyconn->connection, RETRO_RUMBLE_STRONG, 0);
+         joyconn->iface->set_rumble(joyconn->connection, RETRO_RUMBLE_WEAK, 0);
+      }
 
       if (joyconn->iface->deinit)
          joyconn->iface->deinit(joyconn->connection);
    }
 
-   joyconn->iface      = NULL;
-   joyconn->connected  = false;
-   joyconn->connection = NULL;
-   pad_connection_release_slot(joyconn);
+   slot_clear(joyconn);
 }
 
 void pad_connection_packet(joypad_connection_t *joyconn, uint32_t pad,
@@ -1125,12 +1141,10 @@ void pad_connection_packet(joypad_connection_t *joyconn, uint32_t pad,
 
 void pad_connection_idle(joypad_connection_t *joyconn)
 {
-   /* most handlers have none: no gate taken for them. The interface
-    * is static and checked again under the gate. */
-   const pad_connection_interface_t *iface;
+   /* Skip the reader claim for pads without idle work. A replacement
+    * may have arrived since this hint, so recheck under the gate. */
    if (     !joyconn
-         || !(iface = joyconn->iface)
-         || !iface->idle
+         || !(retro_atomic_load_acquire_int(&joyconn->gate) & CONNECTION_IDLE)
          || !pad_connection_acquire(joyconn))
       return;
    if (     joyconn->connection

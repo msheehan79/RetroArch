@@ -23,6 +23,198 @@ int64_t filestream_read_file(const char *path, void **data, int64_t *len)
 bool path_is_valid(const char *path) { (void)path; return true; }
 void RARCH_ERR(const char *fmt, ...) { (void)fmt; errors++; }
 
+static char made_dir[PATH_MAX_LENGTH];
+static char written_path[PATH_MAX_LENGTH];
+static char written[512];
+static bool mkdir_works = true;
+
+bool path_is_directory(const char *path) { (void)path; return false; }
+bool path_mkdir(const char *dir)
+{
+   strlcpy(made_dir, dir, sizeof(made_dir));
+   return mkdir_works;
+}
+
+bool filestream_write_file(const char *path, const void *data, int64_t size)
+{
+   strlcpy(written_path, path, sizeof(written_path));
+   if (size < 0 || size >= (int64_t)sizeof(written))
+      return false;
+   memcpy(written, data, (size_t)size);
+   written[size] = '\0';
+   return true;
+}
+
+void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
+
+/* The info list: one core, or none when no info file was found */
+static core_info_t info_entry;
+static bool info_present;
+
+bool core_info_find(const char *core_path, core_info_t **core_info)
+{
+   (void)core_path;
+   if (!info_present)
+      return false;
+   *core_info = &info_entry;
+   return true;
+}
+
+/* As core_info.c has it: the name without extension or platform suffix */
+size_t core_info_get_file_id(const char *core_filename, char *s, size_t len)
+{
+   char *last;
+   size_t _len;
+   if (!core_filename || !*core_filename)
+      return 0;
+   _len = fill_pathname(s, core_filename, "", len);
+   if ((last = strrchr(s, '_')) && strcmp(last, "_libretro"))
+   {
+      *last = '\0';
+      _len  = last - s;
+   }
+   return _len;
+}
+
+/* Is the log for @content under @core the file @expected in "logs"?
+ * @expected NULL: there is to be no log. */
+static bool log_path_is(const char *content, const char *core,
+      bool per_core, const char *expected)
+{
+   bool ret;
+   char *c;
+   runtime_log_t *log = runtime_log_init(content, core, "logs", "", per_core);
+   if (!log)
+      return !expected;
+   for (c = log->path; *c; c++)
+      if (*c == '\\')
+         *c = '/';
+   ret = expected && !strcmp(log->path, expected);
+   if (!ret)
+      fprintf(stderr, "log path: %s\n", log->path);
+   free(log);
+   return ret;
+}
+
+static void test_log_path(void)
+{
+   static char name[] = "Gambatte";
+   fixture = "{}";
+
+   info_present         = true;
+   info_entry.core_name = name;
+   CHECK_SLOT(log_path_is("roms/game.gb", "cores/gambatte_libretro.so",
+         true, "logs/Gambatte/game.lrtl"));
+   CHECK_SLOT(log_path_is("roms/game.gb", "cores/gambatte_libretro.so",
+         false, "logs/game.lrtl"));
+
+   /* An info file that names no core */
+   info_entry.core_name = NULL;
+   CHECK_SLOT(log_path_is("roms/game.gb", "cores/gambatte_libretro.so",
+         true, "logs/gambatte_libretro/game.lrtl"));
+
+   /* No info file at all */
+   info_present = false;
+   CHECK_SLOT(log_path_is("roms/game.gb", "cores/gambatte_libretro.so",
+         true, "logs/gambatte_libretro/game.lrtl"));
+   CHECK_SLOT(log_path_is("roms/game.gb", "cores/gambatte_libretro_android.so",
+         true, "logs/gambatte_libretro/game.lrtl"));
+   CHECK_SLOT(log_path_is("roms/game.gb", "cores/gambatte_libretro.so",
+         false, "logs/game.lrtl"));
+   /* This core's content is named by its directory */
+   CHECK_SLOT(log_path_is("roms/id1/pak0.pak", "cores/tyrquake_libretro.so",
+         false, "logs/id1.lrtl"));
+
+   CHECK_SLOT(log_path_is("roms/game.gb", "", true, NULL));
+   CHECK_SLOT(log_path_is("roms/game.gb", "builtin", true, NULL));
+   CHECK_SLOT(log_path_is("roms/game.gb", "DETECT", true, NULL));
+   CHECK_SLOT(log_path_is(NULL, "cores/gambatte_libretro.so", true, NULL));
+
+   /* Contentless: the core names the log */
+   info_present         = true;
+   info_entry.core_name = name;
+   CHECK_SLOT(log_path_is(NULL, "cores/gambatte_libretro.so", true, NULL));
+   info_entry.flags     = CORE_INFO_FLAG_SUPPORTS_NO_GAME;
+   CHECK_SLOT(log_path_is(NULL, "cores/gambatte_libretro.so",
+         true, "logs/Gambatte/Gambatte.lrtl"));
+   info_entry.flags     = 0;
+}
+
+static void test_log_limits(void)
+{
+   char content[400];
+   runtime_log_t *log;
+   const char *base;
+
+   /* The playlist directory's own "logs" when none is set */
+   log = runtime_log_init("game.gb", "gambatte_libretro.so", "", "lists", false);
+   CHECK_SLOT(log && !strncmp(log->path, "lists", 5)
+         && !strcmp(path_basename(log->path), "game.lrtl")
+         && strstr(log->path, "logs"));
+   free(log);
+
+   /* A file name stays within what file systems take */
+   memset(content, 'a', sizeof(content));
+   content[sizeof(content) - 1] = '\0';
+   log  = runtime_log_init(content, "gambatte_libretro.so", "logs", "", false);
+   base = log ? path_basename(log->path) : "";
+   CHECK_SLOT(strlen(base) == NAME_MAX_LENGTH - 1);
+   free(log);
+}
+
+static void test_log_save(void)
+{
+   runtime_log_t log;
+   memset(&log, 0, sizeof(log));
+   strcpy(log.path, "logs/Gambatte/game.lrtl");
+   log.runtime.hours      = 123;
+   log.runtime.minutes    = 4;
+   log.runtime.seconds    = 5;
+   log.last_played.year   = 2026;
+   log.last_played.month  = 1;
+   log.last_played.day    = 2;
+   log.last_played.hour   = 3;
+   log.last_played.minute = 4;
+   log.last_played.second = 5;
+   log.play_count         = 7;
+   log.state_slot         = UINT_MAX;
+
+   runtime_log_save(&log);
+   CHECK_SLOT(!strcmp(made_dir, "logs/Gambatte/"));
+   CHECK_SLOT(!strcmp(written_path, "logs/Gambatte/game.lrtl"));
+   CHECK_SLOT(!strcmp(written,
+         "{\n"
+         "  \"version\": \"1.0\",\n"
+         "  \"runtime\": \"123:04:05\",\n"
+         "  \"last_played\": \"2026-01-02 03:04:05\",\n"
+         "  \"play_count\": \"7\",\n"
+         "  \"state_slot\": \"4294967295\"\n"
+         "}\n"));
+
+   /* What was written reads back */
+   fixture = written;
+   memset(&log.runtime, 0, sizeof(log.runtime));
+   log.play_count = 0;
+   runtime_log_read_file(&log);
+   CHECK_SLOT(log.runtime.hours == 123 && log.runtime.seconds == 5
+         && log.play_count == 7 && log.state_slot == UINT_MAX);
+
+   /* Every field at its widest still fits */
+   memset(&log.runtime,     0xff, sizeof(log.runtime));
+   memset(&log.last_played, 0xff, sizeof(log.last_played));
+   log.play_count = UINT_MAX;
+   *written       = '\0';
+   runtime_log_save(&log);
+   CHECK_SLOT(strstr(written, "\"state_slot\": \"4294967295\"\n}\n") != NULL);
+
+   /* No directory: nothing is written, and the path is whole */
+   mkdir_works   = false;
+   *written_path = '\0';
+   runtime_log_save(&log);
+   CHECK_SLOT(!*written_path && !strcmp(log.path, "logs/Gambatte/game.lrtl"));
+   mkdir_works   = true;
+}
+
 int main(void)
 {
    runtime_log_t log;
@@ -94,6 +286,12 @@ int main(void)
          "\"2026-11-26 13:38:05 and a great deal more text after it\"}";
    runtime_log_read_file(&log);
    CHECK_SLOT(errors > 0 && log.runtime.hours == 12);
+
+   errors = 0;
+   test_log_path();
+   test_log_limits();
+   CHECK_SLOT(errors == 0);
+   test_log_save();
 
    puts(failures ? "runtime state-slot failures" : "runtime state-slot tests passed");
    return failures ? 1 : 0;

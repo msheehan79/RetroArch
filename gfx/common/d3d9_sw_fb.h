@@ -27,6 +27,7 @@
 #include <libretro.h>
 
 #include "../video_driver.h"
+#include "../gfx_instrument.h"
 
 #if defined(_WIN32) && !defined(_XBOX)
 #include <malloc.h>
@@ -197,7 +198,7 @@ static INLINE void d3d9_sw_fb_settle(d3d9_sw_fb_t *fb, const void *frame,
 {
    unsigned y;
    size_t row, tex_row, tex_h, span, lend_row, off;
-   bool in_loan, move, clear;
+   bool in_loan, move, clear, loan_only;
    const uint8_t *src = (const uint8_t*)frame;
    uint8_t       *bits;
 
@@ -236,11 +237,14 @@ static INLINE void d3d9_sw_fb_settle(d3d9_sw_fb_t *fb, const void *frame,
    clear   = move
       || last_dims != VIDEO_SCALE_PACK(width, height)
       || fb->dims  != VIDEO_SCALE_PACK(width, height);
+   /* With the texture's last frame of this size, past the loan is
+    * clear already */
+   loan_only = in_loan && last_dims == VIDEO_SCALE_PACK(width, height);
 
    /* Anything past the loan is written under a lock of the whole
-    * texture, which then goes up whole: a new size, a window, a frame
-    * at another pitch - not the frame after frame of a steady core */
-   if (!in_loan || clear)
+    * texture, which then goes up whole: a new size, a frame at another
+    * pitch - not the frame after frame of a steady core, cropped or not */
+   if (!in_loan || (clear && !loan_only))
    {
       D3DLOCKED_RECT lr;
       d3d9_tex_unlock(fb->tex, 0, false);
@@ -273,6 +277,11 @@ static INLINE void d3d9_sw_fb_settle(d3d9_sw_fb_t *fb, const void *frame,
 
    if (clear)
    {
+      if (loan_only)
+      {
+         tex_row = lend_row;
+         tex_h   = VIDEO_SCALE_H(fb->dims);
+      }
       if (row < tex_row)
          for (y = 0; y < height; y++)
             memset(bits + (size_t)y * fb->pitch + row, 0, tex_row - row);
@@ -325,10 +334,19 @@ static INLINE const uint8_t *d3d9_sw_fb_src_begin(d3d9_sw_fb_t *fb, const void *
 {
    D3DLOCKED_RECT lr;
 
-   if (!fb || !fb->frame_tex || (const uint8_t*)frame != fb->frame)
-      return (const uint8_t*)frame;
-   if (fb->frame_tex == dst)
+   if (!frame)
       return NULL;
+   if (!fb || !fb->frame_tex || (const uint8_t*)frame != fb->frame)
+   {
+      GFX_INSTR_INC(GFX_INSTR_FRAME_COPY_HOST);
+      return (const uint8_t*)frame;
+   }
+   if (fb->frame_tex == dst)
+   {
+      GFX_INSTR_INC(GFX_INSTR_FRAME_LENT_WINDOW);
+      return NULL;
+   }
+   GFX_INSTR_INC(GFX_INSTR_FRAME_COPY_HOST);
    lr.pBits = NULL;
    if (FAILED(d3d9_tex_lock(fb->frame_tex, 0, &lr, NULL,
                D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK)) || !lr.pBits)
@@ -385,7 +403,7 @@ static INLINE void d3d9_sw_fb_release(d3d9_sw_fb_t *fb, LPDIRECT3DTEXTURE9 tex)
          fb->frame_tex = NULL;
       }
    }
-   IDirect3DTexture9_Release(tex);
+   d3d9_tex_release(tex);
 }
 
 static INLINE void d3d9_sw_fb_collect(d3d9_sw_fb_t *fb)
@@ -402,7 +420,7 @@ static INLINE void d3d9_sw_fb_collect(d3d9_sw_fb_t *fb)
          fb->frame     = NULL;
          fb->frame_tex = NULL;
       }
-      IDirect3DTexture9_Release(fb->parked[i]);
+      d3d9_tex_release(fb->parked[i]);
       fb->parked[i] = NULL;
    }
 }

@@ -76,7 +76,6 @@ static INLINE void sdl_tex_zero(sdl2_tex_t *t)
 
    t->tex = NULL;
    t->dims  = 0;
-   t->pitch = 0;
 }
 
 /* Brings the OSD font's texture up to its atlas: made at the atlas's
@@ -343,13 +342,14 @@ static void sdl_refresh_viewport(sdl2_video_t *vid)
    sdl_refresh_renderer(vid);
 }
 
+/* Source pitch belongs to the upload. SDL owns the texture stride. */
 static void sdl_refresh_input_size(sdl2_video_t *vid, bool menu, bool rgb32,
-      unsigned dims, unsigned pitch)
+      unsigned dims)
 {
    sdl2_tex_t *target = menu ? &vid->menu : &vid->frame;
 
    if (!target->tex || target->dims != dims
-       || target->rgb32 != rgb32 || target->pitch != pitch)
+       || target->rgb32 != rgb32)
    {
       unsigned format;
 
@@ -379,7 +379,6 @@ static void sdl_refresh_input_size(sdl2_video_t *vid, bool menu, bool rgb32,
          SDL_SetTextureBlendMode(target->tex, SDL_BLENDMODE_BLEND);
 
       target->dims  = dims;
-      target->pitch = pitch;
       target->rgb32 = rgb32;
 
       /* If target is menu, do not override 'active'
@@ -1155,7 +1154,6 @@ static bool sdl2_sw_lend_take(sdl2_video_t *vid, const void **frame,
          && *pitch == vid->sw_lend.pitch)
    {
       sdl2_sw_lend_close(vid, true);
-      vid->frame.pitch = *pitch;
       return true;
    }
    if (held)
@@ -1220,8 +1218,8 @@ static bool sdl2_get_current_software_framebuffer(void *data,
          vid->sw_lend.scratch      = tmp;
          vid->sw_lend.scratch_size = size;
       }
-      sdl_refresh_input_size(vid, false, vid->video.rgb32, dims,
-            (unsigned)tight);
+      vid->frame_held.held_src = NULL;
+      sdl_refresh_input_size(vid, false, vid->video.rgb32, dims);
       if (     !vid->frame.tex
             || SDL_LockTexture(vid->frame.tex, NULL, &pixels, &pitch) != 0)
          return false;
@@ -1286,13 +1284,14 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
       /* Kept for the viewport readback to draw again */
       unsigned i;
       vid->views.map    = video_info->views;
-      vid->views.layout = video_info->views_layout;
+      video_views_layout_copy(&vid->views.layout, &video_info->views_layout);
       vid->views.dims   = video_info->dims;
       vid->views.blend  = views_blend;
       for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
          vid->views.drawn[i] = view_chains[i];
       vid->views.picks  = view_picks;
       SDL_RenderClear(vid->renderer);
+      vid->frame_held.held_src = NULL;
       if (frame)
       {
          sdl2_views_write(vid, &video_info->views, view_chains, frame,
@@ -1308,10 +1307,15 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
       if (frame)
       {
          SDL_RenderClear(vid->renderer);
-         if (!in_place)
+         if (in_place)
+            vid->frame_held.held_src = NULL;
+         else if (!vid->frame.tex || !video_frame_held_is(&vid->frame_held,
+                  frame, dims, pitch, video_info))
          {
-            sdl_refresh_input_size(vid, false, vid->video.rgb32, dims, pitch);
-            SDL_UpdateTexture(vid->frame.tex, NULL, frame, pitch);
+            sdl_refresh_input_size(vid, false, vid->video.rgb32, dims);
+            video_frame_held_set(&vid->frame_held,
+                  SDL_UpdateTexture(vid->frame.tex, NULL, frame, pitch) == 0
+                  ? frame : NULL, dims, pitch, video_info);
          }
       }
 
@@ -1719,18 +1723,22 @@ static bool sdl2_capture_viewport(sdl2_video_t *vid, uint8_t *buffer,
    if (!bgrx)
    {
       unsigned y, h = VIDEO_SCALE_H(vid->vp.dims);
-      uint8_t *tmp  = (uint8_t*)malloc((size_t)pitch);
-      if (!tmp)
-         return false;
+      uint8_t tmp[256];
       for (y = 0; y < h / 2; y++)
       {
          uint8_t *a = buffer + (size_t)y * pitch;
          uint8_t *b = buffer + (size_t)(h - 1 - y) * pitch;
-         memcpy(tmp, a, pitch);
-         memcpy(a, b, pitch);
-         memcpy(b, tmp, pitch);
+         size_t x;
+         for (x = 0; x < (size_t)pitch; x += sizeof(tmp))
+         {
+            size_t n = (size_t)pitch - x;
+            if (n > sizeof(tmp))
+               n = sizeof(tmp);
+            memcpy(tmp, a + x, n);
+            memcpy(a + x, b + x, n);
+            memcpy(b + x, tmp, n);
+         }
       }
-      free(tmp);
    }
 
    return true;
@@ -1800,9 +1808,9 @@ static void sdl2_poke_set_texture_frame(void *data,
       if (borrowed)
          return;
    }
-   sdl_refresh_input_size(vid, true, rgb32, dims,
-         VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2));
-   SDL_UpdateTexture(vid->menu.tex, NULL, frame, (int)vid->menu.pitch);
+   sdl_refresh_input_size(vid, true, rgb32, dims);
+   SDL_UpdateTexture(vid->menu.tex, NULL, frame,
+         (int)VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2));
 }
 
 static void sdl2_poke_texture_enable(void *data,
@@ -1951,6 +1959,14 @@ static enum video_texture_update sdl2_update_texture(void *video_data,
 }
 #endif
 
+/* On the wrapper's thread, of the frame its texture still holds */
+static bool sdl2_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   *bottom_up = !bgrx;
+   return sdl2_capture_viewport((sdl2_video_t*)data, buffer, bgrx);
+}
+
 static video_poke_interface_t sdl2_video_poke_interface = {
    sdl2_get_flags,
 #if SDL_VERSION_ATLEAST(2, 0, 18)
@@ -2025,7 +2041,7 @@ static video_poke_interface_t sdl2_video_poke_interface = {
    NULL, /* get_device */
    NULL, /* import_texture */
    NULL, /* get_last_present_sync */
-   NULL, /* record_read */
+   sdl2_record_read,
    NULL, /* import_movie_frame */
    sdl2_get_menu_framebuffer,
 #ifdef HAVE_THREADS

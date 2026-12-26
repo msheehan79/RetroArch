@@ -23,11 +23,12 @@
 #include <math.h>
 
 #include <retro_inline.h>
+#include "../common/video_mvp.h"
 #include <retro_math.h>
 #include <encodings/utf.h>
 #include <formats/image.h>
 #include <string/stdstring.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -56,6 +57,7 @@
 #include <rthreads/retro_eventcount.h>
 #include "../video_thread_wrapper.h"
 #endif
+#include "../video_frame_held.h"
 #include "../display_servers/dispserv_ps3.h"
 #if defined(HAVE_SYSUTILS) && defined(__PSL1GHT__)
 #include "../../frontend/drivers/platform_ps3.h"
@@ -199,6 +201,12 @@ typedef struct
    u8 menu_mem_view_block;
    /* Blocks in use: none without the threaded wrapper */
    u8 frame_mem_count;
+   /* The size of the frame texture last lent to the core, and of one it
+    * pushed a part of: not lent again (VIDEO_SCALE_PACK) */
+   unsigned lent_dims;
+   unsigned lent_declined_dims;
+   /* The frame texture[tex_index] holds, for its redraws */
+   video_frame_held_t frame_held;
    /* Textures with upload slots lent: each frame then ends on a fence */
    unsigned lend_textures;
    /* Sampled by a quad drawn with no texture: solid colour */
@@ -224,7 +232,8 @@ typedef struct
    rsxFragmentProgram *fpo[RSX_MAX_SHADERS];
    u32 *fp_buffer[RSX_MAX_SHADERS];
    u32 fp_offset[RSX_MAX_SHADERS];
-   math_matrix_4x4 mvp, mvp_no_rot;
+   math_matrix_4x4 mvp_rotated, mvp_no_rot;
+   math_matrix_4x4 *mvp;
    const shader_backend_t* shader;
    void* shader_data;
    void* renderchain_data;
@@ -243,8 +252,6 @@ typedef struct
    /* overlay[].texture are the overlay pack's (load_textures) */
    bool overlay_borrowed;
 #endif
-
-   unsigned rotation;
 
    u16 width;
    u16 height;
@@ -1431,7 +1438,13 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    /* A frame drawn into this texture, lent, is there already */
    if ((const void*)texture->data != frame)
    {
-      if (row == pitch)
+      /* A part of it: each row lands at or before where it is read */
+      if (     (const u8*)frame >  (const u8*)texture->data
+            && (const u8*)frame <  (const u8*)texture->data + texture->size)
+         for (y = 0; y < height; y++)
+            memmove((u8*)texture->data + y * pitch,
+                  (const u8*)frame + y * pitch, row);
+      else if (row == pitch)
          memcpy(texture->data, frame, height * pitch);
       else
          for (y = 0; y < height; y++)
@@ -1478,35 +1491,13 @@ static void rsx_frame_mem_view(rsx_t *gcm, rsx_texture_t *view, int block,
          gcm->smooth ? TEXTURE_FILTER_LINEAR : TEXTURE_FILTER_NEAREST);
 }
 
-static void rsx_set_projection(rsx_t *rsx,
-      struct video_ortho *ortho, bool allow_rotate)
+static void rsx_update_rotation(rsx_t *rsx, unsigned rotation)
 {
-   static math_matrix_4x4 rot     = {
-      { 0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   float radians, cosine, sine;
-
-   /* Calculate projection. */
-   matrix_4x4_ortho(rsx->mvp_no_rot, ortho->left, ortho->right,
-         ortho->bottom, ortho->top, ortho->znear, ortho->zfar);
-
-   if (!allow_rotate)
-   {
-      rsx->mvp             = rsx->mvp_no_rot;
-      return;
-   }
-
-   radians                 = M_PI * rsx->rotation / 180.0f;
-   cosine                  = cosf(radians);
-   sine                    = sinf(radians);
-   MAT_ELEM_4X4(rot, 0, 0) = cosine;
-   MAT_ELEM_4X4(rot, 0, 1) = -sine;
-   MAT_ELEM_4X4(rot, 1, 0) = sine;
-   MAT_ELEM_4X4(rot, 1, 1) = cosine;
-   matrix_4x4_multiply(rsx->mvp, rot, rsx->mvp_no_rot);
+   float cosine, sine;
+   video_mvp_quarter_turn(rotation, &cosine, &sine);
+   video_mvp_affine(rsx->mvp_rotated.data, rsx->mvp_no_rot.data,
+         cosine, -sine, sine, cosine, 0, 0, 0);
+   rsx->mvp = &rsx->mvp_rotated;
 }
 
 static void rsx_set_viewport(void *data, unsigned dims,
@@ -1514,7 +1505,6 @@ static void rsx_set_viewport(void *data, unsigned dims,
 {
    int i;
    rsx_viewport_t vp;
-   struct video_ortho ortho  = {0, 1, 0, 1, -1, 1};
    rsx_t *rsx                = (rsx_t*)data;
 
    rsx->vp.full_dims          = dims;
@@ -1547,7 +1537,7 @@ static void rsx_set_viewport(void *data, unsigned dims,
          VIDEO_POS_Y(vp.pos), VIDEO_SCALE_W(vp.dims),
          VIDEO_SCALE_H(vp.dims));
 
-   rsx_set_projection(rsx, &ortho, allow_rotate);
+   rsx->mvp = allow_rotate ? &rsx->mvp_rotated : &rsx->mvp_no_rot;
 }
 
 static const gfx_ctx_driver_t* rsx_get_context(rsx_t* rsx)
@@ -1940,6 +1930,8 @@ static void* rsx_init(const video_info_t* video)
       return NULL;
 
    memset(rsx, 0, sizeof(rsx_t));
+   video_mvp_unit(rsx->mvp_no_rot.data, 0);
+   rsx_update_rotation(rsx, 0);
 
    if (!(rsx->context = rsx_init_screen(rsx)))
       goto error;
@@ -2570,7 +2562,7 @@ static void rsx_draw_vertices(rsx_t* rsx)
          rsx->col_offset[RSX_SHADER_MENU], sizeof(rsx_vertex_t), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
 
    rsxLoadVertexProgram(rsx->context, rsx->vpo[RSX_SHADER_MENU], rsx->vp_ucode[RSX_SHADER_MENU]);
-   rsxSetVertexProgramParameter(rsx->context, rsx->vpo[RSX_SHADER_MENU], rsx->proj_matrix[RSX_SHADER_MENU], (float *)&rsx->mvp);
+   rsxSetVertexProgramParameter(rsx->context, rsx->vpo[RSX_SHADER_MENU], rsx->proj_matrix[RSX_SHADER_MENU], rsx->mvp->data);
    rsxLoadFragmentProgramLocation(rsx->context, rsx->fpo[RSX_SHADER_MENU], rsx->fp_offset[RSX_SHADER_MENU], GCM_LOCATION_RSX);
 
    rsxClearSurface(rsx->context, GCM_CLEAR_Z);
@@ -3083,6 +3075,8 @@ static bool rsx_get_current_software_framebuffer(void *data,
    if (     !gcm || !fb || !fb->width || !fb->height
          || gcm->hw_render || gcm->video_info.is_threaded)
       return false;
+   if (gcm->lent_declined_dims == VIDEO_SCALE_PACK(fb->width, fb->height))
+      return false;
    pitch = (size_t)fb->width * (gcm->rgb32 ? 4 : 2);
    t     = &gcm->texture[(gcm->tex_index + 1) % RSX_MAX_TEXTURES];
    if (!t->data || pitch * fb->height > t->size)
@@ -3090,6 +3084,7 @@ static bool rsx_get_current_software_framebuffer(void *data,
    done  = *(volatile u32*)gcmGetLabelAddress(RSX_FRAME_LABEL);
    if ((int32_t)(done - t->fence) < 0)
       return false;
+   gcm->lent_dims   = VIDEO_SCALE_PACK(fb->width, fb->height);
    fb->data         = t->data;
    fb->pitch        = pitch;
    fb->format       = gcm->rgb32
@@ -3224,10 +3219,29 @@ static bool rsx_frame(void* data, const void* frame,
             gcm->frame_mem_view_block);
       draw = true;
    }
+   else if (!gcm->hw_render && video_frame_held_is(&gcm->frame_held,
+            frame, dims, pitch, video_info))
+   {
+      /* The filter may have changed under the menu */
+      rsx_texture_describe(&gcm->texture[gcm->tex_index], width, height,
+            pitch, gcm->rgb32, false, gcm->smooth
+            ? TEXTURE_FILTER_LINEAR
+            : TEXTURE_FILTER_NEAREST);
+      rsx_set_texture(gcm, &gcm->texture[gcm->tex_index]);
+      rsx_draw_vertices(gcm);
+      rsx_fence_frame_texture(gcm, &gcm->texture[gcm->tex_index]);
+      draw = true;
+   }
    else if (frame && width && height)
    {
       /* A failed load leaves the last good frame the cached one */
       unsigned next   = (gcm->tex_index + 1) % RSX_MAX_TEXTURES;
+      const u8 *lent  = (const u8*)gcm->texture[next].data;
+      /* A part of the texture the core was lent is moved by reading it
+       * back from RSX memory, slowly: not lent at that size again */
+      if (     lent && (const u8*)frame > lent
+            && (const u8*)frame < lent + gcm->texture[next].size)
+         gcm->lent_declined_dims = gcm->lent_dims;
       if (rsx_load_texture_data(gcm,
             &gcm->texture[next],
             frame, width, height, pitch, gcm->rgb32, false,
@@ -3237,6 +3251,7 @@ static bool rsx_frame(void* data, const void* frame,
       {
          gcm->tex_index            = next;
          gcm->frame_mem_view_block = 0;
+         video_frame_held_set(&gcm->frame_held, frame, dims, pitch, video_info);
          /* TODO/FIXME - pipeline ID being used here is RSX_SHADER_MENU,
           * shouldn't this be RSX_SHADER_STOCK_BLEND instead? */
          rsx_set_texture(gcm, &gcm->texture[gcm->tex_index]);
@@ -3454,14 +3469,12 @@ static void rsx_set_texture_enable(void* data, bool state, bool full_screen)
 static void rsx_set_rotation(void* data, unsigned rotation)
 {
    rsx_t* gcm               = (rsx_t*)data;
-   struct video_ortho ortho = {0, 1, 0, 1, -1, 1};
 
    if (!gcm)
       return;
 
-   gcm->rotation            = 90 * rotation;
-   gcm->should_resize       = true;
-   rsx_set_projection(gcm, &ortho, true);
+   gcm->should_resize = true;
+   rsx_update_rotation(gcm, rotation);
 }
 
 static void rsx_set_filtering(void* data, unsigned index, bool smooth, bool ctx_scaling)

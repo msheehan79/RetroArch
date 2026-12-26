@@ -39,12 +39,12 @@ static void *dummy_init(const struct record_params *params)
    (void)params;
    return NULL;
 }
-const record_driver_t record_metal = {dummy_init,NULL,NULL,NULL,NULL,"metal", NULL};
-const record_driver_t record_nvenc = {dummy_init,NULL,NULL,NULL,NULL,"nvenc", NULL};
-const record_driver_t record_mediacodec = {dummy_init,NULL,NULL,NULL,NULL,"mediacodec", NULL};
-static const record_driver_t ffmpeg = {dummy_init,NULL,NULL,NULL,NULL,"ffmpeg", NULL};
-static const record_driver_t avf = {dummy_init,NULL,NULL,NULL,NULL,"avfoundation", NULL};
-static const record_driver_t wav = {dummy_init,NULL,NULL,NULL,NULL,"wav", NULL};
+const record_driver_t record_metal = {dummy_init,NULL,NULL,NULL,NULL,"metal", NULL, NULL, NULL};
+const record_driver_t record_nvenc = {dummy_init,NULL,NULL,NULL,NULL,"nvenc", NULL, NULL, NULL};
+const record_driver_t record_mediacodec = {dummy_init,NULL,NULL,NULL,NULL,"mediacodec", NULL, NULL, NULL};
+static const record_driver_t ffmpeg = {dummy_init,NULL,NULL,NULL,NULL,"ffmpeg", NULL, NULL, NULL};
+static const record_driver_t avf = {dummy_init,NULL,NULL,NULL,NULL,"avfoundation", NULL, NULL, NULL};
+static const record_driver_t wav = {dummy_init,NULL,NULL,NULL,NULL,"wav", NULL, NULL, NULL};
 const record_driver_t *record_drivers[] = {
    &record_metal,&record_nvenc,&record_mediacodec,&ffmpeg,&avf,&wav,NULL
 };
@@ -83,6 +83,14 @@ static float recalc_step_based_on_length_of_action(rarch_setting_t *setting)
 #undef MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM
 #define MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,label,type,empty) \
    ((void)(list),(void)(type),(void)(empty),add_row(label))
+/* This fixture records enum IDs without constructing a row array. */
+static void menu_displaylist_reserve_settings_rows(
+      menu_rows_t *list, unsigned remaining, bool allow_wide)
+{
+   (void)list;
+   (void)remaining;
+   (void)allow_wide;
+}
 static bool picker_row(menu_rows_t *list, enum msg_hash_enums id)
 {
    assert(0 && "unexpected color picker on recording page");
@@ -111,11 +119,11 @@ static void check_native(const char *ident, bool streaming)
    assert(has_row(MENU_ENUM_LABEL_VIDEO_GPU_RECORD));
    assert(has_row(MENU_ENUM_LABEL_VIDEO_RECORD_ALLOW_FRAME_DROP));
    assert(has_row(MENU_ENUM_LABEL_VIDEO_RECORD_FIFO_FRAMES));
-   assert(buffer_setting.min == recording_native_buffer_min(ident));
-   assert(buffer_setting.max == RECORD_GPU_QUEUE_SLOTS);
-   assert(buffer_setting.step == 1 && buffer_setting.default_value.unsigned_integer == 4);
-   assert(setting_uint_get(&buffer_setting) >= buffer_setting.min);
-   assert(setting_uint_get(&buffer_setting) <= buffer_setting.max);
+   assert(buffer_setting.aux.range.min == recording_native_buffer_min(ident));
+   assert(buffer_setting.aux.range.max == RECORD_GPU_QUEUE_SLOTS);
+   assert(buffer_setting.data.number.step == 1 && buffer_setting.data.number.initial.unsigned_integer == 4);
+   assert(setting_uint_get(&buffer_setting) >= buffer_setting.aux.range.min);
+   assert(setting_uint_get(&buffer_setting) <= buffer_setting.aux.range.max);
    assert(!has_row(MENU_ENUM_LABEL_VIDEO_RECORD_THREADS));
    assert(!has_row(MENU_ENUM_LABEL_VIDEO_RECORD_QUALITY));
    assert(!has_row(MENU_ENUM_LABEL_VIDEO_RECORD_GAME_ONLY));
@@ -163,10 +171,10 @@ int main(void)
    assert(!has_row(MENU_ENUM_LABEL_STREAMING_URL));
    test_settings.uints.streaming_mode = STREAMING_MODE_LOCAL;
    select_driver("ffmpeg");
-   assert(buffer_setting.min == MIN_VIDEO_RECORD_FIFO_FRAMES);
-   assert(buffer_setting.max == MAX_VIDEO_RECORD_FIFO_FRAMES);
-   assert(buffer_setting.step == 4);
-   assert(buffer_setting.default_value.unsigned_integer == DEFAULT_VIDEO_RECORD_FIFO_FRAMES);
+   assert(buffer_setting.aux.range.min == MIN_VIDEO_RECORD_FIFO_FRAMES);
+   assert(buffer_setting.aux.range.max == MAX_VIDEO_RECORD_FIFO_FRAMES);
+   assert(buffer_setting.data.number.step == 4);
+   assert(buffer_setting.data.number.initial.unsigned_integer == DEFAULT_VIDEO_RECORD_FIFO_FRAMES);
    assert(has_row(MENU_ENUM_LABEL_UDP_STREAM_PORT));
    assert(has_row(MENU_ENUM_LABEL_VIDEO_STREAM_QUALITY));
    assert(has_row(MENU_ENUM_LABEL_STREAMING_TITLE));
@@ -179,8 +187,8 @@ int main(void)
 
    memset(&setting,0,sizeof(setting));
    setting.value.target.unsigned_integer = &test_settings.uints.streaming_mode;
-   setting.min = 0;
-   setting.max = STREAMING_MODE_CUSTOM;
+   setting.aux.range.min = 0;
+   setting.aux.range.max = STREAMING_MODE_CUSTOM;
    setting.flags = SD_FLAG_ENFORCE_MINRANGE | SD_FLAG_ENFORCE_MAXRANGE;
    test_settings.bools.menu_navigation_wraparound_enable = true;
    select_driver("metal");

@@ -27,7 +27,8 @@
 #include "gfx_mesh_types.h"
 #include <retro_common_api.h>
 #include <formats/image.h>
-#include <gfx/math/matrix_4x4.h>
+#include <retro_inline.h>
+#include <gfx/math/matrix_types.h>
 #include <retro_atomic.h>
 
 #include "../retroarch.h"
@@ -154,23 +155,22 @@ typedef struct gfx_display_effect_desc
    size_t spirv_vertex_size;
    size_t spirv_fragment_size;
    /* HLSL: shader model 3 with main_vertex and main_fragment, for
-    * D3D9; a native program identifier with VSMain and PSMain, for D3D10 to 12 */
+    * D3D9's Cg and the Xbox 360; a native program identifier, with
+    * VSMain and PSMain for D3D10 to 12 and, after "d3d9_", with
+    * main_vertex and main_fragment for d3d9_hlsl */
    const char *hlsl_sm3;
    const char *d3d_program;
    /* Cg for GL, with main_vertex and main_fragment: what gl2 draws
     * with where it has no GLSL */
    const char *cg_gl;
-   /* Metal: functions of the stock library, the fragment one
-    * specialised by these float function constants */
+   /* Metal: functions of the stock library */
    const char *metal_vertex;
    const char *metal_fragment;
-   const char *const *metal_constant_names;
-   const float *metal_constants;
-   unsigned metal_constant_count;
    /* Wii U: the GX2 shader group */
    const void *gx2;
    /* DKSH from uam (deko3d_shaders/menu_effects_dksh.h), for deko3d
-    * and the Switch driver's 3D engine */
+    * and the Switch driver's 3D engine; from uam2 (drako3d_shaders/)
+    * for deko3d on the Switch 2 */
    const uint8_t *dksh_vertex;
    const uint8_t *dksh_fragment;
    size_t dksh_vertex_size;
@@ -338,6 +338,17 @@ typedef struct gfx_display_stats
    unsigned v[GFX_DISPLAY_STAT_LAST];
 } gfx_display_stats_t;
 
+/* Borrowed only during menu drawing, while the current game pass
+ * can be drawn again without advancing its feedback or history. */
+typedef struct gfx_game_preview
+{
+   void (*draw)(void *driver, void *chain, unsigned video_dims,
+         unsigned pos, unsigned dims);
+   void *driver;
+   void *chain;
+   unsigned dims;
+} gfx_game_preview_t;
+
 struct gfx_display
 {
    gfx_display_ctx_driver_t *dispctx;
@@ -375,6 +386,7 @@ struct gfx_display
    /* The size drawn to while callers lay out at a narrower or wider
     * one of the same height (gfx_display_set_output_dims); 0 if none */
    unsigned  output_dims;
+   const gfx_game_preview_t *game_preview;
    /* Whether a caller has blending on right now. A quad drawn on its
     * own turns blending on and off around itself; one gathered while
     * a caller has it on must leave it on, or the caller's group ends
@@ -655,6 +667,13 @@ void gfx_display_draw(gfx_display_ctx_driver_t *dispctx,
       gfx_display_ctx_draw_t *draw, void *userdata,
       unsigned video_dims);
 
+#ifdef HAVE_RQR
+struct rqr_grid;
+/* Use physical output dimensions for square modules. Returns pixel side. */
+unsigned gfx_display_draw_qr(gfx_display_t *display, void *userdata,
+      unsigned dims, int x, int y, unsigned limit, const struct rqr_grid *grid);
+#endif
+
 void gfx_display_draw_quad(
       gfx_display_t *p_disp,
       void *data,
@@ -686,6 +705,22 @@ void gfx_display_draw_texture_slice(
       unsigned dims,
       float *color, unsigned offset, float scale_factor, uintptr_t texture,
       math_matrix_4x4 *mymat);
+
+/* Borrow only within the current viewport. Keep the historical zero
+ * matrix for drivers handling transforms or providing no default MVP. */
+static INLINE math_matrix_4x4 *gfx_display_icon_mvp(
+      gfx_display_t *disp, void *userdata)
+{
+   static math_matrix_4x4 zero = {{0}};
+   gfx_display_ctx_driver_t *ctx = disp->dispctx;
+   if (ctx && !ctx->handles_transform && ctx->get_default_mvp)
+   {
+      math_matrix_4x4 *base = (math_matrix_4x4*)ctx->get_default_mvp(userdata);
+      if (base)
+         return base;
+   }
+   return &zero;
+}
 
 void gfx_display_rotate_z(gfx_display_t *p_disp,
       math_matrix_4x4 *matrix, float cosine, float sine, void *data);

@@ -1,4 +1,4 @@
-name: CI Vulkan/GL/D3D11 [idle waits + driver harness]
+name: CI Vulkan/GL [idle waits + driver harness]
 
 # Two checks on the Vulkan driver, both born from the same bug: a
 # vkQueuePresentKHR under queue_lock waiting for GPU work that a
@@ -42,11 +42,7 @@ name: CI Vulkan/GL/D3D11 [idle waits + driver harness]
 #    An address,undefined build of the same runs beside it, and the
 #    context-only vulkan_validation sample runs on its own.
 #
-# 5. D3D11 harness: the same lanes on the d3d11 driver, on a Windows
-#    runner through MSYS2's MinGW64 build of the tree (no Qt, so main
-#    stays in retroarch.o for the harness to replace) and the software
-#    adapter the runner exposes (Microsoft Basic Render Driver, which
-#    is WARP). The first real-driver coverage the Windows drivers get.
+# 5. The D3D11 and D3D12 harness has Windows-d3d-harness.yml.
 #
 # 4. GL harness: the same lanes on the gl and glcore drivers over
 #    llvmpipe (LIBGL_ALWAYS_SOFTWARE=1), release and TSan. A GL
@@ -375,6 +371,18 @@ jobs:
           python3 samples/gfx/vulkan_hdr_ui_pass/run.py --retroarch ./retroarch \
             --log-dir "$RUNNER_TEMP/vulkan-hdr-ui-pass"
 
+      - name: HDR screenshots under the validation layer (lavapipe, fake HDR10 and scRGB surfaces)
+        shell: bash
+        run: |
+          set -eu
+          # The picture the screenshot's task gets against what
+          # read_viewport_hdr gives of the same frame
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+          SAN=none VK_DEBUG=1 GFX_INSTRUMENT=1 CYCLES=1 \
+            xvfb-run -a -s '-screen 0 1024x768x30' \
+            make -C samples/gfx/threaded_video check-vulkan-hdr
+          make -C samples/gfx/threaded_video clean
+
       - name: Views under HDR output, end to end (Xvfb depth 30, lavapipe, fake HDR10, scRGB and SDR surfaces)
         shell: bash
         run: |
@@ -404,7 +412,7 @@ jobs:
           # not take, fails it.
           make -C samples/cores/video_views
           export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-          RA_E2E_XVFB=1 RA_E2E_HDR=1 RA_E2E_ONLY='^(3ds-top-bottom|3ds-anaglyph|hdr-preset-3ds|hdr-emit-preset|crop-threaded-menu|hdr-preset-menu-sbs|hdr-menu-brightness|hdr-menu-brightness-threaded|hdr-window-ds|hdr-preset-window-ds|hdr-emit-preset-window|hdr-window-drop|hdr-window-hdr|hdr-window-scrgb-fallback|hdr-window-own-brightness|hdr-window-own-brightness-threaded|hdr-preset-window-own-brightness|hdr-window-scrgb-main-hdr10|hdr-preset-window-scrgb-main-hdr10|hdr-window-hdr10-on-scrgb|hdr-window-display-off|hdr-window-display-hdr10|hdr-window-sdr-main|hdr-window-sdr-main-threaded|hdr-preset-window-sdr-main|hdr-mode-kept|hdr-mode-kept-threaded|hdr-window-mode-kept|hdr-shown-main|hdr-shown-main-threaded|hdr-shown-main-asked|hdr-shown-main-sdr|hdr-shown-main-kept|hdr-shown-mode-row|hdr-shown-window|hdr-shown-window-threaded|hdr-shown-window-sdr|hdr-shown-window-off|hdr-shown-window-kept|hdr-shown-window-retired|hdr-shown-window-moved|hdr-shown-window-bounds|hdr-shown-window-same-display|hdr-screens-over-half|hdr-screens-over-blank-half|hdr-screens-over-blank-half-preset|hdr-screens-over-blank-half-interlaced|hdr-screens-image|hdr-screens-image-over-half|hdr-emit-preset-image|hdr-emit-preset-image-interlaced|hdr-emit-preset-over-blank-half|hdr-screens-upright-over|hdr-stack-.*|hdr-window-image|hdr-preset-window-image|hdr-window-over-bottom-half|hdr-window-over-bottom-blank-half|hdr-window-hdr-over-bottom-half|hdr-window-hdr-over-bottom-blank-half|hdr-window-hdr-over-bottom-blank-half-preset|hdr-window-upright-over|hdr-window-stack-sdr|hdr-window-stack-hdr|screens-shader-none|screens-shader-none-threaded|screens-shader-game-entry|screens-shader-inset|screens-shader-filter|screens-shader-filter-smooth|screens-shader-filter-game|screens-shader-filter-toggle|screens-shader-filter-toggle-back|hdr-emit-preset-shader-none|hdr-emit-preset-shader-inset|screens-shader-window|screens-shader-window-sharp|screens-shader-window-threaded|hdr-screens-shader-window|screens-shader-threaded|screens-shader-restart|screens-shader-own|screens-shader-own-hdr10|hdr-emit-preset-shader-own|screens-shader-image|screens-shader-image-own)$' \
+          RA_E2E_XVFB=1 RA_E2E_HDR=1 RA_E2E_ONLY='^(3ds-top-bottom|3ds-anaglyph|hdr-preset-3ds|hdr-emit-preset|crop-threaded-menu|hdr-preset-menu-sbs|hdr-menu-brightness|hdr-menu-brightness-threaded|hdr-window-ds|hdr-preset-window-ds|hdr-emit-preset-window|hdr-window-drop|hdr-window-hdr|hdr-window-scrgb-fallback|hdr-window-own-brightness|hdr-window-own-brightness-threaded|hdr-preset-window-own-brightness|hdr-window-scrgb-main-hdr10|hdr-preset-window-scrgb-main-hdr10|hdr-window-hdr10-on-scrgb|hdr-window-display-off|hdr-window-display-hdr10|hdr-window-sdr-main|hdr-window-sdr-main-threaded|hdr-preset-window-sdr-main|hdr-mode-kept|hdr-mode-kept-threaded|hdr-window-mode-kept|hdr-shown-main|hdr-shown-main-threaded|hdr-shown-main-asked|hdr-shown-main-sdr|hdr-shown-main-kept|hdr-shown-mode-row|hdr-shown-window|hdr-shown-window-threaded|hdr-shown-window-sdr|hdr-shown-window-off|hdr-shown-window-kept|hdr-shown-window-retired|hdr-shown-window-moved|hdr-shown-window-bounds|hdr-shown-window-same-display|hdr-screens-over-half|hdr-screens-over-blank-half|hdr-screens-over-blank-half-preset|hdr-screens-over-blank-half-interlaced|hdr-screens-image|hdr-screens-image-over-half|hdr-emit-preset-image|hdr-emit-preset-image-interlaced|hdr-emit-preset-over-blank-half|hdr-screens-upright-over|hdr-stack-.*|hdr-window-image|hdr-preset-window-image|hdr-window-over-bottom-half|hdr-window-over-bottom-blank-half|hdr-window-hdr-over-bottom-half|hdr-window-hdr-over-bottom-blank-half|hdr-window-hdr-over-bottom-blank-half-preset|hdr-window-upright-over|hdr-window-stack-sdr|hdr-window-stack-hdr|screens-shader-none|screens-shader-none-threaded|screens-shader-game-entry|screens-shader-inset|screens-shader-filter|screens-shader-filter-smooth|screens-shader-filter-game|screens-shader-filter-toggle|screens-shader-filter-toggle-back|hdr-emit-preset-shader-none|hdr-emit-preset-shader-inset|screens-shader-window|screens-shader-window-sharp|screens-shader-window-threaded|hdr-screens-shader-window|screens-shader-threaded|screens-shader-restart|screens-shader-own|screens-shader-own-hdr10|hdr-emit-preset-shader-own|screens-shader-image|screens-shader-image-own|ds-(large(-swap)?|hybrid(-shader(-sbs)?|-touch)?|single|gap|hotkeys(-keys)?)|screens-layout-.*)$' \
             python3 samples/cores/video_views/e2e/run.py ./retroarch \
             "$RUNNER_TEMP/views-e2e-hdr" vulkan
 
@@ -915,110 +923,6 @@ jobs:
           path: ~/.ccache
           key: ccache-${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index }}-${{ github.sha }}
 
-  d3d-harness:
-    name: Threaded-video harness on ${{ matrix.driver }} (WARP, MSYS2 MinGW64)
-    runs-on: windows-latest
-    timeout-minutes: 90
-
-    strategy:
-      fail-fast: false
-      matrix:
-        # d3d12 runs the same lanes on the other explicit-API backend:
-        # its in-place texture update is fence-tagged against the frame
-        # that last copied from the upload buffer, which only a running
-        # driver exercises. It runs with the harness core pushing
-        # XRGB8888: d3d12 lends its framebuffer only for a row pitch
-        # on a 256-byte boundary, which 320 pixels reach at 4 bytes and
-        # not at 2, so that is the run in which a frame is lent and a
-        # window into the loan is read out of it (lent-window lane).
-        driver: [d3d11, d3d12]
-        include:
-          - driver: d3d12
-            core_xrgb8888: 1
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up MSYS2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-
-      - name: Install packages
-        shell: msys2 {0}
-        run: |
-          # A mirror that stalls or rate-limits (HTTP 429) fails pacman's
-          # whole transaction; what it fetched stays in the cache, so a
-          # retry fetches only the rest, one file at a time after a
-          # growing wait so a shared runner's rate limit can clear.
-          p=$MINGW_PACKAGE_PREFIX
-          pkgs="base-devel git $p-cc $p-gdb $p-python $p-ffmpeg"
-          for i in 1 2 3 4 5; do
-            pacman -S --noconfirm --needed $pkgs && exit 0
-            [ $i = 5 ] && break
-            echo "package install failed (attempt $i); retrying in $((30 * i))s, serial downloads"
-            sed -i -e '/^#*ParallelDownloads/d' -e '/^\[options\]/a ParallelDownloads = 1' /etc/pacman.conf
-            sleep $((30 * i))
-          done
-          exit 1
-
-      - name: Configure and build RetroArch (no Qt)
-        shell: msys2 {0}
-        run: |
-          set -eu
-          ./configure --disable-qt --disable-ffmpeg --disable-webmplayer --disable-imageviewer
-          grep -q '^HAVE_D3D11 = 1' config.mk
-          grep -q '^HAVE_D3D12 = 1' config.mk
-          # GFX_INSTRUMENT counts what the frame paths do, so the
-          # harness lanes hold their budgets on D3D too
-          make -j"$(nproc)" GFX_INSTRUMENT=1
-          test -x retroarch.exe
-
-      - name: Run the harness on ${{ matrix.driver }}
-        shell: msys2 {0}
-        run: |
-          set -eu
-          MAKE_ARGS="GFX_INSTRUMENT=1" samples/gfx/threaded_video/build.sh
-          HARNESS_CORE_XRGB8888=${{ matrix.core_xrgb8888 || '' }} \
-            SAN=none GFX_INSTRUMENT=1 DRIVER=${{ matrix.driver }} CYCLES=1 GDB=on-failure make -C samples/gfx/threaded_video check-driver
-          make -C samples/gfx/threaded_video clean
-
-      - name: Preserve failed Windows driver harness log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: threaded-video-${{ matrix.driver }}-failure
-          path: |
-            samples/gfx/threaded_video/check.log
-            samples/gfx/threaded_video/debugger.log
-          if-no-files-found: ignore
-
-      - name: RGUI GPU subtitle output on ${{ matrix.driver }}
-        shell: msys2 {0}
-        run: |
-          set -eu
-          ffmpeg -v error -y -f lavfi -i testsrc2=size=320x240:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest samples/menu/rgui_media/fixture.mp4
-          python3 -c "from pathlib import Path; Path('samples/menu/rgui_media/fixture.srt').write_text('1\n00:00:00,000 --> 00:10:00,000\nSubtitle sidecar\nUTF-8 \u00e9\n\n', encoding='utf-8'); Path('samples/menu/rgui_media/fixture.en.srt').write_text('1\n00:00:00,000 --> 00:10:00,000\nEnglish track\n', encoding='utf-8')"
-          capture="$(cygpath -m "$RUNNER_TEMP/rgui-subtitles-${{ matrix.driver }}")"
-          mkdir -p "$capture"
-          MEDIA_TEST_CAPTURE_DIR="$capture" MEDIA_TEST_SUBTITLE_CONTEXT=1 \
-            python3 samples/menu/rgui_media/run.py --driver rgui --video-driver ${{ matrix.driver }} --gpu-surface --subtitles samples/menu/rgui_media/fixture.mp4
-      - name: RGUI GPU folder playback and settings on ${{ matrix.driver }}
-        shell: msys2 {0}
-        run: |
-          set -eu
-          python3 samples/menu/rgui_media/run.py --driver rgui --video-driver ${{ matrix.driver }} --gpu-surface --refresh-pixels samples/menu/rgui_media/fixture.mp4
-          python3 samples/menu/rgui_media/run.py --driver rgui --video-driver ${{ matrix.driver }} --gpu-surface --continuous-error samples/menu/rgui_media/fixture.mp4
-
-      - name: External Ozone movie settings at drive root and in a subfolder
-        if: matrix.driver == 'd3d11'
-        shell: msys2 {0}
-        run: |
-          set -eu
-          ffmpeg -v error -y -f lavfi -i color=orange:size=320x240:rate=30 -t 3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p samples/menu/rgui_media/settings-preview.mp4
-          MEDIA_TEST_SETTINGS_ORANGE=1 python3 samples/menu/texture_media/external_settings_paths.py samples/menu/rgui_media/settings-preview.mp4 --video-driver ${{ matrix.driver }} --threaded
-
   views-gl-vulkan-sdl2:
     name: Views on gl, glcore, Vulkan and SDL2, end to end (Xvfb, llvmpipe, lavapipe)
     runs-on: ubuntu-latest
@@ -1102,7 +1006,7 @@ jobs:
           export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
           export LIBGL_ALWAYS_SOFTWARE=1
           RA_E2E_RUNTIME="$RUNNER_TEMP/video-screens-runtime/video_screens_test" \
-          RA_E2E_XVFB=1 RA_E2E_ONLY='^(3ds-sbs-full|3ds-sbs-half|3ds-top-bottom|3ds-anaglyph|3ds-interlaced|ds-horizontal|ds-auto|exact-3ds|crop-threaded-menu|pointer-sbs-full|screens-rules|screens-no-input|screens-no-input-off|screens-no-input-null|screens-blank-aim|screens-over-aim|screens-over-no-input-aim|screens-hidden|screens-blank-late|screens-hide-null|screens-blank-null|screens-none-shown|screens-shown|screens-shown-sized|screens-over(-blank)?(-half)?(-sbs|-interlaced)?(-preset)?|screens-user-over(-corner|-preset|-stereo-preset|-blank-stereo-preset)?|screens-absent|screens-blank|screens-absent-back|screens-user-off|screens-core-beaten|screens-per-core-own|screens-per-core-other|screens-none-shown-menu|screens-status-no-map(-anaglyph|-rolling|-mipmap)?|screens-layer-(fallback|sent)|screens-stack-.*|screens-upright-(turned|over)|screens-image.*|screens-shader.*|screens-integer.*)$' \
+          RA_E2E_XVFB=1 RA_E2E_ONLY='^(3ds-sbs-full|3ds-sbs-half|3ds-top-bottom|3ds-anaglyph|3ds-interlaced|ds-horizontal|ds-auto|exact-3ds|crop-threaded-menu|pointer-sbs-full|screens-rules|screens-no-input|screens-no-input-off|screens-no-input-null|screens-blank-aim|screens-over-aim|screens-over-no-input-aim|screens-hidden|screens-blank-late|screens-hide-null|screens-blank-null|screens-none-shown|screens-shown|screens-shown-sized|screens-over(-blank)?(-half)?(-sbs|-interlaced)?(-preset)?|screens-user-over(-corner|-preset|-stereo-preset|-blank-stereo-preset)?|screens-absent|screens-blank|screens-absent-back|screens-user-off|screens-core-beaten|screens-per-core-own|screens-per-core-other|screens-none-shown-menu|screens-status-no-map(-anaglyph|-rolling|-mipmap)?|screens-layer-(fallback|sent)|screens-stack-.*|screens-upright-(turned|over)|screens-image.*|screens-shader.*|screens-integer.*|ds-(large(-swap)?|hybrid(-shader(-sbs)?|-touch)?|single|gap|hotkeys(-keys)?)|screens-layout-.*)$' \
             python3 samples/cores/video_views/e2e/run.py ./retroarch \
             "$RUNNER_TEMP/views-e2e" gl glcore vulkan sdl2
 
@@ -1221,7 +1125,7 @@ jobs:
           # there.
           export LIBGL_ALWAYS_SOFTWARE=1
           export LD_LIBRARY_PATH=/opt/sdl3/lib
-          RA_E2E_XVFB=1 RA_E2E_ONLY='^(3ds-sbs-full|3ds-sbs-half|3ds-top-bottom|3ds-interlaced|ds-horizontal|exact-3ds|exact-3ds-rgb565|crop-threaded-menu|pointer-sbs-full|screens-rules|screens-hidden|screens-blank-late|screens-hide-null|screens-blank-null|screens-none-shown|screens-over(-blank)?(-half)?(-sbs|-interlaced)?|screens-status-no-map(-anaglyph|-rolling)?|screens-layer-(fallback|sent)|screens-upright-turned)$' \
+          RA_E2E_XVFB=1 RA_E2E_ONLY='^(3ds-sbs-full|3ds-sbs-half|3ds-top-bottom|3ds-interlaced|ds-horizontal|exact-3ds|exact-3ds-rgb565|crop-threaded-menu|pointer-sbs-full|screens-rules|screens-hidden|screens-blank-late|screens-hide-null|screens-blank-null|screens-none-shown|screens-over(-blank)?(-half)?(-sbs|-interlaced)?|screens-status-no-map(-anaglyph|-rolling)?|screens-layer-(fallback|sent)|screens-upright-turned|ds-(large(-swap)?|hybrid|single|gap|hotkeys)|screens-layout-.*)$' \
             python3 samples/cores/video_views/e2e/run.py ./retroarch \
             "$RUNNER_TEMP/views-e2e" sdl3
 

@@ -124,6 +124,12 @@ enum ozone_entry_shape
    OZONE_SHAPE_UI,
    OZONE_SHAPE_MENU_APPLY_TOGGLE,
    OZONE_SHAPE_MENU_APPLY_COG,
+   OZONE_SHAPE_GRID_FILTER,
+   OZONE_SHAPE_GRID_SORT,
+   OZONE_SHAPE_GRID_BUTTON,
+   OZONE_SHAPE_CARD,
+   OZONE_SHAPE_HOUSE,
+   OZONE_SHAPE_HOME_CIRCLE,
    OZONE_SHAPE_DIALOG,
    OZONE_SHAPE_SETTINGS_FIRST,
    OZONE_SHAPE_BORDER = OZONE_SHAPE_SETTINGS_FIRST + MENU_GLYPH_COMMON_COUNT,
@@ -914,19 +920,47 @@ static MENU_ICON_GCC_SIZE unsigned ozone_core_shape(const char *display)
 
 #undef OZ_CONTOUR
 
-static MENU_ICON_GCC_SIZE void ozone_sidebar_mask(uint32_t *p, unsigned icon)
+/* Match the two rounding steps of a full resolve followed by 2x reduction. */
+static void ozone_icon_resolve_half(uint32_t *p)
+{
+   uint32_t *out = p;
+   unsigned x, y;
+   for (y = 0; y < OZONE_ICON_SIZE; y += 2)
+   {
+      const uint32_t *row = p + y * OZONE_ICON_SIZE;
+      for (x = 0; x < OZONE_ICON_SIZE; x += 2)
+      {
+         const uint32_t *q = row + x;
+         uint32_t a = q[0], b = q[1];
+         uint32_t c = q[OZONE_ICON_SIZE], d = q[OZONE_ICON_SIZE + 1];
+         if (!(a | b | c | d))
+            *out++ = 0xffffffu;
+         else if ((a & b & c & d) == 0xffffffffu)
+            *out++ = 0xffffffffu;
+         else
+         {
+            unsigned sum = (ozone_icon_color(a) >> 24) + (ozone_icon_color(b) >> 24)
+                         + (ozone_icon_color(c) >> 24) + (ozone_icon_color(d) >> 24);
+            *out++ = 0xffffffu | (((sum + 2) >> 2) << 24);
+         }
+      }
+   }
+}
+
+static MENU_ICON_GCC_SIZE unsigned ozone_sidebar_mask(uint32_t *p,
+      unsigned icon, unsigned limit)
 {
    unsigned i;
    if (icon >= OZONE_SHAPE_SETTINGS_FIRST && icon < OZONE_SHAPE_BORDER)
    {
       menu_settings_icon_render(p, icon - OZONE_SHAPE_SETTINGS_FIRST);
-      return;
+      return OZONE_ICON_SIZE;
    }
    if (icon >= OZ_SYS_CPC && icon != OZONE_SHAPE_LAST)
    {
       unsigned id = icon - OZ_SYS_CPC + (icon < OZONE_SHAPE_LAST ? 1 : 0);
       menu_system_icon_render(p, id, MENU_ART_MONO);
-      return;
+      return OZONE_ICON_SIZE;
    }
    for (i = 0; i < OZONE_ICON_SIZE * OZONE_ICON_SIZE; i++)
       p[i] = 0;
@@ -936,6 +970,54 @@ static MENU_ICON_GCC_SIZE void ozone_sidebar_mask(uint32_t *p, unsigned icon)
          /* 80-unit selection slice with eight units of outside padding. */
          OZ_BOX(32,32,25.6,25.6,3.2,false);
          OZ_BOX(32,32,23.2,23.2,.8,true);
+         break;
+      case OZONE_SHAPE_CARD:
+         OZ_BOX(32,32,32,32,2,false);
+         break;
+      case OZONE_SHAPE_GRID_FILTER:
+      {
+         static const ozone_point_t outer[] = {
+            {7,10},{57,10},{57,15},{36,36},{36,51},{27,56},{27,36},{7,15}
+         };
+         static const ozone_point_t inner[] = {{13,14},{51,14},{32,34}};
+         OZ_POLY(outer,false);
+         OZ_POLY(inner,true);
+         break;
+      }
+      case OZONE_SHAPE_GRID_SORT:
+      {
+         static const ozone_point_t down[] = {
+            {18,12},{22,12},{22,46},{31,37},{34,40},{20,54},{6,40},{9,37},{18,46}
+         };
+         static const ozone_point_t up[] = {
+            {42,52},{46,52},{46,18},{55,27},{58,24},{44,10},{30,24},{33,27},{42,18}
+         };
+         OZ_POLY(down,false);
+         OZ_POLY(up,false);
+         break;
+      }
+      case OZONE_SHAPE_GRID_BUTTON:
+         for (i = 0; i < 4; i++)
+         {
+            int x = 20 + 24 * (i % 2);
+            int y = 20 + 24 * (i / 2);
+            OZ_BOX(x,y,10,10,2,false);
+            OZ_BOX(x,y,7,7,1,true);
+         }
+         break;
+      case OZONE_SHAPE_HOUSE:
+      {
+         static const ozone_point_t roof[] = {
+            {5,30}, {32,7}, {59,30}, {55,35}, {32,15}, {9,35}
+         };
+         OZ_POLY(roof,false);
+         OZ_BOX(32,42,18,13,3,false);
+         OZ_BOX(32,37,12,12,1,true);
+         OZ_BOX(32,49,5,8,1,true);
+         break;
+      }
+      case OZONE_SHAPE_HOME_CIRCLE:
+         OZ_BOX(32,32,31,31,31,false);
          break;
       case OZONE_SHAPE_DIALOG:
          /* Keep the straight edges opaque up to the 16/256 slice cuts. */
@@ -1332,7 +1414,13 @@ static MENU_ICON_GCC_SIZE void ozone_sidebar_mask(uint32_t *p, unsigned icon)
          break;
    }
 
+   if (limit == OZONE_ICON_SIZE / 2)
+   {
+      ozone_icon_resolve_half(p);
+      return OZONE_ICON_SIZE / 2;
+   }
    ozone_icon_resolve(p);
+   return OZONE_ICON_SIZE;
 }
 
 #undef OZ_BOX

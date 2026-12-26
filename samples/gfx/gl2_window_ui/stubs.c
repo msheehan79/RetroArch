@@ -43,6 +43,8 @@ uint32_t runloop_get_flags(void) { return 0; }
 static recording_state_t stub_recording;
 recording_state_t *recording_state_get_ptr(void) { return &stub_recording; }
 const char *path_get_extension(const char *path) { (void)path; return ""; }
+static video_driver_state_t stub_video;
+video_driver_state_t *video_state_get_ptr(void) { return &stub_video; }
 
 void font_driver_render_msg(void *data, const char *msg, size_t msg_len,
       const struct font_params *params, void *font_data)
@@ -92,12 +94,14 @@ bool video_context_driver_set_flags(gfx_ctx_flags_t *flags) { (void)flags; retur
 bool video_coord_array_append(video_coord_array_t *ca,
       const video_coords_t *coords, unsigned count)
 { (void)ca; (void)coords; (void)count; return false; }
+unsigned stub_attached;
+unsigned stub_closed;
 void video_driver_attach_windows(unsigned screens, unsigned restore)
-{ (void)screens; (void)restore; }
+{ (void)restore; stub_attached |= screens; }
 void video_driver_cached_frame(void) { }
 void video_driver_cached_frame_retire(void) { }
 void video_driver_close_windows(const video_windows_frame_t *frame,
-      unsigned screens) { (void)frame; (void)screens; }
+      unsigned screens) { (void)frame; stub_closed |= screens; }
 void video_driver_hw_context_shared_note(bool shared) { (void)shared; }
 uint32_t video_driver_get_disp_flags(void) { return 0; }
 struct retro_hw_render_callback *video_driver_get_hw_context(void)

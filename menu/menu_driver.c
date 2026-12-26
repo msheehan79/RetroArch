@@ -74,6 +74,9 @@
 #include "menu_cbs.h"
 #include "menu_setting.h"
 #include "../frontend/clipboard.h"
+#ifdef HAVE_RQR
+#include "menu_qr.h"
+#endif
 #include "../driver.h"
 #include "../file_path_special.h"
 #include "../list_special.h"
@@ -492,6 +495,11 @@ static void menu_cbs_pool_deinit(void)
    menu_cbs_pool_ready = false;
 }
 
+void menu_driver_request_entries_refresh(void)
+{
+   menu_driver_state.flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+}
+
 struct menu_state *menu_state_get_ptr(void)
 {
    return &menu_driver_state;
@@ -689,11 +697,11 @@ static unsigned menu_shader_index(unsigned type)
 }
 
 /* Read the value and thumb from the same atomic sample. */
-static void menu_shader_row(menu_entry_t *entry)
+static void menu_shader_row(struct menu_row_view *entry)
 {
    video_shader_ctx_t live = {0};
    unsigned index = menu_shader_index(entry->type);
-   entry->value[0] = '\0';
+   entry->value_buffer[0] = '\0';
    video_shader_driver_get_current_shader(&live);
    if (live.data && index < live.data->num_parameters)
    {
@@ -704,33 +712,52 @@ static void menu_shader_row(menu_entry_t *entry)
          float f = (v - p->minimum) / (p->maximum - p->minimum);
          entry->shader_fraction = MAX(0.0f, MIN(f, 1.0f));
          entry->spacing = 7;
-         snprintf(entry->value, sizeof(entry->value), menu_shader_value_format(v), v);
+         snprintf(entry->value_buffer, NAME_MAX_LENGTH, menu_shader_value_format(v), v);
       }
    }
 }
 #endif
 
-static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
+static const char *menu_entry_resolve(struct menu_row_view *entry, size_t stack_idx,
       size_t i, void *userdata, bool use_representation,
       enum menu_entry_resolve_mode mode)
 {
    bool path_enabled;
    bool draw                  = mode != MENU_ENTRY_RESOLVE_COPY;
-   const char *display_path    = entry->path;
+   const char *display_path;
+   /* Some value callbacks clear the first byte even with zero capacity. */
+   char unused_value = 0, unused_path = 0;
+   char *value_out = entry->value_buffer ? entry->value_buffer : &unused_value;
+   char *path_out = entry->path_buffer ? entry->path_buffer : &unused_path;
    const char *path            = NULL;
    const char *entry_label     = NULL;
+   const struct core_option *option = NULL;
    menu_file_list_cbs_t *cbs   = NULL;
    struct menu_state *menu_st  = &menu_driver_state;
-   menu_rows_t *selection_buf  = MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, stack_idx);
-   menu_rows_t *list           = (userdata) ? (menu_rows_t*)userdata : selection_buf;
+   menu_rows_t *list           = userdata ? (menu_rows_t*)userdata
+         : MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, stack_idx);
    uint8_t entry_flags         = entry->flags;
 
+   *path_out = *value_out = 0;
+   entry->path = entry->path_buffer ? entry->path_buffer : "";
+   entry->value = entry->value_buffer ? entry->value_buffer : "";
+   display_path = entry->path;
+   if (!entry->value_buffer)
+      entry_flags &= ~MENU_ENTRY_FLAG_VALUE_ENABLED;
+   if (entry->rich_label)
+      entry->rich_label[0] = 0;
+   entry->sublabel = "";
+   if (entry->sublabel_buffer)
+   {
+      entry->sublabel_buffer[0] = 0;
+      entry->sublabel = entry->sublabel_buffer;
+   }
    /* i is usually selection_ptr, which can run past a list rebuilt
     * shorter before the selection is re-clamped (cf. #18797). */
    if (!list || i >= list->size)
       return display_path;
 
-   path_enabled               = (entry_flags & MENU_ENTRY_FLAG_PATH_ENABLED) ? true : false;
+   path_enabled = entry->path_buffer && (entry_flags & MENU_ENTRY_FLAG_PATH_ENABLED);
 
    path                       = list->list[i].path;
    /* Caption-only draws consume the list's path in place. */
@@ -748,13 +775,24 @@ static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
    cbs                        = (menu_file_list_cbs_t*)list->list[i].actiondata;
    entry->idx                 = (unsigned)i;
 
+   if (     entry->type >= MENU_SETTINGS_CORE_OPTION_START
+         && entry->type < MENU_SETTINGS_CHEEVOS_START)
+   {
+      core_option_manager_t *coreopts = NULL;
+      size_t option_index             = entry->type - MENU_SETTINGS_CORE_OPTION_START;
+      retroarch_ctl(RARCH_CTL_CORE_OPTIONS_LIST_GET, &coreopts);
+      if (coreopts && option_index < coreopts->size)
+         option                       = &coreopts->opts[option_index];
+   }
+
    if (    (entry_flags & MENU_ENTRY_FLAG_LABEL_ENABLED)
          && entry_label && *entry_label)
-      strlcpy(entry->label, entry_label, sizeof(entry->label));
+      entry->label = entry_label;
 
    if (cbs)
    {
       const char *label             = NULL;
+      const char *option_value      = NULL;
       menu_rows_t *menu_stack       = MENU_LIST_GET(menu_st->entries.list, 0);
 
       entry->enum_idx               = cbs->enum_idx;
@@ -798,18 +836,29 @@ static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
 
       /* Extension formatting and the represented path fallback also
        * apply to rows without a custom label callback. */
-      if (entry_flags & MENU_ENTRY_FLAG_RICH_LABEL_ENABLED)
+      if (entry->rich_label)
       {
          if (cbs->file_extension_state != MENU_FILE_BROWSER_EXTENSION_STATE_FULL
                && path && *path)
             menu_file_browser_format_display_name(path, cbs,
-                  entry->rich_label, sizeof(entry->rich_label), display_path == path);
+                  entry->rich_label, MENU_LABEL_MAX_LENGTH, display_path == path);
          else if (cbs->action_label)
             cbs->action_label(list, entry->type, (unsigned)i,
-                  label, path, entry->rich_label, sizeof(entry->rich_label));
+                  label, path, entry->rich_label, MENU_LABEL_MAX_LENGTH);
 
-         if (!path_enabled && display_path == entry->path && !*entry->rich_label)
+         if (entry->path_buffer && !path_enabled && display_path == entry->path && !*entry->rich_label)
             path_enabled = true;
+      }
+
+      /* The catalog name takes precedence over any callback path.
+       * Keep snapshots independent and let draws use the catalog. */
+      if (path_enabled && cbs->setting
+            && (use_representation || !path || !*path)
+            && cbs->setting->enum_value_idx != MSG_UNKNOWN
+            && !(cbs->setting->flags & SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION))
+      {
+         display_path = msg_hash_to_str(cbs->setting->enum_value_idx);
+         path_enabled = false;
       }
 
       if (   (path_enabled
@@ -822,7 +871,7 @@ static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
                && (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED))
          {
             if (path_enabled && path)
-               strlcpy(entry->path, path, sizeof(entry->path));
+               display_path = path;
             menu_shader_row(entry);
          }
          else
@@ -830,90 +879,101 @@ static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
          if (cbs->file_unit)
          {
             if (path_enabled && path)
-               strlcpy(entry->path, path, sizeof(entry->path));
+               display_path = path;
             if (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
             {
                entry->file_metadata = true;
-               entry->spacing = menu_file_browser_write_value(entry->value, cbs);
+               entry->spacing = menu_file_browser_write_value(value_out, cbs);
             }
          }
 #ifndef RARCH_CONSOLE
          else if (mode == MENU_ENTRY_RESOLVE_DRAW && entry->setting_type == ST_BIND
                && (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
-               && menu_setting_bind_draw(cbs->setting, entry->value,
-                  sizeof(entry->value), &entry->bind_key))
+               && menu_setting_bind_draw(cbs->setting, value_out,
+                  NAME_MAX_LENGTH, &entry->bind_key))
          {
             entry->spacing = 19;
             if (path_enabled && path)
-               strlcpy(entry->path, path, sizeof(entry->path));
+               display_path = path;
          }
 #endif
          else if (mode == MENU_ENTRY_RESOLVE_DRAW
                && entry->type == FILE_TYPE_RPL_ENTRY && path && *path
-               && menu_cbs_plain_playlist_value(cbs, &entry->spacing, entry->value,
-                  (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED) ? sizeof(entry->value) : 0))
+               && menu_cbs_plain_playlist_value(cbs, &entry->spacing, value_out,
+                  (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED) ? NAME_MAX_LENGTH : 0))
             display_path = path;
+         else if (mode == MENU_ENTRY_RESOLVE_DRAW && option && path
+               && (option_value = menu_cbs_core_option_value(cbs, option))
+               && strlen(path) < NAME_MAX_LENGTH)
+         {
+            entry->spacing = 19;
+            if (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
+               entry->value = option_value;
+            if (path_enabled)
+               display_path = path;
+         }
          else
             cbs->action_get_value(list,
                &entry->spacing, entry->type,
                (unsigned)i, label,
-               entry->value,
+               value_out,
                (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
-               ? sizeof(entry->value)
+               ? NAME_MAX_LENGTH
                : 0,
                path,
-               entry->path,
-               path_enabled ? sizeof(entry->path) : 0);
+               path_out,
+               path_enabled ? NAME_MAX_LENGTH : 0);
 
          /* Keep the downloader's textual marker for non-drawing callers.
           * Locked cores have a distinct value and must remain identifiable. */
          if (entry->enum_idx == MENU_ENUM_LABEL_CORE_UPDATER_ENTRY
                && mode == MENU_ENTRY_RESOLVE_DRAW
                && (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
-               && string_is_equal(entry->value, "[#]"))
+               && string_is_equal(value_out, "[#]"))
          {
             entry->bind_key = MENU_SYMBOL_INSTALLED;
             entry->spacing  = 0;
-            *entry->value   = '\0';
+            *value_out   = '\0';
          }
 
-         if (entry->setting_type == ST_DIR && !*entry->value
+         if (entry->setting_type == ST_DIR && !*value_out
                && (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
                && cbs->setting->value.target.string && !*cbs->setting->value.target.string
                && menu_directory_settings_active())
-            strlcpy(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DIRECTORY_NONE),
-                  sizeof(entry->value));
+            strlcpy(value_out, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DIRECTORY_NONE),
+                  NAME_MAX_LENGTH);
 
+         /* Mask once before any display, command or speech consumer
+          * sees the value. The setting owns the original text. */
          if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-         {
-            size_t j;
-            for (j = 0; j < sizeof(entry->password_value) - 1 && entry->value[j]; j++)
-               entry->password_value[j] = '*';
-            entry->password_value[j] = '\0';
-         }
+            memset(value_out, '*', strlen(value_out));
       }
 
-      if (entry_flags & MENU_ENTRY_FLAG_SUBLABEL_ENABLED)
+      if (entry->sublabel_buffer)
       {
          const char *section = list->list[i].alt;
+         char *out = entry->sublabel_buffer;
          size_t prefix = 0;
+         const char *borrowed = draw ? menu_cbs_borrow_sublabel(cbs, option) : NULL;
          /* Search owns the alternate text on its result rows. Keep
           * dynamic help intact and leave the actual setting label alone. */
          if (cbs->setting && section && *section && menu_settings_search_active())
          {
-            utf8cpy(entry->sublabel, sizeof(entry->sublabel), section,
-                  sizeof(entry->sublabel));
-            prefix = strlen(entry->sublabel);
+            utf8cpy(out, MENU_LABEL_MAX_LENGTH, section,
+                  MENU_LABEL_MAX_LENGTH);
+            prefix = strlen(out);
          }
-         if (cbs->action_sublabel && prefix + 3 < sizeof(entry->sublabel))
+         if (borrowed && !prefix)
+            entry->sublabel = borrowed;
+         else if (cbs->action_sublabel && prefix + 3 < MENU_LABEL_MAX_LENGTH)
          {
             size_t offset = prefix ? prefix + 3 : 0;
-            entry->sublabel[offset] = 0;
+            out[offset] = 0;
             cbs->action_sublabel(list, entry->type, (unsigned)i,
-                  label, path, entry->sublabel + offset,
-                  sizeof(entry->sublabel) - offset);
-            if (prefix && entry->sublabel[offset])
-               memcpy(entry->sublabel + prefix, " - ", 3);
+                  label, path, out + offset,
+                  MENU_LABEL_MAX_LENGTH - offset);
+            if (prefix && out[offset])
+               memcpy(out + prefix, " - ", 3);
          }
       }
    }
@@ -935,39 +995,47 @@ static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
 
    /* Inspect core options and set entries with only 2 options as
     * boolean for accurate graphical switch icons */
-   if (     entry->type >= MENU_SETTINGS_CORE_OPTION_START
-         && entry->type < MENU_SETTINGS_CHEEVOS_START)
+   if (option)
    {
-      struct core_option *option      = NULL;
-      core_option_manager_t *coreopts = NULL;
-      size_t option_index             = entry->type - MENU_SETTINGS_CORE_OPTION_START;
-      retroarch_ctl(RARCH_CTL_CORE_OPTIONS_LIST_GET, &coreopts);
-
-      if (coreopts)
-         option                       = (struct core_option*)&coreopts->opts[option_index];
-
-      if (option && option->vals && option->num_values == 2)
+      if (option->vals && option->num_values == 2)
          entry->setting_type = ST_BOOL;
+
+      /* The configuration of a core option is its options file */
+      if (entry_flags & MENU_ENTRY_FLAG_BASELINE_ENABLED)
+      {
+         settings_t *settings = config_get_ptr();
+         size_t baseline      = settings->ints.menu_changed_setting_source
+                  == MENU_CHANGED_SETTING_SOURCE_DEFAULT
+               ? option->default_index : option->saved_index;
+         if (     option->index != baseline
+               && settings->uints.menu_changed_setting_color
+                     != MENU_CHANGED_SETTING_COLOR_OFF)
+            entry->flags |= MENU_ENTRY_FLAG_BASELINE_DIFFERS;
+      }
    }
 
-   if (path_enabled)
+   if (!draw)
    {
-      if (path && *path && !use_representation)
-         strlcpy(entry->path, path, sizeof(entry->path));
-      else if (
-                cbs
-            &&  cbs->setting
-            &&  cbs->setting->enum_value_idx != MSG_UNKNOWN
-            && !(cbs->setting->flags
-               & SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION))
-         strlcpy(entry->path,
-               msg_hash_to_str(cbs->setting->enum_value_idx),
-               sizeof(entry->path));
+      if (path_enabled && !use_representation && path && *path)
+         display_path = path;
+      if (display_path != entry->path)
+         strlcpy(path_out, display_path, NAME_MAX_LENGTH);
+      return entry->path;
    }
    return display_path;
 }
 
-void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
+void menu_entry_keep_label(struct menu_row_view *entry,
+      char storage[MENU_LABEL_MAX_LENGTH])
+{
+   if (entry->label && *entry->label)
+   {
+      strlcpy(storage, entry->label, MENU_LABEL_MAX_LENGTH);
+      entry->label = storage;
+   }
+}
+
+void menu_entry_get(struct menu_row_view *entry, size_t stack_idx,
       size_t i, void *userdata, bool use_representation)
 {
    menu_entry_resolve(entry, stack_idx, i, userdata, use_representation,
@@ -997,7 +1065,7 @@ static unsigned menu_resampler_shape_for(const char *name)
    return MENU_KERNEL_BYPASS;
 }
 
-void menu_entry_get_dropdown_preview(menu_entry_t *entry, size_t i, const menu_rows_t *list)
+void menu_entry_get_dropdown_preview(struct menu_row_view *entry, size_t i, const menu_rows_t *list)
 {
    entry->dropdown_id = MSG_UNKNOWN;
    if (list && i < list->size
@@ -1020,14 +1088,14 @@ void menu_entry_get_dropdown_preview(menu_entry_t *entry, size_t i, const menu_r
    }
 }
 
-const char *menu_entry_get_draw(menu_entry_t *entry, size_t i, menu_rows_t *list)
+const char *menu_entry_get_draw(struct menu_row_view *entry, size_t i, menu_rows_t *list)
 {
    const char *path = menu_entry_resolve(entry, 0, i, list, true, MENU_ENTRY_RESOLVE_DRAW);
    menu_entry_get_dropdown_preview(entry, i, list);
    return path;
 }
 
-const char *menu_entry_get_caption(menu_entry_t *entry, size_t i, menu_rows_t *list)
+const char *menu_entry_get_caption(struct menu_row_view *entry, size_t i, menu_rows_t *list)
 {
    return menu_entry_resolve(entry, 0, i, list, true, MENU_ENTRY_RESOLVE_CAPTION);
 }
@@ -1100,6 +1168,18 @@ void menu_entries_cbs_free(void *actiondata)
    mempool_free(&menu_cbs_pool, cbs);
 }
 
+const char *menu_entry_title(struct menu_row_view *entry,
+      size_t i, menu_rows_t *list, char title[MENU_LABEL_MAX_LENGTH],
+      char fallback[NAME_MAX_LENGTH])
+{
+   const char *path;
+   MENU_ENTRY_INITIALIZE((*entry));
+   entry->rich_label = title;
+   entry->path_buffer = fallback;
+   path = menu_entry_resolve(entry, 0, i, list, true, MENU_ENTRY_RESOLVE_DRAW);
+   return *entry->rich_label ? entry->rich_label : path;
+}
+
 /* Searches current menu list for specified 'needle'
  * string. If string is found, returns true and sets
  * 'idx' to the matching list entry index. */
@@ -1127,37 +1207,25 @@ bool menu_entries_list_search(const char *needle, size_t *idx)
 
    for (i = 0; i < list->size; i++)
    {
-      const char *entry_label = NULL;
-      menu_entry_t entry;
-
-      /* Note the we have to get the actual menu
-       * entry here, since we need the exact label
-       * that is currently displayed by the menu
-       * driver */
-      MENU_ENTRY_INITIALIZE(entry);
-      entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
-                   | MENU_ENTRY_FLAG_LABEL_ENABLED
-                   | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
-      menu_entry_get(&entry, 0, i, NULL, true);
+      const char *entry_label;
+      char title[MENU_LABEL_MAX_LENGTH];
+      char fallback[NAME_MAX_LENGTH];
+      struct menu_row_view entry;
+      unsigned type = list->list[i].type;
 
       /* When using the file browser, one or more
        * 'utility' entries will be added to the top
        * of the list (e.g. 'Parent Directory'). These
        * have no bearing on the actual content of the
        * list, and should be excluded from the search */
-      if (   (entry.type == FILE_TYPE_SCAN_DIRECTORY)
-          || (entry.type == FILE_TYPE_MANUAL_SCAN_DIRECTORY)
-          || (entry.type == FILE_TYPE_USE_DIRECTORY)
-          || (entry.type == FILE_TYPE_VULKAN_DRIVER_SYSTEM)
-          || (entry.type == FILE_TYPE_PARENT_DIRECTORY))
+      if (   (type == FILE_TYPE_SCAN_DIRECTORY)
+          || (type == FILE_TYPE_MANUAL_SCAN_DIRECTORY)
+          || (type == FILE_TYPE_USE_DIRECTORY)
+          || (type == FILE_TYPE_VULKAN_DRIVER_SYSTEM)
+          || (type == FILE_TYPE_PARENT_DIRECTORY))
          continue;
 
-      /* Get displayed entry label */
-      if (*entry.rich_label)
-         entry_label = entry.rich_label;
-      else
-         entry_label = entry.path;
-
+      entry_label = menu_entry_title(&entry, i, list, title, fallback);
       if (!entry_label || !*entry_label)
          continue;
 
@@ -1730,7 +1798,7 @@ static int menu_input_key_bind_set_mode_common(struct menu_state *menu_st,
 
             menu_displaylist_info_init(&info);
 
-            bind_type                = setting->bind_type;
+            bind_type                = setting->detail.bind_type;
 
             binds->order             = 0;
             binds->begin             = bind_type;
@@ -2472,7 +2540,7 @@ MENU_NOINLINE static bool menu_input_get_touchscreen_hw_state(
     * for framebuffer-based menu drivers, like RGUI. */
    bool menu_has_fb                             =
          (menu && menu->driver_ctx && menu->driver_ctx->set_texture);
-   bool tiles_touch                             = menu_has_fb && menu_tiles_grid_active();
+   bool tiles_touch                             = menu_tiles_grid_active();
    /* With views the window's point is mapped here: the pointer
     * device's is in the core's packed frame. */
    int pointer_device                           =
@@ -2525,8 +2593,9 @@ MENU_NOINLINE static bool menu_input_get_touchscreen_hw_state(
     * NOT be dependent on this */
    fb_width             = VIDEO_SCALE_W(p_disp->framebuf_dims);
    fb_height            = VIDEO_SCALE_H(p_disp->framebuf_dims);
-   /* Keep the same pointer device, but avoid rounding both contacts
-    * through the low-resolution software framebuffer before Tiles. */
+   /* Tiles can return before the list refreshes framebuf_dims on
+    * rotation. Map both contacts to the current grid's UI layer on
+    * every driver, preserving the pointer device and view mapping. */
    if (tiles_touch)
       menu_has_fb = false;
    if (window || (tiles_touch && !layout))
@@ -2619,14 +2688,11 @@ MENU_NOINLINE static bool menu_input_get_touchscreen_hw_state(
       else
 #endif
       {
-         int count = input_driver_device_state(0, pointer_device, 0,
-               RETRO_DEVICE_ID_POINTER_COUNT);
-         if (count < 2)
+         bool has_pos;
+         if (!input_driver_additional_touch(pointer_device, &pos, &has_pos))
             return false;
-         if (count != 2 || !input_driver_device_state(0, pointer_device, 1,
-                  RETRO_DEVICE_ID_POINTER_PRESSED))
+         if (!has_pos)
             return true;
-         pos = input_driver_device_pos(0, pointer_device, 1);
       }
       *second = menu_input_touch_point(p_disp, layout, menu_has_fb, window,
             fb_width, fb_height, input_touch_scale, pos);
@@ -2748,10 +2814,46 @@ static void menu_entries_settings_deinit(struct menu_state *menu_st)
 }
 
 static bool menu_driver_displaylist_push_internal(
-      const char *label,
+      const char *path, const char *label,
       menu_displaylist_info_t *info,
       settings_t *settings)
 {
+   enum menu_displaylist_ctl_state tab = DISPLAYLIST_NONE;
+   if (string_is_equal(label, MENU_ENUM_LABEL_MUSIC_TAB_STR))
+      tab = DISPLAYLIST_MUSIC_HISTORY;
+   else if (string_is_equal(label, MENU_ENUM_LABEL_VIDEO_TAB_STR))
+      tab = DISPLAYLIST_VIDEO_HISTORY;
+   else if (string_is_equal(label, MENU_ENUM_LABEL_IMAGES_TAB_STR))
+      tab = DISPLAYLIST_IMAGES_HISTORY;
+   else if (string_is_equal(label, MENU_ENUM_LABEL_PLAYLISTS_TAB_STR))
+      tab = DISPLAYLIST_DATABASE_PLAYLISTS;
+
+   /* Build the owned strings once, after resolving tab overrides. */
+   if (tab == DISPLAYLIST_DATABASE_PLAYLISTS && *settings->paths.directory_playlist)
+      path = settings->paths.directory_playlist;
+   if (path && *path)
+      info->path = strdup(path);
+   if (tab != DISPLAYLIST_NONE)
+   {
+      filebrowser_clear_type();
+      info->type  = 42;
+      info->exts  = strldup("lpl", sizeof("lpl"));
+      info->label = strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
+      if (tab != DISPLAYLIST_DATABASE_PLAYLISTS)
+         menu_entries_clear(info->list);
+      else if (!*settings->paths.directory_playlist)
+      {
+         menu_entries_clear(info->list);
+         info->flags |= MD_FLAG_NEED_REFRESH
+                      | MD_FLAG_NEED_PUSH_NO_PLAYLIST_ENTRIES
+                      | MD_FLAG_NEED_PUSH;
+         return true;
+      }
+      return menu_displaylist_ctl(tab, info, settings);
+   }
+   if (label && *label)
+      info->label = strdup(label);
+
    if (string_is_equal(label, MENU_ENUM_LABEL_HISTORY_TAB_STR))
       return menu_displaylist_ctl(DISPLAYLIST_HISTORY, info, settings);
    else if (string_is_equal(label, MENU_ENUM_LABEL_FAVORITES_TAB_STR))
@@ -2762,86 +2864,6 @@ static bool menu_driver_displaylist_push_internal(
    else if (string_is_equal(label, MENU_ENUM_LABEL_CHEAT_SEARCH_SETTINGS_STR))
       return menu_displaylist_ctl(DISPLAYLIST_CHEAT_SEARCH_SETTINGS_LIST, info, settings);
 #endif
-   else if (string_is_equal(label, MENU_ENUM_LABEL_MUSIC_TAB_STR))
-   {
-      filebrowser_clear_type();
-      info->type = 42;
-
-      if (info->exts && *info->exts)
-         free(info->exts);
-      if (info->label && *info->label)
-         free(info->label);
-
-      info->exts  = strldup("lpl", sizeof("lpl"));
-      info->label = strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
-
-      menu_entries_clear(info->list);
-      return menu_displaylist_ctl(DISPLAYLIST_MUSIC_HISTORY, info, settings);
-   }
-   else if (string_is_equal(label, MENU_ENUM_LABEL_VIDEO_TAB_STR))
-   {
-      filebrowser_clear_type();
-      info->type = 42;
-
-      if (info->exts && *info->exts)
-         free(info->exts);
-      if (info->label && *info->label)
-         free(info->label);
-
-      info->exts  = strldup("lpl", sizeof("lpl"));
-      info->label = strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
-
-      menu_entries_clear(info->list);
-      return menu_displaylist_ctl(DISPLAYLIST_VIDEO_HISTORY, info, settings);
-   }
-   else if (string_is_equal(label, MENU_ENUM_LABEL_IMAGES_TAB_STR))
-   {
-      filebrowser_clear_type();
-      info->type = 42;
-
-      if (info->exts && *info->exts)
-         free(info->exts);
-      if (info->label && *info->label)
-         free(info->label);
-
-      info->exts  = strldup("lpl", sizeof("lpl"));
-      info->label = strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
-
-      menu_entries_clear(info->list);
-      return menu_displaylist_ctl(DISPLAYLIST_IMAGES_HISTORY, info, settings);
-   }
-   else if (string_is_equal(label, MENU_ENUM_LABEL_PLAYLISTS_TAB_STR))
-   {
-      const char *dir_playlist    = settings->paths.directory_playlist;
-
-      filebrowser_clear_type();
-      info->type                  = 42;
-
-      if (info->exts && *info->exts)
-         free(info->exts);
-      if (info->label && *info->label)
-         free(info->label);
-
-      info->exts  = strldup("lpl", sizeof("lpl"));
-      info->label = strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
-
-      if (!dir_playlist || !*dir_playlist)
-      {
-         menu_entries_clear(info->list);
-         info->flags |= MD_FLAG_NEED_REFRESH
-                      | MD_FLAG_NEED_PUSH_NO_PLAYLIST_ENTRIES
-                      | MD_FLAG_NEED_PUSH;
-         return true;
-      }
-
-      if (info->path && *info->path)
-         free(info->path);
-
-      info->path = strdup(dir_playlist);
-
-      return menu_displaylist_ctl(
-               DISPLAYLIST_DATABASE_PLAYLISTS, info, settings);
-   }
    else if (string_is_equal(label, MENU_ENUM_LABEL_ADD_TAB_STR))
       return menu_displaylist_ctl(DISPLAYLIST_SCAN_DIRECTORY_LIST, info, settings);
 #if defined(HAVE_LIBRETRODB)
@@ -2899,16 +2921,10 @@ static bool menu_driver_displaylist_push(
    info.type      = type;
    info.enum_idx  = enum_idx;
 
-   if (path && *path)
-      info.path  = strdup(path);
-
-   if (label && *label)
-      info.label = strdup(label);
-
    if (!info.list)
       goto error;
 
-   if (menu_driver_displaylist_push_internal(label, &info, settings))
+   if (menu_driver_displaylist_push_internal(path, label, &info, settings))
    {
       ret = menu_displaylist_process(&info);
       goto end;
@@ -3122,7 +3138,8 @@ static bool menu_cbs_match(const menu_ctx_driver_t *menu_driver_ctx,
    return true;
 }
 
-/* Playlist and unchecked dropdown rows may share a binding.
+/* Browser rows with full names and no metadata can share bindings
+ * like playlist entries and unchecked options.
  * Check before taking a pool block, without advancing the cache on
  * allocation failure. Callers pass no explicit setting. */
 static menu_file_list_cbs_t *menu_cbs_shared_row(
@@ -3155,7 +3172,6 @@ static menu_file_list_cbs_t *menu_cbs_shared_row(
 static void menu_cbs_copy_binding(menu_file_list_cbs_t *cbs)
 {
    const menu_file_list_cbs_t *b = &menu_cbs_last.bound;
-   cbs->action_iterate       = b->action_iterate;
    cbs->action_deferred_push = b->action_deferred_push;
    cbs->action_select        = b->action_select;
    cbs->action_get_title     = b->action_get_title;
@@ -3173,8 +3189,6 @@ static void menu_cbs_copy_binding(menu_file_list_cbs_t *cbs)
    cbs->action_sublabel      = b->action_sublabel;
    cbs->action_get_value     = b->action_get_value;
    cbs->sublabel_enum        = b->sublabel_enum;
-   cbs->title_enum           = b->title_enum;
-   cbs->title_variant        = b->title_variant;
 }
 
 static void menu_cbs_remember(const menu_ctx_driver_t *menu_driver_ctx,
@@ -3251,7 +3265,6 @@ static void menu_cbs_init(
 
    /* A cache hit already filled every action. Clear recycled pool
     * entries only on a miss, including rows without a menu label. */
-   cbs->action_iterate             = NULL;
    cbs->action_deferred_push       = NULL;
    cbs->action_select              = NULL;
    cbs->action_get_title           = NULL;
@@ -4332,6 +4345,9 @@ bool menu_settings_groups_at_root(const menu_rows_t *stack, size_t root)
       if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST_STR))
          return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_LIST_STR)
              && string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_SETTINGS_STR);
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_VIDEO_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST_STR)
+             && string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_NEXT_SETTINGS_LIST_STR);
       if (!string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_USER_INTERFACE_SETTINGS_LIST_STR))
          return false;
       if (string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_ONSCREEN_NOTIFICATIONS_SETTINGS_LIST_STR))
@@ -4923,6 +4939,7 @@ unsigned menu_settings_group(const menu_rows_t *list, size_t i)
       case MENU_ENUM_LABEL_NETPLAY_ANALOG_JOYPADS:
          return 75;
       case MENU_ENUM_LABEL_NETPLAY_LOCKSTEP:
+      case MENU_ENUM_LABEL_NETPLAY_LINK:
       case MENU_ENUM_LABEL_NETPLAY_ALLOW_SLAVES:
       case MENU_ENUM_LABEL_NETPLAY_REQUIRE_SLAVES:
          return 76;
@@ -5319,6 +5336,7 @@ unsigned menu_settings_group(const menu_rows_t *list, size_t i)
       case MENU_ENUM_LABEL_XMB_PLASTIC_EFFECT_ENABLE:
       case MENU_ENUM_LABEL_MENU_BACKDROP_BLUR:
       case MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING:
+      case MENU_ENUM_LABEL_MENU_ICON_RESOLUTION:
          return 156;
       case MENU_ENUM_LABEL_MATERIALUI_ICONS_ENABLE:
       case MENU_ENUM_LABEL_MATERIALUI_PLAYLIST_ICONS_ENABLE:
@@ -5331,6 +5349,7 @@ unsigned menu_settings_group(const menu_rows_t *list, size_t i)
       case MENU_ENUM_LABEL_OZONE_CUSTOM_ICONS:
       case MENU_ENUM_LABEL_MATERIALUI_CUSTOM_ICONS:
          return 157;
+      case MENU_ENUM_LABEL_OZONE_MAIN_MENU_LAYOUT:
       case MENU_ENUM_LABEL_OZONE_HEADER_ICON:
       case MENU_ENUM_LABEL_OZONE_HEADER_SEPARATOR:
          return 158;
@@ -5984,6 +6003,12 @@ unsigned menu_settings_group(const menu_rows_t *list, size_t i)
 
       /* Game Screens: leave the indexed display rows together. */
       case MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SWAP:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_RATIO:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_POSITION:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_GAP:
+      case MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS:
          return 290;
       case MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS:
       case MENU_ENUM_LABEL_VIDEO_SPLIT_GAP:
@@ -6066,7 +6091,7 @@ void menu_settings_group_span(const menu_rows_t *list, size_t begin,
 
 /* Only replace the generic More marker on settings pages. Other actions
  * (including those that open a file picker) keep their own presentation. */
-bool menu_entry_is_settings_link(const menu_entry_t *entry)
+bool menu_entry_is_settings_link(const struct menu_row_view *entry)
 {
    const char *label;
    bool action = entry->setting_type == ST_ACTION;
@@ -6103,6 +6128,22 @@ bool menu_entry_is_settings_link(const menu_entry_t *entry)
          strlen(label), STRLEN_CONST("_settings"));
 }
 
+#ifdef HAVE_MATERIALUI
+static const enum msg_hash_enums materialui_slider_ids[] = {
+   MENU_ENUM_LABEL_MENU_SCALE_FACTOR,
+   MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY,
+   MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY,
+   MENU_ENUM_LABEL_MENU_TICKER_SPEED,
+   MENU_ENUM_LABEL_MENU_SCREENSAVER_TIMEOUT,
+   MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION_SPEED,
+   MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY,
+#ifdef HAVE_OVERLAY
+   MENU_ENUM_LABEL_OVERLAY_OPACITY,
+   MENU_ENUM_LABEL_OSK_OVERLAY_OPACITY,
+#endif
+};
+#endif
+
 /* Record only visible tracks. A drag retains its starting geometry even
  * if moving focus causes the list to animate underneath the pointer. */
 struct picker_track
@@ -6111,16 +6152,25 @@ struct picker_track
    int marker, thumb;
    unsigned stream_type;
    unsigned shader_type;
-   unsigned shader_row;
+   unsigned track_row;
+   enum msg_hash_enums setting_id;
 };
 
 static struct
 {
    struct picker_track rows[3];
-   /* Visible shader rows share one drag capture. No shader pointers survive
+   /* Visible slider rows share one drag capture. No shader pointers survive
     * a frame, and the slot is checked against the active list on each move. */
-   struct picker_track shader[64];
-   unsigned shader_count;
+   struct picker_track visible_tracks[64];
+   unsigned track_count;
+#ifdef HAVE_MATERIALUI
+   struct picker_track appearance[ARRAY_SIZE(materialui_slider_ids)];
+   unsigned appearance_rows[ARRAY_SIZE(materialui_slider_ids)];
+   unsigned appearance_visible;
+#endif
+   size_t pending_row;
+   bool touch_pending;
+   int grab_y;
    struct picker_track slider;
    enum msg_hash_enums slider_id;
    enum msg_hash_enums drag_id;
@@ -6139,12 +6189,16 @@ static struct
 
 void menu_picker_tracks_clear(void)
 {
-   picker_tracks.shader_count = 0;
+#ifdef HAVE_MATERIALUI
+   picker_tracks.appearance_visible = 0;
+   picker_tracks.slider.width = 0;
+#endif
+   picker_tracks.track_count = 0;
    picker_tracks.visible = 0;
    picker_tracks.slider_visible = false;
 }
 
-void menu_picker_track(const menu_entry_t *entry, int x, int y,
+void menu_picker_track(const struct menu_row_view *entry, int x, int y,
       int width, int radius, int marker, int thumb)
 {
    unsigned i = entry->enum_idx - MENU_ENUM_LABEL_VALUE_PICKER_RED;
@@ -6375,18 +6429,34 @@ struct grid_gpu_ctx
 };
 
 #ifdef HAVE_OVERLAY
+#ifdef HAVE_RPNG
+static enum image_type_enum menu_drop_image_type(const char *src, size_t len);
+#endif
 #include "menu_overlay_canvas.inc"
 
-bool menu_overlay_canvas_clip_key(bool down, bool paste, bool command)
+bool menu_overlay_canvas_key(bool down, unsigned code, bool command)
 {
    struct menu_state *menu = menu_state_get_ptr();
-   unsigned bit = paste ? 2 : 1;
+   unsigned bit;
+   switch (code)
+   {
+      case RETROK_c: bit = CANVAS_COPY; break;
+      case RETROK_v: bit = CANVAS_PASTE; break;
+#ifdef HAVE_RPNG
+      case RETROK_z: bit = CANVAS_UNDO; break;
+      case RETROK_y: bit = CANVAS_REDO; break;
+      case RETROK_t: bit = CANVAS_TRACE; break;
+      case RETROK_r: bit = CANVAS_ROTATE; break;
+      case RETROK_b: bit = CANVAS_BACKGROUND; break;
+#endif
+      default: return false;
+   }
    if (!down)
    {
       menu->overlay_clip_held &= ~bit;
       return false;
    }
-   if (!command || !overlay_canvas.selection)
+   if (!command || !overlay_canvas.selection || overlay_canvas.renaming)
       return false;
    if (!(menu->overlay_clip_held & bit))
       menu->overlay_clip_keys |= bit;
@@ -6508,51 +6578,82 @@ void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
    menu_grid_draw(&ctx, dims, style, grid_gpu_rect, grid_gpu_label, NULL);
 }
 
+/* A render pass may lend its last resolved row. Every use still runs
+ * the setting's read callback before consuming its value. */
+static rarch_setting_t *menu_setting_read_row(enum msg_hash_enums id,
+      rarch_setting_t **row)
+{
+   rarch_setting_t *s;
+   if (row && (s = *row) && s->enum_idx == id)
+   {
+      if (!s->short_description || !*s->short_description)
+         return NULL;
+      if (s->actions->read)
+         s->actions->read(s);
+   }
+   else
+   {
+      s = menu_setting_find_enum(id);
+      if (row)
+         *row = s;
+   }
+   return s;
+}
+
 /* Read contiguous numeric choices directly. String options can have
  * custom storage, so match their borrowed display value instead. */
-unsigned menu_setting_choice_count(const menu_entry_t *entry, unsigned *index)
+static unsigned menu_setting_choice_count_row(const struct menu_row_view *entry,
+      unsigned *index, rarch_setting_t **row)
 {
-   const rarch_setting_t *s;
+   rarch_setting_t *s;
    const char *p;
+   size_t value_len;
    unsigned count = 0, match = 0;
    if (!menu_setting_is_choice(entry) || !*entry->value)
       return 0;
-   s = menu_setting_find_enum(entry->enum_idx);
+   s = menu_setting_read_row(entry->enum_idx, row);
    if (entry->setting_type == ST_UINT)
    {
       unsigned value;
       if (!s || s->type != ST_UINT || !s->value.target.unsigned_integer
-            || !(s->flags & SD_FLAG_HAS_RANGE) || s->step != 1
-            || !(s->min >= 0 && s->max > s->min && s->max <= 6)
-            || s->max - s->min > 5)
+            || !(s->flags & SD_FLAG_HAS_RANGE) || s->data.number.step != 1
+            || !(s->aux.range.min >= 0 && s->aux.range.max > s->aux.range.min && s->aux.range.max <= 6)
+            || s->aux.range.max - s->aux.range.min > 5)
          return 0;
       value = setting_uint_get(s);
-      if (value < (unsigned)s->min || value > (unsigned)s->max)
+      if (value < (unsigned)s->aux.range.min || value > (unsigned)s->aux.range.max)
          return 0;
-      *index = value - (unsigned)s->min;
-      return (unsigned)(s->max - s->min) + 1;
+      *index = value - (unsigned)s->aux.range.min;
+      return (unsigned)(s->aux.range.max - s->aux.range.min) + 1;
    }
    if (!s || s->type != ST_STRING_OPTIONS || !(p = s->aux.values))
       return 0;
+   value_len = strlen(entry->value);
    for (;;)
    {
-      size_t len = strcspn(p, "|");
+      const char *end = strchr(p, '|');
+      size_t len = end ? (size_t)(end - p) : strlen(p);
       if (!len || ++count > MENU_CHOICE_MAX)
          return 0;
-      if (!strncmp(p, entry->value, len) && !entry->value[len])
+      if (len == value_len && !memcmp(p, entry->value, len))
       {
          if (match)
             return 0;
          match = count;
       }
-      if (!p[len])
+      if (!end)
          break;
-      p += len + 1;
+      p = end + 1;
    }
    if (!match || count < 2)
       return 0;
    *index = match - 1;
    return count;
+}
+
+unsigned menu_setting_choice_count(const struct menu_row_view *entry, unsigned *index)
+{
+   return menu_setting_choice_count_row(entry, index, NULL);
 }
 
 /* Only continuous settings belong here. Numeric device identifiers and
@@ -6625,7 +6726,7 @@ static bool menu_setting_is_range_for(enum msg_hash_enums id, unsigned type)
    }
 }
 
-static INLINE bool menu_setting_is_range(const menu_entry_t *entry)
+static INLINE bool menu_setting_is_range(const struct menu_row_view *entry)
 {
    return menu_setting_is_range_for(entry->enum_idx, entry->setting_type);
 }
@@ -6854,7 +6955,7 @@ static const uint16_t menu_rewind_steps[] = {
 };
 #endif
 
-static void menu_frame_track(const menu_entry_t *entry, void *ctx, unsigned dims,
+static void menu_frame_track(const struct menu_row_view *entry, void *ctx, unsigned dims,
       int x, int y, int view_x, int view_y, int u, uint32_t color, uint32_t idle,
       menu_grid_rect_t rect, float frame_fraction)
 {
@@ -6869,7 +6970,7 @@ static void menu_frame_track(const menu_entry_t *entry, void *ctx, unsigned dims
 
 /* Only a live settings row supplies an entry for pointer tracking.
  * Both paths pass the value to draw without writing to the target. */
-static void menu_diagram_draw(const menu_entry_t *entry,
+static void menu_diagram_draw(const struct menu_row_view *entry,
       const rarch_setting_t *s, unsigned value, float scalar,
       void *ctx, unsigned dims, int x, int y,
       int view_x, int view_y,
@@ -7110,7 +7211,7 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       rect(ctx, dims, x - u, y - u, 2 * u, 3 * u, color);
       if (entry)
          menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
-               (value - s->min) / (s->max - s->min));
+               (value - s->aux.range.min) / (s->aux.range.max - s->aux.range.min));
       return;
    }
    if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY
@@ -7198,9 +7299,9 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       for (i = 0; i < count; i++, left += step)
          rect(ctx, dims, left, y - 2 * u, step - u, 5 * u, color);
 
-      if (entry && s->max > s->min)
+      if (entry && s->aux.range.max > s->aux.range.min)
          menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
-               (count - s->min) / (s->max - s->min));
+               (count - s->aux.range.min) / (s->aux.range.max - s->aux.range.min));
       return;
    }
 #endif
@@ -7337,9 +7438,9 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       /* Draw type samples without loading fonts at each candidate size.
        * Changing the actual setting can reinitialise the video driver. */
       int height, stroke, top;
-      if (!(scalar >= s->min && scalar <= s->max && s->max > s->min))
+      if (!(scalar >= s->aux.range.min && scalar <= s->aux.range.max && s->aux.range.max > s->aux.range.min))
          return;
-      height = 5 * u + (int)(6 * u * (scalar - s->min) / (s->max - s->min) + 0.5f);
+      height = 5 * u + (int)(6 * u * (scalar - s->aux.range.min) / (s->aux.range.max - s->aux.range.min) + 0.5f);
       stroke = (height + 2) / 5;
       top    = y + 5 * u - height;
       rect(ctx, dims, x - 9 * u - height / 2, top, height, stroke, color);
@@ -7353,9 +7454,9 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       /* Separate the first few frames or seconds, then widen the gap
        * once per doubling. Only frame intervals have a slider range. */
       unsigned gap = 2 + MIN(value, 4u);
-      if (entry && s->max > s->min && value >= s->min && value <= s->max)
+      if (entry && s->aux.range.max > s->aux.range.min && value >= s->aux.range.min && value <= s->aux.range.max)
          menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
-               (value - s->min) / (s->max - s->min));
+               (value - s->aux.range.min) / (s->aux.range.max - s->aux.range.min));
       rect(ctx, dims, x - 15 * u, y, 31 * u, u, idle);
       if (!value)
          return;
@@ -7737,13 +7838,13 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       /* Both tolerances extend either side of the nominal rate.
        * Keep zero distinct even at the smallest bitmap scale. */
       int reach;
-      if (!(scalar >= 0.0f && scalar <= s->max && s->max > 0.0f))
+      if (!(scalar >= 0.0f && scalar <= s->aux.range.max && s->aux.range.max > 0.0f))
          return;
 
       rect(ctx, dims, x - 14 * u, y, 29 * u, u, idle);
       if (scalar > 0.0f)
       {
-         reach = 2 * u + (int)(12 * u * scalar / s->max + 0.5f);
+         reach = 2 * u + (int)(12 * u * scalar / s->aux.range.max + 0.5f);
          rect(ctx, dims, x - reach, y, 2 * reach + u, u, color);
          rect(ctx, dims, x - reach, y - 2 * u, u, 5 * u, color);
          rect(ctx, dims, x + reach, y - 2 * u, u, 5 * u, color);
@@ -7759,13 +7860,13 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       int normal = 30 * u, speed = normal;
       if (!(ratio >= 0.0f))
          return;
-      if (entry && ratio >= s->min && ratio <= s->max)
+      if (entry && ratio >= s->aux.range.min && ratio <= s->aux.range.max)
       {
          /* Reserve 20 of 28 units for 0-10x, leaving eight for
           * higher caps. Zero retains the unlimited setting. */
-         float fraction = slow ? (ratio - s->min) / (s->max - s->min)
+         float fraction = slow ? (ratio - s->aux.range.min) / (s->aux.range.max - s->aux.range.min)
                : ratio <= 10.0f ? ratio * 2.0f / 28.0f
-               : (20.0f + 8.0f * (ratio - 10.0f) / (s->max - 10.0f)) / 28.0f;
+               : (20.0f + 8.0f * (ratio - 10.0f) / (s->aux.range.max - 10.0f)) / 28.0f;
          menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
                fraction);
       }
@@ -7818,7 +7919,7 @@ static void menu_diagram_draw(const menu_entry_t *entry,
    {
       /* Schematic display and usable area. Keep a gap around any
        * nonzero margin, even at the bitmap drivers' smallest scale. */
-      float fraction = MIN((float)value, s->max) / s->max;
+      float fraction = MIN((float)value, s->aux.range.max) / s->aux.range.max;
       int inset = value ? MAX(u, (int)(3 * u * fraction + 0.5f)) : 0;
       menu_diagram_frame(ctx, dims, x - 12 * u, y - 4 * u,
             24 * u, 9 * u, u, idle, rect);
@@ -8571,10 +8672,10 @@ static void menu_diagram_draw(const menu_entry_t *entry,
       int span = 28 * u;
       float fraction;
       int mark;
-      if (value > s->max)
+      if (value > s->aux.range.max)
          return;
       fraction = frames ? (value <= 10 ? value / 20.0f
-            : 0.5f + 0.5f * (value - 10) / (s->max - 10.0f)) : value / s->max;
+            : 0.5f + 0.5f * (value - 10) / (s->aux.range.max - 10.0f)) : value / s->aux.range.max;
       mark = (int)(span * fraction + 0.5f);
       if (entry)
          menu_input_meter_track(entry, left - view_x, y - view_y,
@@ -8751,10 +8852,10 @@ static void menu_diagram_draw(const menu_entry_t *entry,
    {
       /* Give short cycles half the travel. Zero duty follows half
        * the current period and remains a separate stop. */
-      if (entry && value >= s->min && value <= s->max)
+      if (entry && value >= s->aux.range.min && value <= s->aux.range.max)
       {
-         float fraction = value <= 10 ? (value - s->min) / (10.0f - s->min)
-               : 1.0f + (value - 10.0f) / (s->max - 10.0f);
+         float fraction = value <= 10 ? (value - s->aux.range.min) / (10.0f - s->aux.range.min)
+               : 1.0f + (value - 10.0f) / (s->aux.range.max - 10.0f);
          menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
                fraction * 0.5f);
       }
@@ -8830,7 +8931,7 @@ static void menu_diagram_draw(const menu_entry_t *entry,
    menu_diagram_arrow(ctx, dims, x, y, u, color, rect);
 }
 
-void menu_fixed_diagram_draw(const menu_entry_t *entry, void *ctx, unsigned dims, int x, int y,
+void menu_fixed_diagram_draw(const struct menu_row_view *entry, void *ctx, unsigned dims, int x, int y,
       int view_x, int view_y,
       unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
 {
@@ -8910,16 +9011,21 @@ const char *menu_setting_meter_sample(enum msg_hash_enums id)
    }
 }
 
-bool menu_setting_has_diagram(const menu_entry_t *entry)
+bool menu_setting_has_diagram_row(const struct menu_row_view *entry, rarch_setting_t **row)
 {
    unsigned index;
    /* Reserve label space only when the current value maps to a mark. */
    return menu_setting_has_fixed_diagram(entry) || menu_setting_is_range(entry)
-         || menu_setting_choice_count(entry, &index)
+         || menu_setting_choice_count_row(entry, &index, row)
          || menu_setting_is_stream_gain(entry) || menu_shader_slider(entry);
 }
 
-bool menu_setting_has_scale(const menu_entry_t *entry)
+bool menu_setting_has_diagram(const struct menu_row_view *entry)
+{
+   return menu_setting_has_diagram_row(entry, NULL);
+}
+
+bool menu_setting_has_scale(const struct menu_row_view *entry)
 {
    /* Only inline layout needs the exact count before drawing. */
    return menu_setting_is_choice(entry) || menu_setting_has_diagram(entry)
@@ -8955,7 +9061,7 @@ void menu_axis_threshold_draw(void *ctx, unsigned dims, int x, int y,
 
 /* The active interval is half-open. Deadzones use physical travel,
  * while signed sensitivity extends in either direction from zero. */
-static bool menu_input_travel_for(enum msg_hash_enums id, const menu_entry_t *entry,
+static bool menu_input_travel_for(enum msg_hash_enums id, const struct menu_row_view *entry,
       float value, float fraction, unsigned width,
       unsigned marker_width, menu_input_travel_t *travel)
 {
@@ -9015,7 +9121,7 @@ static bool menu_input_travel_for(enum msg_hash_enums id, const menu_entry_t *en
    return true;
 }
 
-bool menu_setting_input_travel(const menu_entry_t *entry, unsigned width,
+bool menu_setting_input_travel(const struct menu_row_view *entry, unsigned width,
       unsigned marker_width, menu_input_travel_t *travel)
 {
    return (entry->setting_type == ST_FLOAT || entry->setting_type == ST_INT)
@@ -9034,7 +9140,8 @@ static float menu_gain_fraction(float value, float low, float high)
 static enum msg_hash_enums menu_dropdown_id(unsigned type, const char *label, size_t count)
 {
    enum msg_hash_enums id;
-   unsigned setting_type;
+   unsigned setting_type, value;
+   const char *digit;
    switch (type)
    {
       case MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM:
@@ -9058,7 +9165,18 @@ static enum msg_hash_enums menu_dropdown_id(unsigned type, const char *label, si
    }
    if (!label || *label < '0' || *label > '9')
       return MSG_UNKNOWN;
-   id = (enum msg_hash_enums)strtoul(label, NULL, 10);
+   /* Generated labels are short decimal IDs. Leave long prefixes to
+    * strtoul so overflow keeps the platform's unsigned-long semantics. */
+   digit = label;
+   value = 0;
+   do
+   {
+      value = value * 10 + (unsigned)(*digit++ - '0');
+   } while (*digit >= '0' && *digit <= '9' && digit - label < 9);
+   if (*digit >= '0' && *digit <= '9')
+      id = (enum msg_hash_enums)strtoul(label, NULL, 10);
+   else
+      id = (enum msg_hash_enums)value;
    if (id == MENU_ENUM_LABEL_MATERIALUI_MENU_COLOR_THEME
          || id == MENU_ENUM_LABEL_OZONE_MENU_COLOR_THEME
          || id == MENU_ENUM_LABEL_OZONE_HEADER_ICON
@@ -9078,23 +9196,24 @@ static enum msg_hash_enums menu_dropdown_id(unsigned type, const char *label, si
 /* A preview never changes a setting or registers a pointer target.
  * Integer lists can omit unavailable choices, so use their stored value.
  * Float rows follow the setting's step, independent of translated text. */
-void menu_dropdown_draw(const menu_entry_t *entry, void *ctx, unsigned dims,
-      int x, int y, unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+void menu_dropdown_draw_row(const struct menu_row_view *entry, void *ctx, unsigned dims,
+      int x, int y, unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect,
+      rarch_setting_t **row)
 {
    enum msg_hash_enums id = entry->dropdown_id;
-   const rarch_setting_t *s = menu_setting_find_enum(id);
+   const rarch_setting_t *s = menu_setting_read_row(id, row);
    int u = (int)unit;
    unsigned value = entry->dropdown_value;
    float scalar = 0;
    if (!s || !u)
       return;
    if (s->type == ST_FLOAT)
-      scalar = ((s->flags & SD_FLAG_ENFORCE_MINRANGE) ? s->min : 0.0f)
-            + entry->idx * s->step;
+      scalar = ((s->flags & SD_FLAG_ENFORCE_MINRANGE) ? s->aux.range.min : 0.0f)
+            + entry->idx * s->data.number.step;
    else if (s->type == ST_INT)
       scalar = (float)(int)value;
    if (s->type == ST_FLOAT && (s->flags & SD_FLAG_ENFORCE_MAXRANGE))
-      scalar = MIN(scalar, s->max);
+      scalar = MIN(scalar, s->aux.range.max);
    if (menu_setting_has_fixed_diagram_for(id, s->type))
       menu_diagram_draw(NULL, s, value, scalar, ctx, dims, x, y,
             0, 0, unit, color, idle, rect);
@@ -9135,17 +9254,17 @@ void menu_dropdown_draw(const menu_entry_t *entry, void *ctx, unsigned dims,
                3 * u, menu_response_stroke(level, previous, unit), color);
          previous = level;
       }
-      if (s->max > s->min && scalar >= s->min && scalar <= s->max)
+      if (s->aux.range.max > s->aux.range.min && scalar >= s->aux.range.min && scalar <= s->aux.range.max)
       {
-         float fraction = (scalar - s->min) / (s->max - s->min);
+         float fraction = (scalar - s->aux.range.min) / (s->aux.range.max - s->aux.range.min);
          rect(ctx, dims, left + (int)(27 * u * fraction + 0.5f),
                y + 4 * u, 3 * u, u, color);
       }
    }
-   else if (s->max > s->min)
+   else if (s->aux.range.max > s->aux.range.min)
    {
       float v = s->type == ST_UINT ? (float)value : scalar;
-      float f = (v - s->min) / (s->max - s->min);
+      float f = (v - s->aux.range.min) / (s->aux.range.max - s->aux.range.min);
       menu_input_travel_t travel;
       unsigned mark;
       int left = x - 15 * u;
@@ -9192,7 +9311,7 @@ void menu_dropdown_draw(const menu_entry_t *entry, void *ctx, unsigned dims,
       else
       {
          if (gain)
-            f = menu_gain_fraction(v, s->min, s->max);
+            f = menu_gain_fraction(v, s->aux.range.min, s->aux.range.max);
          else if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY)
             f = v / 100.0f;
          mark = (unsigned)(MAX(0.0f, MIN(f, 1.0f)) * span + 0.5f);
@@ -9201,6 +9320,12 @@ void menu_dropdown_draw(const menu_entry_t *entry, void *ctx, unsigned dims,
       }
       rect(ctx, dims, left + (int)mark, y - 3 * u, 2 * u, 7 * u, color);
    }
+}
+
+void menu_dropdown_draw(const struct menu_row_view *entry, void *ctx, unsigned dims,
+      int x, int y, unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+{
+   menu_dropdown_draw_row(entry, ctx, dims, x, y, unit, color, idle, rect, NULL);
 }
 
 void menu_dropdown_swatches(gfx_display_t *disp, void *userdata, unsigned dims,
@@ -9220,8 +9345,9 @@ void menu_dropdown_swatches(gfx_display_t *disp, void *userdata, unsigned dims,
    grid_gpu_rect(&ctx, dims, x + 3 * w, y, w, w, alpha | text);
 }
 
-void menu_dropdown_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
-      const menu_entry_t *entry, int x, int y, unsigned width, uint32_t color)
+void menu_dropdown_gpu_row(gfx_display_t *disp, void *userdata, unsigned dims,
+      const struct menu_row_view *entry, int x, int y, unsigned width, uint32_t color,
+      rarch_setting_t **row)
 {
    struct grid_gpu_ctx ctx;
    if (width < 32 || !(color & 255))
@@ -9229,13 +9355,19 @@ void menu_dropdown_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
    ctx.disp = disp;
    ctx.userdata = userdata;
    ctx.font = NULL;
-   menu_dropdown_draw(entry, &ctx, dims, x + (int)width / 2, y, width / 32,
+   menu_dropdown_draw_row(entry, &ctx, dims, x + (int)width / 2, y, width / 32,
          (color >> 8) | (color << 24),
-         (color >> 8) | ((color & 255) / 3 << 24), grid_gpu_rect);
+         (color >> 8) | ((color & 255) / 3 << 24), grid_gpu_rect, row);
+}
+
+void menu_dropdown_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
+      const struct menu_row_view *entry, int x, int y, unsigned width, uint32_t color)
+{
+   menu_dropdown_gpu_row(disp, userdata, dims, entry, x, y, width, color, NULL);
 }
 
 /* A colour meter uses the same draft for its gradient and marker. */
-float menu_setting_meter_preview(const menu_entry_t *entry, uint32_t *preview)
+float menu_setting_meter_preview(const struct menu_row_view *entry, uint32_t *preview)
 {
    const rarch_setting_t *s;
    float value;
@@ -9272,7 +9404,7 @@ float menu_setting_meter_preview(const menu_entry_t *entry, uint32_t *preview)
       return -1.0f;
    s = menu_setting_find_enum(entry->enum_idx);
    if (!s || s->type != entry->setting_type || !(s->flags & SD_FLAG_HAS_RANGE)
-         || !(s->max > s->min))
+         || !(s->aux.range.max > s->aux.range.min))
       return -1.0f;
    if (s->type == ST_UINT)
    {
@@ -9303,21 +9435,22 @@ float menu_setting_meter_preview(const menu_entry_t *entry, uint32_t *preview)
          return -1.0f;
       value = *s->value.target.fraction;
    }
-   if (!(value >= s->min && value <= s->max))
+   if (!(value >= s->aux.range.min && value <= s->aux.range.max))
       return -1.0f;
-   if (menu_setting_is_gain(entry) && s->min < 0 && s->max > 0)
-      return menu_gain_fraction(value, s->min, s->max);
-   return (value - s->min) / (s->max - s->min);
+   if (menu_setting_is_gain(entry) && s->aux.range.min < 0 && s->aux.range.max > 0)
+      return menu_gain_fraction(value, s->aux.range.min, s->aux.range.max);
+   return (value - s->aux.range.min) / (s->aux.range.max - s->aux.range.min);
 }
 
-float menu_setting_meter_fraction(const menu_entry_t *entry)
+float menu_setting_meter_fraction(const struct menu_row_view *entry)
 {
    return menu_setting_meter_preview(entry, NULL);
 }
 
-void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
-      unsigned dims, const menu_entry_t *entry, int x, int y,
-      unsigned width, uint32_t color, enum menu_meter_style style)
+void menu_setting_meter_draw_row(gfx_display_t *disp, void *userdata,
+      unsigned dims, const struct menu_row_view *entry, int x, int y,
+      unsigned width, uint32_t color, enum menu_meter_style style,
+      rarch_setting_t *row)
 {
    float rgba[16];
    float fraction;
@@ -9388,7 +9521,7 @@ void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
                dims, rgba, NULL);
       return;
    }
-   choices = menu_setting_choice_count(entry, &index);
+   choices = menu_setting_choice_count_row(entry, &index, &row);
    h = MAX(1u, width / 48);
    thumb = style == MENU_METER_THUMB ? 2 * h : h;
    input_travel = menu_setting_input_travel(entry, width, thumb, &travel);
@@ -9570,6 +9703,14 @@ void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
             VIDEO_SCALE_PACK(menu_slider_thumb_width(width), 6 * h), dims, rgba, NULL);
 }
 
+void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
+      unsigned dims, const struct menu_row_view *entry, int x, int y,
+      unsigned width, uint32_t color, enum menu_meter_style style)
+{
+   menu_setting_meter_draw_row(disp, userdata, dims, entry, x, y, width, color,
+         style, NULL);
+}
+
 #include "menu_settings_search.inc"
 
 bool menu_driver_search_filter_enabled(const char *label, unsigned type)
@@ -9592,6 +9733,7 @@ bool menu_driver_search_filter_enabled(const char *label, unsigned type)
                        || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_IMAGES_LIST_STR)
                        || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_MUSIC_LIST_STR)
                        || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_VIDEO_LIST_STR)
+                       || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER_STR)
                        /* > Core updater */
                        || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_CORE_UPDATER_LIST_STR)
                        /* > File browser (Load Content) */
@@ -9806,20 +9948,10 @@ static void bundle_decompressed(retro_task_t *task,
       void *user_data, const char *err)
 {
    settings_t        *settings = config_get_ptr();
-   decompress_task_data_t *dec = (decompress_task_data_t*)task_data;
-
    if (err)
       RARCH_ERR("[Bundle] %s", err);
-
-   if (dec)
-   {
-      if (!err)
-         command_event(CMD_EVENT_REINIT, NULL);
-
-      /* delete bundle? */
-      free(dec->source_file);
-      free(dec);
-   }
+   else if (task_data)
+      command_event(CMD_EVENT_REINIT, NULL);
 
    configuration_set_uint(settings,
          settings->uints.bundle_assets_extract_last_version,
@@ -10240,40 +10372,37 @@ void menu_entries_search_append_terms_string(char *s, size_t len)
 static size_t get_current_menu_value(
       struct menu_state *menu_st, char *s, size_t len)
 {
-   menu_entry_t     entry;
+   struct menu_row_view     entry;
+   char value_text[NAME_MAX_LENGTH];
    MENU_ENTRY_INITIALIZE(entry);
+   entry.value_buffer = value_text;
    entry.flags    |= MENU_ENTRY_FLAG_VALUE_ENABLED;
    menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
-   if (entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-      return strlcpy(s, entry.password_value, len);
    return strlcpy(s, entry.value, len);
 }
 
 static size_t menu_driver_get_current_menu_label(struct menu_state *menu_st,
       char *s, size_t len)
 {
-   menu_entry_t     entry;
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
-                | MENU_ENTRY_FLAG_LABEL_ENABLED
-                | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                | MENU_ENTRY_FLAG_VALUE_ENABLED
-                | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
-   menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
-   if (*entry.rich_label)
-      return strlcpy(s, entry.rich_label, len);
-   return strlcpy(s, entry.path, len);
+   struct menu_row_view entry;
+   char title[MENU_LABEL_MAX_LENGTH];
+   char fallback[NAME_MAX_LENGTH];
+   return strlcpy(s, menu_entry_title(&entry, menu_st->selection_ptr, NULL, title, fallback), len);
 }
 #endif
 
-static size_t menu_driver_get_current_menu_sublabel(
+static void menu_driver_get_current_menu_sublabel(
       struct menu_state *menu_st, char *s, size_t len)
 {
-   menu_entry_t     entry;
+   struct menu_row_view     entry;
+   char sublabel[MENU_LABEL_MAX_LENGTH];
    MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+   /* The help dialog already has room for a full sublabel. Only the
+    * smaller speech buffer needs a bounded copy. */
+   entry.sublabel_buffer = len >= sizeof(sublabel) ? s : sublabel;
    menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
-   return strlcpy(s, entry.sublabel, len);
+   if (entry.sublabel != s)
+      strlcpy(s, entry.sublabel, len);
 }
 
 void menu_entries_get_last_stack(const char **path, const char **label,
@@ -10403,7 +10532,7 @@ end:
    menu_input_dialog_end();
 }
 
-int menu_entry_action(menu_entry_t *entry, size_t i, enum menu_action action)
+int menu_entry_action(struct menu_row_view *entry, size_t i, enum menu_action action)
 {
    struct menu_state *menu_st     = &menu_driver_state;
    if (menu_tiles_action(action))
@@ -10883,6 +11012,15 @@ bool menu_driver_paste_load_content(void)
 
 #ifdef HAVE_AUDIOMIXER
    unsigned slot = menu_selected_mixer_slot();
+#endif
+#if defined(HAVE_OZONE) && defined(HAVE_RPNG)
+   if (!viewer && (menu_driver_state.flags & MENU_ST_FLAG_ALIVE)
+         && menu_driver_state.driver_ctx == &menu_ctx_ozone
+         && menu_driver_state.driver_ctx->environ_cb(MENU_ENVIRON_PASTE_HOME_COVER,
+               NULL, menu_driver_state.userdata) == 0)
+      return true;
+#endif
+#ifdef HAVE_AUDIOMIXER
    if (!viewer && slot < AUDIO_MIXER_MAX_STREAMS)
    {
       char *file = frontend_clipboard_get_file();
@@ -11082,7 +11220,7 @@ bool menu_drop_hits_thumbnail(const struct menu_file_drop *drop,
    return drop->x >= x && drop->x < x + dw && drop->y >= y && drop->y < y + dh;
 }
 
-#if defined(HAVE_RPNG) || defined(HAVE_IMAGEVIEWER) || defined(HAVE_NETWORKING)
+#if defined(HAVE_RPNG) || defined(HAVE_IMAGEVIEWER) || defined(HAVE_NETWORKING) || defined(HAVE_RQR)
 static enum image_type_enum menu_drop_image_type(const char *src, size_t len)
 {
    if (len >= 8 && !memcmp(src, "\x89PNG\r\n\x1a\n", 8))
@@ -11283,51 +11421,15 @@ static void menu_thumbnail_url_loaded(retro_task_t *task, void *data,
 #endif
 #endif
 
-/* Only a repository artwork path may be replaced. A driver's preview
- * may also display the content itself, a savestate or a camera frame. */
-bool menu_thumbnail_replace(const struct menu_file_drop *drop, const char *shown,
-      const gfx_thumbnail_path_data_t *entry)
-{
 #ifdef HAVE_RPNG
-   const char *root = config_get_ptr()->paths.directory_thumbnails;
-   char dst[PATH_MAX_LENGTH], relative[PATH_MAX_LENGTH];
-   char *system_end, *type_end;
+static bool menu_thumbnail_write(const struct menu_file_drop *drop, const char *dst)
+{
    enum image_type_enum type;
    const char *src;
    void *bytes = NULL;
    int64_t len = 0;
    bool ok;
 
-   if (!shown || !*shown || !*root || drop->count != 1 || !entry
-         || !entry->content_img[0] || strpbrk(entry->content_img, "/\\")
-         || string_is_equal(shown, entry->content_path)
-         || image_texture_get_type(entry->content_img) != IMAGE_TYPE_PNG)
-      return false;
-   {
-      size_t used = fill_pathname_basedir(dst, shown, sizeof(dst));
-      size_t n = strlen(root);
-      if (used >= sizeof(dst) || strlcpy(dst + used, entry->content_img,
-               sizeof(dst) - used) >= sizeof(dst) - used)
-         return false;
-      while (n && PATH_CHAR_IS_SLASH(root[n-1]))
-         n--;
-      if (strncmp(root, dst, n) || !PATH_CHAR_IS_SLASH(dst[n])
-            || strlcpy(relative, dst + n + 1, sizeof(relative)) >= sizeof(relative))
-         return false;
-   }
-   system_end = strpbrk(relative, "/\\");
-   if (!system_end || system_end == relative)
-      return false;
-   *system_end++ = 0;
-   type_end = strpbrk(system_end, "/\\");
-   if (!type_end || !type_end[1] || strpbrk(type_end + 1, "/\\")
-         || string_is_equal(relative, "..") || string_is_equal(relative, "."))
-      return false;
-   *type_end = 0;
-   if (!string_is_equal(system_end, "Named_Boxarts")
-         && !string_is_equal(system_end, "Named_Snaps")
-         && !string_is_equal(system_end, "Named_Titles"))
-      return false;
    src = drop->data;
 #ifdef HAVE_NETWORKING
    if (drop->url)
@@ -11359,6 +11461,97 @@ bool menu_thumbnail_replace(const struct menu_file_drop *drop, const char *shown
    if (!drop->image_size)
       free(bytes);
    return ok;
+}
+#endif
+
+bool menu_home_cover_replace(const struct menu_file_drop *drop, const char *dst)
+{
+#ifdef HAVE_RPNG
+   char path[PATH_MAX_LENGTH];
+   struct menu_file_drop source = {0};
+   struct clipboard_image image = {0};
+   char *file;
+   if (drop)
+      return drop->count == 1 && menu_thumbnail_write(drop, dst);
+
+   file = frontend_clipboard_get_file();
+   if (file)
+   {
+      bool ok;
+      source.data = file;
+      ok = menu_thumbnail_write(&source, dst);
+      free(file);
+      return ok;
+   }
+   if (frontend_clipboard_get_image(&image))
+   {
+      uint64_t len = 0;
+      uint8_t *png = rpng_save_image_xrgb_string(image.pixels,
+            image.width, image.height, false, &len);
+      bool ok = png && len <= SIZE_MAX &&
+            menu_write_dropped_image(dst, IMAGE_TYPE_PNG, png, (size_t)len);
+      free(png);
+      free(image.pixels);
+      return ok;
+   }
+   if (!menu_driver_read_clipboard_path(path))
+      return false;
+#ifdef HAVE_NETWORKING
+   if (string_starts_with_case_insensitive(path, "file://")
+         && !menu_file_uri_path(path, path))
+      return false;
+   source.url = menu_content_url(path, strlen(path));
+#endif
+   source.data = path;
+   return menu_thumbnail_write(&source, dst);
+#else
+   return false;
+#endif
+}
+
+/* Only a repository artwork path may be replaced. A driver's preview
+ * may also display the content itself, a savestate or a camera frame. */
+bool menu_thumbnail_replace(const struct menu_file_drop *drop, const char *shown,
+      const gfx_thumbnail_path_data_t *entry)
+{
+#ifdef HAVE_RPNG
+   const char *root = config_get_ptr()->paths.directory_thumbnails;
+   char dst[PATH_MAX_LENGTH];
+   const char *relative, *category, *end;
+   size_t category_len;
+   if (!shown || !*shown || !*root || drop->count != 1 || !entry
+         || !entry->content_img[0] || strpbrk(entry->content_img, "/\\")
+         || string_is_equal(shown, entry->content_path)
+         || image_texture_get_type(entry->content_img) != IMAGE_TYPE_PNG)
+      return false;
+   {
+      size_t used = fill_pathname_basedir(dst, shown, sizeof(dst));
+      size_t n = strlen(root);
+      if (used >= sizeof(dst) || strlcpy(dst + used, entry->content_img,
+               sizeof(dst) - used) >= sizeof(dst) - used)
+         return false;
+      while (n && PATH_CHAR_IS_SLASH(root[n-1]))
+         n--;
+      if (strncmp(root, dst, n) || !PATH_CHAR_IS_SLASH(dst[n]))
+         return false;
+      relative = dst + n + 1;
+   }
+   category = strpbrk(relative, "/\\");
+   if (!category || category == relative
+         || (relative[0] == '.' && (category == relative + 1
+               || (relative[1] == '.' && category == relative + 2))))
+      return false;
+   category++;
+   end = strpbrk(category, "/\\");
+   if (!end || !end[1] || strpbrk(end + 1, "/\\"))
+      return false;
+   category_len = end - category;
+#define CATEGORY_IS(str) (category_len == STRLEN_CONST(str) && !memcmp(category, str, category_len))
+   if (!CATEGORY_IS("Named_Boxarts") && !CATEGORY_IS("Named_Snaps")
+         && !CATEGORY_IS("Named_Titles"))
+      return false;
+#undef CATEGORY_IS
+   return menu_thumbnail_write(drop, dst);
 #else
    return false;
 #endif
@@ -11379,6 +11572,9 @@ static struct menu_file_drop *menu_drop_alloc(size_t bytes, int x, int y)
       drop->data[bytes - 1] = '\0';
       drop->count = 1;
    }
+#ifdef HAVE_RQR
+   drop->qr = menu_qr_active();
+#endif
    drop->x = x;
    drop->y = y;
    return drop;
@@ -11391,15 +11587,39 @@ struct menu_file_drop *menu_driver_drop_files_new(int x, int y)
 
 bool menu_driver_drop_add_path(struct menu_file_drop *drop, const char *path)
 {
-   /* Dispatch needs the first path and the total number dropped. */
+   /* Keep the first path at offset zero for existing drop handlers.
+    * The overlay canvas can consume a bounded list of NUL-separated paths. */
+#if defined(HAVE_OVERLAY) && defined(HAVE_RPNG)
+   if (drop->count < OVERLAY_IMPORT_MAX)
+   {
+      size_t len = strlen(path) + 1;
+      char *paths;
+      if (len > PATH_MAX_LENGTH || drop->paths_size > SIZE_MAX - len)
+         return false;
+      paths = (char*)realloc(drop->data, drop->paths_size + len);
+      if (!paths)
+         return false;
+      memcpy(paths + drop->paths_size, path, len);
+      drop->data = paths;
+      drop->paths_size += len;
+   }
+#else
    if (!drop->count && !(drop->data = strdup(path)))
       return false;
+#endif
    drop->count++;
    return true;
 }
 
 void menu_driver_drop_discard(struct menu_file_drop *drop)
 {
+#ifdef HAVE_RQR
+   if (drop && drop->release)
+   {
+      drop->release(drop);
+      return;
+   }
+#endif
    if (drop && drop->data != (char*)(drop + 1))
       free(drop->data);
    free(drop);
@@ -11442,10 +11662,86 @@ bool menu_driver_drop_image(const void *data, size_t size, int x, int y)
    return menu_driver_drop_files(drop);
 }
 
+#if defined(HAVE_X11) || defined(HAVE_WAYLAND)
+#ifdef HAVE_RQR
+struct menu_selection_drop
+{
+   struct menu_file_drop drop;
+   void (*release)(void *);
+   retro_atomic_int_t busy;
+};
+
+static void menu_selection_release(struct menu_file_drop *drop)
+{
+   struct menu_selection_drop *slot = (struct menu_selection_drop*)drop;
+   slot->release(drop->data);
+   drop->data = NULL;
+   retro_atomic_store_release_int(&slot->busy, 0);
+}
+#endif
+
+bool menu_driver_drop_take(char *data, size_t size, bool text, int x, int y,
+      void (*release)(void *))
+{
+   bool ok;
+#ifdef HAVE_RQR
+   if (menu_qr_active() && (!text || !retro_atomic_load_acquire_int(&menu_osk_open)))
+   {
+      /* One consuming, one queued, one replacing the queued item. */
+      static struct menu_selection_drop slots[3];
+      unsigned i;
+      if (!data || !size || (text ? (size > 2953 || memchr(data, 0, size))
+            : (size > 64u * 1024u * 1024u || x < 0 || y < 0)))
+      {
+         release(data);
+         return false;
+      }
+      for (i = 0; i < ARRAY_SIZE(slots); i++)
+      {
+         struct menu_selection_drop *slot = &slots[i];
+         struct menu_file_drop *drop = &slot->drop;
+         if (!retro_atomic_cas_int(&slot->busy, 0, 1))
+            continue;
+         memset(drop, 0, sizeof(*drop));
+         slot->release = release;
+         drop->data = data;
+         drop->count = 1;
+         drop->x = x;
+         drop->y = y;
+         drop->qr = true;
+         drop->text = text;
+         drop->image_size = text ? 0 : size;
+         drop->release = menu_selection_release;
+         return menu_driver_drop_files(drop);
+      }
+   }
+#endif
+   /* Other menu consumers retain their existing copy and path rules. */
+   ok = text ? menu_driver_drop_text(data, size, x, y)
+             : menu_driver_drop_image(data, size, x, y);
+   release(data);
+   return ok;
+}
+#endif
+
 bool menu_driver_drop_text(const char *text, size_t len, int x, int y)
 {
    struct menu_file_drop *list;
    bool osk = retro_atomic_load_acquire_int(&menu_osk_open) != 0;
+#ifdef HAVE_RQR
+   if (menu_qr_active() && !osk)
+   {
+      /* Native text expires on return. Keep the existing single queue
+       * allocation across threads; never interpret this text as a URL. */
+      if (!len || len > 2953 || memchr(text, 0, len) ||
+            !(list = menu_drop_alloc(len+1, x, y)))
+         return false;
+      memcpy(list->data, text, len);
+      list->qr = true;
+      list->text = true;
+      return menu_driver_drop_files(list);
+   }
+#endif
    if (!len)
       return false;
 #ifdef HAVE_NETWORKING
@@ -11489,6 +11785,9 @@ bool menu_driver_drop_text(const char *text, size_t len, int x, int y)
    if (len == SIZE_MAX || !(list = menu_drop_alloc(len + 1, x, y)))
       return false;
    memcpy(list->data, text, len);
+#ifdef HAVE_RQR
+   list->qr = false;
+#endif
    list->text = osk;
    list->url = !osk;
 #ifdef HAVE_NETWORKING
@@ -11550,6 +11849,9 @@ bool menu_driver_drop_uri_list(char *list, int x, int y)
 
 static void menu_driver_drop_accept(bool accept)
 {
+#ifdef HAVE_RQR
+   menu_qr_enable(accept);
+#endif
    if (!accept)
    {
       retro_atomic_store_release_int(&picker_drop, 0);
@@ -11610,6 +11912,25 @@ bool menu_entries_append(
          type, directory_ptr, entry_idx, setting, false);
 }
 
+/* Only a canonical name lookup can be reused by Settings search:
+ * a row passed directly by a caller may share another row's name. */
+bool menu_entries_append_named_setting(menu_rows_t *list, const char *path,
+      const char *name, unsigned type, rarch_setting_t *resolved)
+{
+   if (!resolved)
+   {
+      resolved = menu_setting_find(name);
+      if (list == &settings_scan)
+      {
+         if (!resolved || !menu_rows_append(list, NULL, NULL, type, 0, MSG_UNKNOWN))
+            return false;
+         list->list[list->size - 1].userdata = resolved;
+         return true;
+      }
+   }
+   return menu_entries_append(list, path, name, MSG_UNKNOWN, type, 0, 0, resolved);
+}
+
 unsigned menu_entries_append_action(menu_rows_t *list,
       enum msg_hash_enums value, const char *label, enum msg_hash_enums id)
 {
@@ -11662,6 +11983,13 @@ unsigned menu_entries_append_dropdown_stored(menu_rows_t *list,
          entry_idx, selected, path);
 }
 
+bool menu_entries_append_file(menu_rows_t *list, const char *path,
+      char *owned_path, enum msg_hash_enums id, unsigned type, bool share)
+{
+   return menu_entries_append_internal(list, path, owned_path, "", id,
+         type, 0, 0, NULL, share);
+}
+
 bool menu_entries_append_owned(
       menu_rows_t *list,
       char *path,
@@ -11699,8 +12027,21 @@ static bool menu_entries_append_internal(
       return false;
 
    if (list == &settings_scan)
-      return (enum_idx != MSG_UNKNOWN || setting) &&
-            menu_rows_append(list, path, label, type, 0, (size_t)enum_idx);
+   {
+      /* The search scan consumes only type, enum and (for unnamed
+       * enum slots) the lookup label. Honor owned-path transfers. */
+      const char *scan_label = enum_idx == MSG_UNKNOWN ? label : NULL;
+      if (enum_idx == MSG_UNKNOWN && !setting)
+         return false;
+      if (owned_path)
+         return menu_rows_append_owned(list, owned_path, scan_label, type,
+               0, (size_t)enum_idx);
+      if (!menu_rows_append(list, NULL, scan_label, type, 0, (size_t)enum_idx))
+         return false;
+      if (enum_idx != MSG_UNKNOWN)
+         list->list[list->size - 1].userdata = menu_setting_cached_enum(enum_idx);
+      return true;
+   }
 
    if (share_binding)
       shared = menu_cbs_shared_row(menu_st, mlist, list, label, enum_idx, type);
@@ -11795,7 +12136,7 @@ static bool menu_entries_append_internal(
    menu_cbs_init(menu_st, menu_st->driver_ctx,
          list, cbs, path, label, type, idx);
 
-   /* The list entry holds the playlist index or option value.
+   /* The row keeps its own path, playlist index or option value.
     * Checked options and rows with private data keep their own binding. */
    if (share_binding && !cbs->file_unit && !cbs->data.search && !cbs->checked)
    {
@@ -12038,6 +12379,9 @@ void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info)
          gfx_display_stats_latch(p_disp);
          return;
       }
+#ifdef HAVE_RQR
+      menu_qr_draw(video_info);
+#endif
       /* The statistics overlay, on top of the menu when it is not
        * hidden here; drivers only draw it themselves without a menu. */
       if (     video_info->statistics_show
@@ -12056,6 +12400,7 @@ void menu_driver_destroy(
 {
 #ifdef HAVE_OVERLAY
    overlay_canvas_free();
+   menu_st->overlay_reload_pending = false;
 #endif
    color_grid.draft = NULL;
    color_grid.closing = false;
@@ -12300,6 +12645,7 @@ bool menu_driver_init(bool video_is_threaded)
    settings_t             *settings  = config_get_ptr();
    struct menu_state       *menu_st  = &menu_driver_state;
 
+   menu_icon_configure();
    command_event(CMD_EVENT_CORE_INFO_INIT, NULL);
    /* With a core up, its system info came from its own handle at
     * init; the probe would only reopen it and replay its
@@ -12347,6 +12693,7 @@ void menu_driver_context_rebuild(void)
    menu_tiles_reset();
    if (menu_st->driver_ctx->context_destroy)
       menu_st->driver_ctx->context_destroy(menu_st->userdata);
+   menu_icon_configure();
    if (menu_st->driver_ctx->context_reset)
       menu_st->driver_ctx->context_reset(menu_st->userdata,
             video_driver_is_threaded());
@@ -13774,7 +14121,7 @@ unsigned menu_event(
       /* Handle OK on release with specific items */
       if (ok_current || ok_trigger_release)
       {
-         menu_entry_t entry;
+         struct menu_row_view entry;
          MENU_ENTRY_INITIALIZE(entry);
          menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
 
@@ -13831,9 +14178,11 @@ unsigned menu_event(
       if (switch_current)
       {
          uint8_t setting_type   = 0;
-         menu_entry_t     entry;
+         struct menu_row_view     entry;
 
+         char value_text[NAME_MAX_LENGTH];
          MENU_ENTRY_INITIALIZE(entry);
+         entry.value_buffer = value_text;
          entry.flags    = MENU_ENTRY_FLAG_VALUE_ENABLED;
          menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
          setting_type   = entry.setting_type;
@@ -13848,8 +14197,7 @@ unsigned menu_event(
 
          if (setting_type == ST_BOOL)
          {
-            const char *value = entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD
-                  ? entry.password_value : entry.value;
+            const char *value = entry.value;
 
             /* Compare the full translated label for the pressed direction. */
             if (   (BIT256_GET_PTR(p_input, RETRO_DEVICE_ID_JOYPAD_RIGHT)
@@ -14030,7 +14378,9 @@ MENU_NOINLINE static int menu_input_post_iterate(
       unsigned action,
       retro_time_t current_time)
 {
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char action_label[MENU_LABEL_MAX_LENGTH];
+   char action_path[NAME_MAX_LENGTH];
    static retro_time_t start_time                  = 0;
    static uint32_t start_pos                       = 0;   /* VIDEO_POS_PACK */
    static uint32_t last_pos                        = 0;
@@ -14064,9 +14414,11 @@ MENU_NOINLINE static int menu_input_post_iterate(
       video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU);
 
    MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = action_path;
    entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
                 | MENU_ENTRY_FLAG_LABEL_ENABLED;
    menu_entry_get(&entry, 0, selection, NULL, false);
+   menu_entry_keep_label(&entry, action_label);
 
    /* Check whether a message box is currently
     * being shown
@@ -15221,9 +15573,13 @@ void retroarch_menu_running_finished(bool quit)
       video_st->poke->set_texture_enable(video_st->data,
             false, false);
 #ifdef HAVE_OVERLAY
-   if (!quit)
-      if (settings && settings->bools.input_overlay_hide_in_menu)
+   if (menu_st->overlay_reload_pending
+         || (settings && settings->bools.input_overlay_hide_in_menu))
+   {
+      menu_st->overlay_reload_pending = false;
+      if (!quit && settings)
          input_overlay_init();
+   }
 #endif
 }
 
@@ -15450,11 +15806,17 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
                point->retcode = 0;
                return false;
             }
+#ifdef HAVE_OVERLAY
+            menu_st->overlay_parameter_left = (unsigned)point->x < VIDEO_SCALE_W(dims) / 2;
+#endif
             point->retcode = menu_st->driver_ctx->pointer_up(
                   menu_st->userdata,
                   point->x, point->y, point->ptr,
                   point->gesture,
                   point->cbs, point->entry, point->action);
+#ifdef HAVE_OVERLAY
+            menu_st->overlay_parameter_left = false;
+#endif
          }
          break;
       case RARCH_MENU_CTL_OSK_PTR_AT_POS:
@@ -15804,6 +16166,17 @@ int action_cycle_thumbnail(unsigned mode)
    return 0;
 }
 
+#ifdef HAVE_MATERIALUI
+int menu_materialui_slider_index(enum msg_hash_enums id)
+{
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(materialui_slider_ids); i++)
+      if (materialui_slider_ids[i] == id)
+         return (int)i;
+   return -1;
+}
+#endif
+
 /* Named buttons: Left/Up and Right/Down move the highlight and stop at
  * the ends, OK presses it, Back and Info press Cancel (the first) */
 static void menu_dialog_buttons_action(struct menu_state *menu_st,
@@ -15835,20 +16208,38 @@ static void menu_dialog_buttons_action(struct menu_state *menu_st,
 }
 
 /* Use the exact drawn thumb bounds, including one-pixel bitmap handles. */
-void menu_input_meter_track(const menu_entry_t *entry, int x, int y,
+void menu_input_meter_track(const struct menu_row_view *entry, int x, int y,
       int width, int radius, int marker, int thumb)
 {
    struct picker_track *track = &picker_tracks.slider;
-   if (menu_shader_slider(entry))
+#ifdef HAVE_MATERIALUI
+   int index = menu_state_get_ptr()->driver_ctx == &menu_ctx_mui
+         ? menu_materialui_slider_index(entry->enum_idx) : -1;
+   if (index >= 0)
    {
-      if (picker_tracks.shader_count >= ARRAY_SIZE(picker_tracks.shader))
+      track = &picker_tracks.appearance[index];
+      picker_tracks.appearance_visible |= 1u << index;
+      picker_tracks.appearance_rows[index] = entry->idx;
+   }
+   else
+#endif
+   if (menu_shader_slider(entry)
+#ifdef HAVE_OZONE
+         || (menu_state_get_ptr()->driver_ctx == &menu_ctx_ozone &&
+            menu_setting_slider_id(entry->enum_idx))
+#endif
+      )
+   {
+      if (picker_tracks.track_count >= ARRAY_SIZE(picker_tracks.visible_tracks))
          return;
-      track = &picker_tracks.shader[picker_tracks.shader_count++];
-      track->shader_type = entry->type;
-      track->shader_row = entry->idx;
+      track = &picker_tracks.visible_tracks[picker_tracks.track_count++];
+      track->shader_type = menu_shader_slider(entry) ? entry->type : 0;
+      track->setting_id = entry->enum_idx;
+      track->track_row = entry->idx;
    }
    track->stream_type = menu_setting_is_stream_gain(entry) ? entry->type : 0;
-   picker_tracks.slider_id = entry->enum_idx;
+   if (track == &picker_tracks.slider || menu_shader_slider(entry))
+      picker_tracks.slider_id = entry->enum_idx;
    picker_tracks.slider_visible = true;
    track->x = x;
    track->y = y;
@@ -15860,7 +16251,7 @@ void menu_input_meter_track(const menu_entry_t *entry, int x, int y,
 
 /* The bars show stick response. A separate handle below them tracks
  * the parameter being edited, using the same bounds as pointer input. */
-int menu_response_track(const menu_entry_t *entry, int x, int y,
+int menu_response_track(const struct menu_row_view *entry, int x, int y,
       int width, int radius, int thumb)
 {
    float fraction = menu_setting_meter_fraction(entry);
@@ -15874,17 +16265,15 @@ int menu_response_track(const menu_entry_t *entry, int x, int y,
 
 /* Only live, continuously adjustable settings belong here. In particular
  * do not restart audio or resize the menu on every pointer sample. */
-int menu_slider_track(const menu_entry_t *entry, int x, int y,
-      int width, int radius, float fraction)
+bool menu_setting_slider_id(enum msg_hash_enums id)
 {
-   int thumb, marker;
-   switch (entry->enum_idx)
+   switch (id)
    {
 #ifdef HAVE_MATERIALUI
       case MENU_ENUM_LABEL_MENU_SCALE_FACTOR:
          if (menu_state_get_ptr()->driver_ctx != &menu_ctx_mui)
-            return -1;
-         break;
+            return false;
+         return true;
 #endif
 #ifdef HAVE_REWIND
       case MENU_ENUM_LABEL_REWIND_BUFFER_SIZE:
@@ -15919,12 +16308,19 @@ int menu_slider_track(const menu_entry_t *entry, int x, int y,
       case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SPEED:
       case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SWIPE_THRESHOLD:
 #endif
-         break;
+         return true;
       default:
-         if (!menu_setting_is_stream_gain(entry) && !menu_shader_slider(entry))
-            return -1;
-         break;
+         return false;
    }
+}
+
+int menu_slider_track(const struct menu_row_view *entry, int x, int y,
+      int width, int radius, float fraction)
+{
+   int thumb, marker;
+   if (!menu_setting_slider_id(entry->enum_idx)
+         && !menu_setting_is_stream_gain(entry) && !menu_shader_slider(entry))
+      return -1;
    if (width < 2 || !(fraction >= 0.0f && fraction <= 1.0f))
       return -1;
    thumb = (int)menu_slider_thumb_width(width);
@@ -15936,22 +16332,23 @@ int menu_slider_track(const menu_entry_t *entry, int x, int y,
 /* Resolve the selected row each time. A list refresh must never leave
  * the pointer holding a borrowed setting or editing a different row. */
 static rarch_setting_t *menu_slider_setting(struct menu_state *menu_st,
-      enum msg_hash_enums id)
+      enum msg_hash_enums id, size_t row)
 {
    menu_rows_t *list = menu_st->entries.list
          ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
    menu_file_list_cbs_t *cbs;
-   if (!list || menu_st->selection_ptr >= list->size)
+   if (!list || row >= list->size)
       return NULL;
-   cbs = (menu_file_list_cbs_t*)list->list[menu_st->selection_ptr].actiondata;
+   cbs = (menu_file_list_cbs_t*)list->list[row].actiondata;
    {
       rarch_setting_t *setting = cbs ? cbs->setting : NULL;
 #ifdef HAVE_MATERIALUI
-      if ((!setting || setting->enum_idx != id) && menu_st->driver_ctx == &menu_ctx_mui)
-         setting = materialui_popup_slider(menu_st->userdata, id, list);
+      if ((!setting || setting->enum_idx != id) && menu_st->driver_ctx == &menu_ctx_mui
+            && materialui_popup_slider_matches(menu_st->userdata, id, list))
+         setting = menu_setting_find_enum(id);
 #endif
       if (!setting || setting->enum_idx != id
-            || !(setting->flags & SD_FLAG_HAS_RANGE) || !(setting->step > 0))
+            || !(setting->flags & SD_FLAG_HAS_RANGE) || !(setting->data.number.step > 0))
          return NULL;
       return setting;
    }
@@ -15965,7 +16362,7 @@ static float menu_gain_from_fraction(float fraction, float low, float high)
 
 static void menu_slider_apply(rarch_setting_t *s, float fraction)
 {
-   float value = s->min + fraction * (s->max - s->min);
+   float value = s->aux.range.min + fraction * (s->aux.range.max - s->aux.range.min);
    if (s->enum_idx == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY)
    {
       float rate = config_get_ptr()->floats.video_refresh_rate;
@@ -15995,33 +16392,33 @@ static void menu_slider_apply(rarch_setting_t *s, float fraction)
    else if (s->enum_idx == MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY
          || s->enum_idx == MENU_ENUM_LABEL_INPUT_TURBO_PERIOD
          || s->enum_idx == MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE)
-      value = fraction <= 0.5f ? s->min + 2.0f * fraction * (10.0f - s->min)
-            : 10.0f + (2.0f * fraction - 1.0f) * (s->max - 10.0f);
+      value = fraction <= 0.5f ? s->aux.range.min + 2.0f * fraction * (10.0f - s->aux.range.min)
+            : 10.0f + (2.0f * fraction - 1.0f) * (s->aux.range.max - 10.0f);
    else if (s->enum_idx == MENU_ENUM_LABEL_FASTFORWARD_RATIO)
    {
       float pos = fraction * 28.0f;
       value = pos <= 20.0f ? pos * 0.5f
-            : 10.0f + (pos - 20.0f) * (s->max - 10.0f) / 8.0f;
+            : 10.0f + (pos - 20.0f) * (s->aux.range.max - 10.0f) / 8.0f;
    }
    /* The timer starts at zero even though timeout starts at one. */
    else if (s->enum_idx == MENU_ENUM_LABEL_INPUT_BIND_TIMEOUT)
-      value = fraction * s->max;
+      value = fraction * s->aux.range.max;
    else if (s->enum_idx == MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY)
       value = fraction * 100.0f;
    else if (s->enum_idx == MENU_ENUM_LABEL_AUDIO_VOLUME
          || s->enum_idx == MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME)
-      value = menu_gain_from_fraction(fraction, s->min, s->max);
+      value = menu_gain_from_fraction(fraction, s->aux.range.min, s->aux.range.max);
 #ifdef HAVE_REWIND
    /* Snap to whole buffer increments in bytes. Starting the grid at
     * the 1 MB minimum would turn the default 10 MB steps into 11, 21...
     * Keep both endpoints reachable for steps that don't divide 1024. */
    if (s->enum_idx == MENU_ENUM_LABEL_REWIND_BUFFER_SIZE)
-      value = fraction >= 1.0f ? s->max : fraction <= 0.0f ? s->min
-            : floorf(value / s->step + 0.5f) * s->step;
+      value = fraction >= 1.0f ? s->aux.range.max : fraction <= 0.0f ? s->aux.range.min
+            : floorf(value / s->data.number.step + 0.5f) * s->data.number.step;
    else
 #endif
-      value = s->min + floorf((value - s->min) / s->step + 0.5f) * s->step;
-   value = MAX(s->min, MIN(s->max, value));
+      value = s->aux.range.min + floorf((value - s->aux.range.min) / s->data.number.step + 0.5f) * s->data.number.step;
+   value = MAX(s->aux.range.min, MIN(s->aux.range.max, value));
    if (s->type == ST_UINT && s->value.target.unsigned_integer)
    {
       if (setting_uint_get(s) == (unsigned)value)
@@ -16045,7 +16442,7 @@ static void menu_slider_apply(rarch_setting_t *s, float fraction)
    }
    else if (s->type == ST_FLOAT && s->value.target.fraction)
    {
-      if (fabsf(*s->value.target.fraction - value) < s->step * 0.001f)
+      if (fabsf(*s->value.target.fraction - value) < s->data.number.step * 0.001f)
          return;
       *s->value.target.fraction = value;
    }
@@ -16089,6 +16486,12 @@ static void menu_shader_slider_apply(unsigned type, float fraction)
 }
 #endif
 
+bool menu_slider_pointer_active(void)
+{
+   return (picker_tracks.sliding || picker_tracks.released) &&
+         !picker_tracks.touch_pending;
+}
+
 static bool menu_track_input(struct menu_state *menu_st, bool picker)
 {
    menu_input_t *input = &menu_st->input_state;
@@ -16106,32 +16509,78 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
    rarch_setting_t *setting = NULL;
    const struct picker_track *slider = &picker_tracks.slider;
 
+   size_t target_row = menu_st->selection_ptr;
+   enum msg_hash_enums id = picker_tracks.slider_id;
+   bool select_row = false;
+   bool touch_tap = false;
+
    if (!picker)
    {
       if (!picker_tracks.sliding && (!pressed || !picker_tracks.slider_visible))
          return false;
       if (picker_tracks.sliding)
+      {
          slider = &picker_tracks.drag;
-      else if (picker_tracks.shader_count)
+         if (picker_tracks.touch_pending)
+            target_row = picker_tracks.pending_row;
+      }
+      else if (picker_tracks.track_count)
       {
          unsigned i;
-         for (i = 0; i < picker_tracks.shader_count; i++)
+         for (i = 0; i < picker_tracks.track_count; i++)
          {
-            slider = &picker_tracks.shader[i];
+            slider = &picker_tracks.visible_tracks[i];
             if (x >= slider->x && x < slider->x + slider->width
                   && abs(y - slider->y) <= slider->radius)
                break;
          }
-         if (i == picker_tracks.shader_count)
+         if (i == picker_tracks.track_count)
+            return false;
+         if (!slider->shader_type
+#ifdef HAVE_OZONE
+               || (menu_st->driver_ctx == &menu_ctx_ozone &&
+                  device == MENU_POINTER_TOUCHSCREEN)
+#endif
+            )
+         {
+            select_row = true;
+            id = slider->setting_id;
+            target_row = slider->track_row;
+         }
+      }
+#ifdef HAVE_MATERIALUI
+      else if (picker_tracks.appearance_visible)
+      {
+         unsigned i;
+         for (i = 0; i < ARRAY_SIZE(materialui_slider_ids); i++)
+         {
+            const struct picker_track *t = &picker_tracks.appearance[i];
+            if ((picker_tracks.appearance_visible & (1u << i))
+                  && x >= t->x && x < t->x + t->width && abs(y - t->y) <= t->radius)
+            {
+               slider = t;
+               select_row = true;
+               id = materialui_slider_ids[i];
+               if (menu_st->entries.list && materialui_popup_slider_matches(menu_st->userdata,
+                        id, MENU_LIST_GET_SELECTION(menu_st->entries.list, 0)))
+                  select_row = false;
+               else
+                  target_row = picker_tracks.appearance_rows[i];
+               break;
+            }
+         }
+         if (!slider->width)
             return false;
       }
+#endif
       if (slider->shader_type)
       {
          menu_rows_t *list = menu_st->entries.list
                ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
-         valid = list && slider->shader_row < list->size
-               && list->list[slider->shader_row].type == slider->shader_type
-               && (!picker_tracks.sliding || menu_st->selection_ptr == slider->shader_row);
+         valid = list && slider->track_row < list->size
+               && list->list[slider->track_row].type == slider->shader_type
+               /* Ozone waits for horizontal intent before moving focus. */
+               && (!picker_tracks.sliding || target_row == slider->track_row);
       }
       else
 #ifdef HAVE_AUDIOMIXER
@@ -16151,7 +16600,7 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
 #endif
       {
          setting = menu_slider_setting(menu_st, picker_tracks.sliding
-               ? picker_tracks.drag_id : picker_tracks.slider_id);
+               ? picker_tracks.drag_id : id, target_row);
          valid = setting != NULL;
       }
       if (!valid && !picker_tracks.sliding)
@@ -16194,14 +16643,20 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
                && x - track->x < track->marker + track->thumb;
          if (!picker)
          {
-            if (track->shader_type && menu_st->selection_ptr != track->shader_row)
+            if (track->shader_type && !select_row && menu_st->selection_ptr != track->track_row)
             {
-               menu_st->selection_ptr = track->shader_row;
+               menu_st->selection_ptr = track->track_row;
                if (menu_st->driver_ctx->navigation_set)
                   menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
             }
             picker_tracks.sliding = true;
-            picker_tracks.drag_id = picker_tracks.slider_id;
+            picker_tracks.drag_id = id;
+            picker_tracks.touch_pending = select_row && device == MENU_POINTER_TOUCHSCREEN;
+            picker_tracks.grab_y = y;
+            if (picker_tracks.touch_pending)
+               picker_tracks.pending_row = target_row;
+            else if (select_row)
+               menu_st->selection_ptr = target_row;
             if (menu_setting_is_overlay_separation(picker_tracks.drag_id)
                   || menu_overlay_frame(picker_tracks.drag_id))
                picker_tracks.overlay_start = *setting->value.target.fraction;
@@ -16222,6 +16677,33 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
          return false;
    }
 
+   if (!picker && picker_tracks.touch_pending)
+   {
+      int mx = abs(x - picker_tracks.grab_x);
+      int my = abs(y - picker_tracks.grab_y);
+      int threshold = MAX(2, picker_tracks.drag.radius / 4);
+      if (pressed && valid && device == picker_tracks.device && mx < threshold && my < threshold)
+         return true;
+      picker_tracks.touch_pending = false;
+      if (pressed && valid && device == picker_tracks.device && my > mx)
+      {
+         uint32_t pos = hw->pos;
+         /* Give normal list input the original down before the current move. */
+         menu_st->input_pointer_hw_state.pos = VIDEO_POS_PACK(picker_tracks.grab_x, picker_tracks.grab_y);
+         picker_tracks.sliding = false;
+         menu_input_post_iterate(disp_get_ptr(), menu_st, MENU_ACTION_NOOP, menu_driver_get_current_time());
+         menu_st->input_pointer_hw_state.pos = pos;
+         return false;
+      }
+      if (valid && device == picker_tracks.device)
+         menu_st->selection_ptr = target_row;
+      if (!pressed && valid && device == picker_tracks.device)
+      {
+         /* A lifted touch has no coordinates. Apply the original tap. */
+         x = picker_tracks.grab_x;
+         touch_tap = true;
+      }
+   }
    /* Consume the release as well. Touch coordinates may be invalid
     * once the finger lifts, so retain the last pressed sample. */
    input->pointer.flags &= ~(MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED);
@@ -16232,7 +16714,7 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
       picker_tracks.sliding = false;
       picker_tracks.released = true;
    }
-   if (device != picker_tracks.device || (!pressed && device != MENU_POINTER_MOUSE)
+   if (device != picker_tracks.device || (!pressed && device != MENU_POINTER_MOUSE && !touch_tap)
          || (!picker && !valid))
    {
       picker_tracks.row = 0;
@@ -16260,8 +16742,8 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
          int center = picker_tracks.drag.x + picker_tracks.drag.width / 2;
          int travel = picker_tracks.drag.width * (vertical ? 8 : 2);
          int motion = x - picker_tracks.grab_x;
-         float range = setting->max - setting->min;
-         float start = (picker_tracks.overlay_start - setting->min) / range;
+         float range = setting->aux.range.max - setting->aux.range.min;
+         float start = (picker_tracks.overlay_start - setting->aux.range.min) / range;
          /* Drag right to enlarge, or up for portrait height. */
          if (menu_overlay_frame(picker_tracks.drag_id) ? vertical
                : picker_tracks.grab_x < center)
@@ -16362,8 +16844,18 @@ static int generic_menu_iterate(
       overlay_canvas_retire();
    if (overlay_canvas.selection)
    {
-      overlay_canvas_input(menu_st, action, menu_st->driver_ctx->set_texture
-            ? p_disp->framebuf_dims : video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU));
+      /* The canvas normally consumes raw pointer input. Let the OSK
+       * handle its own taps until the page name dialog closes. */
+      if (overlay_canvas.renaming && menu_input_dialog_get_display_kb())
+         menu_input_post_iterate(p_disp, menu_st, action, current_time);
+      else
+         overlay_canvas_input(menu_st, action, menu_st->driver_ctx->set_texture
+               ? p_disp->framebuf_dims : video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU));
+      if (!overlay_canvas.selection && menu_st->overlay_canvas_direct)
+      {
+         menu_st->overlay_canvas_direct = false;
+         menu_entries_pop_stack(&menu_st->selection_ptr, 0, true);
+      }
       menu_input_set_pointer_visibility(&menu_st->input_pointer_hw_state,
             &menu_st->input_state, current_time);
       BIT64_SET(menu->state, MENU_STATE_RENDER_FRAMEBUFFER);
@@ -16809,7 +17301,7 @@ static int generic_menu_iterate(
          break;
       case ITERATE_TYPE_DEFAULT:
          {
-            menu_entry_t *entry = &menu_st->iterate_entry;
+            struct menu_row_view *entry = &menu_st->iterate_entry;
             menu_list_t *menu_list = menu_st->entries.list;
             size_t selection       = menu_st->selection_ptr;
             size_t menu_list_size  = menu_st->entries.list ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0)->size : 0;
@@ -16821,12 +17313,14 @@ static int generic_menu_iterate(
             selection = MAX(MIN(selection, (menu_list_size - 1)), 0);
 
             MENU_ENTRY_INITIALIZE((*entry));
+            entry->path_buffer = menu_st->iterate_path;
             /* NOTE: If menu_entry_action() is modified,
              * will have to verify that these parameters
              * remain unused... */
             entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED
                          | MENU_ENTRY_FLAG_LABEL_ENABLED;
             menu_entry_get(entry, 0, selection, NULL, false);
+            menu_entry_keep_label(entry, menu_st->iterate_label);
             if ((ret = menu_entry_action(entry,
                   selection, (enum menu_action)action)))
                return -1;
@@ -16949,7 +17443,7 @@ bool menu_driver_fullscreen_viewer(void)
 bool menu_driver_dismiss_fullscreen(void)
 {
    struct menu_state *menu_st = &menu_driver_state;
-   menu_entry_t entry;
+   struct menu_row_view entry;
    /* into a viewer's shader options, or from its pages back to it */
    if (     menu_st->driver_ctx && menu_st->driver_ctx->environ_cb
          && menu_st->driver_ctx->environ_cb(
@@ -17024,7 +17518,7 @@ static size_t menu_preview_find_row(const menu_rows_t *list, size_t previous,
 }
 
 int generic_menu_entry_action(
-      void *userdata, menu_entry_t *entry, size_t i,
+      void *userdata, struct menu_row_view *entry, size_t i,
       enum menu_action action)
 {
    int ret                        = 0;
@@ -17318,8 +17812,7 @@ int generic_menu_entry_action(
          break;
       case MENU_ACTION_SELECT:
          if (cbs && cbs->action_select)
-            ret = cbs->action_select(entry->path,
-                  entry->label, entry->type, i, entry->entry_idx);
+            ret = cbs->action_select(entry, i);
          break;
       case MENU_ACTION_SEARCH:
          menu_input_dialog_start_search();
@@ -17374,13 +17867,21 @@ int generic_menu_entry_action(
          unsigned old_type     = 0;
          uint32_t old_hash     = 0;
          bool keep_cursor      = false;
-         /* Staged playlist or database rows keep their places: row k
-          * is the same row as the list grows, so the cursor holds
-          * across the size. */
+         /* Unsorted staged rows retain their positions as the list
+          * grows. Playlist views may move rows, so retain their source
+          * index below. */
          bool rows_in_place    = menu_displaylist_staged_pending();
+         bool xmb_view = string_is_equal(menu_driver_ident(), "xmb");
          bool keep_sorted_game = rows_in_place && old_selection < old_size
-               && selection_buf->list[old_selection].type == FILE_TYPE_RPL_ENTRY
-               && menu_displaylist_playlist_view_title_order();
+               /* Keep XMB at the head while a sorted preview fills in.
+                * Once below it, retain the game the user selected. */
+               && (!xmb_view || old_selection != 0)
+               && (selection_buf->list[old_selection].type == FILE_TYPE_RPL_ENTRY
+                  || (xmb_view && selection_buf->list[old_selection].type == FILE_TYPE_DIRECTORY
+                     && selection_buf->list[old_selection].actiondata
+                     && ((menu_file_list_cbs_t*)selection_buf->list[old_selection].actiondata)->enum_idx
+                           == MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER))
+               && (xmb_view || menu_displaylist_playlist_view_title_order());
          size_t game_index     = keep_sorted_game
                ? selection_buf->list[old_selection].entry_idx : 0;
          const char *preview_path = NULL;
@@ -17452,7 +17953,7 @@ int generic_menu_entry_action(
             const menu_rows_t *stack = lists ? MENU_LIST_GET(lists, 0) : NULL;
             size_t index;
             for (index = 0; games && stack && stack->size == old_depth && index < games->size; index++)
-               if (games->list[index].type == FILE_TYPE_RPL_ENTRY
+               if (games->list[index].type == old_type
                      && games->list[index].entry_idx == game_index)
                {
                   menu_st->selection_ptr = index;
@@ -18976,6 +19477,41 @@ static void menu_dispatch_entry_drop(struct menu_state *menu, const struct menu_
    }
 }
 
+#if defined(HAVE_RQR) && defined(RETRO_ATOMIC_HAS_PTR)
+static void menu_qr_drop(const struct menu_file_drop *drop)
+{
+   struct texture_image image = {0};
+#ifdef ANDROID
+   if (drop->consume_qr)
+   {
+      drop->consume_qr(drop);
+      return;
+   }
+#endif
+   if (drop->text)
+   {
+      menu_qr_text(drop->data, strlen(drop->data));
+      return;
+   }
+   if (drop->image_size)
+   {
+      enum image_type_enum type;
+#ifdef MENU_QR_PACKED_PNG
+      if (menu_qr_try_png_drop(drop->data, drop->image_size))
+         return;
+#endif
+      type = menu_drop_image_type(drop->data, drop->image_size);
+      if (type != IMAGE_TYPE_NONE)
+         image_texture_load_buffer_request(&image, type, drop->data,
+               drop->image_size, NULL, NULL, NULL);
+   }
+   else if (!drop->url && drop->count == 1)
+      image_texture_load(&image, drop->data);
+   menu_qr_image(image.pixels, image.width, image.height);
+   image_texture_free(&image);
+}
+#endif
+
 bool menu_driver_iterate(
       struct menu_state *menu_st,
       gfx_display_t *p_disp,
@@ -18986,6 +19522,9 @@ bool menu_driver_iterate(
 {
 #ifdef HAVE_AUDIOMIXER
    gfx_music_player_reap();
+#endif
+#ifdef HAVE_RQR
+   menu_qr_poll();
 #endif
    menu_picker_drop_poll();
    menu_dirwalk_poll();
@@ -19011,6 +19550,20 @@ bool menu_driver_iterate(
    {
       struct menu_file_drop *drop = (struct menu_file_drop*)
             retro_atomic_exchange_ptr(&menu_drop_pending, NULL);
+#ifdef HAVE_RQR
+      if (drop && drop->qr)
+      {
+         if (menu_qr_active())
+         {
+            if (menu_qr_begin_drop())
+               menu_qr_drop(drop);
+            else if (retro_atomic_cas_ptr(&menu_drop_pending, NULL, drop))
+               drop = NULL; /* Renderer busy. Retry unless superseded. */
+         }
+         menu_driver_drop_discard(drop);
+         drop = NULL;
+      }
+#endif
       if (drop)
       {
 #ifdef MENU_ASYNC_MOVIE
@@ -19029,6 +19582,13 @@ bool menu_driver_iterate(
                input_driver_set_keyboard_textbox_focus(true);
             }
          }
+#if defined(HAVE_OVERLAY) && defined(HAVE_RPNG)
+         else if (overlay_canvas.selection)
+         {
+            if (!overlay_canvas.renaming && !drop->url && menu_st->driver_ctx)
+               overlay_canvas_drop(menu_st, drop);
+         }
+#endif
 #ifdef HAVE_IMAGEVIEWER
          else if (!menu_input_dialog_get_display_kb() && menu_driver_fullscreen_viewer())
             menu_open_dropped_image(menu_st, drop);
@@ -19259,23 +19819,23 @@ size_t menu_update_fullscreen_thumbnail_label(
       char *s, size_t len,
       bool is_quick_menu, const char *title)
 {
-   menu_entry_t selected_entry;
-   struct menu_state *menu_st      = &menu_driver_state;
-   /* > Get menu entry */
-   MENU_ENTRY_INITIALIZE(selected_entry);
-   selected_entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
-                         | MENU_ENTRY_FLAG_LABEL_ENABLED
-                         | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
-   menu_entry_get(&selected_entry, 0, menu_st->selection_ptr, NULL, true);
-   /* > Get entry label */
+   struct menu_row_view selected_entry;
+   struct menu_state *menu_st = &menu_driver_state;
+   menu_rows_t *list = MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, 0);
+   size_t i = menu_st->selection_ptr;
+   const char *label = list && i < list->size && list->list[i].label
+         ? list->list[i].label : "";
+   char caption[MENU_LABEL_MAX_LENGTH];
+   char fallback[NAME_MAX_LENGTH];
+   const char *path = menu_entry_title(&selected_entry, i, list, caption, fallback);
    if (*selected_entry.rich_label)
-      return strlcpy(s, selected_entry.rich_label, len);
+      return strlcpy(s, path, len);
    /* > State slot label */
    else if (   is_quick_menu
             && (
-               string_is_equal(selected_entry.label, MENU_ENUM_LABEL_STATE_SLOT_STR)
-            || string_is_equal(selected_entry.label, MENU_ENUM_LABEL_LOAD_STATE_STR)
-            || string_is_equal(selected_entry.label, MENU_ENUM_LABEL_SAVE_STATE_STR)
+               string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_STR)
+            || string_is_equal(label, MENU_ENUM_LABEL_LOAD_STATE_STR)
+            || string_is_equal(label, MENU_ENUM_LABEL_SAVE_STATE_STR)
                )
            )
    {
@@ -19292,12 +19852,12 @@ size_t menu_update_fullscreen_thumbnail_label(
             slot, config_get_ptr());
       return _len;
    }
-   else if (string_to_unsigned(selected_entry.label) == MENU_ENUM_LABEL_STATE_SLOT
-         || string_is_equal(selected_entry.label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR))
+   else if (string_to_unsigned(label) == MENU_ENUM_LABEL_STATE_SLOT
+         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR))
    {
       size_t _len = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_STATE_SLOT),
             len);
-      _len += snprintf(s + _len, len - _len, " %s", selected_entry.path);
+      _len += snprintf(s + _len, len - _len, " %s", path);
       /* Date appended already in 'setting_get_string_representation_state_slot()'
        * and DISPLAYLIST_STATE_SLOT_RUN respectively */
       return _len;
@@ -19310,23 +19870,19 @@ size_t menu_update_fullscreen_thumbnail_label(
    }
    else
    {
-      if (*selected_entry.path)
-         return strlcpy(s, selected_entry.path, len);
+      if (*path)
+         return strlcpy(s, path, len);
    }
    return 0;
 }
 
 bool menu_is_running_quick_menu(void)
 {
-   menu_entry_t entry;
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED
-                | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
-   menu_entry_get(&entry, 0, 0, NULL, true);
-   /* memcmp() reads its full count whatever the label's length is, so
-    * a label shorter than the literal is read past its end. */
-   return    string_is_equal(entry.label, "resume_content")
-          || string_is_equal(entry.label, "state_slot");
+   struct menu_state *menu_st = &menu_driver_state;
+   const menu_rows_t *list = MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, 0);
+   const char *label = list && list->size ? list->list[0].label : NULL;
+   return label && (string_is_equal(label, MENU_ENUM_LABEL_RESUME_CONTENT_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_STR));
 }
 
 #ifdef HAVE_RUNAHEAD
@@ -19368,7 +19924,7 @@ size_t menu_playlist_random_selection(size_t selection, bool is_explore_list)
    /* Skip header items (Search Name + Add Additional Filter + Save as View + Delete this View) */
    if (is_explore_list)
    {
-      menu_entry_t entry;
+      struct menu_row_view entry;
       MENU_ENTRY_INITIALIZE(entry);
       menu_entry_get(&entry, 0, 0, NULL, true);
 
@@ -20715,6 +21271,7 @@ void menu_button_textures_init(void)
 {
    unsigned id, level;
    uint8_t *mask = NULL;
+   uint32_t *pixels = NULL;
    for (id = MENU_SYMBOL_CIRCLE; id <= MENU_SYMBOL_KEY_RSHIFT; id++)
    {
       /* A single 60px level covers the small keyboard legends. */
@@ -20745,17 +21302,26 @@ void menu_button_textures_init(void)
             side /= 2;
             menu_button_reduce(mask, side);
          }
-         img.pixels = (uint32_t*)malloc(size * size * sizeof(uint32_t));
+         /* Synchronous uploads finish before the next level. Keep
+          * the reduced mask intact for generating smaller levels. */
+         if (!pixels && !video_driver_thread_wrapper_active())
+            pixels = (uint32_t*)malloc(MENU_BUTTON_SIZE * MENU_BUTTON_SIZE
+                  * sizeof(*pixels));
+         img.pixels = pixels ? pixels : (uint32_t*)malloc(size * size * sizeof(uint32_t));
          if (!img.pixels)
             continue;
          img.width = img.height = size;
          img.supports_rgba = gfx_surface_wants_rgba();
          for (i = 0; i < size * size; i++)
             img.pixels[i] = ((uint32_t)mask[i] << 24) | 0xffffffu;
-         if (!gfx_surface_take_image(gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img))
+         if (pixels)
+            gfx_surface_submit_image_now_borrowed(
+                  gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img);
+         else if (!gfx_surface_take_image(gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img))
             image_texture_free(&img);
       }
    }
+   free(pixels);
    free(mask);
 }
 
@@ -21420,10 +21986,14 @@ void menu_bind_key_draw(gfx_display_t *display, void *userdata, unsigned dims,
    unsigned id = binding & 0xff;
    unsigned mouse = (binding >> 8) & 0xff;
    unsigned axis = binding >> 16;
+   bool own_blend;
    if (!binding || !display || !display->dispctx || height <= 0)
       return;
    batch.count = batch.vertices = 0;
-   gfx_display_blend_begin(display->dispctx, userdata);
+   /* XMB keeps blending active across the entire list. */
+   own_blend = !disp_get_ptr()->blend_on;
+   if (own_blend)
+      gfx_display_blend_begin(display->dispctx, userdata);
    if (axis)
    {
       menu_bind_append(&batch, display, userdata, dims, axis, x, center_y, height, color);
@@ -21442,7 +22012,8 @@ void menu_bind_key_draw(gfx_display_t *display, void *userdata, unsigned dims,
       menu_bind_append(&batch, display, userdata, dims, id, x, center_y, height, color);
    }
    menu_button_batch_flush(&batch, display, userdata, dims);
-   gfx_display_blend_end(display->dispctx, userdata);
+   if (own_blend)
+      gfx_display_blend_end(display->dispctx, userdata);
 }
 
 bool menu_button_draw(menu_button_batch_t *batch,

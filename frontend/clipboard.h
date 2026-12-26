@@ -56,10 +56,11 @@ char *frontend_clipboard_get_files(void);
 
 struct clipboard_image
 {
-   /* Top-down, tightly packed XRGB8888. Owned by the caller. */
+   /* Caller owns these top-down XRGB8888 or straight ARGB8888 pixels. */
    uint32_t *pixels;
    unsigned width;
    unsigned height;
+   bool has_alpha; /* PNG decoder supplies alpha. */
 };
 
 #if defined(HAVE_RPNG) && !defined(ANDROID) && !defined(_WIN32) && \
@@ -72,13 +73,52 @@ struct clipboard_image
 #define HAVE_CLIPBOARD_IMAGE_WRITE
 struct texture_image;
 bool frontend_clipboard_set_image(const struct texture_image *image);
+#if defined(_WIN32) && defined(HAVE_RQR)
+/* Convert Unicode directly into caller storage including a terminator.
+ * Returns zero if empty, invalid, unavailable or too large. */
+size_t frontend_clipboard_read_utf8_into(uint8_t *dst, size_t capacity);
+/* Top-down BGRX view. Consume inside the call, without pumping events
+ * or opening the clipboard. Returns true if the callback was invoked. */
+bool frontend_clipboard_visit_bgrx(void (*visit)(const void *pixels,
+      unsigned width, unsigned height, void *ctx), void *ctx);
+bool frontend_clipboard_draw_square(unsigned side,
+      void (*paint)(uint32_t *pixels, unsigned side));
+#endif
 #ifdef HAVE_CLIPBOARD_PNG_WRITE
+#if !defined(__APPLE__)
+/* Takes ownership even if no selection backend accepts the PNG. */
+bool frontend_clipboard_offer_png(uint8_t *png, size_t size);
+/* Consumes one reference even on failure. Wayland may release on a
+ * sender thread once the last outstanding write completes. */
+bool frontend_clipboard_offer_png_ref(uint8_t *png, size_t size,
+      frontend_clipboard_release_t release);
+#endif
 uint8_t *frontend_clipboard_encode_image(const struct texture_image *image, size_t *size);
 #endif
 #endif
 
 #ifdef HAVE_RPNG
 bool frontend_clipboard_decode_png(const char *data, size_t len, void *userdata);
+#endif
+#if defined(HAVE_RQR) && (defined(ANDROID) || (defined(__APPLE__) && defined(HAVE_COCOA)) || \
+      (defined(HAVE_RPNG) && (defined(HAVE_X11) || defined(HAVE_WAYLAND) || \
+      (defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)))))
+#define HAVE_CLIPBOARD_PNG_VISIT
+#ifdef ANDROID
+struct rqr_image;
+struct rqr_grid;
+bool frontend_clipboard_copy_qr_text(const uint16_t *text, size_t units);
+bool frontend_clipboard_copy_qr(const struct rqr_grid *grid);
+size_t frontend_clipboard_read_utf8_into(uint8_t *dst, size_t capacity);
+/* Returns true when an image was visited, including a failed scan. */
+bool frontend_clipboard_visit_qr(bool (*png)(const void *, size_t),
+      bool (*scan)(const struct rqr_image *), bool *result);
+#else
+/* Try a borrowed PNG before decoding the same pasteboard data. On
+ * success a NULL pixels field means the visitor consumed the image. */
+bool frontend_clipboard_get_image_or_visit_png(struct clipboard_image *image,
+      bool (*visit)(const void *, size_t));
+#endif
 #endif
 bool frontend_clipboard_get_image(struct clipboard_image *image);
 

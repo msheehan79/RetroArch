@@ -72,7 +72,7 @@ else
    CXXFLAGS += -O3
 endif
 
-OBJS = frontend/frontend_salamander.o \
+OBJ = frontend/frontend_salamander.o \
 		 frontend/frontend_driver.o \
 		 frontend/drivers/platform_orbis.o \
 		 libretro-common/file/file_path.o \
@@ -96,20 +96,24 @@ OBJS = frontend/frontend_salamander.o \
 
 TARGETS := $(TARGET).elf
 
+# Objects of its own: RetroArch builds the same sources with other
+# defines, beside these
+OBJ := $(OBJ:.o=.salamander.o)
+
 all: $(TARGETS)
 
 OBJOUT   = -o
 
-%.o: %.c
-	$(CC) $(CFLAGS) -c $(OBJOUT)$@ $<
+%.salamander.o: %.c
+	$(CC) $(CFLAGS) -MMD -MP -c $(OBJOUT)$@ $<
 
-%.o: %.cpp
-	$(CXX) $(CXXFLAGS) -c $(OBJOUT)$@ $<
+%.salamander.o: %.cpp
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $(OBJOUT)$@ $<
 
-%.o: %.S
-	$(CC) $(CFLAGS) -c $(OBJOUT)$@ $<
+%.salamander.o: %.S
+	$(CC) $(CFLAGS) -MMD -MP -c $(OBJOUT)$@ $<
 
-%.o: %.s
+%.salamander.o: %.s
 	$(CC) -c $(OBJOUT)$@ $<
 
 $(TARGET).elf: $(OBJ)
@@ -125,7 +129,11 @@ install:
 	@cp $(TARGET).self $(SELF_PATH_INSTALL)/homebrew.self
 	@echo "Installed!"
 
+# An object is out of date when a header it reads is: enums and structs
+# laid out differently from one object to the next, otherwise
+-include $(filter %.d,$(OBJ:.o=.d))
+
 clean:
-	rm -f $(OBJ) $(TARGET).elf $(TARGET).oelf $(TARGET).self
+	rm -f $(OBJ) $(OBJ:.o=.d) $(TARGET).elf $(TARGET).oelf $(TARGET).self
 
 .PHONY: clean all

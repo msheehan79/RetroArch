@@ -59,6 +59,7 @@
  */
 
 #include <features/features_cpu.h>
+#include <file/file_path.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,7 @@
 #include "gfx/gfx_thumbnail.h"
 #include "gfx/gfx_surface.h"
 #include "gfx/gfx_instrument.h"
+#include "../../../tasks/tasks_internal.h"
 #include <formats/image_yuv_blit.h>
 
 static const unsigned char anim_webp[] = {
@@ -133,6 +135,7 @@ extern retro_task_callback_t gt_still_cb;
 extern void *gt_still_ud;
 extern const char *gt_still_path;
 extern int   gt_still_capture;
+extern unsigned gt_still_flags;
 
 /* A decoded still as the load task would hand it over: 4x4, @seed
  * telling one from another for the upload counter. */
@@ -157,6 +160,19 @@ static struct texture_image *gt_still_image(uint32_t seed, int fp16)
    return img;
 }
 
+/* The callback run as the load task runs it. A request may ask to be
+ * lent the image, and then what the callback left of it is the task's
+ * to free; otherwise the callback owns it. */
+static void gt_still_deliver(struct texture_image *img)
+{
+   bool lent = (gt_still_flags & TASK_IMAGE_LOAD_BORROW_IMAGES) != 0;
+   gt_still_cb(NULL, img, gt_still_ud, NULL);
+   if (!lent)
+      return;
+   image_texture_free(img);
+   free(img);
+}
+
 /* The still path end to end on the real gfx_thumbnail.c: a request
  * whose task is stubbed, its callback run with an image here. */
 static int gt_still_request(const char *path, gfx_thumbnail_t *th,
@@ -170,7 +186,7 @@ static int gt_still_request(const char *path, gfx_thumbnail_t *th,
       return 0;
    if (!(img = gt_still_image(seed, fp16)))
       return 0;
-   gt_still_cb(NULL, img, gt_still_ud, NULL);
+   gt_still_deliver(img);
    return 1;
 }
 
@@ -336,6 +352,208 @@ static int test_live(void)
    return ok;
 }
 
+static bool test_spread_present(void *owner, struct texture_image *image,
+      unsigned page, bool spread)
+{
+   if (!spread || !image || !image->pixels)
+      return false;
+   *(unsigned*)owner = page;
+   return true;
+}
+
+static int test_spread_paths(void)
+{
+   struct gfx_spread_reader *reader;
+   struct texture_image view = {0};
+   char path[128];
+   unsigned i, page = 0;
+   uint32_t first_pixel = 0;
+   int bad = 0;
+   path_mkdir("lookup-fixture/spread");
+   for (i = 9; i; i--)
+   {
+      FILE *file;
+      snprintf(path, sizeof(path), "lookup-fixture/spread/page%u.webp", i);
+      if (!(file = fopen(path, "wb")))
+         return 1;
+      if (fwrite(anim_webp, 1, sizeof(anim_webp), file) != sizeof(anim_webp))
+         bad = 1;
+      fclose(file);
+   }
+   reader = gfx_spread_open(NULL, 0, "lookup-fixture/spread/page2.webp", false);
+   if (!reader || !gfx_spread_move(reader, 0, &view, &page) || page != 1
+         || gfx_spread_view(reader)->pixels != view.pixels
+         || view.width != 12 || view.height != 4 || !view.pixels[0]
+         || view.pixels[4] || view.pixels[7] || view.pixels[0] != view.pixels[8]
+         || !gfx_spread_animate(reader, 1000000)
+         || !gfx_spread_move(reader, 0, &view, &page)
+         || view.pixels[0] != view.pixels[8] || view.pixels[5]
+         || !gfx_spread_move(reader, 1, &view, &page) || page != 3
+         || view.pixels[0] || view.pixels[24] || !view.pixels[36]
+         || !gfx_spread_animate(reader, 2000000)
+         || gfx_spread_view(reader)->pixels[0] || gfx_spread_view(reader)->pixels[32]
+         || !gfx_spread_move(reader, 2, &view, &page) || page != 7
+         || view.pixels[0] || !view.pixels[36]
+         || !gfx_spread_move(reader, -1, &view, &page) || page != 5
+         || !gfx_spread_move(reader, GFX_SPREAD_HOME, &view, &page) || page != 0
+         || !gfx_spread_move(reader, 4, &view, &page) || page != 8)
+      bad = 1;
+   gfx_spread_close(reader);
+   reader = gfx_spread_open(NULL, 0, "lookup-fixture/spread/missing.webp", false);
+   if (reader)
+      bad = 1;
+   gfx_spread_close(reader);
+   {
+      struct gfx_spread_job *job = NULL;
+      unsigned shown = ~0u;
+      reader = NULL;
+      task_queue_init(false, NULL);
+      strcpy(path, "lookup-fixture/spread/page1.webp");
+      if (!gfx_spread_request(&job, &reader, &shown, test_spread_present,
+               path, true, false, 0))
+         bad = 1;
+      path[0] = 'x';
+      if (!task_queue_wait_timeout(NULL, NULL, 5000000) || job || !reader || shown)
+         bad = 1;
+      if (!gfx_spread_request(&job, &reader, &shown, test_spread_present,
+               NULL, true, false, 2) || !job || reader)
+         bad = 1;
+      if (!task_queue_wait_timeout(NULL, NULL, 5000000) || job || !reader || shown != 4)
+         bad = 1;
+      if (!gfx_spread_request(&job, &reader, &shown, test_spread_present,
+               NULL, true, false, 1.5f) || !job)
+         bad = 1;
+      gfx_spread_cancel(&job);
+      if (!task_queue_wait_timeout(NULL, NULL, 5000000) || job || reader || shown != 4)
+         bad = 1;
+      gfx_spread_close(reader);
+      task_queue_deinit();
+   }
+   /* Transition from the first pair to a two-row viewport. The last
+    * two scanlines come from the separator above the second pair. */
+   reader = gfx_spread_open(NULL, 0, "lookup-fixture/spread/page1.webp", true);
+   if (!reader || !gfx_spread_move(reader, 0, &view, &page)
+         || view.width != 12 || view.height != 4
+         || !view.supports_rgba || !view.pixels[36]
+         || !gfx_spread_move(reader, 0.5f, &view, &page)
+         || gfx_spread_view(reader)->pixels != view.pixels
+         || !view.pixels[0] || view.pixels[24] || view.pixels[36])
+      bad = 1;
+   else
+      first_pixel = view.pixels[0];
+   if (bad || !gfx_spread_animate(reader, 1000000)
+         || !gfx_spread_move(reader, 0, &view, &page)
+         || !gfx_spread_animate(reader, 2000000)
+         || !gfx_spread_move(reader, 0, &view, &page)
+         || view.pixels[0] == first_pixel || view.pixels[24] || view.pixels[36]
+         || !gfx_spread_move(reader, 0.25f, &view, &page)
+         || !view.pixels[0] || view.pixels[12]
+         || !gfx_spread_move(reader, GFX_SPREAD_HOME, &view, &page)
+         || !view.pixels[36])
+      bad = 1;
+   gfx_spread_close(reader);
+   /* A failed replacement in slot zero must leave the current pair intact. */
+   reader = gfx_spread_open(NULL, 0, "lookup-fixture/spread/page1.webp", false);
+   if (!reader || !gfx_spread_move(reader, 0, &view, &page)
+         || remove("lookup-fixture/spread/page5.webp")
+         || gfx_spread_move(reader, 2, &view, &page)
+         || !gfx_spread_move(reader, 0, &view, &page) || page != 0
+         || !view.pixels[0] || view.pixels[0] != view.pixels[8])
+      bad = 1;
+   gfx_spread_close(reader);
+   for (i = 1; i <= 9; i++)
+   {
+      snprintf(path, sizeof(path), "lookup-fixture/spread/page%u.webp", i);
+      remove(path);
+   }
+   printf("[%s] spread paths, odd start, Home and last page\n", bad ? "FAIL" : "ok");
+   return bad;
+}
+
+static int test_document_poster(void)
+{
+   gfx_thumbnail_t th;
+   unsigned pass;
+   int bad = 0;
+   gt_async_mode = 1;
+   task_queue_init(false, NULL);
+   for (pass = 0; pass < 3; pass++)
+   {
+      char path[] = "poster.pdf";
+      uint64_t bytes = 0;
+      reset_thumb(&th);
+      if (pass == 2)
+         path[0] = 'x';
+      gfx_thumbnail_request_poster(path, &th, 192, NULL, &bytes);
+      /* The caller can reuse its path and tile before the worker runs. */
+      path[0] = 'y';
+      if (pass == 1)
+         gfx_thumbnail_reset(&th);
+      if (!task_queue_wait_timeout(NULL, NULL, 5000000))
+         bad = 1;
+      /* Finish the renderer's read after the task and its tag retire. */
+      if (!pass && !gt_async_pending)
+         bad = 1;
+      gt_async_flush();
+      if (!pass && (!th.texture || bytes != 1234))
+         bad = 1;
+      if (pass && (th.texture || bytes))
+         bad = 1;
+      gfx_thumbnail_reset(&th);
+   }
+   task_queue_deinit();
+   gt_async_mode = 0;
+   printf("[%s] document poster path, reset and failed open\n", bad ? "FAIL" : "ok");
+   return bad;
+}
+
+static int test_folder_poster(void)
+{
+   const char *folder = "lookup-fixture/poster";
+   const char *cover = "lookup-fixture/poster/cover.webp";
+   const char *other = "lookup-fixture/poster/other.txt";
+   gfx_thumbnail_t th;
+   FILE *file;
+   int bad = 0;
+   unsigned pass;
+   path_mkdir(folder);
+   if (!(file = fopen(other, "wb")))
+      return 1;
+   fclose(file);
+   if (!(file = fopen(cover, "wb")))
+      return 1;
+   fclose(file);
+   task_queue_init(true, NULL);
+   gt_still_capture = 1;
+   for (pass = 0; pass < 2; pass++)
+   {
+      reset_thumb(&th);
+      gt_still_cb = NULL;
+      gfx_thumbnail_request_poster(folder, &th, 192, NULL, NULL);
+      if (pass)
+         gfx_thumbnail_reset(&th);
+      if (!task_queue_wait_timeout(NULL, NULL, 5000000))
+         bad = 1;
+      /* The scanner is retired. The queued image still owns its path
+       * through the tag, while the tile identifies the folder. */
+      if (!pass && (!gt_still_cb || !gt_still_path
+               || strcmp(path_basename(gt_still_path), "cover.webp")
+               || !gfx_thumbnail_has_file(&th, folder)))
+         bad = 1;
+      if (pass && gt_still_cb)
+         bad = 1;
+      if (gt_still_cb)
+         gt_still_cb(NULL, NULL, gt_still_ud, NULL);
+      gfx_thumbnail_reset(&th);
+   }
+   gt_still_capture = 0;
+   task_queue_deinit();
+   remove(cover);
+   remove(other);
+   printf("[%s] folder cover lifetime and stale slot\n", bad ? "FAIL" : "ok");
+   return bad;
+}
+
 static int test_poster_return(const char *path)
 {
    gfx_thumbnail_t th;
@@ -352,7 +570,7 @@ static int test_poster_return(const char *path)
    gt_still_capture = 0;
    if (!gt_still_cb || !(img = gt_still_image(0x7142u, 0)))
       return 1;
-   gt_still_cb(NULL, img, gt_still_ud, NULL);
+   gt_still_deliver(img);
    poster = th.anim_surface;
    if (!poster || !th.texture)
    {
@@ -1528,7 +1746,7 @@ int main(void)
       {
          struct texture_image *img = gt_still_image(0xA000u, 0);
          if (img)
-            gt_still_cb(NULL, img, gt_still_ud, NULL);
+            gt_still_deliver(img);
       }
       /* shown: the viewer must take it as is */
       if (     (int)th.status != GFX_THUMBNAIL_STATUS_AVAILABLE
@@ -1590,6 +1808,9 @@ int main(void)
    if (!test_live())
       bad = 1;
 
+   if (test_spread_paths()) bad = 1;
+   if (test_document_poster()) bad = 1;
+   if (test_folder_poster()) bad = 1;
    if (test_poster_return(path)) bad = 1;
    if (test_canvas_close(path)) bad = 1;
    remove(path);

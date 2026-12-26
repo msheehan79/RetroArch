@@ -15,6 +15,9 @@ if start < 0:
 rotate = source[start:source.index('\n/* Take frame bottom-up. */', start)]
 start = source.index('struct ss_raw_copy\n')
 snapshot = source[start:source.index('\nstatic bool take_screenshot_choice(', start)]
+start = source.index('static void screenshot_png_base64(')
+callback = source.index('static void screenshot_png_callback_image(', start)
+callback_image = source[start:source.index('\n}', callback) + 2]
 program = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -31,12 +34,13 @@ typedef struct { unsigned rotation; } rarch_system_info_t;
 typedef struct { rarch_system_info_t system; } runloop_state_t;
 typedef void (*retro_task_callback_t)(void*, void*, void*, const char*);
 struct rpng_hdr_metadata;
+typedef struct video_readback video_readback_t;
 static runloop_state_t runloop;
 static runloop_state_t *runloop_state_get_ptr(void) { return &runloop; }
 static void video_driver_cached_frame_read(void*, void (*)(void*, const void*, unsigned, size_t));
 static bool screenshot_dump(const char*, const char*, const void*, unsigned, int,
-      bool, void*, bool, uint32_t, bool, bool, unsigned,
-      const struct rpng_hdr_metadata*, unsigned, retro_task_callback_t, void*);
+      bool, void*, const video_readback_t*, bool, uint32_t, bool, bool, unsigned,
+      const struct rpng_hdr_metadata*, unsigned, bool, retro_task_callback_t, void*);
 static void *snapshot_malloc(size_t);
 static void *snapshot_calloc(size_t, size_t);
 static void snapshot_free(void*);
@@ -107,12 +111,14 @@ static void video_driver_cached_frame_read(void *ud,
    if (poison && input) memset(input, 0xee, input_size);
 }
 static bool screenshot_dump(const char *dir, const char *name, const void *frame,
-      unsigned dims, int pitch, bool bgr, void *userbuf, bool savestate,
+      unsigned dims, int pitch, bool bgr, void *userbuf,
+      const video_readback_t *readback, bool savestate,
       uint32_t flags, bool fullpath, bool threaded, unsigned fmt,
-      const struct rpng_hdr_metadata *hdr, unsigned frame_max,
+      const struct rpng_hdr_metadata *hdr, unsigned frame_max, bool want_image,
       retro_task_callback_t cb, void *ud)
 {
    dump_calls++;
+   CHECK(!readback, "snapshot is not the GPU's");
    CHECK(threaded, "snapshot lost deferred-task flag");
    CHECK(frame == (uint8_t*)userbuf + (VIDEO_SCALE_H(dims) - 1) * (size_t)-pitch,
          "snapshot does not point at its last row");
@@ -134,7 +140,7 @@ static bool capture(unsigned bpp)
    return take_screenshot_raw(NULL, "", "", false, 0, false, true,
          format_override != RETRO_PIXEL_FORMAT_UNKNOWN ? format_override
             : (bpp == 4 ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565),
-         0, NULL, NULL);
+         0, false, NULL, NULL);
 }
 static void lane(unsigned w, unsigned h, unsigned bpp, unsigned padding,
       unsigned rotation, int fail_alloc, int fail_dump, int full_last_row)
@@ -191,6 +197,117 @@ static void lane(unsigned w, unsigned h, unsigned bpp, unsigned padding,
    }
    free(input);
    input = NULL;
+}
+/* The task can reuse its source only after the encoder has finished. */
+typedef struct {
+   char filename[8];
+   int pitch;
+   unsigned dims;
+   void *userbuf;
+   char *image_b64;
+   int image_b64_len;
+} screenshot_task_state_t;
+typedef int RFILE;
+#define SCREENSHOT_IMAGE_MAX 16
+static int file, opens, closes, reads, mapped, short_read;
+static const char file_bytes[] = "image";
+static const void *encoded_from;
+static RFILE *filestream_open(const char *path, unsigned mode, unsigned hint)
+{
+   opens++;
+   return &file;
+}
+static void filestream_close(RFILE *f) { closes++; }
+static int64_t filestream_get_size(RFILE *f) { return 5; }
+static const uint8_t *filestream_get_mapped_ptr(RFILE *f, int64_t *len)
+{
+   *len = mapped ? 5 : 0;
+   return mapped ? (const uint8_t*)file_bytes : NULL;
+}
+static int64_t filestream_read(RFILE *f, void *dst, int64_t len)
+{
+   reads++;
+   assert(len == 5);
+   memcpy(dst, file_bytes, 5);
+   return short_read ? 4 : 5;
+}
+static size_t base64_inplace(unsigned char *buf, size_t len, size_t capacity)
+{
+   assert(len == 5 && capacity == 9 && !memcmp(buf, file_bytes, 5));
+   memcpy(buf, "aW1hZ2U=", 9);
+   return 8;
+}
+static size_t base64_into(char *out, size_t capacity, const void *src, size_t len)
+{
+   if (capacity < 9)
+      return (size_t)-1;
+   assert(src == file_bytes && len == 5);
+   memcpy(out, "aW1hZ2U=", 9);
+   return 8;
+}
+static char *base64(const void *src, int len, int *out_len)
+{
+   assert(len == 5 && !memcmp(src, file_bytes, 5));
+   encoded_from = src;
+   *out_len = 8;
+   return (char*)"aW1hZ2U=";
+}
+#define malloc snapshot_malloc
+#define free snapshot_free
+''' + callback_image + r'''
+#undef malloc
+#undef free
+static void callback_storage(void)
+{
+   uint8_t pixels[9];
+   screenshot_task_state_t state;
+   memset(&state, 0, sizeof(state));
+   state.pitch = -3;
+   state.dims = VIDEO_SCALE_PACK(1, 2);
+   state.userbuf = pixels;
+   reset();
+   screenshot_png_callback_image(&state, SCREENSHOT_IMAGE_MAX + 1);
+   CHECK(!opens && !calls, "oversized PNG was reopened");
+   mapped = 1;
+   screenshot_png_callback_image(&state, 5);
+   CHECK(!reads && !calls && encoded_from == file_bytes, "mapped PNG copied");
+   state.dims = VIDEO_SCALE_PACK(1, 3);
+   state.image_b64 = NULL;
+   screenshot_png_callback_image(&state, 5);
+   CHECK(!reads && !calls && !state.userbuf && state.image_b64 == (char*)pixels
+         && !strcmp(state.image_b64, "aW1hZ2U="), "mapped PNG frame transfer");
+   state.userbuf = pixels;
+   state.image_b64 = NULL;
+   state.dims = VIDEO_SCALE_PACK(1, 2);
+   mapped = 0;
+   screenshot_png_callback_image(&state, -1);
+   CHECK(reads == 1 && !calls && encoded_from == pixels, "source not reused");
+   state.dims = VIDEO_SCALE_PACK(1, 3);
+   state.image_b64 = NULL;
+   short_read = 1;
+   screenshot_png_callback_image(&state, 5);
+   CHECK(state.userbuf == pixels && !state.image_b64 && !calls, "failed read lost frame");
+   short_read = 0;
+   screenshot_png_callback_image(&state, 5);
+   CHECK(!state.userbuf && state.image_b64 == (char*)pixels && !calls
+         && !strcmp(state.image_b64, "aW1hZ2U="), "callback did not take frame");
+   state.image_b64 = NULL;
+   state.userbuf = pixels;
+   state.dims = VIDEO_SCALE_PACK(1, 1);
+   screenshot_png_callback_image(&state, 5);
+   CHECK(calls == 1 && live_bytes == 9 && reads == 4 && state.image_b64
+         && !strcmp(state.image_b64, "aW1hZ2U=") && state.image_b64_len == 8,
+         "small source fallback did not reuse callback allocation");
+   snapshot_free(state.image_b64);
+   state.image_b64 = NULL;
+   budget = 0;
+   screenshot_png_callback_image(&state, 5);
+   CHECK(!state.image_b64 && !live_bytes && reads == 4, "callback allocation failure");
+   budget = -1;
+   short_read = 1;
+   state.image_b64 = NULL;
+   screenshot_png_callback_image(&state, 5);
+   CHECK(!state.image_b64 && !live_bytes && opens == closes, "short PNG read");
 }
 static void invalid(void)
 {
@@ -282,6 +399,7 @@ int main(int argc, char **argv)
    lane(3, 5, 4, 16, 3, 0, 0, 0);
    format_override = RETRO_PIXEL_FORMAT_UNKNOWN;
    invalid();
+   callback_storage();
    if (failures) return 1;
    puts("PASS: screenshot pixels, padded strides, single allocation, lifetime and failure ownership");
    return 0;

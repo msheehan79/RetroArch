@@ -8106,6 +8106,50 @@ MSG_HASH(
    "Auto"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_LARGE_SMALL,
+   "Large + Small"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HYBRID,
+   "Hybrid"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_SINGLE,
+   "Single"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_RIGHT_TOP,
+   "Right, Top"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_RIGHT,
+   "Right"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_RIGHT_BOTTOM,
+   "Right, Bottom"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_LEFT_TOP,
+   "Left, Top"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_LEFT,
+   "Left"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_LEFT_BOTTOM,
+   "Left, Bottom"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_ABOVE,
+   "Above"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_BELOW,
+   "Below"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_STATUSBARS_AUTO_HIDE,
    "Auto-hide"
    )
@@ -9401,6 +9445,7 @@ MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
 #define S_PATH_DS_NS(f, T, n, df2, sd, c, vals, rp, ui, us) \
 MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us)
 #include "../settings/settings_def_audio_dsp_path.h"
+#include "../settings/settings_def_nfc_tag_path.h"
 #undef S_BOOL
 #undef S_BOOL_NS
 #undef S_UINT
@@ -13123,6 +13168,22 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_META_BLANK_UNUSED_TOGGLE,
    "Blank or show the built-in screens RetroArch isn't using, for the running game only. The Blank Unused Screens setting stays as it is."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_META_SWAP_SCREENS,
+   "Swap Screens"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_META_SWAP_SCREENS,
+   "Trades the places of the game's two main screens."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_META_SCREEN_LAYOUT_NEXT,
+   "Next Screen Layout"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_META_SCREEN_LAYOUT_NEXT,
+   "Switches to the next layout ticked in Next Layout Includes."
    )
 
 MSG_HASH(
@@ -32008,6 +32069,34 @@ MSG_HASH(
    "Replace the content metadata panel with another thumbnail."
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_LAYOUT_HOME,
+   "Home"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_LAYOUT_CLASSIC,
+   "Classic"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_RECENT,
+   "Recently Played"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_PLAYTIME,
+   "Playtime"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_MOST_PLAYED,
+   "Most Played"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_SHOW_MORE,
+   "Show More"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_ALL_GAMES,
+   "All Games"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_HEADER_ICON_NONE,
    "None"
    )
@@ -34322,6 +34411,10 @@ MSG_HASH(
    "Failed to load overlay."
    )
 MSG_HASH(
+   MSG_NFC_TAG_INVALID,
+   "Not an NFC tag file."
+   )
+MSG_HASH(
    MSG_OSK_OVERLAY_NOT_SET,
    "Keyboard overlay is not set."
    )
@@ -34536,6 +34629,34 @@ MSG_HASH(
 MSG_HASH(
    MSG_BLANK_UNUSED_SCREENS_NONE,
    "No unused screen to blank"
+   )
+MSG_HASH(
+   MSG_SCREENS_SWAPPED,
+   "Screens swapped"
+   )
+MSG_HASH(
+   MSG_SCREEN_LAYOUT,
+   "Layout: %s"
+   )
+MSG_HASH(
+   MSG_SCREEN_LAYOUT_ONE_SCREEN,
+   "Only one screen is shown"
+   )
+MSG_HASH(
+   MSG_SCREEN_LAYOUT_ONE_EACH,
+   "Each display shows one screen"
+   )
+MSG_HASH(
+   MSG_SWAP_SCREENS_SESSION,
+   "Swap Screens is not used in local multiplayer"
+   )
+MSG_HASH(
+   MSG_SWAP_SCREENS_HEADSET,
+   "Swap Screens is not used with a headset"
+   )
+MSG_HASH(
+   MSG_SCREEN_LAYOUT_NONE_TICKED,
+   "No usable layouts are ticked in Next Layout Includes"
    )
 MSG_HASH(
    MSG_HW_RENDERED_MUST_USE_POSTSHADED_RECORDING,
@@ -35770,12 +35891,20 @@ MSG_HASH(
    "Netplay and a session cannot run together."
    )
 MSG_HASH(
+   MSG_NETPLAY_LINK_JOINED,
+   "Link cable: %u consoles connected"
+   )
+MSG_HASH(
+   MSG_NETPLAY_LINK_LOST,
+   "Link cable: a console stopped answering"
+   )
+MSG_HASH(
    MSG_SESSION_CONSOLE_FAILED,
    "Session closed: console %u did not start."
    )
 MSG_HASH(
    MSG_SESSION_HW_RENDER,
-   "Session closed: %s draws with the GPU."
+   "Session closed: %s draws with a graphics API that sessions do not support."
    )
 MSG_HASH(
    MSG_SESSION_GNU_UNIQUE,
@@ -42278,6 +42407,222 @@ MSG_HASH(
    )
 
 MSG_HASH(
+   MSG_OVERLAY_EDIT_LINK_PAGE,
+   "Link Button to Page..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LINK_TO,
+   "Link to"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FOLLOW_PAGE,
+   "Go to Linked Page %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_UNLINK_PAGE,
+   "Remove Page Link"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PAGES,
+   "Pages..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRANSFER,
+   "Transfer Selection..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_COPY_PAGE,
+   "Copy to Page..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MOVE_PAGE,
+   "Move to Page..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_COPY_TO,
+   "Copy to"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MOVE_TO,
+   "Move to"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FIT_PORTRAIT,
+   "Fit Controls to Portrait"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FIT_LANDSCAPE,
+   "Fit Controls to Landscape"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_DUPLICATE_PAIR,
+   "Duplicate Rotation Pair"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ROTATION,
+   "Pair for Rotation..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PAIR_WITH,
+   "Pair with"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_CLEAR_PAIR,
+   "Restore Default Rotation"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ROW,
+   "Align in a Row"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_COLUMN,
+   "Align in a Column"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SPACE_X,
+   "Space Horizontally"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SPACE_Y,
+   "Space Vertically"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROW,
+   "Larger"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SHRINK,
+   "Smaller"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP,
+   "Group"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_UNGROUP,
+   "Ungroup"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LOCK,
+   "Lock Position"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_UNLOCK,
+   "Unlock Position"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FRONT,
+   "Bring to Front"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BACK,
+   "Send to Back"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TOOLS,
+   "Edit Button..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ARRANGE,
+   "Arrange Selection..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN,
+   "Align and Space..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_STYLE,
+   "Appearance..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MORE_BINDS,
+   "More Bindings"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SNAP,
+   "Snap to Controls"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GRID,
+   "Snap to Grid"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_NO_SNAP,
+   "Disable Snapping"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FEEL,
+   "Button Feel..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_DEPTH,
+   "Press Depth"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SLIDE,
+   "Slide Up to Press"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_DIGITAL_THRESHOLD,
+   "Digital Press"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TEST_TRAVEL,
+   "Test Travel"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_DETENT,
+   "Haptic Tick"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_OPACITY,
+   "Opacity"
+   )
+MSG_HASH(
+   MSG_OVERLAY_BROWSE_PRESETS,
+   "Browse Overlay Files..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_NEW_PAGE,
+   "New Page..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_NEW_LANDSCAPE,
+   "New Landscape Page"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_NEW_PORTRAIT,
+   "New Portrait Page"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_RENAME_PAGE,
+   "Rename Page"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_INVALID_PAGE_NAME,
+   "Cannot rename page. Use a unique name up to 63 bytes and keep the same orientation."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_DUPLICATE_PAGE,
+   "Duplicate Page %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REMOVE_PAGE,
+   "Remove Page %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_CONFIRM_PAGE,
+   "Remove Page %u?"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PAGE_LINKED,
+   "Another page links to this page. Change that link before removing it."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MORE_PAGES,
+   "More Pages"
+   )
+MSG_HASH(
    MSG_OVERLAY_EDIT_PAGE,
    "Page"
    )
@@ -42360,8 +42705,12 @@ MSG_HASH(
    "Undo Edit"
    )
 MSG_HASH(
+   MSG_OVERLAY_EDIT_REDO,
+   "Redo Edit"
+   )
+MSG_HASH(
    MSG_OVERLAY_EDIT_DISCARD,
-   "Discard Edits"
+   "Discard All Edits"
    )
 
 MSG_HASH(
@@ -42390,6 +42739,130 @@ MSG_HASH(
    )
 
 MSG_HASH(
+   MSG_OVERLAY_EDIT_COPY,
+   "Copy"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PASTE,
+   "Paste"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ADD_LED,
+   "Add LED"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LED,
+   "LED Number"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LED_COLOR,
+   "LED Color"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LED_OPACITY,
+   "LED Opacity"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_OPTIONS,
+   "QR Code..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_SHARE,
+   "Share Selection via QR"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_SHARE_PAGE,
+   "Share Page via QR"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_ADD_PAGE,
+   "Add New Page"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_PAGE_FAILED,
+   "This page cannot be shared in one QR code. Try sharing a smaller selection."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_IMPORT,
+   "Import from QR"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_PASTE,
+   "Paste QR"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_SCAN,
+   "Scan Camera"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_COPY,
+   "Copy QR Image"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_INSERT,
+   "Insert Controls"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_CLOSE,
+   "Close"
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_HELP,
+   "Paste or drop a QR image, or use the camera."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_INVALID,
+   "No supported procedural selection found."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_MISSING_PAGE,
+   "This overlay has no page named %s."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_RASTER,
+   "QR sharing requires procedural artwork. Convert or deselect image-based controls."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_TOO_MANY,
+   "Select up to 32 controls to share by QR code."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_TOO_LARGE,
+   "This selection is too large for one QR code. Try fewer controls or simpler artwork."
+   )
+MSG_HASH(
+   MSG_OVERLAY_QR_FAILED,
+   "Unable to open the QR session. Close any active QR code and try again."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACE_ORIGINAL,
+   "Original"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACE_PROCEDURAL,
+   "Procedural"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACE_APPLY,
+   "Apply"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACE_CANCEL,
+   "Cancel"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACE,
+   "Convert to Procedural"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACED,
+   "Converted to a procedural shape."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRACE_FAILED,
+   "Image unchanged. No matching procedural shape found."
+   )
+MSG_HASH(
    MSG_OVERLAY_EDIT_TEST,
    "Test Press"
    )
@@ -42397,6 +42870,30 @@ MSG_HASH(
 MSG_HASH(
    MSG_OVERLAY_EDIT_HIT_WIDTH,
    "Touch Area Width"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GRADIENT,
+   "Edge Gradient"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_CUSTOM_COLOR,
+   "Custom..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_APPLY_COLOR,
+   "Apply"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PULSE,
+   "Pulse"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_RADIUS,
+   "Corner Radius"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MATCH_TOUCH,
+   "Match Touch Area to Button"
    )
 MSG_HASH(
    MSG_OVERLAY_EDIT_HIT_HEIGHT,
@@ -42415,4 +42912,49 @@ MSG_HASH(
 MSG_HASH(
    MSG_OVERLAY_EDIT_LOADING,
    "Loading overlay preset..."
+   )
+
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SORT,
+   "Sort By"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_GROUP,
+   "Group By"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_ORIGINAL,
+   "Playlist Order"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_ASCENDING,
+   "Name (A–Z)"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_DESCENDING,
+   "Name (Z–A)"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_ALL,
+   "All"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SYSTEM,
+   "System"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_CORE,
+   "Core"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_CONTENT_FOLDER,
+   "Content Folder"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_UNKNOWN,
+   "Unknown"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_NO_FOLDER,
+   "No Content Folder"
    )

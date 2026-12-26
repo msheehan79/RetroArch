@@ -23,6 +23,9 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#if !defined(LEGACY_WIN32) && !defined(__WINRT__)
+#include <windows.h>
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -86,14 +89,16 @@ bool fill_pathname_application_data(char *s, size_t len)
 #else
    const wchar_t *appdataW = _wgetenv(L"APPDATA");
 
-   if (appdataW)
+   if (appdataW && *appdataW)
    {
-      char *appdata = utf16_to_utf8_string_alloc(appdataW);
-
+      char *appdata = utf16_to_utf8_string_buf_or_alloc(appdataW, s, len);
       if (appdata)
       {
-         strlcpy(s, appdata, len);
-         free(appdata);
+         if (appdata != s)
+         {
+            strlcpy(s, appdata, len);
+            free(appdata);
+         }
          return true;
       }
    }

@@ -25,6 +25,7 @@
 #include "../../config.def.h"
 
 #include "../../retroarch.h"
+#include "../../verbosity.h"
 #include "../input_driver.h"
 
 #include <switch.h>
@@ -138,6 +139,16 @@ typedef struct switch_input
    /* sensor handles */
    HidSixAxisSensorHandle sixaxis_handles[DEFAULT_MAX_PADS][4];
    unsigned sixaxis_handles_count[DEFAULT_MAX_PADS];
+#ifdef __SWITCH2__
+   bool player_one_motion_requested;
+   uint32_t player_one_motion_style;
+   HidSixAxisSensorState motion_sample;
+   uint64_t motion_sequence[4];
+   unsigned motion_seen;
+   unsigned motion_idle_polls;
+   bool motion_valid;
+   bool motion_warned;
+#endif
 } switch_input_t;
 
 /* beginning of touch mouse function declarations */
@@ -151,6 +162,101 @@ static void switch_normalized_to_screen_xy(int *screenX, int *screenY, float x, 
 static void switch_finish_simulated_mouse_clicks(switch_input_t *sw, uint64_t currentTime);
 /* end of touch mouse function declarations */
 
+#ifdef __SWITCH2__
+/* Handheld has its own HID slot. Never use its console accelerometer
+ * as a fallback for a detached controller. */
+static void switch_update_player_one_motion(switch_input_t *sw)
+{
+   HidSixAxisSensorHandle *handles = sw->sixaxis_handles[0];
+   uint32_t style = hidGetNpadStyleSet(HidNpadIdType_No1);
+   unsigned i;
+   bool changed = style != sw->player_one_motion_style;
+
+   if (changed || (style && sw->motion_idle_polls >= 120))
+   {
+      static const uint32_t styles[] = {
+         HidNpadStyleTag_NpadJoyDual, HidNpadStyleTag_NpadFullKey,
+         HidNpadStyleTag_NpadJoyLeft, HidNpadStyleTag_NpadJoyRight
+      };
+      uint32_t candidates = style;
+      unsigned starts = 0;
+
+      if (changed)
+         RARCH_LOG("[Switch 2] Player 1 motion style 0x%x.\n", (unsigned)style);
+      else if (!sw->motion_warned)
+      {
+         RARCH_WARN("[Switch 2] No fresh motion samples after 120 polls, retrying.\n");
+         sw->motion_warned = true;
+      }
+
+      for (i = 0; i < sw->sixaxis_handles_count[0]; i++)
+         hidStopSixAxisSensor(handles[i]);
+      sw->player_one_motion_style = style;
+      sw->motion_idle_polls       = 0;
+      sw->motion_valid            = false;
+      if (changed)
+      {
+         sw->motion_warned = false;
+         sw->motion_seen   = 0;
+      }
+
+      /* SystemExt can expose the buttons without a specific pad style. */
+      if (!(style & (HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadFullKey |
+                     HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight))
+            && (style & (HidNpadStyleTag_NpadSystemExt | HidNpadStyleTag_NpadSystem)))
+         candidates = HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadFullKey;
+
+      for (i = 0; i < ARRAY_SIZE(styles); i++)
+      {
+         HidSixAxisSensorHandle pair[2];
+         unsigned j, count = styles[i] == HidNpadStyleTag_NpadJoyDual ? 2 : 1;
+         if (!(candidates & styles[i]))
+            continue;
+         if (R_FAILED(hidGetSixAxisSensorHandles(pair, count,
+                     HidNpadIdType_No1, styles[i])))
+            continue;
+         for (j = 0; j < count && starts < 4; j++)
+         {
+            Result rc = hidStartSixAxisSensor(pair[j]);
+            if (changed)
+               RARCH_LOG("[Switch 2] Motion style 0x%x sensor %u start 0x%x.\n",
+                     (unsigned)styles[i], j, (unsigned)rc);
+            if (R_SUCCEEDED(rc))
+               handles[starts++] = pair[j];
+         }
+      }
+      sw->sixaxis_handles_count[0] = starts;
+   }
+
+   if (!style)
+      return;
+
+   sw->motion_idle_polls++;
+   for (i = 0; i < sw->sixaxis_handles_count[0]; i++)
+   {
+      HidSixAxisSensorState sample;
+      if (!hidGetSixAxisSensorStates(handles[i], &sample, 1))
+         continue;
+      if (!(sw->motion_seen & (1u << i)))
+         sw->motion_seen |= 1u << i;
+      else if (sample.sampling_number != sw->motion_sequence[i]
+            && (sample.delta_time || (sample.attributes & HidSixAxisSensorAttribute_IsConnected)))
+      {
+         if (!sw->motion_valid)
+            RARCH_LOG("[Switch 2] Receiving motion from sensor %u.\n", i);
+         sw->motion_sample     = sample;
+         sw->motion_valid      = true;
+         sw->motion_idle_polls = 0;
+         sw->motion_sequence[i] = sample.sampling_number;
+         break;
+      }
+      sw->motion_sequence[i] = sample.sampling_number;
+   }
+   if (sw->motion_idle_polls > 5)
+      sw->motion_valid = false;
+}
+#endif
+
 static void switch_input_poll(void *data)
 {
    HidTouchScreenState touch_screen_state;
@@ -163,6 +269,11 @@ static void switch_input_poll(void *data)
    unsigned key_code             = 0;
    uint16_t mod                  = 0;
    switch_input_t *sw            = (switch_input_t*) data;
+
+#ifdef __SWITCH2__
+   if (sw->player_one_motion_requested)
+      switch_update_player_one_motion(sw);
+#endif
 
    hidGetTouchScreenStates(&touch_screen_state, 1);
    touch_count = MIN(MULTITOUCH_LIMIT, touch_screen_state.count);
@@ -843,6 +954,16 @@ static bool switch_input_set_sensor_state(void *data, unsigned port,
 
          case RETRO_SENSOR_ACCELEROMETER_ENABLE:
          case RETRO_SENSOR_GYROSCOPE_ENABLE:
+#ifdef __SWITCH2__
+            if (port == 0)
+            {
+               if (!sw->player_one_motion_requested)
+                  RARCH_LOG("[Switch 2] Player 1 motion requested, initial style 0x%x.\n",
+                        (unsigned)hidGetNpadStyleSet(HidNpadIdType_No1));
+               sw->player_one_motion_requested = true;
+               return true;
+            }
+#endif
             if (port < DEFAULT_MAX_PADS && sw->sixaxis_handles_count[port] == 0)
             {
                hidGetSixAxisSensorHandles(&sw->sixaxis_handles[port][0], 2, port, HidNpadStyleTag_NpadJoyDual);
@@ -881,11 +1002,25 @@ static float switch_input_get_sensor_input(void *data,
    if (id >= RETRO_SENSOR_ACCELEROMETER_X && id <= RETRO_SENSOR_GYROSCOPE_Z
       && port < DEFAULT_MAX_PADS)
    {
-      for (i = 0; i < sw->sixaxis_handles_count[port]; i++)
+#ifdef __SWITCH2__
+      if (port == 0)
       {
-         hidGetSixAxisSensorStates(sw->sixaxis_handles[port][i], &sixaxis, 1);
-         if (sixaxis.delta_time)
-            break;
+         if (!sw->motion_valid)
+            return 0.0f;
+         sixaxis = sw->motion_sample;
+      }
+      else
+#endif
+      {
+         for (i = 0; i < sw->sixaxis_handles_count[port]; i++)
+         {
+            if (hidGetSixAxisSensorStates(sw->sixaxis_handles[port][i], &sixaxis, 1)
+                  && sixaxis.delta_time)
+               break;
+         }
+
+         if (i == sw->sixaxis_handles_count[port])
+            return 0.0f;
       }
 
       switch(id)

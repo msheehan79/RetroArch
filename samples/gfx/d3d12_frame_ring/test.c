@@ -35,7 +35,7 @@ struct resource
       HRESULT (*Map)(resource_t*, UINT, const D3D12_RANGE*, void**);
       void (*Unmap)(resource_t*, UINT, const D3D12_RANGE*);
    } *lpVtbl;
-   uint8_t data[1024];
+   uint8_t data[4096];
 };
 typedef resource_t *D3D12Resource;
 static unsigned buffer_maps;
@@ -130,8 +130,11 @@ static HRESULT queue_signal(queue_t *q, fence_t *f, UINT64 v)
 }
 static struct queue_vtbl queue_vtbl = { queue_execute, queue_signal };
 
-typedef struct { float mvp[4]; float time, alpha; } d3d12_uniform_t;
-#define D3D12_UBO_HEAD sizeof(d3d12_uniform_t)
+typedef struct { float data[16]; } math_matrix_4x4;
+#define ALIGN(n)
+#include <stddef.h>
+#include "effect.inc"
+#undef ALIGN
 typedef struct { size_t ptr; } D3D12_CPU_DESCRIPTOR_HANDLE;
 typedef struct
 {
@@ -159,7 +162,7 @@ typedef struct
    d3d12_media_version_t **media_versions,*media_version;
    unsigned media_version_count;
    bool media_compute;
-   D3D12Resource handle, upload_buffer, upload_buffer2;
+   D3D12Resource handle, mask_heap, upload_buffer, upload_buffer2;
    d3d12_descriptor_heap_t *srv_heap;
    struct { unsigned Width, Height; unsigned short MipLevels; } desc;
    struct { struct { UINT RowPitch; } Footprint; } layout;
@@ -191,7 +194,11 @@ typedef struct
    struct { int offset, capacity; } sprites;
    D3D12Resource ubo;
    D3D12_CONSTANT_BUFFER_VIEW_DESC ubo_view;
-   d3d12_uniform_t ubo_written;
+   struct { dxgi_hdr_uniform_t ubo_values; } hdr;
+   uint8_t *ubo_mapped;
+   d3d12_effect_params_t ubo_written;
+   math_matrix_4x4 mvp;
+   struct { unsigned mvp_stale; } frame;
    unsigned ubo_stale;
 } d3d12_video_t;
 
@@ -334,7 +341,8 @@ static void setup(void)
    d3d12.queue.fence        = &fence;
    d3d12.sprites.capacity   = 100;
    d3d12.ubo                = &ubo;
-   d3d12.ubo_view.SizeInBytes    = sizeof(d3d12_uniform_t);
+   d3d12.ubo_mapped         = ubo.data;
+   d3d12.ubo_view.SizeInBytes    = D3D12_SLOT_BYTES;
    d3d12.ubo_view.BufferLocation = 0x10000;
 }
 
@@ -401,18 +409,53 @@ int main(void)
    setup();
    frame(1, 0);
    {
-      d3d12_uniform_t u;
-      memset(&u, 0, sizeof(u));
-      u.alpha              = 0.5f;
-      d3d12.ubo_written    = u;
-      d3d12.ubo_stale      = 3u & ~(1u << d3d12.queue.slot);
-      assert(d3d12_cb_write_slot(d3d12.ubo, &d3d12.ubo_view,
-               d3d12.queue.slot, &u, sizeof(u)));
+      unsigned slot = d3d12.queue.slot;
+      d3d12_uniform_t *current = d3d12_effect_slot(&d3d12, slot);
+      d3d12_uniform_t *next = d3d12_effect_slot(&d3d12, slot ^ 1);
+      float ribbon[200] = {1.0f};
+      dxgi_hdr_uniform_t game, post, other;
+      assert(D3D12_HDR_GAME_OFFSET == 1024 && D3D12_HDR_POST_OFFSET == 1280);
+      assert(D3D12_HDR_SPRITE_OFFSET == 1536 && D3D12_MVP_OFFSET == 1792);
+      assert(D3D12_SLOT_BYTES == 2048);
+      d3d12.frame.mvp_stale = 3u;
+      d3d12.mvp.data[0] = 2.0f;
+      assert(d3d12_frame_mvp(&d3d12) == 0x10000 + slot * D3D12_SLOT_BYTES + D3D12_MVP_OFFSET);
+      assert(!memcmp((uint8_t*)current + D3D12_MVP_OFFSET, &d3d12.mvp, sizeof(d3d12.mvp)));
+      assert(d3d12.frame.mvp_stale == (1u << (slot ^ 1)));
+      d3d12.hdr.ubo_values.mvp.data[0] = 2.0f;
+      d3d12_hdr_init_slots(&d3d12);
+      d3d12.hdr.ubo_values.mvp.data[0] = 9.0f;
+      d3d12.hdr.ubo_values.hdr_mode = 1;
+      d3d12_hdr_write(&d3d12, D3D12_HDR_GAME_OFFSET);
+      d3d12.hdr.ubo_values.hdr_mode = 2;
+      d3d12_hdr_write(&d3d12, D3D12_HDR_POST_OFFSET);
+      memcpy(&game, (uint8_t*)current + D3D12_HDR_GAME_OFFSET, sizeof(game));
+      memcpy(&post, (uint8_t*)current + D3D12_HDR_POST_OFFSET, sizeof(post));
+      memcpy(&other, (uint8_t*)next + D3D12_HDR_GAME_OFFSET, sizeof(other));
+      assert(game.mvp.data[0] == 2.0f && post.mvp.data[0] == 2.0f);
+      assert(game.hdr_mode == 1 && post.hdr_mode == 2 && other.hdr_mode == 0);
+      assert(sizeof(*current) == 880);
+      assert((uint8_t*)&current->params - (uint8_t*)current == 64);
+      assert((uint8_t*)current->ribbon - (uint8_t*)current == 80);
+      ribbon[199] = 9.0f;
+      current->mvp.data[0] = next->mvp.data[0] = 2.0f;
+      next->ribbon[0][0] = 3.0f;
+      d3d12.ubo_written.alpha = 0.5f;
+      d3d12.ubo_written.width = 640.0f;
+      d3d12.ubo_stale = 3u;
+      d3d12_effect_write(&d3d12, slot, ribbon);
+      assert(d3d12.ubo_stale == (1u << (slot ^ 1)));
+      assert(current->params.alpha == 0.5f && next->params.alpha == 0.0f);
+      assert(!memcmp(current->ribbon, ribbon, sizeof(ribbon)));
       frame(2, 0);
       assert(d3d12.ubo_stale == 0);
-      assert(!memcmp(ubo.data + D3D12_CB_STRIDE(sizeof(u)), &u, sizeof(u)));
-      assert(!memcmp(ubo.data, &u, sizeof(u)));
-      assert(d3d12_cb_slot(&d3d12.ubo_view, 1) == 0x10000 + 256);
+      assert(!memcmp(&next->params, &current->params, sizeof(next->params)));
+      assert(current->mvp.data[0] == 2.0f && next->mvp.data[0] == 2.0f);
+      assert(next->ribbon[0][0] == 3.0f);
+      assert(d3d12_cb_slot(&d3d12.ubo_view, 1) == 0x10000 + 2048);
+      d3d12_frame_mvp(&d3d12);
+      assert(!d3d12.frame.mvp_stale);
+      assert(!memcmp((uint8_t*)next + D3D12_MVP_OFFSET, &d3d12.mvp, sizeof(d3d12.mvp)));
    }
 
    /* An upload buffer still read by a frame in flight */
@@ -551,7 +594,7 @@ int main(void)
     * its description left for the texture made next; with nothing in
     * flight, at once, as before */
    {
-      static resource_t res[2];
+      static resource_t res[3];
       static d3d12_descriptor_heap_t heap;
       d3d12_texture_t t;
       setup();
@@ -564,6 +607,7 @@ int main(void)
       memset(&t, 0, sizeof(t));
       t.handle            = &res[0];
       t.upload_buffer     = &res[1];
+      t.mask_heap         = &res[2];
       t.srv_heap          = &heap;
       t.desc.Width        = 64;
       t.desc.MipLevels    = 1;
@@ -573,14 +617,15 @@ int main(void)
       d3d12_release_texture(&d3d12, &t);
       assert(retired_texture && retired_fence == d3d12.queue.fenceValue + 1);
       assert(!released && heap.map[3]);
-      assert(!t.handle && !t.upload_buffer && !t.cpu_descriptor[0].ptr);
+      assert(!t.handle && !t.mask_heap && !t.upload_buffer && !t.cpu_descriptor[0].ptr);
       assert(t.desc.Width == 64);
       assert(retired_texture->handle == &res[0]
+            && retired_texture->mask_heap == &res[2]
             && retired_texture->cpu_descriptor[0].ptr == 1030);
       /* its fence passed, it goes for good */
       completed = signalled;
       d3d12_release_texture(NULL, retired_texture);
-      assert(released == 2 && !heap.map[3]);
+      assert(released == 3 && !heap.map[3]);
       free(retired_texture);
       retired_texture = NULL;
       /* nothing in flight: at once */

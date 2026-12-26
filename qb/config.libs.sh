@@ -193,6 +193,13 @@ fi
 
 check_platform 'Linux Win32' CDROM 'CD-ROM is' user
 
+if [ "$OS" = 'Linux' ]; then
+   check_header '' NFC_LINUX linux/netlink.h linux/genetlink.h
+fi
+
+check_platform Linux NFC_LINUX 'The Linux NFC reader is' true
+check_enabled THREADS NFC_LINUX 'the Linux NFC reader' 'Threads are' false
+
 if [ "$OS" = 'Win32' ]; then
    add_opt DYLIB yes
 else
@@ -990,9 +997,20 @@ check_enabled 'DYLIB DYNAMIC' VAAPI 'VA-API' 'Dynamic loading is' false
 check_header '' VAAPI va/va.h va/va_dec_hevc.h va/va_drmcommon.h
 check_macro VAAPI VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 va/va_drmcommon.h
 
-check_platform Linux OPENXR 'OpenXR is' true
-check_enabled 'VULKAN OPENGL OPENGL_CORE' OPENXR OpenXR 'Vulkan and OpenGL are' false
+# Built by default where it has a runtime to talk to; elsewhere it is
+# left out unless asked for, and asking for it is the error below.
+case "$OS" in
+   Linux|Win32) ;;
+   *) [ "$HAVE_OPENXR" = 'yes' ] || HAVE_OPENXR=no ;;
+esac
+check_platform 'Linux Win32' OPENXR 'OpenXR is' true
+if [ "$OS" = 'Win32' ]; then
+   check_enabled VULKAN OPENXR OpenXR 'Vulkan is' false
+else
+   check_enabled 'VULKAN OPENGL OPENGL_CORE' OPENXR OpenXR 'Vulkan and OpenGL are' false
+fi
 check_enabled THREADS OPENXR OpenXR 'Threads are' false
+check_enabled 'DYLIB DYNAMIC' OPENXR OpenXR 'Dynamic loading is' false
 
 if [ "$HAVE_MENU" != 'no' ]; then
    if [ "$HAVE_OPENGL" = 'no' ]      &&

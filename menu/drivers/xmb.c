@@ -28,7 +28,7 @@
 #include <compat/strl.h>
 #include <formats/image.h>
 #include <string/stdstring.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 #include <streams/file_stream.h>
 #include <encodings/utf.h>
 #include <features/features_cpu.h>
@@ -44,6 +44,7 @@
 #include "../../frontend/frontend_driver.h"
 
 #include "../menu_driver.h"
+#include "../menu_cbs.h"
 #include "../menu_value_color.h"
 #include "../menu_media_controls.h"
 #include "../../frontend/clipboard.h"
@@ -171,9 +172,6 @@ enum
    XMB_TEXTURE_RESUME,
    XMB_TEXTURE_SAVESTATE,
    XMB_TEXTURE_LOADSTATE,
-   XMB_TEXTURE_RECORDREPLAY,
-   XMB_TEXTURE_PLAYREPLAY,
-   XMB_TEXTURE_HALTREPLAY,
    XMB_TEXTURE_UNDO,
    XMB_TEXTURE_CORE_INFO,
    XMB_TEXTURE_BLUETOOTH,
@@ -321,12 +319,6 @@ enum xmb_pending_thumbnail_type
    XMB_PENDING_THUMBNAIL_ICONS
 };
 
-typedef struct
-{
-   gfx_thumbnail_path_data_t thumbnail_path_data;
-   gfx_thumbnail_t icon;
-} xmb_icons_t;
-
 /* NOTE: If you change this you HAVE to update
  * xmb_alloc_node().
  *
@@ -338,20 +330,16 @@ typedef struct
  * member placed ahead of the hot ones costs a line fetch (and, once
  * the node grows past a page, a dTLB entry) per entry per frame.
  *
- * thumbnail_icon is therefore a pointer, not a value.  xmb_icons_t is
- * ~15 KB (it embeds a whole gfx_thumbnail_path_data_t), which made the
- * by-value node 15560 bytes -- 324x ozone_node_t and 65x
- * materialui_node_t for the same job -- and put the hot floats in
- * cachelines 242/243 of 244.  It is now allocated on demand, only for
- * entries the icon-thumbnail resolver in xmb_render() actually reaches
- * (the visible window of a playlist), and released again by
- * xmb_unload_icon_thumbnail_textures(). */
+ * Only visible playlist entries acquire an icon. Path resolution uses
+ * one scratch buffer shared by the driver. */
 typedef struct
 {
    /* --- hot: xmb_draw_item(), every visible entry, every frame --- */
    float alpha;
    float label_alpha;
-   unsigned core_platform;
+   uint16_t core_platform;
+   bool borrowed_icon;
+   bool borrowed_content;
    float zoom;
    float x;
    float y;
@@ -359,7 +347,7 @@ typedef struct
    gfx_surface_t *content_icon;
    /* --- cold --- */
    char *fullpath;
-   xmb_icons_t *thumbnail_icon; /* lazily allocated, may be NULL */
+   gfx_thumbnail_t *thumbnail_icon; /* lazily allocated, may be NULL */
 } xmb_node_t;
 
 static void xmb_set_core_platform(void *data, unsigned platform)
@@ -377,9 +365,9 @@ enum xmb_drag_mode
 
 typedef struct
 {
-   char *category;
    char *path;
    char *label;
+   size_t capacity;
    size_t selection;
    unsigned system_tab;
    unsigned type;
@@ -398,6 +386,8 @@ typedef struct
 typedef struct
 {
    int x, y, width, row_height, rows;
+   int general_y;
+   unsigned general_rows;
    float font_scale;
    size_t first;
 } xmb_context_layout_t;
@@ -457,11 +447,13 @@ typedef struct
 
 #include "menu_core_aliases.h"
 #include "xmb_monochrome.h"
+#include "menu_icon_size.h"
 
 typedef struct xmb_handle
 {
    /* The ribbon's grid, drawn by the ribbon programs */
    gfx_display_mesh_t *ribbon_mesh;
+   gfx_thumbnail_path_data_t *icon_paths;
 #ifdef HAVE_SHADERPIPELINE
    /* The background effects, installed once */
    const gfx_display_effect_t *effects[XMB_EFFECT_COUNT];
@@ -521,7 +513,10 @@ typedef struct xmb_handle
    unsigned controls_input; /* 0: initial mode, 1: gamepad/keyboard, 2: pointer */
    menu_media_controls_t media;
    menu_core_art_t core_art;
-   gfx_surface_t *mono_core_icons[ARRAY_SIZE(xmb_mono_icons)];
+   struct xmb_mono_art *mono_core_icons;
+   size_t mono_core_count;
+   struct xmb_mono_art *playlist_art;
+   size_t playlist_art_count;
    menu_tile_icon_set_t browser_icons;
 
    /* Touch drag state for direction locking */
@@ -603,6 +598,7 @@ typedef struct xmb_handle
    float alpha_list;
    float context_progress;
    float context_focus;
+   unsigned context_general_rows;
    float above_subitem_offset;
    float above_item_offset;
    float active_item_factor;
@@ -722,6 +718,7 @@ typedef struct xmb_handle
    bool show_playlist_tabs;
    bool show_horizontal_list;
    bool context_active;
+   bool context_choice;
    bool context_closing;
    bool context_press_active;
    bool use_ps3_layout;
@@ -775,14 +772,15 @@ typedef struct xmb_handle
    char  *wrap_scratch;
    size_t wrap_scratch_cap;
 
-   /* What a pointer press needs to look at an entry with. Here rather
-    * than on the frame of xmb_render(), which runs every frame: a
-    * menu_entry_t is 3872 bytes, and the frame measured 4312 where this
-    * tree allows four thousand. One is looked at a time. */
-   menu_entry_t render_entry;
+   /* Pointer dispatch can run independently of row drawing. */
+   struct menu_row_view render_entry;
    /* Frame drawing borrows this until the next item, independently of
     * pointer dispatch's scratch entry. */
-   menu_entry_t draw_entry;
+   struct menu_row_view draw_entry;
+   char sublabel_ticker[MENU_LABEL_MAX_LENGTH];
+   char draw_sublabel[MENU_LABEL_MAX_LENGTH];
+   char draw_title[MENU_LABEL_MAX_LENGTH];
+   struct menu_row_text draw_fields;
    xmb_parent_icons_t parent_icons[XMB_PARENT_DEPTHS];
 } xmb_handle_t;
 
@@ -821,7 +819,7 @@ static bool xmb_action_bar_visible(const xmb_handle_t *xmb);
 static int xmb_action_bar_height(const xmb_handle_t *xmb, unsigned dims);
 static int xmb_action_bar_top(const xmb_handle_t *xmb, unsigned dims);
 static int xmb_menu_entry_action(void *userdata,
-      menu_entry_t *entry, size_t i, enum menu_action action);
+      struct menu_row_view *entry, size_t i, enum menu_action action);
 static bool xmb_load_image(void *userdata, void *data,
       enum menu_image_type type);
 static void xmb_context_bg_destroy(xmb_handle_t *xmb);
@@ -953,6 +951,7 @@ const char* xmb_theme_ident(void)
  * driver, so once it is freed the pool is released by the last node
  * back. Main thread only. */
 static mempool_t xmb_node_pool;
+static mempool_t xmb_icon_pool;
 static bool      xmb_node_pool_ready;
 static bool      xmb_node_pool_release;
 
@@ -962,23 +961,14 @@ static void xmb_node_pool_release_if_idle(void)
          && xmb_node_pool_release
          && !xmb_node_pool.live)
    {
+      mempool_deinit(&xmb_icon_pool);
       mempool_deinit(&xmb_node_pool);
       xmb_node_pool_ready   = false;
       xmb_node_pool_release = false;
    }
 }
 
-/* NOTE: This exists because calloc()ing xmb_node_t is expensive
- * when you can have big lists like MAME and fba playlists.
- *
- * Per-field init only.  The node itself is now small (one cacheline),
- * but it is still allocated once per list entry, so this stays on the
- * populate hot path and stays a malloc + explicit field init rather
- * than a calloc.
- *
- * The multi-KB xmb_icons_t block that used to be inlined here is no
- * longer allocated at all until something asks for it; see
- * xmb_node_icons_get(). */
+/* Initialise only the fields needed by a fresh row. */
 static xmb_node_t *xmb_alloc_node(void)
 {
    xmb_node_t *node;
@@ -997,6 +987,7 @@ static xmb_node_t *xmb_alloc_node(void)
 
    node->alpha          = node->label_alpha  = 0;
    node->core_platform  = 0;
+   node->borrowed_icon  = node->borrowed_content = false;
    node->zoom           = node->x = node->y  = 0;
    node->icon           = node->content_icon = NULL;
    node->fullpath       = NULL;
@@ -1005,54 +996,44 @@ static xmb_node_t *xmb_alloc_node(void)
    return node;
 }
 
-/* Lazily allocate a node's icon-thumbnail block.
- *
- * calloc() (not malloc + per-field init) is deliberate here: unlike
- * xmb_alloc_node() this runs at most once per *visible* entry rather
- * than once per list entry, so zeroing ~15 KB is not on any hot path,
- * and it is the only way to guarantee the fields nothing in xmb.c
- * writes are well-defined.  The by-value layout this replaces left
- * playlist_icon_mode, system[] and content_img[] uninitialised, which
- * gfx_thumbnail_is_enabled() and the network-on-demand branch of
- * gfx_thumbnail_request() both read.
- *
- * gfx_thumbnail_init_blank() is still required on top of the calloc:
- * gfx_thumbnail_t.status is atomically-typed and must be initialised
- * through retro_atomic_int_init() for the first write to be
- * well-defined under C11 stdatomic and C++11 std::atomic. */
-static xmb_icons_t *xmb_node_icons_get(xmb_node_t *node)
+/* Keep the asynchronous target stable as the visible range grows. */
+static gfx_thumbnail_t *xmb_node_icons_get(xmb_node_t *node)
 {
-   xmb_icons_t *icons;
-
-   if (!node)
-      return NULL;
-   if (node->thumbnail_icon)
-      return node->thumbnail_icon;
-
-   if (!(icons = (xmb_icons_t*)calloc(1, sizeof(*icons))))
-      return NULL;
-
-   gfx_thumbnail_init_blank(&icons->icon);
-   node->thumbnail_icon = icons;
-
-   return icons;
+   if (!node->thumbnail_icon)
+   {
+      if (!xmb_icon_pool.block_size)
+         mempool_init(&xmb_icon_pool, sizeof(*node->thumbnail_icon), 16);
+      node->thumbnail_icon = (gfx_thumbnail_t*)mempool_alloc(&xmb_icon_pool);
+      if (node->thumbnail_icon)
+         gfx_thumbnail_init_blank(node->thumbnail_icon);
+   }
+   return node->thumbnail_icon;
 }
 
-/* Release a node's icon-thumbnail block, resetting the thumbnail
- * first so any live texture/animation is torn down.  Safe to call on
- * a node that never had one. */
 static void xmb_node_icons_free(xmb_node_t *node)
 {
    if (!node || !node->thumbnail_icon)
       return;
-
-   gfx_thumbnail_reset(&node->thumbnail_icon->icon);
-   free(node->thumbnail_icon);
+   if (node->thumbnail_icon->status == GFX_THUMBNAIL_STATUS_PENDING
+         && node->thumbnail_icon->list_id == gfx_thumb_get_ptr()->list_id)
+      gfx_thumbnail_cancel_pending_requests();
+   gfx_thumbnail_reset(node->thumbnail_icon);
+   mempool_free(&xmb_icon_pool, node->thumbnail_icon);
    node->thumbnail_icon = NULL;
+}
+
+static void xmb_node_detach_icons(xmb_node_t *node)
+{
+   if (node->borrowed_icon)
+      node->icon = NULL;
+   if (node->borrowed_content)
+      node->content_icon = NULL;
+   node->borrowed_icon = node->borrowed_content = false;
 }
 
 static void xmb_node_free_icons(xmb_node_t *node)
 {
+   xmb_node_detach_icons(node);
    gfx_surface_free(node->icon);
    gfx_surface_free(node->content_icon);
    node->icon         = NULL;
@@ -1412,11 +1393,7 @@ static void xmb_draw_icon(
 
    /* Standalone panel draws may have no frame matrix. */
    if (!dispctx->handles_transform && !mymat)
-   {
-      memset(&mymat_tmp, 0, sizeof(mymat_tmp));
-      gfx_display_rotate_z(p_disp, &mymat_tmp, 1.0f, 0.0f, userdata);
-      mymat = &mymat_tmp;
-   }
+      mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Borrow the frame's default MVP unchanged for ordinary icons.
     * Left multiplication by a Z rotation and XY scale only changes
@@ -2840,10 +2817,9 @@ static void xmb_refresh_thumbnail_image(void *data, size_t i,
          if (list && i < list->size && list->list[i].type == FILE_TYPE_RPL_ENTRY)
             node = (xmb_node_t*)list->list[i].userdata;
          if (node && node->thumbnail_icon &&
-               node->thumbnail_icon->icon.status == GFX_THUMBNAIL_STATUS_MISSING)
+               node->thumbnail_icon->status == GFX_THUMBNAIL_STATUS_MISSING)
          {
-            node->thumbnail_icon->thumbnail_path_data.icon_path[0] = 0;
-            gfx_thumbnail_reset(&node->thumbnail_icon->icon);
+            gfx_thumbnail_reset(node->thumbnail_icon);
             xmb->thumbnails.pending_icons = XMB_PENDING_THUMBNAIL_ICONS;
          }
       }
@@ -2894,18 +2870,7 @@ static void xmb_unload_icon_thumbnail_textures(void *xmb_handle_ptr)
    for (i = 0; i < list_size; i++)
    {
       xmb_node_t *node = (xmb_node_t*)selection_buf->list[i].userdata;
-      if (node)
-      {
-         /* Resets the thumbnail and drops the whole ~15 KB icon block.
-          * The lazy resolver in xmb_render sees a NULL thumbnail_icon
-          * as "needs path resolution" and reallocates on the next
-          * pending_icons pass, so this is equivalent to the old
-          * "reset + clear icon_path[0]" invalidation -- we still don't
-          * eagerly re-resolve paths for every visible entry here -- and
-          * it additionally returns the memory for every entry that has
-          * scrolled out of relevance. */
-         xmb_node_icons_free(node);
-      }
+      xmb_node_icons_free(node);
    }
 }
 
@@ -2915,7 +2880,8 @@ XMB_NOINLINE static bool xmb_set_file_preview(menu_rows_t *list,
       size_t selection, gfx_thumbnail_path_data_t *paths)
 {
    const xmb_node_t *node;
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char path_text[NAME_MAX_LENGTH];
    const char *path;
 
    if (!list || selection >= list->size)
@@ -2925,6 +2891,7 @@ XMB_NOINLINE static bool xmb_set_file_preview(menu_rows_t *list,
       return false;
 
    MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = path_text;
    entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED;
    path = menu_entry_get_draw(&entry, selection, list);
    if (!*path || (entry.type != FILE_TYPE_IMAGEVIEWER
@@ -2974,9 +2941,9 @@ static void xmb_set_thumbnail_content(void *data, const char *s)
             playlist_index = list->list[selection].entry_idx;
          }
 
-         gfx_thumbnail_set_content_playlist(menu_st->thumbnail_path_data,
+         xmb->fullscreen_thumbnails_available = gfx_thumbnail_set_content_playlist(
+               menu_st->thumbnail_path_data,
                playlist_valid ? playlist_get_cached() : NULL, playlist_index);
-         xmb->fullscreen_thumbnails_available = true;
       }
    }
    else if (xmb->is_db_manager_list)
@@ -2984,8 +2951,10 @@ static void xmb_set_thumbnail_content(void *data, const char *s)
       /* Database list content */
       if (!s || !*s)
       {
-         menu_entry_t entry;
+         struct menu_row_view entry;
+         char path_text[NAME_MAX_LENGTH];
          MENU_ENTRY_INITIALIZE(entry);
+         entry.path_buffer = path_text;
          entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED;
          menu_entry_get(&entry, 0, selection, NULL, true);
 
@@ -3026,175 +2995,29 @@ static void xmb_set_thumbnail_content(void *data, const char *s)
    }
 }
 
-static bool gfx_thumbnail_set_icon_playlist(
-      gfx_thumbnail_path_data_t *path_data, playlist_t *playlist, size_t idx)
+/* Resolve only when the stream delay expires. gfx_thumbnail_request()
+ * consumes the metadata synchronously and gives the task its own path. */
+static void xmb_request_icon(xmb_handle_t *xmb, const struct menu_row *row,
+      playlist_t *playlist, size_t index, gfx_thumbnail_t *icon,
+      float delta_time, const settings_t *settings)
 {
-   const char *content_path           = NULL;
-   const char *content_label          = NULL;
-   const char *core_name              = NULL;
-   const char *db_name                = NULL;
-   const struct playlist_entry *entry = NULL;
-
-   if (!path_data)
-      return false;
-
-   /* When content is updated, must regenerate icon
-    * thumbnail paths */
-   path_data->icon_path[0]            = '\0';
-
-   /* 'Reset' path_data content strings */
-   path_data->content_path[0]         = '\0';
-   path_data->content_label[0]        = '\0';
-   path_data->content_core_name[0]    = '\0';
-   path_data->content_db_name[0]      = '\0';
-   path_data->content_img[0]          = '\0';
-   path_data->content_img_full[0]     = '\0';
-   path_data->content_img_short[0]    = '\0';
-
-   /* Must also reset playlist thumbnail display modes */
-   path_data->playlist_icon_mode      = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
-   path_data->playlist_index          = 0;
-
-   if (!playlist)
-      return false;
-
-   if (idx >= playlist_get_size(playlist))
-      return false;
-
-   /* Read playlist values */
-   playlist_get_index(playlist, idx, &entry);
-
-   if (!entry)
-      return false;
-
-   content_path  = entry->path;
-   content_label = entry->label;
-   core_name     = entry->core_name;
-   db_name       = entry->db_name;
-
-   /* Content without a path is invalid by definition */
-   if (!content_path || !*content_path)
-      return false;
-
-   /* Cache content path
-    * (This is required for imageviewer, history and favourites content) */
-   strlcpy(path_data->content_path,
-            content_path, sizeof(path_data->content_path));
-
-   /* Cache core name
-    * (This is required for imageviewer content) */
-   if (core_name && *core_name)
-      strlcpy(path_data->content_core_name,
-            core_name, sizeof(path_data->content_core_name));
-
-   /* Get content label */
-   if (content_label && *content_label)
-      strlcpy(path_data->content_label,
-            content_label, sizeof(path_data->content_label));
-   else
-      fill_pathname(
-            path_data->content_label,
-            path_basename(content_path),
-            "", sizeof(path_data->content_label));
-
-   /* Determine content image name */
-   {
-      char tmp_buf[NAME_MAX_LENGTH];
-      fill_pathname(tmp_buf, path_basename(path_data->content_path), "",
-            sizeof(tmp_buf));
-
-      gfx_thumbnail_fill_content_img(path_data->content_img_full,
-         sizeof(path_data->content_img_full), tmp_buf, false);
-      gfx_thumbnail_fill_content_img(path_data->content_img,
-         sizeof(path_data->content_img), path_data->content_label, false);
-
-      /* Explicit zero if full name is same as standard name - saves some queries later. */
-      if (string_is_equal(path_data->content_img, path_data->content_img_full))
-         path_data->content_img_full[0] = '\0';
-
-      gfx_thumbnail_fill_content_img(path_data->content_img_short,
-         sizeof(path_data->content_img_short), path_data->content_label, true);
-   }
-
-   /* Store playlist index */
-   path_data->playlist_index = idx;
-
-   /* Redundant error check... */
-   if (!*path_data->content_img)
-      return false;
-
-   /* Thumbnail image name is done -> now check if
-    * per-content database name is defined */
-   if (!db_name || !*db_name)
-      playlist_get_db_name(playlist, idx, &db_name);
-   if (db_name && *db_name)
-   {
-      /* Hack: There is only one MAME thumbnail repo,
-       * so filter any input starting with 'MAME...' */
-      if (strncmp(db_name, "MAME", 4) == 0)
-      {
-         path_data->content_db_name[0] = path_data->content_db_name[2] = 'M';
-         path_data->content_db_name[1] = 'A';
-         path_data->content_db_name[3] = 'E';
-         path_data->content_db_name[4] = '\0';
-      }
-      else
-      {
-         size_t i;
-         char tmp_buf[NAME_MAX_LENGTH];
-         const size_t __len = sizeof(tmp_buf) - 1;
-         for (i = 0; i < __len && db_name[i] && db_name[i] != '|'; i++)
-            tmp_buf[i] = db_name[i];
-         tmp_buf[i] = '\0';
-         fill_pathname(path_data->content_db_name,
-         tmp_buf, "", sizeof(path_data->content_db_name));
-      }
-   }
-
-   gfx_thumbnail_update_path(path_data, GFX_THUMBNAIL_ICON);
-
-   /* Playlist entry is valid -> it is now 'safe' to
-    * extract any remaining playlist metadata
-    * (i.e. thumbnail display modes) */
-   path_data->playlist_icon_mode = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
-
-   return true;
-}
-
-
-static void xmb_set_dynamic_icon_content(
-      void *xmb_handle_ptr,
-      const char *s,
-      size_t selection,
-      xmb_icons_t *thumbnail_icon)
-{
-   xmb_handle_t *xmb          = (xmb_handle_t*)xmb_handle_ptr;
-
-   if (!xmb || !xmb->is_playlist)
+   gfx_thumbnail_reset_if_orphaned(icon);
+   if (icon->status != GFX_THUMBNAIL_STATUS_UNKNOWN)
       return;
-
-   /* Playlist content */
-   if (!s || !*s)
-   {
-      struct menu_state *menu_st = menu_state_get_ptr();
-      menu_list_t *menu_list     = menu_st->entries.list;
-      size_t list_size           = (unsigned)MENU_LIST_GET_SELECTION(menu_list, 0)->size;
-      menu_rows_t *list          = MENU_LIST_GET_SELECTION(menu_list, 0);
-      bool playlist_valid        = false;
-      size_t playlist_index      = selection;
-
-      /* Get playlist index corresponding
-       * to the selected entry */
-      if (    list
-            && (selection < list_size)
-            && (list->list[selection].type == FILE_TYPE_RPL_ENTRY))
-      {
-         playlist_valid = true;
-         playlist_index = list->list[selection].entry_idx;
-      }
-      gfx_thumbnail_set_icon_playlist(&thumbnail_icon->thumbnail_path_data,
-            playlist_valid ? playlist_get_cached() : NULL, playlist_index);
-   }
+   icon->delay_timer += delta_time;
+   if (icon->delay_timer <= gfx_thumb_get_ptr()->stream_delay)
+      return;
+   if (!xmb->icon_paths && !(xmb->icon_paths = gfx_thumbnail_path_init()))
+      return;
+   xmb->icon_paths->icon_path[0] = '\0';
+   gfx_thumbnail_set_content_playlist(xmb->icon_paths,
+         xmb->is_playlist && row->type == FILE_TYPE_RPL_ENTRY ? playlist : NULL,
+         row->entry_idx);
+   /* Icons follow the global filename policy. */
+   xmb->icon_paths->playlist_use_filename = false;
+   gfx_thumbnail_request(xmb->icon_paths, GFX_THUMBNAIL_ICON, playlist, index,
+         icon, settings->uints.gfx_thumbnail_upscale_threshold,
+         settings->bools.network_on_demand_thumbnails);
 }
 
 static void xmb_update_savestate_thumbnail_image(void *data)
@@ -3322,7 +3145,7 @@ static void xmb_selection_pointer_changed(
    /* Selection-only work, hoisted out of the loop below.
     *
     * This all used to sit inside the per-entry loop under an
-    * `if (i == selection)` guard, so its whole body -- a menu_entry_t,
+    * `if (i == selection)` guard, so its whole body -- a struct menu_row_view,
     * the thumbnail-content dispatch and the savestate path buffers --
     * was inlined into a loop that runs once per list entry.  On a MAME
     * or FBNeo playlist that loop is tens of thousands of iterations and
@@ -4101,7 +3924,6 @@ static const char *xmb_category_label(xmb_handle_t *xmb)
 static void xmb_context_clear(xmb_handle_t *xmb)
 {
    uintptr_t tag = (uintptr_t)&xmb->context_progress;
-   unsigned i;
    gfx_animation_kill_by_tag(&tag);
    tag = (uintptr_t)&xmb->context_focus;
    gfx_animation_kill_by_tag(&tag);
@@ -4109,15 +3931,14 @@ static void xmb_context_clear(xmb_handle_t *xmb)
    xmb->context_focus = 0;
    xmb->context_option = SIZE_MAX;
    xmb->context_first = 0;
+   xmb->context_general_rows = 0;
    xmb->context_pointer_pos = UINT32_MAX;
-   for (i = 0; i < xmb->context_count; i++)
-      free(xmb->context_rows[i].label);
    free(xmb->context_rows);
-   free(xmb->context_title);
    xmb->context_title = NULL;
    xmb->context_rows = NULL;
    xmb->context_count = 0;
    xmb->context_active = false;
+   xmb->context_choice = false;
    xmb->context_closing = false;
    xmb->context_press_active = false;
 }
@@ -4126,40 +3947,51 @@ XMB_NOINLINE static bool xmb_context_capture(xmb_handle_t *xmb, menu_rows_t *lis
       size_t selection)
 {
    unsigned first = 0, last = 0, i;
-   menu_entry_t *entry;
+   size_t offsets[32][2];
+   size_t used, capacity, count, help_offset = 0;
+   xmb_context_row_t *rows;
+   char *text;
+   struct menu_row_view view;
+   struct menu_row_view *entry = &view;
+   char context_path[NAME_MAX_LENGTH];
+   char title[MENU_LABEL_MAX_LENGTH];
+   char sublabel[MENU_LABEL_MAX_LENGTH];
    xmb_context_clear(xmb);
-   if (!list || selection >= list->size)
+   if (!list || selection >= list->size || list->size > UINT_MAX)
       return false;
    xmb_calculate_visible_range(xmb, VIDEO_SCALE_H(xmb->last_dims),
          list->size, (unsigned)selection, &first, &last);
-   if (last - first >= 32)
+   if (first > selection || last < selection || last >= list->size
+         || last - first >= ARRAY_SIZE(offsets))
    {
       first = selection > 15 ? (unsigned)selection - 15 : 0;
-      last = MIN((unsigned)list->size - 1, first + 31);
+      last = first + MIN(list->size - first, ARRAY_SIZE(offsets)) - 1;
    }
-   if (!(entry = (menu_entry_t*)malloc(sizeof(*entry))))
+   /* Resolve each caption once. Keep offsets until the block can no
+    * longer move, then lend the packed strings to the draw code. */
+   count = last - first + 1;
+   used = strlen(xmb->title_name) + 1;
+   capacity = used + count * 128 + NAME_MAX_LENGTH;
+   rows = (xmb_context_row_t*)malloc(count * sizeof(*rows) + capacity);
+   if (!rows)
       return false;
-   xmb->context_rows = (xmb_context_row_t*)calloc(last - first + 1, sizeof(*xmb->context_rows));
-   if (!xmb->context_rows)
-   {
-      free(entry);
-      return false;
-   }
-   xmb->context_count = last - first + 1;
+   text = (char*)(rows + count);
+   memcpy(text, xmb->title_name, used);
    for (i = first; i <= last; i++)
    {
       const char *label;
       const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)list->list[i].actiondata;
       const struct playlist_entry *pl_entry = NULL;
       const char *db_name = "";
-      size_t label_size, db_size, sublabel_size;
-      xmb_context_row_t *row = &xmb->context_rows[i - first];
+      size_t label_size, db_size, sublabel_size, needed;
+      size_t index = i - first;
       MENU_ENTRY_INITIALIZE((*entry));
-      entry->flags |= MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+      entry->rich_label = title;
+      entry->path_buffer = context_path;
       if (list->list[i].type != FILE_TYPE_RPL_ENTRY || (cbs && cbs->setting))
          entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED;
       if (i == selection)
-         entry->flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+         entry->sublabel_buffer = sublabel;
       /* Borrow playlist captions until the owned snapshot below is filled. */
       label = menu_entry_get_caption(entry, i, list);
       label = *entry->rich_label ? entry->rich_label
@@ -4170,52 +4002,117 @@ XMB_NOINLINE static bool xmb_context_capture(xmb_handle_t *xmb, menu_rows_t *lis
          db_name = pl_entry->db_name;
       label_size = strlen(label ? label : "") + 1;
       db_size = strlen(db_name) + 1;
-      sublabel_size = strlen(entry->sublabel) + 1;
-      /* These strings outlive the source list/playlist. One allocation owns
-       * them; database and sublabel views share its trailing storage. */
-      row->label = (char*)malloc(label_size + db_size + sublabel_size);
-      if (!row->label)
+      sublabel_size = i == selection ? strlen(entry->sublabel) + 1 : 0;
+      if (label_size > SIZE_MAX - used || db_size > SIZE_MAX - used - label_size
+            || sublabel_size > SIZE_MAX - used - label_size - db_size)
+         goto error;
+      needed = used + label_size + db_size + sublabel_size;
+      if (needed > capacity)
       {
-         free(entry);
-         xmb_context_clear(xmb);
-         return false;
+         xmb_context_row_t *grown;
+         capacity = capacity <= SIZE_MAX / 2 ? MAX(needed, capacity * 2) : needed;
+         if (capacity > SIZE_MAX - count * sizeof(*rows))
+            goto error;
+         grown = (xmb_context_row_t*)realloc(rows, count * sizeof(*rows) + capacity);
+         if (!grown)
+            goto error;
+         rows = grown;
+         text = (char*)(rows + count);
       }
-      row->db_name = row->label + label_size;
-      strlcpy(row->label, label ? label : "", label_size);
-      strlcpy(row->db_name, db_name, db_size);
-      row->sublabel = row->db_name + db_size;
-      strlcpy(row->sublabel, entry->sublabel, sublabel_size);
-      row->enum_idx = entry->enum_idx;
-      row->type = entry->type;
+      offsets[index][0] = used;
+      memcpy(text + used, label ? label : "", label_size);
+      used += label_size;
+      offsets[index][1] = used;
+      memcpy(text + used, db_name, db_size);
+      used += db_size;
+      if (sublabel_size)
+      {
+         help_offset = used;
+         memcpy(text + used, entry->sublabel, sublabel_size);
+         used += sublabel_size;
+      }
+      rows[index].enum_idx = entry->enum_idx;
+      rows[index].type = entry->type;
    }
-   free(entry);
-   if (!(xmb->context_title = strdup(xmb->title_name)))
+   for (i = 0; i < count; i++)
    {
-      xmb_context_clear(xmb);
-      return false;
+      rows[i].label = text + offsets[i][0];
+      rows[i].db_name = text + offsets[i][1];
+      rows[i].sublabel = i == selection - first && help_offset
+            ? text + help_offset : NULL;
    }
+   xmb->context_rows = rows;
+   xmb->context_title = text;
+   xmb->context_count = count;
    xmb->context_selection = selection - first;
    xmb->context_depth = xmb->depth;
    return true;
+
+error:
+   free(rows);
+   return false;
+}
+
+static bool xmb_playlist_options_row(const menu_rows_t *list, size_t selection)
+{
+   const struct menu_row *row;
+   const menu_file_list_cbs_t *cbs;
+   if (!list || selection >= list->size)
+      return false;
+   row = &list->list[selection];
+   if (row->type == FILE_TYPE_RPL_ENTRY)
+      return true;
+   cbs = (const menu_file_list_cbs_t*)row->actiondata;
+   if (row->type == FILE_TYPE_DIRECTORY)
+      return cbs && cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER;
+   return (row->type == MENU_SETTING_NO_ITEM || row->type == FILE_TYPE_NONE
+         || row->type == MENU_INFO_MESSAGE) && playlist_get_cached();
+}
+
+static bool xmb_context_label(const char *label)
+{
+   return string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR)
+      || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS_STR);
 }
 
 static void xmb_context_sync(xmb_handle_t *xmb, const char *label, unsigned depth)
 {
    menu_rows_t *stack;
    bool was_active = xmb->context_active;
+   bool was_choice = xmb->context_choice;
    if (!xmb->context_rows)
       return;
    stack = MENU_LIST_GET(menu_state_get_ptr()->entries.list, 0);
    if (depth <= xmb->context_depth || !stack
          || stack->size <= xmb->context_depth
-         || !string_is_equal(stack->list[xmb->context_depth].label,
-               MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR))
+         || !xmb_context_label(stack->list[xmb->context_depth].label))
    {
       xmb_context_clear(xmb);
       return;
    }
-   xmb->context_active = depth == xmb->context_depth + 1
-         && string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR);
+   xmb->context_choice = xmb->use_ps3_layout && depth == xmb->context_depth + 2
+         && (string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT_STR)
+            || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP_STR));
+   xmb->context_active = xmb->context_choice || (depth == xmb->context_depth + 1
+         && xmb_context_label(label));
+   if (was_choice != xmb->context_choice)
+   {
+      xmb->context_first = 0;
+      xmb->context_option = SIZE_MAX;
+   }
+   if (xmb->context_active)
+   {
+      menu_list_t *lists = menu_state_get_ptr()->entries.list;
+      menu_rows_t *options = lists && lists->selection_buf
+            && lists->selection_buf_size ? lists->selection_buf[0] : NULL;
+      menu_file_list_cbs_t *cbs = options && options->size >= 2
+            ? (menu_file_list_cbs_t*)options->list[0].actiondata : NULL;
+      xmb->context_general_rows = cbs && cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT ? 2 : 0;
+      if (!was_active && xmb->context_option == SIZE_MAX
+            && !xmb->context_progress && xmb->context_general_rows
+            && options->size > xmb->context_general_rows)
+         menu_state_get_ptr()->selection_ptr = xmb->context_general_rows;
+   }
    if (xmb->context_active && !was_active && xmb->context_progress < 1)
    {
       if (config_get_ptr()->bools.menu_horizontal_animation
@@ -4322,14 +4219,20 @@ static void xmb_list_switch_horizontal_list(xmb_handle_t *xmb,
    }
 }
 
+/* A NULL item only looks up the current tab. The saved strings outlive
+ * both the horizontal list and the selection buffer. */
 static xmb_tab_selection_t *xmb_tab_selection_get(
-      xmb_handle_t *xmb, bool create)
+      xmb_handle_t *xmb, const struct menu_row *item)
 {
    unsigned i;
    unsigned system_tab = xmb_get_system_tab(xmb,
          (unsigned)xmb->categories_selection_ptr);
    const char *category = "";
    xmb_tab_selection_t **slot = NULL;
+   xmb_tab_selection_t *saved;
+   const char *path, *label;
+   size_t path_size, label_size;
+   bool path_changed, label_changed;
 
    if (system_tab == UINT_MAX)
    {
@@ -4342,74 +4245,73 @@ static xmb_tab_selection_t *xmb_tab_selection_get(
    }
    for (i = 0; i < XMB_TAB_MAX_LENGTH; i++)
    {
-      xmb_tab_selection_t *saved = xmb->tab_selection[i];
-      if (!saved)
+      saved = xmb->tab_selection[i];
+      if (!saved || (saved->system_tab == system_tab
+            && string_is_equal((const char*)(saved + 1), category)))
       {
-         if (!slot)
-            slot = &xmb->tab_selection[i];
+         slot = &xmb->tab_selection[i];
+         break;
       }
-      else if (saved->system_tab == system_tab
-            && string_is_equal(saved->category, category))
-         return saved;
    }
-   if (!create || !slot)
+   if (!slot || !item)
+      return slot ? *slot : NULL;
+
+   saved = *slot;
+   path = item->path ? item->path : "";
+   label = item->label ? item->label : "";
+   path_changed = !saved || !string_is_equal(saved->path, path);
+   label_changed = !saved || !string_is_equal(saved->label, label);
+   if (!path_changed && !label_changed)
+      return saved;
+
+   /* Grow the path and label from opposite ends of the same space so
+    * changing one leaves the other in place while both still fit. */
+   path_size = strlen(path) + 1;
+   label_size = strlen(label) + 1;
+   if (path_size > SIZE_MAX - label_size)
       return NULL;
-   *slot = (xmb_tab_selection_t*)calloc(1, sizeof(**slot));
-   if (*slot)
+   if (!saved || path_size + label_size > saved->capacity)
    {
-      (*slot)->category = strdup(category);
-      if (!(*slot)->category)
-      {
-         free(*slot);
-         *slot = NULL;
-      }
-      else
-         (*slot)->system_tab = system_tab;
+      size_t category_size = strlen(category) + 1;
+      size_t capacity = path_size + label_size;
+      bool create = !saved;
+      xmb_tab_selection_t *grown;
+      if (saved && saved->capacity <= SIZE_MAX / 2)
+         capacity = MAX(capacity, saved->capacity * 2);
+      if (category_size > SIZE_MAX - sizeof(*saved)
+            || capacity > SIZE_MAX - sizeof(*saved) - category_size)
+         return NULL;
+      grown = (xmb_tab_selection_t*)realloc(saved,
+            sizeof(*saved) + category_size + capacity);
+      if (!grown)
+         return NULL;
+      if (create)
+         memcpy(grown + 1, category, category_size);
+      *slot = saved = grown;
+      saved->system_tab = system_tab;
+      saved->capacity = capacity;
+      saved->path = (char*)(saved + 1) + category_size;
+      label_changed = true;
    }
-   return *slot;
+   if (path_changed)
+      memcpy(saved->path, path, path_size);
+   if (label_changed)
+   {
+      saved->label = saved->path + saved->capacity - label_size;
+      memcpy(saved->label, label, label_size);
+   }
+   return saved;
 }
 
 static void xmb_tab_remember_selection(xmb_handle_t *xmb,
       const menu_rows_t *list, size_t selection)
 {
    xmb_tab_selection_t *saved;
-   const char *path;
-   const char *label;
-   char *new_path, *new_label;
-   bool path_changed, label_changed;
-
    if (!list || selection >= list->size)
       return;
-   saved = xmb_tab_selection_get(xmb, true);
+   saved = xmb_tab_selection_get(xmb, &list->list[selection]);
    if (!saved)
       return;
-   path  = list->list[selection].path;
-   label = list->list[selection].label;
-   if (!path)
-      path = "";
-   if (!label)
-      label = "";
-   path_changed  = !string_is_equal(saved->path, path);
-   label_changed = !string_is_equal(saved->label, label);
-   if (path_changed || label_changed)
-   {
-      new_path  = path_changed ? strdup(path) : saved->path;
-      new_label = label_changed ? strdup(label) : saved->label;
-      if (!new_path || !new_label)
-      {
-         if (path_changed)
-            free(new_path);
-         if (label_changed)
-            free(new_label);
-         return;
-      }
-      if (path_changed)
-         free(saved->path);
-      if (label_changed)
-         free(saved->label);
-      saved->path  = new_path;
-      saved->label = new_label;
-   }
    saved->selection = selection;
    saved->type      = list->list[selection].type;
 }
@@ -4420,30 +4322,26 @@ static void xmb_tab_set_selection(void *data)
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_rows_t *list = menu_st->entries.list
          ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
-   xmb_tab_selection_t *saved = xmb ? xmb_tab_selection_get(xmb, false) : NULL;
+   xmb_tab_selection_t *saved = xmb ? xmb_tab_selection_get(xmb, NULL) : NULL;
    size_t i, selection;
 
    if (!saved || !list || !list->size)
       return;
    selection = menu_entries_restorable_selection(list, saved->selection);
-   if (saved->path && saved->label)
+   /* Prefer the old position when duplicate content is present. */
+   for (i = 0; i < list->size; i++)
    {
-      /* Prefer the old position when duplicate content is present. */
-      for (i = 0; i < list->size; i++)
+      size_t candidate = (i == 0) ? selection
+            : ((i <= selection) ? i - 1 : i);
+      if (list->list[candidate].type == saved->type
+            && string_is_equal(list->list[candidate].path, saved->path)
+            && string_is_equal(list->list[candidate].label, saved->label))
       {
-         size_t candidate = (i == 0) ? selection
-               : ((i <= selection) ? i - 1 : i);
-         if (list->list[candidate].type == saved->type
-               && string_is_equal(list->list[candidate].path, saved->path)
-               && string_is_equal(list->list[candidate].label, saved->label))
-         {
-            selection = candidate;
-            break;
-         }
+         selection = candidate;
+         break;
       }
    }
    menu_st->selection_ptr = selection;
-   xmb_selection_pointer_changed(xmb, false);
 }
 
 static void xmb_populate_dynamic_icons(xmb_handle_t *xmb)
@@ -4505,6 +4403,10 @@ static void xmb_list_switch(xmb_handle_t *xmb)
          || ((remember_selection_type == MENU_REMEMBER_SELECTION_PLAYLISTS) && (xmb->is_playlist))
          || ((remember_selection_type == MENU_REMEMBER_SELECTION_MAIN) && (xmb_main_tab_selected)))
       xmb_tab_set_selection(xmb);
+
+   /* Sorted rows need their display positions even on the first visit,
+    * before this tab has a remembered selection. Reflow only once. */
+   xmb_selection_pointer_changed(xmb, false);
 
    /* Selection needs to be taken after tab restore */
    selection = menu_st->selection_ptr;
@@ -4591,9 +4493,6 @@ static void xmb_list_open_horizontal_list(xmb_handle_t *xmb, bool animate)
          ia                   = xmb->categories_active_alpha;
       else if (xmb->depth <= 1 || xmb->context_active)
          ia                   = xmb->categories_passive_alpha;
-      else if (xmb->use_ps3_layout && xmb_get_system_tab(xmb,
-               (unsigned)xmb->categories_selection_ptr) == XMB_SYSTEM_TAB_SETTINGS)
-         ia                   = xmb->categories_passive_alpha * 0.22f;
 
       if (animate)
       {
@@ -4617,6 +4516,21 @@ static void xmb_list_open_horizontal_list(xmb_handle_t *xmb, bool animate)
    }
 }
 
+/* Each built-in drawing belongs to either the core or the playlist cache. */
+struct xmb_mono_art
+{
+   size_t index;
+   gfx_surface_t *surface;
+};
+
+static void xmb_free_playlist_art(xmb_handle_t *xmb)
+{
+   while (xmb->playlist_art_count)
+      gfx_surface_free(xmb->playlist_art[--xmb->playlist_art_count].surface);
+   free(xmb->playlist_art);
+   xmb->playlist_art = NULL;
+}
+
 static void xmb_context_destroy_horizontal_list(xmb_handle_t *xmb)
 {
    unsigned i;
@@ -4636,6 +4550,7 @@ static void xmb_context_destroy_horizontal_list(xmb_handle_t *xmb)
          xmb_node_free_icons(node);
       }
    }
+   xmb_free_playlist_art(xmb);
 }
 
 /* Saved views use the localized prefix for sorting, but display the
@@ -4654,11 +4569,6 @@ static void xmb_set_view_name(menu_rows_t *list, size_t i)
       menu_rows_set_alt_at_offset(list, i, sep + 2);
 }
 
-#if defined(_MSC_VER) && _MSC_VER == 1400
-/* VC8's P2 optimizer crashes here in /O2 Griffin builds. Keep this
- * cold playlist setup out of that optimizer, as for dialog setup. */
-#pragma optimize("", off)
-#endif
 static void xmb_prepare_horizontal_nodes(void *data)
 {
    xmb_handle_t *xmb = (xmb_handle_t*)data;
@@ -4667,6 +4577,11 @@ static void xmb_prepare_horizontal_nodes(void *data)
       xmb_node_allocate_userdata(xmb, (unsigned)i);
 }
 
+#if defined(_MSC_VER) && _MSC_VER == 1400
+/* VC8's P2 optimizer crashes here in /O2 Griffin builds. Keep this
+ * cold playlist setup out of that optimizer, as for dialog setup. */
+#pragma optimize("", off)
+#endif
 static void xmb_init_horizontal_list(xmb_handle_t *xmb)
 {
    settings_t *settings = config_get_ptr();
@@ -4747,7 +4662,7 @@ static enum menu_art_style xmb_system_style(void)
 }
 
 XMB_NOINLINE static bool xmb_mono_submit(struct gfx_mono_work *work,
-      gfx_surface_t **slot, unsigned side, bool rgba)
+      gfx_surface_t **slot, unsigned side, bool rgba, size_t count)
 {
    struct texture_image img = {0};
    if (!side)
@@ -4755,28 +4670,35 @@ XMB_NOINLINE static bool xmb_mono_submit(struct gfx_mono_work *work,
    img.width = img.height = side;
    img.pixels = work->pixels;
    img.supports_rgba = rgba;
-   return gfx_surface_submit_image_now_borrowed(
-         gfx_surface_still(slot, gfx_display_texture_filter()), &img);
+   return menu_icon_submit(gfx_surface_still(slot, gfx_display_texture_filter()),
+         &img, count);
+}
+
+static bool xmb_mono_submit_icon(struct gfx_mono_work *work,
+      gfx_surface_t **slot, size_t id, bool rgba, size_t count)
+{
+   unsigned side = xmb_mono_draw_icon(work, id, menu_icon_limit(count));
+   return xmb_mono_submit(work, slot, side, rgba, count);
 }
 
 static bool xmb_mono_upload(struct gfx_mono_work *work,
-      gfx_surface_t **slot, const char *name, size_t len, bool rgba)
+      gfx_surface_t **slot, const char *name, size_t len, bool rgba, size_t count)
 {
    return work && xmb_mono_submit(work, slot,
-         xmb_mono_render(work, name, len), rgba);
+         xmb_mono_render(work, name, len, menu_icon_limit(count)), rgba, count);
 }
 
 /* System art uploads finish before the next monochrome rasterization.
  * Keep the separately owned scratch for callers without a fitting canvas. */
 static bool xmb_upload_system_art(struct gfx_mono_work *mono, gfx_surface_t **slot,
-      unsigned id, enum menu_art_style style, uint32_t **scratch)
+      unsigned id, enum menu_art_style style, uint32_t **scratch, size_t count)
 {
    if (mono && MENU_ART_SIZE <= GFX_MONO_SIDE)
    {
       uint32_t *pixels = mono->pixels;
-      return menu_core_art_upload(slot, id, style, &pixels);
+      return menu_core_art_upload(slot, id, style, &pixels, count);
    }
-   return menu_core_art_upload(slot, id, style, scratch);
+   return menu_core_art_upload(slot, id, style, scratch, count);
 }
 
 /* Keep exact variants ahead of their parent system. Only match the
@@ -4820,6 +4742,56 @@ static size_t xmb_core_mono_index(const char *display, unsigned platform)
    return menu_mono_index(platform);
 }
 
+/* Equal paths can still have different platform-specific details. */
+static XMB_NOINLINE struct xmb_mono_art *xmb_match_mono_art(
+      struct xmb_mono_art *art, size_t count, size_t id)
+{
+   size_t i;
+   for (i = 0; i < count; i++)
+   {
+      size_t other = art[i].index;
+      if (xmb_mono_icons[other].start == xmb_mono_icons[id].start
+            && xmb_mono_icons[other].count == xmb_mono_icons[id].count
+            && (other == id || menu_mono_detail_for(xmb_mono_name(other)) ==
+                  menu_mono_detail_for(xmb_mono_name(id))))
+         return &art[i];
+   }
+   return NULL;
+}
+
+/* Core slots are append-only until context teardown. Rows store the
+ * slot number so growing the array never invalidates a draw lookup. */
+static struct xmb_mono_art *xmb_find_mono_art(xmb_handle_t *xmb,
+      size_t id, bool core)
+{
+   size_t count = xmb->mono_core_count;
+   struct xmb_mono_art *playlist;
+   struct xmb_mono_art *slot = xmb_match_mono_art(xmb->mono_core_icons,
+         count, id);
+   if (slot)
+      return slot;
+   playlist = xmb_match_mono_art(xmb->playlist_art, xmb->playlist_art_count, id);
+   if (!core)
+      return playlist;
+
+   if (!(count % 16))
+   {
+      struct xmb_mono_art *icons = (struct xmb_mono_art*)realloc(
+            xmb->mono_core_icons, (count + 16) * sizeof(*icons));
+      if (!icons)
+         return NULL;
+      xmb->mono_core_icons = icons;
+   }
+   slot = &xmb->mono_core_icons[xmb->mono_core_count++];
+   slot->index = id;
+   slot->surface = playlist ? playlist->surface : NULL;
+   /* Core rows survive playlist refreshes. Transfer ownership while
+    * existing playlist nodes keep borrowing the surface. */
+   if (playlist)
+      *playlist = xmb->playlist_art[--xmb->playlist_art_count];
+   return slot;
+}
+
 static void xmb_bind_core_art(xmb_handle_t *xmb, const menu_rows_t *list)
 {
    unsigned theme = config_get_ptr()->uints.menu_xmb_theme;
@@ -4853,30 +4825,73 @@ static void xmb_bind_core_art(xmb_handle_t *xmb, const menu_rows_t *list)
       id = xmb_core_mono_index(row->alt, platform);
       if (id < ARRAY_SIZE(xmb_mono_icons))
       {
-         gfx_surface_t **slot = &xmb->mono_core_icons[id];
-         if (!GFX_SURFACE_HANDLE(*slot) && !work)
+         size_t old_count = xmb->mono_core_count;
+         struct xmb_mono_art *art = xmb_find_mono_art(xmb, id, true);
+         if (!art)
+            goto platform_fallback;
+         if (!GFX_SURFACE_HANDLE(art->surface) && !work)
             work = (struct gfx_mono_work*)malloc(sizeof(*work));
-         if (GFX_SURFACE_HANDLE(*slot) ||
-               (work && xmb_mono_draw_icon(work, id)
-               && xmb_mono_submit(work, slot, GFX_MONO_SIDE, rgba)))
+         if (GFX_SURFACE_HANDLE(art->surface) ||
+               (work && xmb_mono_submit_icon(work, &art->surface, id, rgba,
+                     MAX(list->size, xmb->mono_core_count) + xmb->playlist_art_count)))
          {
-            node->core_platform = MENU_PLATFORM_COUNT + (unsigned)id;
+            node->core_platform = MENU_PLATFORM_COUNT
+                  + (unsigned)(art - xmb->mono_core_icons);
             continue;
          }
+         if (old_count != xmb->mono_core_count)
+         {
+            gfx_surface_free(art->surface);
+            xmb->mono_core_count = old_count;
+         }
       }
+platform_fallback:
       node->core_platform = platform;
       if (platform && !GFX_SURFACE_HANDLE(xmb->core_art.icons[platform]))
          xmb_upload_system_art(work, &xmb->core_art.icons[platform],
-               platform, MENU_ART_SILVER, &scratch);
+               platform, MENU_ART_SILVER, &scratch, list->size);
    }
    free(scratch);
    free(work);
 }
 
+static MENU_ICON_GCC_SIZE bool xmb_bind_playlist_art(xmb_handle_t *xmb,
+      gfx_surface_t **slot, bool *borrowed, struct gfx_mono_work *mono,
+      const char *name, size_t len, bool rgba, size_t count)
+{
+   size_t i, id;
+   struct xmb_mono_art *shared;
+   if (!mono)
+      return false;
+   if (!xmb->playlist_art)
+      return xmb_mono_upload(mono, slot, name, len, rgba, count);
+   id = xmb_mono_find_len(name, len);
+   /* Pointer and keyboard art have dedicated renderers outside the table. */
+   if (id == ARRAY_SIZE(xmb_mono_icons))
+      return xmb_mono_upload(mono, slot, name, len, rgba, count);
+   shared = xmb_find_mono_art(xmb, id, false);
+   if (shared && GFX_SURFACE_HANDLE(shared->surface))
+   {
+      gfx_surface_free(*slot);
+      *slot = shared->surface;
+      *borrowed = true;
+      return true;
+   }
+   if (!xmb_mono_submit_icon(mono, slot, id, rgba, count))
+      return false;
+   i = xmb->playlist_art_count++;
+   xmb->playlist_art[i].index = id;
+   xmb->playlist_art[i].surface = *slot;
+   *borrowed = true;
+   return true;
+}
+
 /* Unknown playlists can still supply their own files. If neither a
- * drawing nor a file exists, use the theme's generic artwork. */
-static void xmb_playlist_file(struct gfx_mono_work *mono, gfx_surface_t **slot,
-      char dir[PATH_MAX_LENGTH], const char *name, const char *fallback, bool rgba)
+ * drawing nor a file exists, use the theme's generic artwork. Return
+ * true only when the slot borrows the fixed texture. */
+static bool xmb_playlist_file(struct gfx_mono_work *mono, gfx_surface_t **slot,
+      gfx_surface_t *generic, char dir[PATH_MAX_LENGTH], const char *name,
+      const char *fallback, bool rgba, size_t count)
 {
    char path[PATH_MAX_LENGTH];
    if (!dir[0])
@@ -4885,12 +4900,55 @@ static void xmb_playlist_file(struct gfx_mono_work *mono, gfx_surface_t **slot,
    fill_pathname_join_special(path, dir, name, sizeof(path));
    if (!path_is_valid(path))
    {
-      if (xmb_mono_upload(mono, slot, fallback, 0, rgba))
-         return;
+      if (mono && GFX_SURFACE_HANDLE(generic))
+      {
+         gfx_surface_free(*slot);
+         *slot = generic;
+         return true;
+      }
+      if (xmb_mono_upload(mono, slot, fallback, 0, rgba, count))
+         return false;
       fill_pathname_join_special(path, dir, fallback, sizeof(path));
    }
    gfx_surface_submit_path(gfx_surface_still(slot,
          gfx_display_texture_filter()), path, rgba);
+   return false;
+}
+
+/* Before any uploads, borrow the empty playlist cache as a set of
+ * drawing indices. Use the same geometry and detail comparison as
+ * the real cache. Unknown files still reserve one slot each. */
+static size_t xmb_playlist_art_count(const menu_rows_t *list,
+      struct xmb_mono_art *art, struct xmb_mono_art *cores, size_t core_count)
+{
+   size_t i, unique = 0, count = core_count;
+   for (i = 0; i < list->size; i++)
+   {
+      const char *path = list->list[i].path;
+      char sysname[NAME_MAX_LENGTH];
+      char filename[NAME_MAX_LENGTH + sizeof("-content.png")];
+      unsigned content;
+      if (!path || !string_ends_with_size(path, ".lpl", strlen(path),
+               STRLEN_CONST(".lpl")))
+         continue;
+      fill_pathname(sysname, path_basename(path), "", sizeof(sysname));
+      for (content = 0; content < 2; content++)
+      {
+         size_t len = fill_pathname_join_delim(filename, sysname,
+               content ? FILE_PATH_CONTENT_BASENAME : "png",
+               content ? '-' : '.', sizeof(filename));
+         size_t id = xmb_mono_find_len(filename, len);
+         if (id < ARRAY_SIZE(xmb_mono_icons))
+         {
+            if (xmb_match_mono_art(art, unique, id)
+                  || xmb_match_mono_art(cores, core_count, id))
+               continue;
+            art[unique++].index = id;
+         }
+         count++;
+      }
+   }
+   return count;
 }
 
 static void xmb_context_reset_horizontal_list(xmb_handle_t *xmb)
@@ -4907,6 +4965,8 @@ static void xmb_context_reset_horizontal_list(xmb_handle_t *xmb)
    bool supports_rgba               = gfx_surface_wants_rgba();
    int depth                        = 1;
    size_t list_size                 = xmb_list_get_size(xmb, MENU_LIST_HORIZONTAL);
+   /* Budget both slots even if the sharing table cannot be allocated. */
+   size_t art_count                 = 2 * list_size + xmb->mono_core_count;
    uintptr_t tag                    = (uintptr_t)&xmb->x;
    uintptr_t cat_tag                = (uintptr_t)&xmb->categories_x_pos;
 
@@ -4924,6 +4984,7 @@ static void xmb_context_reset_horizontal_list(xmb_handle_t *xmb)
 
    xmb->x                          = xmb->icon_size * (xmb->use_ps3_layout ? 1.1f : 0.7f) * -(depth * 2 - 2);
 
+   xmb_free_playlist_art(xmb);
    menu_playlist_index_begin(&xmb->playlist_node_index, list_size);
 
    for (i = 0; i < list_size; i++)
@@ -4944,9 +5005,23 @@ static void xmb_context_reset_horizontal_list(xmb_handle_t *xmb)
          char filename[NAME_MAX_LENGTH + sizeof("-content.png")];
          size_t filename_len;
 
+         xmb_node_detach_icons(node);
          if (need_mono)
          {
             mono = (struct gfx_mono_work*)malloc(sizeof(*mono));
+            /* Two drawings per playlist, bounded by the contour table. */
+            if (mono && list_size > 1)
+            {
+               size_t capacity = ARRAY_SIZE(xmb_mono_icons);
+               if (list_size <= capacity / 2)
+                  capacity = list_size * 2;
+               xmb->playlist_art = (struct xmb_mono_art*)malloc(
+                     capacity * sizeof(*xmb->playlist_art));
+               /* Skip the extra pass unless sharing could raise the tier. */
+               if (xmb->playlist_art && menu_icon_limit(art_count) < menu_icon_limit(0))
+                  art_count = xmb_playlist_art_count(&xmb->horizontal_list,
+                        xmb->playlist_art, xmb->mono_core_icons, xmb->mono_core_count);
+            }
             need_mono = false;
          }
 
@@ -4955,19 +5030,21 @@ static void xmb_context_reset_horizontal_list(xmb_handle_t *xmb)
          fill_pathname(sysname, path_basename(path), "", sizeof(sysname));
          filename_len = fill_pathname_join_delim(filename, sysname,
                "png", '.', sizeof(filename));
-         if (!xmb_mono_upload(mono, &node->icon, filename,
-                  filename_len, supports_rgba)
+         if (!xmb_bind_playlist_art(xmb, &node->icon, &node->borrowed_icon,
+                  mono, filename, filename_len, supports_rgba, art_count)
                && (custom || !xmb_upload_system_art(mono, &node->icon,
-                     menu_playlist_icon_id(sysname), style, &scratch)))
-            xmb_playlist_file(mono, &node->icon, iconpath, filename,
-                  "default.png", supports_rgba);
+                     menu_playlist_icon_id(sysname), style, &scratch, list_size)))
+            node->borrowed_icon = xmb_playlist_file(mono, &node->icon,
+                  xmb->textures.list[XMB_TEXTURE_DEFAULT], iconpath,
+                  filename, "default.png", supports_rgba, art_count);
 
          filename_len = fill_pathname_join_delim(filename, sysname,
                FILE_PATH_CONTENT_BASENAME, '-', sizeof(filename));
-         if (!xmb_mono_upload(mono, &node->content_icon, filename,
-                  filename_len, supports_rgba))
-            xmb_playlist_file(mono, &node->content_icon, iconpath, filename,
-                  "default-content.png", supports_rgba);
+         if (!xmb_bind_playlist_art(xmb, &node->content_icon, &node->borrowed_content,
+                  mono, filename, filename_len, supports_rgba, art_count))
+            node->borrowed_content = xmb_playlist_file(mono, &node->content_icon,
+                  xmb->textures.list[XMB_TEXTURE_DEFAULT_CONTENT], iconpath,
+                  filename, "default-content.png", supports_rgba, art_count);
       }
    }
 
@@ -5371,7 +5448,13 @@ static void xmb_list_open(xmb_handle_t *xmb,
    else if (xmb->depth < xmb->old_depth)
       dir = -1;
    else
-      return; /* If menu hasn't changed, do nothing */
+   {
+      /* A playlist view can reorder rows without changing menu depth.
+       * Their nodes still carry the positions from insertion order. */
+      if (xmb->is_playlist)
+         xmb_selection_pointer_changed(xmb, false);
+      return;
+   }
 
    if (xmb->context_active)
    {
@@ -5486,6 +5569,7 @@ static void xmb_populate_entries(void *data,
             )
          )
          || string_is_equal(label, MENU_ENUM_LABEL_LOAD_CONTENT_HISTORY_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_FAVORITES_LIST_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_IMAGES_LIST_STR)
@@ -6112,9 +6196,11 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_IMAGE]);
       case MENU_ENUM_LABEL_UPDATE_OVERLAYS:
       case MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS:
+      case MENU_ENUM_LABEL_OVERLAY_EDITOR:
       case MENU_ENUM_LABEL_CONTENT_SHOW_OVERLAYS:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_OVERLAY]);
       case MENU_ENUM_LABEL_OVERLAY_LIGHTGUN_SETTINGS:
+      case MENU_ENUM_LABEL_OVERLAY_PARAMETERS:
       case MENU_ENUM_LABEL_OVERLAY_MOUSE_SETTINGS:
       case MENU_ENUM_LABEL_OSK_OVERLAY_SETTINGS:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_SETTING]);
@@ -6176,6 +6262,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_VIDEO_SETTINGS:
       case MENU_ENUM_LABEL_SETTINGS_SHOW_VIDEO:
       case MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_VIDEO]);
       case MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS:
@@ -6283,6 +6370,11 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA:
       case MENU_ENUM_LABEL_CAMERA_PREVIEW:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RECORD]);
+#ifdef HAVE_PYROWAVE
+      case MENU_ENUM_LABEL_PYROWAVE_DEVICES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_PYROWAVE_DEVICES:
+      case MENU_ENUM_LABEL_PYROWAVE_SEND:
+#endif
       case MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_START_STREAMING:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_STREAM]);
@@ -6399,6 +6491,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_NETWORK_INFO_ENTRY:
       case MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS:
       case MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS:
+      case MENU_ENUM_LABEL_CONNECT_NETPLAY_ROOM:
       case MENU_ENUM_LABEL_NETPLAY_KICK:
       case MENU_ENUM_LABEL_NETPLAY_BAN:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_NETWORK]);
@@ -6546,19 +6639,16 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_SETTING_ACTION_RESUME_ACHIEVEMENTS:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RESUME]);
       case MENU_SETTING_ACTION_CLOSE:
+      case MENU_SETTING_ACTION_HALTREPLAY:
       case MENU_SETTING_ACTION_CLOSE_HORIZONTAL:
       case MENU_SETTING_ACTION_DELETE_ENTRY:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_CLOSE]);
+      case MENU_SETTING_ACTION_RECORDREPLAY:
       case MENU_SETTING_ACTION_SAVESTATE:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_SAVESTATE]);
+      case MENU_SETTING_ACTION_PLAYREPLAY:
       case MENU_SETTING_ACTION_LOADSTATE:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_LOADSTATE]);
-      case MENU_SETTING_ACTION_PLAYREPLAY:
-         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_PLAYREPLAY]);
-      case MENU_SETTING_ACTION_RECORDREPLAY:
-         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RECORDREPLAY]);
-      case MENU_SETTING_ACTION_HALTREPLAY:
-         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_HALTREPLAY]);
       case MENU_SETTING_ACTION_CORE_OPTIONS:
          /* Exact matches first: an entry whose label *is* one of these
           * must not be captured by a shorter label that happens to be
@@ -6775,6 +6865,7 @@ typedef struct
    bool                      settings_page;
    size_t                    group_begin;
    size_t                    group_end;
+   rarch_setting_t          *dropdown_setting;
 } xmb_draw_ctx_t;
 
 /* Keep the fade buffers and line tickers off the stack for unselected rows. */
@@ -6791,7 +6882,7 @@ XMB_NOINLINE static void xmb_draw_item_sublabel(
    const video_frame_info_t *video_info = ctx->video_info;
    bool shadows_enable    = ctx->shadows_enable;
    /* XMB reads the label directly from the list. */
-   char *entry_sublabel = xmb->draw_entry.label;
+   char *entry_sublabel = xmb->sublabel_ticker;
    char entry_sublabel_top_fade[MENU_LABEL_MAX_LENGTH >> 2];
    char entry_sublabel_bottom_fade[MENU_LABEL_MAX_LENGTH >> 2];
    gfx_animation_ctx_line_ticker_t line_ticker;
@@ -6845,7 +6936,7 @@ XMB_NOINLINE static void xmb_draw_item_sublabel(
 
       line_ticker_smooth.src_str              = sublabel;
       line_ticker_smooth.dst_str              = entry_sublabel;
-      line_ticker_smooth.dst_str_len          = sizeof(xmb->draw_entry.label);
+      line_ticker_smooth.dst_str_len          = sizeof(xmb->sublabel_ticker);
       line_ticker_smooth.y_offset             = &ticker_y_offset;
 
       line_ticker_smooth.top_fade_str         = entry_sublabel_top_fade;
@@ -6873,7 +6964,7 @@ XMB_NOINLINE static void xmb_draw_item_sublabel(
          ? (size_t)(sublabel_height / line_height) : 4;
 
       line_ticker.s         = entry_sublabel;
-      line_ticker.len       = sizeof(xmb->draw_entry.label);
+      line_ticker.len       = sizeof(xmb->sublabel_ticker);
       line_ticker.str       = sublabel;
       line_ticker.wrap_scratch     = &xmb->wrap_scratch;
       line_ticker.wrap_scratch_cap = &xmb->wrap_scratch_cap;
@@ -6913,9 +7004,9 @@ XMB_NOINLINE static void xmb_draw_item_sublabel(
 }
 
 /* The caller owns entry's scratch path until this row finishes drawing. */
-static const char *xmb_content_entry_path(menu_entry_t *entry)
+static const char *xmb_content_entry_path(struct menu_row_view *entry)
 {
-   char *base = (char*)path_basename(entry->path);
+   char *base = (char*)path_basename(entry->path_buffer);
    char *extension = strrchr(base, '.');
    if (*base && extension != base)
    {
@@ -6927,7 +7018,7 @@ static const char *xmb_content_entry_path(menu_entry_t *entry)
 }
 
 XMB_NOINLINE static int xmb_draw_item(
-      const xmb_draw_ctx_t *ctx,
+      xmb_draw_ctx_t *ctx,
       size_t i,
       size_t current)
 {
@@ -6948,7 +7039,7 @@ XMB_NOINLINE static int xmb_draw_item(
    unsigned                  height         = VIDEO_SCALE_H(video_dims);
    bool                      shadows_enable = ctx->shadows_enable;
 
-   menu_entry_t *entry = &xmb->draw_entry;
+   struct menu_row_view *entry = &xmb->draw_entry;
    const char *entry_path;
    const char *entry_label;
    float icon_x, icon_y, label_offset, value_offset, gfx_icon_x, gfx_icon_y, gfx_icon_height, gfx_icon_width;
@@ -7036,38 +7127,21 @@ XMB_NOINLINE static int xmb_draw_item(
          return -1;
    }
 
-   /* Keep the retained category strip legible as preceding Settings
-    * rows scroll past it. Fade the whole row, without moving its tween. */
-   if (i != current && ctx->settings_page && xmb->use_ps3_layout
-         && xmb->depth > 1 && xmb->show_horizontal_list && !xmb->assets_missing)
-   {
-      float top = xmb->margins_screen_top - xmb->font_size * 0.25f;
-      float bottom = xmb->margins_screen_top + xmb->icon_size
-            + xmb->font_size * 1.5f;
-      float row_half = MAX(half_size * node->zoom, xmb->font_size);
-      float gap = MAX(top - (icon_y + row_half),
-            icon_y - row_half - bottom);
-      float opacity = MAX(0.0f, MIN(1.0f,
-               gap / MAX(1.0f, xmb->font_size * 0.5f)));
-      if (opacity <= 0)
-         return 0;
-      draw_alpha *= opacity;
-      label_alpha *= opacity;
-   }
-
    icon_x = node->x + xmb->margins_screen_left + xmb->icon_spacing_horizontal - half_size;
 
    if (icon_x < -half_size || icon_x > width)
       return 0;
 
    MENU_ENTRY_INITIALIZE((*entry));
+   entry->rich_label = xmb->draw_title;
+   entry->path_buffer = xmb->draw_fields.path;
+   entry->value_buffer = xmb->draw_fields.value;
    entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED
-                | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
                 | MENU_ENTRY_FLAG_BASELINE_ENABLED;
    if (!menu_entry_has_browser_badge(list, i))
       entry->flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
    if (show_sublabels && i == current && width > 320 && height > 240)
-      entry->flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+      entry->sublabel_buffer = xmb->draw_sublabel;
    entry_path = menu_entry_get_draw(entry, i, list);
    entry_type               = entry->type;
    /* The list owns this identifier for the synchronous row draw. */
@@ -7166,6 +7240,24 @@ XMB_NOINLINE static int xmb_draw_item(
       text_right = MIN(text_right, xmb->margins_screen_left * xmb->scale_mod[5]
             + xmb->icon_spacing_horizontal * 5 - xmb->icon_size / 2.0f);
 
+   if (vertical_fade_factor && i != current)
+   {
+      float edge_alpha;
+      float icon_space = xmb->icon_spacing_vertical;
+      float scr_margin = xmb->margins_screen_top + height / 1600.0f;
+      float factor     = vertical_fade_factor * height / 400.0f;
+
+      if (!xmb->use_ps3_layout)
+         scr_margin -= icon_space / 8.0f;
+
+      edge_alpha = (i < current)
+            ? (node->y + scr_margin) / factor
+            : (height - node->y - scr_margin + icon_space) / factor;
+      edge_alpha = MAX(0.01f, MIN(edge_alpha, 1.0f));
+      draw_alpha  *= edge_alpha;
+      label_alpha *= edge_alpha;
+   }
+
    if (entry->dropdown_id != MSG_UNKNOWN
          || entry->enum_idx == MENU_ENUM_LABEL_XMB_MENU_COLOR_THEME)
    {
@@ -7180,20 +7272,31 @@ XMB_NOINLINE static int xmb_draw_item(
          if (current || entry->dropdown_id == MENU_ENUM_LABEL_XMB_MENU_COLOR_THEME)
          {
             unsigned h = w / 4;
+            unsigned corner;
+            float previous_alpha[4];
+            float *gradient = xmb_gradient_ident(current
+                  ? config_get_ptr()->uints.menu_xmb_color_theme
+                  : entry->dropdown_value);
+            /* Borrow the shared palette for this synchronous draw, then
+             * restore its alpha before another row or background uses it. */
+            for (corner = 0; corner < 4; corner++)
+               previous_alpha[corner] = gradient[corner * 4 + 3];
+            gfx_display_set_alpha(gradient, MAX(0.0f, MIN(1.0f, opacity)));
             gfx_display_draw_quad(ctx->p_disp, ctx->userdata, video_dims, left,
                   (int)(xmb->margins_screen_top + node->y + xmb->margins_label_top
                      - xmb->font_size * 0.4f) - (int)h / 2,
                   VIDEO_SCALE_PACK(w, h), video_dims,
-                  xmb_gradient_ident(current ? config_get_ptr()->uints.menu_xmb_color_theme
-                        : entry->dropdown_value), NULL);
+                  gradient, NULL);
+            for (corner = 0; corner < 4; corner++)
+               gradient[corner * 4 + 3] = previous_alpha[corner];
          }
          else
-            menu_dropdown_gpu(ctx->p_disp, ctx->userdata, video_dims, entry, left,
+            menu_dropdown_gpu_row(ctx->p_disp, ctx->userdata, video_dims, entry, left,
                (int)(xmb->margins_screen_top + node->y + xmb->margins_label_top
                   - xmb->font_size * 0.4f), w,
                FONT_COLOR_RGBA(video_info->menu.font_color_red,
                   video_info->menu.font_color_green, video_info->menu.font_color_blue,
-                  (uint8_t)(255 * MAX(0.0f, MIN(1.0f, opacity)))));
+                  (uint8_t)(255 * MAX(0.0f, MIN(1.0f, opacity)))), &ctx->dropdown_setting);
          if (current)
             theme_width = value_x - left;
          else
@@ -7247,24 +7350,6 @@ XMB_NOINLINE static int xmb_draw_item(
          else
             gfx_animation_ticker_view(&ticker, &draw_text);
       }
-   }
-
-   if (vertical_fade_factor && i != current)
-   {
-      float edge_alpha;
-      float icon_space = xmb->icon_spacing_vertical;
-      float scr_margin = xmb->margins_screen_top + height / 1600.0f;
-      float factor     = vertical_fade_factor * height / 400.0f;
-
-      if (!xmb->use_ps3_layout)
-         scr_margin -= icon_space / 8.0f;
-
-      edge_alpha = (i < current)
-            ? (node->y + scr_margin) / factor
-            : (height - node->y - scr_margin + icon_space) / factor;
-      edge_alpha = MAX(0.01f, MIN(edge_alpha, 1.0f));
-      draw_alpha  *= edge_alpha;
-      label_alpha *= edge_alpha;
    }
 
    label_offset = xmb->margins_label_top;
@@ -7434,7 +7519,9 @@ XMB_NOINLINE static int xmb_draw_item(
       {
          unsigned id = node->core_platform;
          uintptr_t system = id >= MENU_PLATFORM_COUNT
-               ? GFX_SURFACE_HANDLE(xmb->mono_core_icons[id - MENU_PLATFORM_COUNT])
+               ? (id - MENU_PLATFORM_COUNT < xmb->mono_core_count
+                  ? GFX_SURFACE_HANDLE(xmb->mono_core_icons[id - MENU_PLATFORM_COUNT].surface)
+                  : 0)
                : GFX_SURFACE_HANDLE(xmb->core_art.icons[id]);
          if (system)
             texture = system;
@@ -7571,17 +7658,11 @@ XMB_NOINLINE static int xmb_draw_item(
       gfx_icon_y      = icon_y;
       gfx_icon_height = gfx_icon_width = xmb->icon_size;
 
-      /* node->thumbnail_icon is tested first and deliberately: it is in
-       * the node's hot cacheline, whereas everything behind it is a
-       * separate ~15 KB allocation. Entries that never had an icon
-       * resolved -- every entry outside a playlist, and every entry
-       * when icon thumbnails are off -- now cost no second line fetch
-       * here at all. */
       show_icon_thumbnail =
                xmb->is_playlist
             && node->thumbnail_icon
-            && gfx_thumbnail_is_enabled(&node->thumbnail_icon->thumbnail_path_data, GFX_THUMBNAIL_ICON)
-            && node->thumbnail_icon->icon.status == GFX_THUMBNAIL_STATUS_AVAILABLE;
+            && config_get_ptr()->uints.menu_icon_thumbnails
+            && node->thumbnail_icon->status == GFX_THUMBNAIL_STATUS_AVAILABLE;
 
       if (show_icon_thumbnail)
       {
@@ -7590,7 +7671,7 @@ XMB_NOINLINE static int xmb_draw_item(
          float zoom_mp        = (xmb->use_ps3_layout) ? 2.0f : 1.0f;
          bool zoom            = (i == current);
 
-         texture = node->thumbnail_icon->icon.texture;
+         texture = node->thumbnail_icon->texture;
 
          /* Show selected item as "current menu" icon instead */
          if (zoom)
@@ -7605,7 +7686,7 @@ XMB_NOINLINE static int xmb_draw_item(
          gfx_icon_aspect = (gfx_icon_width / gfx_icon_height);
 
          gfx_thumbnail_get_draw_dimensions(
-               &node->thumbnail_icon->icon,
+               node->thumbnail_icon,
                VIDEO_SCALE_PACK(gfx_icon_width, gfx_icon_height), 1.0f,
                &gfx_icon_width_draw, &gfx_icon_height_draw);
 
@@ -7683,10 +7764,12 @@ XMB_NOINLINE static int xmb_draw_item(
    {
       float tinted_switch_color[16];
       float *switch_color = &color[0];
+      float switch_x = node->x + xmb->margins_screen_left
+            + xmb->icon_spacing_horizontal + xmb->icon_size * 0.5f
+            + xmb->margins_setting_left;
       if (i == current && menu_setting_has_fixed_diagram(entry))
       {
-         float left = node->x + xmb->margins_screen_left + xmb->icon_spacing_horizontal
-               + xmb->margins_setting_left + xmb->icon_size + xmb->font_size * 0.75f;
+         float left = switch_x + xmb->icon_size + xmb->font_size * 0.75f;
          unsigned w = (unsigned)MAX(0.0f, MIN(width - left, xmb->font_size * 4.0f));
          menu_setting_meter_draw(ctx->p_disp, ctx->userdata, video_dims, entry,
                (int)left, (int)(xmb->margins_screen_top + node->y
@@ -7732,11 +7815,7 @@ XMB_NOINLINE static int xmb_draw_item(
             xmb->icon_size,
             xmb->icon_size,
             texture_switch,
-            node->x
-               + xmb->margins_screen_left
-               + xmb->icon_spacing_horizontal
-               + xmb->icon_size / 2.0
-               + xmb->margins_setting_left,
+            switch_x,
             xmb->margins_screen_top + node->y + xmb->icon_size / 2.0
                + value_offset - xmb->margins_label_top,
             draw_alpha,
@@ -7874,6 +7953,7 @@ static void xmb_draw_items(
    ctx.video_info        = video_info;
    ctx.mymat             = mymat;
    ctx.xmb               = xmb;
+   ctx.dropdown_setting  = NULL;
    ctx.core_node         = NULL;
    ctx.list              = list;
    ctx.color             = color;
@@ -8056,6 +8136,17 @@ static void xmb_status_round_rect(gfx_display_t *display, void *userdata,
    }
 }
 
+static float xmb_context_visibility(const xmb_handle_t *xmb)
+{
+   return xmb->use_ps3_layout && (xmb->context_active || xmb->context_closing)
+         ? 1.0f - MAX(0.0f, MIN(1.0f, xmb->context_progress)) : 1.0f;
+}
+
+static float xmb_status_alpha(const xmb_handle_t *xmb)
+{
+   return xmb->alpha * xmb_context_visibility(xmb);
+}
+
 static void xmb_status_icon(xmb_handle_t *xmb, const video_frame_info_t *video_info,
       bool shadows, gfx_display_t *p_disp, void *userdata,
       const xmb_status_layout_t *layout, uintptr_t texture, float x,
@@ -8063,21 +8154,22 @@ static void xmb_status_icon(xmb_handle_t *xmb, const video_frame_info_t *video_i
 {
    float color[16];
    float size = xmb->icon_size * layout->scale * 1.1f;
+   float alpha = xmb_status_alpha(xmb);
    unsigned i;
-   if (!texture || size < 1)
+   if (!texture || size < 1 || alpha <= 0)
       return;
    for (i = 0; i < 16; i += 4)
    {
       color[i] = video_info->menu.font_color_red / 255.0f;
       color[i + 1] = video_info->menu.font_color_green / 255.0f;
       color[i + 2] = video_info->menu.font_color_blue / 255.0f;
-      color[i + 3] = xmb->alpha;
+      color[i + 3] = alpha;
    }
    xmb_draw_icon(userdata, p_disp, p_disp->dispctx, video_info->dims,
          shadows, false, (int)size, (int)size, texture,
          x + (layout->icon_size - size) * 0.5f,
          layout->baseline + size * 0.5f - 7.0f * xmb->last_scale_factor * layout->scale,
-         xmb->alpha, 0, 1, color, xmb->shadow_offset, matrix);
+         alpha, 0, 1, color, xmb->shadow_offset, matrix);
 }
 
 XMB_NOINLINE static size_t xmb_draw_status_strip(xmb_handle_t *xmb,
@@ -8089,9 +8181,10 @@ XMB_NOINLINE static size_t xmb_draw_status_strip(xmb_handle_t *xmb,
    float stroke = MAX(1.0f, VIDEO_SCALE_H(video_info->dims) / 1080.0f);
    float tint = xmb_text_is_light(video_info->menu.font_color_red,
          video_info->menu.font_color_green, video_info->menu.font_color_blue) ? 1.0f : 0.0f;
-   float alpha = xmb->alpha;
+   float alpha = xmb_status_alpha(xmb);
    if ((!data->timedate && !data->battery)
-         || !VIDEO_SCALE_W(video_info->dims) || !VIDEO_SCALE_H(video_info->dims))
+         || !VIDEO_SCALE_W(video_info->dims) || !VIDEO_SCALE_H(video_info->dims)
+         || alpha <= 0)
       return 0;
    xmb_status_layout(xmb, video_info->dims, data, &layout);
    gfx_display_blend_begin(p_disp->dispctx, userdata);
@@ -8114,19 +8207,19 @@ XMB_NOINLINE static size_t xmb_draw_status_strip(xmb_handle_t *xmb,
    {
       if (data->timedate_width * layout.scale <= layout.date_width)
          xmb_draw_text(shadows, xmb, video_info, data->timedate,
-               layout.date_right, layout.baseline, layout.scale, 1,
+               layout.date_right, layout.baseline, layout.scale, alpha,
                TEXT_ALIGN_RIGHT, video_info->dims, xmb->font);
       else
          xmb_draw_fitted_label(xmb, video_info, shadows, data->timedate,
                layout.date_right - layout.date_width, layout.baseline,
-               layout.date_width, layout.scale, 1, false, false, NULL);
+               layout.date_width, layout.scale, alpha, false, false, NULL);
       xmb_status_icon(xmb, video_info, shadows, p_disp, userdata, &layout,
             data->clock_icon, layout.clock_x, matrix);
    }
    if (data->battery)
    {
       xmb_draw_text(shadows, xmb, video_info, data->battery,
-            layout.battery_right, layout.baseline, layout.scale, 1,
+            layout.battery_right, layout.baseline, layout.scale, alpha,
             TEXT_ALIGN_RIGHT, video_info->dims, xmb->font);
       xmb_status_icon(xmb, video_info, shadows, p_disp, userdata, &layout,
             data->battery_icon, layout.battery_icon_x, matrix);
@@ -8190,6 +8283,16 @@ static void xmb_draw_category_caption(xmb_handle_t *xmb,
    float field, left;
    if (!xmb->show_horizontal_list || index != xmb->categories_active_idx)
       return;
+   alpha *= xmb_context_visibility(xmb);
+   /* The Settings icon remains as an anchor; its caption leaves with
+    * the root list. Use the visible slide so reversals stay continuous. */
+   if (xmb->use_ps3_layout && xmb->icon_size > 0
+         && xmb_get_system_tab(xmb, (unsigned)xmb->categories_selection_ptr)
+               == XMB_SYSTEM_TAB_SETTINGS)
+      alpha *= 1.0f - MAX(0.0f, MIN(1.0f,
+            -xmb->x / (xmb->icon_size * 2.2f)));
+   if (alpha <= 0.0f)
+      return;
    field = MIN(xmb->icon_spacing_horizontal * 2.0f,
          VIDEO_SCALE_W(video_info->dims) - 16.0f);
    left = MAX(8.0f, MIN(x + xmb->icon_size * 0.5f - field * 0.5f,
@@ -8211,14 +8314,40 @@ static void xmb_context_layout(const xmb_handle_t *xmb, unsigned dims,
    if (xmb_controls_bar(xmb))
       footer = MAX(footer, XMB_ACTION_BAR_HEIGHT(xmb->font_size, height)
             + (int)MAX(24.0f, xmb->font_size * 1.5f));
-   layout->width = MIN(width, MAX(1, (int)(width * 0.36f)));
+   layout->width = MIN(width, MAX(1, (int)(width * (xmb->use_ps3_layout ? 0.3125f : 0.36f))));
    layout->x = width - (int)(layout->width * xmb->context_progress);
    layout->y = height / 4;
-   layout->font_scale = MAX(0.9f, 12.0f / MAX(1.0f, xmb->font_size));
-   layout->row_height = MAX(1, (int)(MAX(12.0f, xmb->font_size) * 1.65f));
+   layout->general_y = height / 4;
+   layout->general_rows = 0;
+   layout->font_scale = MAX(xmb->use_ps3_layout ? 0.75f : 0.9f,
+         12.0f / MAX(1.0f, xmb->font_size));
+   layout->row_height = xmb->use_ps3_layout
+         ? MAX(20, (int)ceil(xmb->font_size * 1.25f))
+         : MAX(1, (int)(MAX(12.0f, xmb->font_size) * 1.65f));
+   if (xmb->use_ps3_layout && !xmb->context_choice
+         && xmb->context_count && xmb->icon_spacing_vertical > 0)
+   {
+      int band = (int)MAX(24.0f, xmb->font_size * 1.5f);
+      int bottom, preferred;
+      footer = MAX(footer, band);
+      bottom = MAX(0, height - footer - layout->row_height);
+      /* Item actions begin one row below the retained selection's
+       * normal caption baseline. Keep paging targets inside the view. */
+      preferred = (int)(xmb->margins_screen_top + xmb_item_y(xmb, 0, 0)
+            + xmb->margins_label_top
+            + (layout->row_height - xmb->font_size * layout->font_scale) * 0.5f);
+      layout->y = MIN(bottom, MAX(MIN(band, bottom), preferred));
+   }
+   if (xmb->use_ps3_layout && xmb->context_general_rows
+         && layout->y >= layout->general_y
+               + (int)(xmb->context_general_rows + 1) * layout->row_height)
+      layout->general_rows = xmb->context_general_rows;
+   else if (xmb->context_general_rows)
+      layout->y = layout->general_y;
    layout->rows = MAX(1, (height - layout->y - footer) / layout->row_height);
-   layout->first = MIN(xmb->context_first, selection);
-   if (selection - layout->first >= (size_t)layout->rows)
+   layout->first = MAX((size_t)layout->general_rows,
+         MIN(xmb->context_first, MAX(selection, (size_t)layout->general_rows)));
+   if (selection >= layout->first && selection - layout->first >= (size_t)layout->rows)
       layout->first = selection - layout->rows + 1;
 }
 
@@ -8242,7 +8371,9 @@ static void xmb_context_focus_update(xmb_handle_t *xmb, unsigned dims,
       return;
    adjacent = xmb->context_option != SIZE_MAX
          && (xmb->context_option + 1 == selection || selection + 1 == xmb->context_option);
-   target = (float)(selection - layout.first);
+   target = selection < layout.general_rows
+         ? (layout.general_y - layout.y) / (float)layout.row_height + selection
+         : (float)(selection - layout.first);
    gfx_animation_kill_by_tag(&tag);
    if (animate && adjacent && xmb->context_first == layout.first)
    {
@@ -8264,9 +8395,9 @@ static void xmb_context_focus_update(xmb_handle_t *xmb, unsigned dims,
 static unsigned xmb_context_scroll_cues(const xmb_context_layout_t *layout,
       size_t count)
 {
-   if (!count)
+   if (count <= layout->general_rows)
       return 0;
-   return (layout->first > 0 ? 1 : 0)
+   return (layout->first > layout->general_rows ? 1 : 0)
          | (count > layout->first + (size_t)layout->rows ? 2 : 0);
 }
 
@@ -8276,10 +8407,15 @@ static size_t xmb_context_hit(const xmb_handle_t *xmb, unsigned dims,
    xmb_context_layout_t layout;
    size_t row;
    xmb_context_layout(xmb, dims, selection, &layout);
-   if (x < layout.x || x >= (int)VIDEO_SCALE_W(dims) || y < layout.y
-         || y >= layout.y + layout.rows * layout.row_height)
+   if (x < layout.x || x >= (int)VIDEO_SCALE_W(dims))
       return SIZE_MAX;
-   row = layout.first + (y - layout.y) / layout.row_height;
+   if (layout.general_rows && y >= layout.general_y
+         && y < layout.general_y + (int)layout.general_rows * layout.row_height)
+      row = (y - layout.general_y) / layout.row_height;
+   else if (y >= layout.y && y < layout.y + layout.rows * layout.row_height)
+      row = layout.first + (y - layout.y) / layout.row_height;
+   else
+      return SIZE_MAX;
    return row < count ? row : SIZE_MAX;
 }
 
@@ -8349,12 +8485,16 @@ static bool xmb_context_scroll(xmb_handle_t *xmb, unsigned dims,
       return false;
    *selection = MIN(*selection, count - 1);
    xmb_context_layout(xmb, dims, *selection, &layout);
-   max_first = count > (size_t)layout.rows ? count - layout.rows : 0;
+   if (count <= layout.general_rows)
+      return false;
+   max_first = MAX((size_t)layout.general_rows,
+         count > (size_t)layout.rows ? count - layout.rows : 0);
    first = direction > 0 ? MIN(max_first, layout.first + layout.rows)
-         : layout.first > (size_t)layout.rows ? layout.first - layout.rows : 0;
+         : MAX((size_t)layout.general_rows,
+               layout.first > (size_t)layout.rows ? layout.first - layout.rows : 0);
    if (first == layout.first)
       return false;
-   offset = *selection - layout.first;
+   offset = *selection >= layout.first ? *selection - layout.first : 0;
    xmb->context_first = first;
    *selection = MIN(count - 1, first + offset);
    xmb_context_focus_update(xmb, dims, *selection, false);
@@ -8502,6 +8642,10 @@ static void xmb_draw_context_parent(xmb_handle_t *xmb,
       float y = xmb_item_y(xmb, i, xmb->context_selection) + xmb->margins_screen_top;
       float alpha = xmb->alpha * (i == xmb->context_selection
             ? 1.0f : 0.75f - 0.30f * xmb->context_progress);
+      /* Options owns text focus; retain the icon's anchor brightness. */
+      float text_alpha = alpha * (xmb->use_ps3_layout
+            ? 1.0f - (i == xmb->context_selection ? 0.55f : 1.0f)
+               * MAX(0.0f, MIN(1.0f, xmb->context_progress)) : 1.0f);
       float width = MAX(0.0f, layout.x - label_x - xmb->font_size);
       bool show_sublabel = i == xmb->context_selection
             && (video_info->menu.flags & VIDEO_MENU_FLAG_SHOW_SUBLABELS)
@@ -8523,10 +8667,10 @@ static void xmb_draw_context_parent(xmb_handle_t *xmb,
                color, xmb->shadow_offset, matrix);
       xmb_draw_fitted_label(xmb, video_info, shadows, row->label,
             label_x, y + (show_sublabel ? -xmb->margins_label_top : xmb->margins_label_top),
-            width, 1.0f, alpha, false, false, NULL);
+            width, 1.0f, text_alpha, false, false, NULL);
       if (show_sublabel && width > 0)
          xmb_draw_context_sublabel(xmb, video_info, shadows, row->sublabel,
-               y, width, alpha, show_icons);
+               y, width, text_alpha, show_icons);
    }
 }
 
@@ -8540,16 +8684,14 @@ static void xmb_draw_context_surface(const xmb_handle_t *xmb,
       return;
    if (xmb->use_ps3_layout)
    {
+      static const float reflection[][2] = {
+         {0.0f, 0.0f}, {0.10f, 0.24f}, {0.40f, 0.14f}, {0.625f, 0.0f}
+      };
       unsigned edge = MIN(VIDEO_SCALE_W(dims),
             (unsigned)MAX(4.0f, xmb->font_size * 0.75f));
-      gfx_display_set_alpha(color, alpha * (panel ? 0.42f : 0.035f));
       if (!panel)
-      {
-         /* The focused title supplies the emphasis, with only a faint wash. */
-         gfx_display_draw_quad(display, userdata, video->dims, x, y, dims,
-               video->dims, color, NULL);
          return;
-      }
+      gfx_display_set_alpha(color, alpha * 0.42f);
       color[11] = color[15] = alpha * 0.34f;
       if (VIDEO_SCALE_W(dims) > edge)
          gfx_display_draw_quad(display, userdata, video->dims, x + edge, y,
@@ -8563,6 +8705,20 @@ static void xmb_draw_context_surface(const xmb_handle_t *xmb,
          color[i] = video->menu.font_color_red / 255.0f;
          color[i + 1] = video->menu.font_color_green / 255.0f;
          color[i + 2] = video->menu.font_color_blue / 255.0f;
+      }
+      /* A broad reflection rolls away from the narrow glass lip. Reuse
+       * the caller's colors and ordinary quads on every video backend. */
+      for (i = 0; i + 1 < ARRAY_SIZE(reflection); i++)
+      {
+         unsigned left = (unsigned)(VIDEO_SCALE_W(dims) * reflection[i][0]);
+         unsigned right = (unsigned)(VIDEO_SCALE_W(dims) * reflection[i + 1][0]);
+         if (right <= left)
+            continue;
+         gfx_display_set_alpha(color, alpha * reflection[i][1]);
+         color[7] = color[15] = alpha * reflection[i + 1][1];
+         gfx_display_draw_quad(display, userdata, video->dims, x + left, y,
+               VIDEO_SCALE_PACK(right - left, VIDEO_SCALE_H(dims)),
+               video->dims, color, NULL);
       }
       gfx_display_set_alpha(color, alpha * 0.10f);
       color[7] = color[15] = 0;
@@ -8633,8 +8789,8 @@ static void xmb_draw_context_panel(xmb_handle_t *xmb,
    float color[16] = {0};
    float backdrop = xmb_text_is_light(video_info->menu.font_color_red,
          video_info->menu.font_color_green, video_info->menu.font_color_blue) ? 0.0f : 1.0f;
-   float padding = MAX(8.0f, xmb->font_size);
-   menu_entry_t *entry = &xmb->draw_entry;
+   float padding = MAX(8.0f, xmb->font_size * (xmb->use_ps3_layout ? 0.5f : 1.0f));
+   struct menu_row_view *entry = &xmb->draw_entry;
    if (!xmb->context_active || !list || !list->size)
       return;
    selection = MIN(selection, list->size - 1);
@@ -8652,8 +8808,10 @@ static void xmb_draw_context_panel(xmb_handle_t *xmb,
          xmb->alpha * xmb->context_progress, true, color);
    end = MIN(list->size, layout.first + layout.rows);
    {
-      int y = layout.y + (int)(MAX(0.0f, MIN(xmb->context_focus,
-            (float)(end - layout.first - 1))) * layout.row_height);
+      float lower = layout.general_rows
+            ? (layout.general_y - layout.y) / (float)layout.row_height : 0.0f;
+      float upper = end > layout.first ? (float)(end - layout.first - 1) : lower;
+      int y = layout.y + (int)(MAX(lower, MIN(xmb->context_focus, upper)) * layout.row_height);
       for (j = 0; j < 16; j += 4)
       {
          color[j] = video_info->menu.font_color_red / 255.0f;
@@ -8666,30 +8824,54 @@ static void xmb_draw_context_panel(xmb_handle_t *xmb,
                MAX(1, layout.row_height * 4 / 5)),
             xmb->alpha * xmb->context_progress, false, color);
    }
-   for (i = layout.first; i < end; i++)
+   for (i = layout.general_rows ? 0 : layout.first; i < end; i++)
    {
-      int y = layout.y + (i - layout.first) * layout.row_height;
+      int y;
       /* Borrow content action captions for this draw; settings and
        * generated labels still need resolver scratch. */
-      const char *caption = list->list[i].path;
-      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)list->list[i].actiondata;
+      const char *caption;
+      const menu_file_list_cbs_t *cbs;
+      if (i == layout.general_rows && i < layout.first)
+         i = layout.first;
+      if (i >= end)
+         break;
+      y = i < layout.general_rows
+            ? layout.general_y + (int)i * layout.row_height
+            : layout.y + (int)(i - layout.first) * layout.row_height;
+      caption = list->list[i].path;
+      cbs = (const menu_file_list_cbs_t*)list->list[i].actiondata;
       MENU_ENTRY_INITIALIZE((*entry));
-      entry->flags |= MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+      entry->rich_label = xmb->draw_title;
+      entry->path_buffer = xmb->draw_fields.path;
       if (string_is_empty(caption) || (cbs && cbs->setting))
          entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED;
       caption = menu_entry_get_caption(entry, i, list);
       xmb_draw_fitted_label(xmb, video_info, shadows,
             *entry->rich_label ? entry->rich_label : caption,
             layout.x + padding, y + (layout.row_height + xmb->font_size * layout.font_scale) * 0.5f,
-            layout.width - padding * 2, layout.font_scale,
+            layout.width - padding * 2
+                  - (cbs && (cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT
+                        || cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP)
+                        ? xmb->font_size * layout.font_scale : 0), layout.font_scale,
             xmb->alpha * xmb->context_progress * (i == selection ? 1.0f : 0.72f), false, i == selection, &xmb->context_ticker);
+      if (cbs && (cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT
+               || cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP))
+         xmb_draw_text(shadows, xmb, video_info, "\xe2\x96\xb6",
+               layout.x + layout.width - padding,
+               y + (layout.row_height + xmb->font_size * layout.font_scale * 0.6f) * 0.5f,
+               layout.font_scale * 0.6f,
+               xmb->alpha * xmb->context_progress * 0.72f,
+               TEXT_ALIGN_RIGHT, video_info->dims, xmb->font);
    }
    if (cues)
    {
       uintptr_t arrow = xmb->assets_missing ? 0
             : GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_ARROW]);
-      float size = MAX(16.0f, xmb->font_size * 2.0f);
-      float x = layout.x + (layout.width - size) * 0.5f;
+      float size = xmb->use_ps3_layout
+            ? MAX(6.0f, xmb->font_size * layout.font_scale * 0.65f)
+            : MAX(16.0f, xmb->font_size * 2.0f);
+      float x = xmb->use_ps3_layout ? layout.x + padding
+            : layout.x + (layout.width - size) * 0.5f;
       unsigned direction;
       gfx_display_set_alpha(color, xmb->alpha * xmb->context_progress * 0.55f);
       for (direction = 0; direction < 2; direction++)
@@ -8698,6 +8880,25 @@ static void xmb_draw_context_panel(xmb_handle_t *xmb,
             float y = direction
                   ? layout.y + (end - layout.first) * layout.row_height + padding * 0.65f
                   : layout.y - padding * 0.65f;
+            if (xmb->use_ps3_layout && xmb->font && xmb->font->renderer
+                  && xmb->font->renderer->get_glyph)
+            {
+               const struct font_glyph *glyph = xmb->font->renderer->get_glyph(
+                     xmb->font->renderer_data, direction ? 0x25bc : 0x25b2);
+               if (glyph && VIDEO_SCALE_W(glyph->dims) && VIDEO_SCALE_H(glyph->dims))
+               {
+                  float scale = size / MAX(VIDEO_SCALE_W(glyph->dims), VIDEO_SCALE_H(glyph->dims));
+                  float gx = x + size * 0.5f
+                        - (VIDEO_SCALE_W(glyph->dims) * 0.5f + glyph->draw_offset_x) * scale;
+                  float gy = y
+                        - (VIDEO_SCALE_H(glyph->dims) * 0.5f + glyph->draw_offset_y) * scale;
+                  xmb_draw_text(shadows, xmb, video_info,
+                        direction ? "\xe2\x96\xbc" : "\xe2\x96\xb2", gx, gy,
+                        scale, xmb->alpha * xmb->context_progress * 0.55f,
+                        TEXT_ALIGN_LEFT, video_info->dims, xmb->font);
+                  continue;
+               }
+            }
             if (arrow)
                xmb_draw_icon(userdata, p_disp, p_disp->dispctx, video_info->dims,
                      shadows, false, (int)size, (int)size, arrow,
@@ -8705,8 +8906,11 @@ static void xmb_draw_context_panel(xmb_handle_t *xmb,
                      direction ? M_PI_2 : -M_PI_2, 1, color, xmb->shadow_offset, matrix);
             else
                xmb_draw_text(shadows, xmb, video_info, direction ? "v" : "^",
-                     layout.x + layout.width * 0.5f, y + xmb->font_size * 0.3f,
-                     0.65f, xmb->context_progress * 0.55f, TEXT_ALIGN_CENTER,
+                     xmb->use_ps3_layout ? x + size * 0.5f : layout.x + layout.width * 0.5f,
+                     y + (xmb->use_ps3_layout ? size : xmb->font_size) * 0.3f,
+                     xmb->use_ps3_layout ? size / MAX(1.0f, xmb->font_size) : 0.65f,
+                     (xmb->use_ps3_layout ? xmb->alpha : 1.0f)
+                        * xmb->context_progress * 0.55f, TEXT_ALIGN_CENTER,
                      video_info->dims, xmb->font);
          }
    }
@@ -8938,6 +9142,11 @@ XMB_NOINLINE static enum menu_action xmb_context_dismiss(xmb_handle_t *xmb)
    /* A held contact must not release onto the restored parent. */
    if (input->pointer.flags & MENU_INP_PTR_FLG_PRESSED)
       input->select_inhibit = true;
+   if (xmb->context_choice)
+   {
+      xmb->context_press_active = false;
+      return MENU_ACTION_CANCEL;
+   }
    if (!config_get_ptr()->bools.menu_horizontal_animation
          || !xmb->allow_horizontal_animation || xmb->context_progress <= 0)
       return MENU_ACTION_CANCEL;
@@ -8990,6 +9199,18 @@ static enum menu_action xmb_parse_menu_entry_action(
          return xmb_context_dismiss(xmb);
       if (action == MENU_ACTION_RIGHT || action == MENU_ACTION_SCAN)
          return MENU_ACTION_NOOP;
+   }
+
+   if (action == MENU_ACTION_SELECT && xmb->is_playlist && !xmb->show_fullscreen_thumbnails)
+   {
+      menu_rows_t *list = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+      if (xmb_playlist_options_row(list, menu_st->selection_ptr)
+            && list->list[menu_st->selection_ptr].type != FILE_TYPE_RPL_ENTRY)
+      {
+         xmb_context_capture(xmb, list, menu_st->selection_ptr);
+         menu_action_ok_playlist_view_options(menu_st->selection_ptr);
+         return MENU_ACTION_NOOP;
+      }
    }
 
    if ((xmb->is_file_list
@@ -9149,11 +9370,16 @@ static enum menu_action xmb_parse_menu_entry_action(
          {
             menu_rows_t *list = menu_list
                   ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
-            if (list && menu_st->selection_ptr < list->size
-                  && list->list[menu_st->selection_ptr].type == FILE_TYPE_RPL_ENTRY)
+            if (xmb_playlist_options_row(list, menu_st->selection_ptr))
             {
                xmb_context_capture(xmb, list, menu_st->selection_ptr);
-               new_action = MENU_ACTION_SELECT;
+               if (list->list[menu_st->selection_ptr].type == FILE_TYPE_RPL_ENTRY)
+                  new_action = MENU_ACTION_SELECT;
+               else
+               {
+                  menu_action_ok_playlist_view_options(menu_st->selection_ptr);
+                  new_action = MENU_ACTION_NOOP;
+               }
                break;
             }
          }
@@ -9276,7 +9502,7 @@ static enum menu_action xmb_parse_menu_entry_action(
                size_t i           = 0;
                size_t current_tab = xmb->categories_selection_ptr;
 
-               menu_entry_t entry;
+               struct menu_row_view entry;
                MENU_ENTRY_INITIALIZE(entry);
                menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
 
@@ -9346,7 +9572,7 @@ static enum menu_action xmb_parse_menu_entry_action(
 
 /* Menu entry action callback */
 static int xmb_menu_entry_action(
-      void *userdata, menu_entry_t *entry,
+      void *userdata, struct menu_row_view *entry,
       size_t i, enum menu_action action)
 {
    xmb_handle_t *xmb           = (xmb_handle_t*)userdata;
@@ -9359,7 +9585,7 @@ static int xmb_menu_entry_action(
    return ret;
 }
 
-static int xmb_pointer_entry_action(xmb_handle_t *xmb, menu_entry_t *entry,
+static int xmb_pointer_entry_action(xmb_handle_t *xmb, struct menu_row_view *entry,
       size_t selection, enum menu_action action)
 {
    bool was_pointer = xmb->pointer_action;
@@ -9612,6 +9838,7 @@ static void xmb_layout(xmb_handle_t *xmb)
       xmb_layout_ps3(xmb, settings);
    else
       xmb_layout_psp(xmb, settings);
+   menu_icon_layout(xmb->icon_size);
 
    for (i = 0; i < end; i++)
    {
@@ -9699,12 +9926,6 @@ static const char *xmb_texture_path(unsigned id)
          return "savestate.png";
       case XMB_TEXTURE_LOADSTATE:
          return "loadstate.png";
-      case XMB_TEXTURE_RECORDREPLAY:
-         return "savestate.png";
-      case XMB_TEXTURE_PLAYREPLAY:
-         return "loadstate.png";
-      case XMB_TEXTURE_HALTREPLAY:
-         return "close.png";
       case XMB_TEXTURE_UNDO:
          return "undo.png";
       case XMB_TEXTURE_CORE_INFO:
@@ -9969,16 +10190,60 @@ static void xmb_sync_wideglyph(xmb_handle_t *xmb)
    xmb_compute_wideglyph(xmb);
 }
 
-static void xmb_load_monochrome(xmb_handle_t *xmb, const char *iconpath)
+/* Different filenames in external packs, identical built-in masks.
+ * Each owner precedes its borrower in the fixed texture list. */
+static const uint8_t xmb_mono_shared[][2] = {
+   { XMB_TEXTURE_ADD_FAVORITE, XMB_TEXTURE_FAVORITE },
+   { XMB_TEXTURE_ACHIEVEMENTS, XMB_TEXTURE_ACHIEVEMENT_LIST },
+   { XMB_TEXTURE_EXIT, XMB_TEXTURE_CLOSE },
+   { XMB_TEXTURE_INFO, XMB_TEXTURE_CORE_INFO },
+   { XMB_TEXTURE_NETWORK, XMB_TEXTURE_WIFI },
+#ifdef HAVE_NETWORKING
+   { XMB_TEXTURE_UPDATER, XMB_TEXTURE_ROOM },
+#endif
+   { XMB_TEXTURE_VIDEO, XMB_TEXTURE_MOVIE },
+   { XMB_TEXTURE_INPUT_SETTINGS, XMB_TEXTURE_INPUT_REMAPPING_OPTIONS }
+};
+
+static MENU_ICON_GCC_SIZE void xmb_detach_mono_icons(xmb_handle_t *xmb)
+{
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(xmb_mono_shared); i++)
+   {
+      gfx_surface_t **slot = &xmb->textures.list[xmb_mono_shared[i][0]];
+      if (*slot == xmb->textures.list[xmb_mono_shared[i][1]])
+         *slot = NULL;
+   }
+}
+
+static MENU_ICON_GCC_SIZE void xmb_load_monochrome(xmb_handle_t *xmb, const char *iconpath)
 {
    struct gfx_mono_work *work = (struct gfx_mono_work*)malloc(sizeof(*work));
    enum texture_filter_type filter = gfx_display_texture_filter();
    bool rgba = gfx_surface_wants_rgba();
-   unsigned i;
+   unsigned i, j;
+   /* Share only successful built-in uploads, never file fallbacks. */
+   gfx_surface_t *shared[ARRAY_SIZE(xmb_mono_shared)] = {0};
    for (i = 0; i < XMB_TEXTURE_GLYPH_FIRST; i++)
    {
       const char *name = xmb_texture_path(i);
-      if (name && !xmb_mono_upload(work, &xmb->textures.list[i], name, 0, rgba))
+      if (!name)
+         continue;
+      for (j = 0; j < ARRAY_SIZE(xmb_mono_shared); j++)
+         if (i == xmb_mono_shared[j][0] && shared[j] && !xmb->textures.list[i])
+         {
+            xmb->textures.list[i] = shared[j];
+            break;
+         }
+      if (j < ARRAY_SIZE(xmb_mono_shared))
+         continue;
+      if (xmb_mono_upload(work, &xmb->textures.list[i], name, 0, rgba, 0))
+      {
+         for (j = 0; j < ARRAY_SIZE(xmb_mono_shared); j++)
+            if (i == xmb_mono_shared[j][1])
+               shared[j] = xmb->textures.list[i];
+      }
+      else
       {
          char path[PATH_MAX_LENGTH];
          fill_pathname_join_special(path, iconpath, name, sizeof(path));
@@ -9991,7 +10256,7 @@ static void xmb_load_monochrome(xmb_handle_t *xmb, const char *iconpath)
       {
          menu_settings_icon_render(work->pixels, i);
          xmb_mono_submit(work, &xmb->textures.list[XMB_TEXTURE_GLYPH_FIRST + i],
-               MENU_ART_SIZE, rgba);
+               MENU_ART_SIZE, rgba, 0);
       }
    free(work);
 }
@@ -10229,6 +10494,7 @@ static void xmb_context_reset_internal(xmb_handle_t *xmb,
          APPLICATION_SPECIAL_DIRECTORY_ASSETS_XMB_ICONS);
 
    xmb_layout(xmb);
+   xmb_detach_mono_icons(xmb);
    xmb->assets_missing = false;
    if (menu_xmb_theme == XMB_ICON_THEME_MONOCHROME
          || menu_xmb_theme == XMB_ICON_THEME_MONOCHROME_INVERTED)
@@ -10381,11 +10647,12 @@ static void xmb_action_bar_layout(xmb_handle_t *xmb, unsigned dims,
          bar->actions[bar->count] = MENU_ACTION_START;
          bar->labels[bar->count++] = MENU_ENUM_LABEL_VALUE_RESET_TO_DEFAULT_CONFIG;
       }
-      else if (xmb->is_playlist && cbs->action_select
-            && list->list[menu_st->selection_ptr].type == FILE_TYPE_RPL_ENTRY)
+      else if (xmb->is_playlist && xmb_playlist_options_row(list, menu_st->selection_ptr)
+            && (list->list[menu_st->selection_ptr].type != FILE_TYPE_RPL_ENTRY || cbs->action_select))
       {
          bar->actions[bar->count] = MENU_ACTION_SELECT;
-         bar->labels[bar->count++] = MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS;
+         bar->labels[bar->count++] = list->list[menu_st->selection_ptr].type == FILE_TYPE_RPL_ENTRY
+               ? MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS : MSG_OZONE_CONFIRM_OPTIONS;
       }
    }
    bar->height = XMB_ACTION_BAR_HEIGHT(xmb->font_size, VIDEO_SCALE_H(dims));
@@ -10512,8 +10779,7 @@ static float xmb_options_hint_alpha(const xmb_handle_t *xmb,
    if (!xmb->use_ps3_layout || !xmb->is_playlist
          || xmb->context_active || xmb->show_fullscreen_thumbnails
          || xmb->show_screensaver || xmb->media.view.statusbars_hidden
-         || !list || selection >= list->size
-         || list->list[selection].type != FILE_TYPE_RPL_ENTRY
+         || !xmb_playlist_options_row(list, selection)
          || xmb_controls_bar(xmb))
       return 0;
    now = menu_driver_get_current_time();
@@ -10712,8 +10978,6 @@ static void xmb_render(void *data,
    playlist_t *playlist           = playlist_get_cached();
    unsigned first                 = 0;
    unsigned last                  = (unsigned)end;
-   unsigned gfx_thumbnail_upscale_threshold = settings->uints.gfx_thumbnail_upscale_threshold;
-   bool network_on_demand_thumbnails        = settings->bools.network_on_demand_thumbnails;
 
    if (!xmb)
       return;
@@ -11062,7 +11326,7 @@ static void xmb_render(void *data,
             && ((pointer_y < margin_top)
             || (pointer_x > margin_right)))
       {
-         menu_entry_t *entry = &xmb->render_entry;
+         struct menu_row_view *entry = &xmb->render_entry;
          bool get_entry = false;
 
          switch (xmb->pointer.press_direction)
@@ -11152,116 +11416,36 @@ static void xmb_render(void *data,
    /* Handle any pending icon thumbnail load requests */
    if (xmb->thumbnails.pending_icons != XMB_PENDING_THUMBNAIL_NONE)
    {
-      /* Walk the visible range and dispatch async stream requests for
-       * each unresolved entry-> We deliberately do NOT sync-load on
-       * the main thread here. Doing so blocks the main thread long
-       * enough (PNG/JPEG decode + GPU texture upload, repeated for
-       * 10–20 entries) that the runloop misses several
-       * gfx_animation_update ticks — the next tick advances
-       * delta_time by the full elapsed wall-clock and tween easing
-       * functions evaluate near or past their duration, snapping
-       * any in-flight animation to its end state. The visible
-       * effect: the enter-playlist or tab-switch animation jumps
-       * straight to the end on the load frame.
-       *
-       * Async decode + upload runs on a worker thread and lands via
-       * task callback over the next several frames, keeping the
-       * main thread responsive and animations smooth. Path
-       * resolution stays inline (it's a few stat syscalls per
-       * unresolved entry, cheap enough not to block a frame). */
-      if (VIDEO_SCALE_H(dims))
+      if (end && VIDEO_SCALE_H(dims))
          xmb_calculate_visible_range(xmb, VIDEO_SCALE_H(dims), end, (unsigned)selection, &first, &last);
 
       xmb->thumbnails.pending_icons = XMB_PENDING_THUMBNAIL_NONE;
-
-      for (i = first; i <= last; i++)
+      for (i = first; i < end && i <= last; i++)
       {
-         xmb_node_t *node = (xmb_node_t*)selection_buf->list[i].userdata;
-         xmb_icons_t *thumbnail_icon;
-
-         if (!node)
+         const struct menu_row *row = &selection_buf->list[i];
+         xmb_node_t *node = (xmb_node_t*)row->userdata;
+         gfx_thumbnail_t *icon;
+         if (!node || !(icon = xmb_node_icons_get(node)))
             continue;
-
-         /* Allocates the ~15 KB icon block on first use. Only entries
-          * that reach this loop -- the visible window of a playlist,
-          * with icon thumbnails enabled -- ever pay for one. */
-         if (!(thumbnail_icon = xmb_node_icons_get(node)))
-            continue;
-
-         /* Every selection change bumps the thumbnail generation and
-          * cancels the in-flight loads, so an entry that was PENDING on
-          * the previous step is now PENDING with nothing behind it: its
-          * task was cancelled and gfx_thumbnail_handle_upload will not
-          * touch it through the stale tag.  Recover it here, before the
-          * status early-out below, or it is skipped for as long as it
-          * stays on screen and the icon never appears (#19075: hold
-          * Down in a playlist and some icons stay blank). */
-         gfx_thumbnail_reset_if_orphaned(&thumbnail_icon->icon);
-
-         /* Already resolved and dispatched — nothing to do. */
-         if (thumbnail_icon->icon.status != GFX_THUMBNAIL_STATUS_UNKNOWN)
-            continue;
-
-         /* Lazy path resolution: if icon_path is empty (fresh populate
-          * or prior unload cleared it), resolve now. This is the work
-          * xmb_populate_dynamic_icons and xmb_selection_pointer_changed
-          * used to pay eagerly for every visible entry on every change,
-          * including on each vertical scroll step — a stat-syscall
-          * storm multiplied up to ×7 by playlist_allow_non_png's extension
-          * fallback chain. Doing it here, once per entry per list
-          * population, eliminates the repeat cost on scroll. */
-         if (!*thumbnail_icon->thumbnail_path_data.icon_path)
-            xmb_set_dynamic_icon_content(xmb, NULL, i, thumbnail_icon);
-
-         /* Dispatch async. gfx_thumbnail_request_stream tolerates an
-          * empty icon_path: it transitions status to MISSING on the
-          * next frame so we stop retrying. */
-         gfx_thumbnail_request_stream(
-               &thumbnail_icon->thumbnail_path_data,
-               p_anim,
-               GFX_THUMBNAIL_ICON,
-               playlist, i,
-               &thumbnail_icon->icon,
-               gfx_thumbnail_upscale_threshold,
-               network_on_demand_thumbnails);
-
-         /* Status will be UNKNOWN until stream_delay elapses, then
-          * transitions PENDING (task queued) or MISSING (no path).
-          * Either way it leaves UNKNOWN within a few frames. While
-          * UNKNOWN, raise pending_icons so we keep ticking the
-          * stream's delay_timer via gfx_thumbnail_request_stream
-          * on subsequent frames; the dispatch above is idempotent
-          * (it returns early once status is no longer UNKNOWN). */
-         if (thumbnail_icon->icon.status == GFX_THUMBNAIL_STATUS_UNKNOWN)
+         xmb_request_icon(xmb, row, playlist, i, icon, p_anim->delta_time, settings);
+         if (icon->status == GFX_THUMBNAIL_STATUS_UNKNOWN)
             xmb->thumbnails.pending_icons = XMB_PENDING_THUMBNAIL_ICONS;
       }
    }
    else if (xmb->thumbnails.icon.status == GFX_THUMBNAIL_STATUS_UNKNOWN
-         && xmb->thumbnails.pending == XMB_PENDING_THUMBNAIL_NONE)
+         && xmb->thumbnails.pending == XMB_PENDING_THUMBNAIL_NONE
+         && selection < end && selection_buf->list[selection].userdata)
    {
-      xmb_node_t *node = (selection < selection_buf->size)
-         ? (xmb_node_t*)selection_buf->list[selection].userdata
-         : NULL;
-
-      if (node)
-      {
-         xmb_icons_t *thumbnail_icon = xmb_node_icons_get(node);
-
-         if (thumbnail_icon)
-         {
-            gfx_thumbnail_request_stream(
-                  &thumbnail_icon->thumbnail_path_data,
-                  p_anim,
-                  GFX_THUMBNAIL_ICON,
-                  playlist, selection,
-                  &xmb->thumbnails.icon,
-                  gfx_thumbnail_upscale_threshold,
-                  network_on_demand_thumbnails);
-
-            if (xmb->thumbnails.icon.status == GFX_THUMBNAIL_STATUS_UNKNOWN)
-               xmb->thumbnails.pending = XMB_PENDING_THUMBNAIL_ICONS;
-         }
-      }
+      const struct menu_row *row = &selection_buf->list[selection];
+      const xmb_node_t *node = (const xmb_node_t*)row->userdata;
+      if (node->thumbnail_icon)
+         xmb_request_icon(xmb, row, playlist, selection,
+               &xmb->thumbnails.icon, p_anim->delta_time, settings);
+      else
+         gfx_thumbnail_request_stream(NULL, p_anim, GFX_THUMBNAIL_ICON,
+               playlist, selection, &xmb->thumbnails.icon, 0, false);
+      if (xmb->thumbnails.icon.status == GFX_THUMBNAIL_STATUS_UNKNOWN)
+         xmb->thumbnails.pending = XMB_PENDING_THUMBNAIL_ICONS;
    }
 
    /* Handle any pending thumbnail load requests */
@@ -12079,7 +12263,8 @@ static bool xmb_draw_settings_parent(xmb_handle_t *xmb,
          float x = centre + distance * motion.shift * (selected ? 1 : 0.4f);
          float row_y = xmb->margins_screen_top
                + xmb_parent_item_y(xmb, parent, i, slot + 1);
-         if (selected == backdrop || opacity <= 0)
+         if (selected == backdrop || opacity <= 0
+               || (!selected && video->menu.xmb_hide_submenu_background_icons))
             continue;
          /* Cached ancestor rows obey the same lower edge as live rows. */
          if (!selected && content_bottom
@@ -12098,6 +12283,23 @@ static bool xmb_draw_settings_parent(xmb_handle_t *xmb,
 
    if (backdrop || alpha <= 0)
       return true;
+   if (xmb->font && xmb->font->renderer && xmb->font->renderer->get_glyph)
+   {
+      const struct font_glyph *glyph = xmb->font->renderer->get_glyph(
+            xmb->font->renderer_data, 0x25c0);
+      if (glyph && VIDEO_SCALE_W(glyph->dims) && VIDEO_SCALE_H(glyph->dims))
+      {
+         float size = xmb->font_size * 0.65f;
+         float scale = size / MAX(VIDEO_SCALE_W(glyph->dims), VIDEO_SCALE_H(glyph->dims));
+         float arrow_x = centre - distance * 0.5f
+               - (VIDEO_SCALE_W(glyph->dims) * 0.5f + glyph->draw_offset_x) * scale;
+         float arrow_y = y
+               - (VIDEO_SCALE_H(glyph->dims) * 0.5f + glyph->draw_offset_y) * scale;
+         xmb_draw_text_internal(false, xmb, video, "\xe2\x97\x80", arrow_x, arrow_y,
+               scale, alpha, TEXT_ALIGN_LEFT, video->dims, xmb->font, false, true);
+         return true;
+      }
+   }
    icon = GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_ARROW]);
    bloom = xmb_focus_pulse(video->frame_time);
    for (i = 0; i < 4; i++)
@@ -12145,7 +12347,7 @@ static void xmb_draw_settings_backdrop(xmb_handle_t *xmb,
 
 static void xmb_frame(void *data, video_frame_info_t *video_info)
 {
-   math_matrix_4x4 mymat               = {{ 0.0f }};
+   math_matrix_4x4 *mymat;
    unsigned i;
    char title_msg[128];
    char msg[1024];
@@ -12372,28 +12574,19 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
 
    xmb_draw_settings_backdrop(xmb, video_info, userdata, p_disp);
 
+   /* Parent rows, list icons and tabs share the same blend state. */
+   gfx_display_blend_begin(dispctx, userdata);
    if (!xmb->assets_missing && current_menu_icon == XMB_CURRENT_MENU_ICON_NORMAL
          && (video_info->menu.flags & VIDEO_MENU_FLAG_XMB_ENTRY_ICONS))
-   {
-      gfx_display_blend_begin(dispctx, userdata);
       xmb_draw_settings_parent(xmb, video_info, p_disp, userdata, NULL, true);
-      gfx_display_blend_end(dispctx, userdata);
-   }
 
    selection = menu_st->selection_ptr;
 
-   if (dispctx && !dispctx->handles_transform)
-   {
-      float cosine             = 1.0f; /* cos(rad)  = cos(0)  = 1.0f */
-      float sine               = 0.0f; /* sine(rad) = sine(0) = 0.0f */
-      gfx_display_rotate_z(p_disp, &mymat, cosine, sine, userdata);
-   }
-
-   gfx_display_blend_begin(dispctx, userdata);
+   mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* List icons */
    if (xmb->context_active)
-      xmb_draw_context_parent(xmb, video_info, shadows_enable, userdata, p_disp, &mymat);
+      xmb_draw_context_parent(xmb, video_info, shadows_enable, userdata, p_disp, mymat);
    else
       xmb_draw_items(
          userdata,
@@ -12409,7 +12602,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
          selection,
          xmb->categories_selection_ptr,
          &xmb_item_color[0],
-         &mymat);
+         mymat);
 
    /* Show icon thumbnail instead if enabled */
    if (     (xmb->is_quick_menu || xmb->is_playlist)
@@ -12474,10 +12667,6 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       }
    }
 
-   gfx_display_blend_end(dispctx, userdata);
-
-   gfx_display_blend_begin(dispctx, userdata);
-
    /* Current menu icon + arrow */
    gfx_display_set_alpha(xmb_item_color, xmb->alpha * xmb->alpha_list);
 
@@ -12519,7 +12708,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       if (current_menu_icon == XMB_CURRENT_MENU_ICON_NORMAL
             && (video_info->menu.flags & VIDEO_MENU_FLAG_XMB_ENTRY_ICONS))
          settings_parent = xmb_draw_settings_parent(xmb, video_info, p_disp,
-               userdata, &mymat, false);
+               userdata, mymat, false);
       if (!settings_parent
             && (xmb->depth > 1 || current_menu_icon == XMB_CURRENT_MENU_ICON_TITLE))
          xmb_draw_icon(
@@ -12539,7 +12728,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                1,
                &xmb_item_color[0],
                xmb->shadow_offset,
-               &mymat);
+               mymat);
 
       gfx_display_set_alpha(xmb_item_color, MIN(xmb->items_passive_alpha, xmb->alpha));
 
@@ -12563,13 +12752,9 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                0.5f,
                &xmb_item_color[0],
                xmb->shadow_offset,
-               &mymat);
+               mymat);
       }
    }
-
-   gfx_display_blend_end(dispctx, userdata);
-
-   gfx_display_blend_begin(dispctx, userdata);
 
    /* Horizontal tab icons */
    if (!xmb->assets_missing && xmb->show_horizontal_list)
@@ -12577,12 +12762,16 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       unsigned horizontal_list_size = (xmb->show_playlist_tabs)
             ? (unsigned)xmb_list_get_size(xmb, MENU_LIST_HORIZONTAL)
             : 0;
+      bool hide_background = video_info->menu.xmb_hide_submenu_background_icons
+            && xmb->use_ps3_layout && xmb->depth > 1
+            && xmb_get_system_tab(xmb, (unsigned)xmb->categories_selection_ptr)
+               == XMB_SYSTEM_TAB_SETTINGS;
 
       for (i = 0; i <= xmb->system_tab_end + horizontal_list_size; i++)
       {
          xmb_node_t *node = xmb_get_node(xmb, i);
 
-         if (!node)
+         if (!node || (hide_background && i != xmb->categories_active_idx))
             continue;
 
          gfx_display_set_alpha(xmb_item_color, MIN(node->alpha, xmb->alpha));
@@ -12621,7 +12810,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                   scale_factor,
                   &xmb_item_color[0],
                   xmb->shadow_offset,
-                  &mymat);
+                  mymat);
             xmb_draw_category_caption(xmb, video_info, shadows_enable,
                   i, x, y, xmb_item_color[3]);
          }
@@ -13048,12 +13237,12 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    /* Draw thumbnails: END   */
    /**************************/
    xmb_draw_context_panel(xmb, video_info, shadows_enable, userdata,
-         p_disp, selection_buf, selection, &mymat);
+         p_disp, selection_buf, selection, mymat);
 
    if (!xmb->media.view.statusbars_hidden)
    {
       title_header_max_width = xmb_draw_status(xmb, video_info, shadows_enable,
-            p_disp, userdata, &status, &mymat);
+            p_disp, userdata, &status, mymat);
 
       /* Title text */
       if (show_title_header)
@@ -13247,7 +13436,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
          xmb_render_messagebox_internal(userdata, video_info, p_disp,
                dispctx,
                video_info->dims,
-               xmb, box, draw_caret, &mymat);
+               xmb, box, draw_caret, mymat);
    }
 
    menu_grid_gpu(p_disp, userdata, video_info->dims, MENU_GRID_XMB, xmb->font);
@@ -13502,12 +13691,13 @@ error:
 static void xmb_free_textures(xmb_handle_t *xmb)
 {
    unsigned i;
+   xmb_detach_mono_icons(xmb);
+   xmb_free_playlist_art(xmb);
    menu_core_art_free(&xmb->core_art);
-   for (i = 0; i < ARRAY_SIZE(xmb->mono_core_icons); i++)
-   {
-      gfx_surface_free(xmb->mono_core_icons[i]);
-      xmb->mono_core_icons[i] = NULL;
-   }
+   while (xmb->mono_core_count)
+      gfx_surface_free(xmb->mono_core_icons[--xmb->mono_core_count].surface);
+   free(xmb->mono_core_icons);
+   xmb->mono_core_icons = NULL;
    for (i = 0; i < XMB_TEXTURE_LAST; i++)
    {
       gfx_surface_free(xmb->textures.list[i]);
@@ -13545,6 +13735,7 @@ static void xmb_free(void *data)
       xmb_context_clear(xmb);
       menu_media_controls_cancel(&xmb->media);
       xmb_free_textures(xmb);
+      free(xmb->icon_paths);
       xmb_context_bg_destroy(xmb);
 
       menu_playlist_index_free(&xmb->playlist_node_index);
@@ -13564,15 +13755,7 @@ static void xmb_free(void *data)
       {
          unsigned i;
          for (i = 0; i < XMB_TAB_MAX_LENGTH; i++)
-         {
-            xmb_tab_selection_t *saved = xmb->tab_selection[i];
-            if (!saved)
-               continue;
-            free(saved->category);
-            free(saved->path);
-            free(saved->label);
-            free(saved);
-         }
+            free(xmb->tab_selection[i]);
       }
 
       menu_screensaver_free(xmb->screensaver);
@@ -14107,7 +14290,7 @@ error:
 static int xmb_pointer_down(void *userdata,
       unsigned x, unsigned y,
       unsigned ptr, menu_file_list_cbs_t *cbs,
-      menu_entry_t *entry, unsigned action)
+      struct menu_row_view *entry, unsigned action)
 {
    xmb_handle_t *xmb = (xmb_handle_t*)userdata;
 
@@ -14170,7 +14353,7 @@ static int xmb_pointer_up(void *userdata,
       unsigned x, unsigned y, unsigned ptr,
       enum menu_input_pointer_gesture gesture,
       menu_file_list_cbs_t *cbs,
-      menu_entry_t *entry, unsigned action)
+      struct menu_row_view *entry, unsigned action)
 {
    unsigned width;
    unsigned height;
@@ -14313,7 +14496,7 @@ static int xmb_pointer_up(void *userdata,
                && hit == xmb_context_hit(xmb, xmb->last_dims, selection, end,
                   (int)xmb->drag_start_x, (int)xmb->drag_start_y))
          {
-            menu_entry_t *target = &xmb->render_entry;
+            struct menu_row_view *target = &xmb->render_entry;
             menu_st->selection_ptr = hit;
             MENU_ENTRY_INITIALIZE((*target));
             menu_entry_get(target, 0, hit, NULL, true);
@@ -14363,7 +14546,7 @@ static int xmb_pointer_up(void *userdata,
                if (tab_delta)
                {
                   int i          = 0;
-                  menu_entry_t *tab_entry = &xmb->render_entry;
+                  struct menu_row_view *tab_entry = &xmb->render_entry;
                   MENU_ENTRY_INITIALIZE((*tab_entry));
                   menu_entry_get(tab_entry, 0, menu_st->selection_ptr, NULL, true);
 

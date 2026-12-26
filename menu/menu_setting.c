@@ -262,11 +262,18 @@ void win32_menubar_rebuild(void);
 #define END_GROUP(a, b, c) \
    end_group(a, b, c)
 
+/* Runtime group walks stop at ST_END_GROUP and skip subgroup markers.
+ * Keep the subgroup names for builders and the full rows for dumps. */
+#ifdef RETROARCH_VALIDATION_DUMPS
 #define START_SUB_GROUP(a, b, c, d, e, f) \
    start_sub_group(a, b, c, e, f)
 
 #define END_SUB_GROUP(a, b, c) \
    end_sub_group(a, b, c)
+#else
+#define START_SUB_GROUP(a, b, c, d, e, f) ((e)->name = (c))
+#define END_SUB_GROUP(a, b, c) ((void)0)
+#endif
 
 /* Group scaffolding appears in one canonical shape across the
  * builders: open a named group, repoint parent_group to a second
@@ -286,7 +293,7 @@ void win32_menubar_rebuild(void);
    END_GROUP(list, list_info, parent_group)
 
 #define CONFIG_STRING_OPTIONS(a, b, c, d, e, f, g, h, i, j, k, l, m) \
-   config_string_options(a, b, c, d, e, f, g, h, i, j, k, l, m, true)
+   config_string_options(a, b, c, d, e, f, g, (b)->indexing ? NULL : (h), i, j, k, l, m, true)
 
 #define CONFIG_STRING_OPTIONS_BORROWED(a, b, c, d, e, f, g, h, i, j, k, l, m) \
    config_string_options(a, b, c, d, e, f, g, h, i, j, k, l, m, false)
@@ -373,6 +380,10 @@ static unsigned setting_video_screen_inset_value[3][RETRO_VIDEO_VIEWS_MAX];
 /* The Shader, Filter and Integer Scale rows step these, read before
  * each action from what RetroArch uses for each screen */
 static unsigned setting_video_screen_draw_value[3][RETRO_VIDEO_VIEWS_MAX];
+
+/* The screen layout rows step these, read before each action from what
+ * RetroArch uses */
+static video_layout_values_t setting_video_layout_value;
 
 #if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 static bool setting_video_screen_fullscreen_value[RETRO_VIDEO_VIEWS_MAX];
@@ -533,6 +544,11 @@ typedef struct rarch_setting_info
    int index;
    int size;
    struct screen_setting_labels *screen_labels;
+   unsigned instance; /* One-based player or screen, zero for shared rows. */
+   struct setting_index *deferred;
+   unsigned reserved; /* Trailing slots holding lookup keys during indexing. */
+   bool indexing; /* Scratch rows need keys only, never option lists. */
+   unsigned label_bytes; /* Nonmoving label storage after the terminator. */
 } rarch_setting_info_t;
 
 /* SETTINGS LIST */
@@ -557,8 +573,8 @@ static int setting_set_with_string_representation(rarch_setting_t* setting,
             int      v     = (int)strtol(value, &ptr, 10);
             if (flags & SD_FLAG_HAS_RANGE)
             {
-               float min   = setting->min;
-               float max   = setting->max;
+               float min   = setting->aux.range.min;
+               float max   = setting->aux.range.max;
                if (flags & SD_FLAG_ENFORCE_MINRANGE && v < min)
                   v = min;
                if (flags & SD_FLAG_ENFORCE_MAXRANGE && v > max)
@@ -580,8 +596,8 @@ static int setting_set_with_string_representation(rarch_setting_t* setting,
             unsigned v     = (unsigned int)strtoul(value, &ptr, 0);
             if (flags & SD_FLAG_HAS_RANGE)
             {
-               float min   = setting->min;
-               float max   = setting->max;
+               float min   = setting->aux.range.min;
+               float max   = setting->aux.range.max;
                if (flags & SD_FLAG_ENFORCE_MINRANGE && v < min)
                   v = min;
                if (flags & SD_FLAG_ENFORCE_MAXRANGE && v > max)
@@ -605,8 +621,8 @@ static int setting_set_with_string_representation(rarch_setting_t* setting,
                *setting->value.target.sizet = (size_t)parsed;
             if (flags & SD_FLAG_HAS_RANGE)
             {
-               float min = setting->min;
-               float max = setting->max;
+               float min = setting->aux.range.min;
+               float max = setting->aux.range.max;
                if (flags & SD_FLAG_ENFORCE_MINRANGE && *setting->value.target.sizet < (size_t)min)
                   *setting->value.target.sizet = (size_t)min;
                if (flags & SD_FLAG_ENFORCE_MAXRANGE && *setting->value.target.sizet > (size_t)max)
@@ -627,8 +643,8 @@ static int setting_set_with_string_representation(rarch_setting_t* setting,
             *setting->value.target.fraction = rstrtof(value, &ptr);
             if (flags & SD_FLAG_HAS_RANGE)
             {
-               float min   = setting->min;
-               float max   = setting->max;
+               float min   = setting->aux.range.min;
+               float max   = setting->aux.range.max;
                if (flags & SD_FLAG_ENFORCE_MINRANGE && *setting->value.target.fraction < min)
                   *setting->value.target.fraction = min;
                if (flags & SD_FLAG_ENFORCE_MAXRANGE && *setting->value.target.fraction > max)
@@ -1194,17 +1210,25 @@ static VIDEO_NOINLINE void setting_allow_input(rarch_setting_t *setting)
    setting->actions = settings_actions_intern(&actions);
 }
 
-static bool SETTINGS_LIST_APPEND_internal(
+static VIDEO_NOINLINE bool SETTINGS_LIST_APPEND_internal(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info)
 {
-   unsigned new_size              = list_info->size * 2;
-   rarch_setting_t *list_settings = (rarch_setting_t*)
-      realloc(*list, sizeof(rarch_setting_t) * new_size);
+   unsigned reserved              = list_info->reserved;
+   unsigned new_size              = (list_info->size + reserved) * 2;
+   rarch_setting_t *list_settings;
+   /* Row names may already point into the tail of this allocation. */
+   if (list_info->label_bytes)
+      return false;
+   list_settings = (rarch_setting_t*)realloc(*list,
+         sizeof(rarch_setting_t) * new_size);
 
    if (!list_settings)
       return false;
-   list_info->size                = new_size;
+   if (reserved)
+      memmove(list_settings + new_size - reserved,
+            list_settings + list_info->size, reserved * sizeof(*list_settings));
+   list_info->size                = new_size - reserved;
    *list                          = list_settings;
 
    return true;
@@ -1225,15 +1249,15 @@ static int setting_int_action_right_default(
       return -1;
 
    {
-      int v = (int)(setting_int_get(setting) + setting->step);
+      int v = (int)(setting_int_get(setting) + setting->data.number.step);
 
       if (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
       {
-         float max = setting->max;
+         float max = setting->aux.range.max;
          if (v > max)
          {
             settings_t *settings = config_get_ptr();
-            float          min   = setting->min;
+            float          min   = setting->aux.range.min;
 
             if (settings
                   && settings->bools.menu_navigation_wraparound_enable)
@@ -1251,7 +1275,7 @@ static int setting_int_action_right_default(
 /* Directional selection is idempotent under key repeat. */
 static int setting_hotkey_direct(rarch_setting_t *setting, bool direct)
 {
-   unsigned id = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+   unsigned id = setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
    settings_t *settings = config_get_ptr();
    uint8_t *mask = settings->uints.input_hotkey_direct;
    if (id < RARCH_FIRST_META_KEY || id >= RARCH_BIND_LIST_END
@@ -1286,7 +1310,7 @@ static int setting_bind_action_start(rarch_setting_t *setting)
       return -1;
 
    /* the setting says whose bind and which; where it is kept is asked */
-   bind_type        = setting->bind_type;
+   bind_type        = setting->detail.bind_type;
    if (!(keybind = input_config_bind_edit(setting->index_offset,
                bind_type - MENU_SETTINGS_BIND_BEGIN)))
       return -1;
@@ -1325,7 +1349,7 @@ int menu_setting_bind_clear(rarch_setting_t *setting)
 
    if (!setting || setting->type != ST_BIND)
       return -1;
-   id = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+   id = setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
    if (!(keybind = input_config_bind_edit(setting->index_offset, id)))
       return -1;
    input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(keybind));
@@ -1477,6 +1501,15 @@ static size_t setting_get_string_representation_color_rgb(rarch_setting_t *setti
 #endif
 
 #ifdef HAVE_MENU
+static size_t setting_get_string_representation_menu_icon_resolution(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   unsigned value = *setting->value.target.unsigned_integer;
+   if (!value || value > 3)
+      return setting_copy_message(MENU_ENUM_LABEL_VALUE_AUTO, s, len);
+   return snprintf(s, len, "%u px", 32u << value);
+}
+
 static size_t setting_get_string_representation_menu_changed_setting_source(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -1537,7 +1570,7 @@ static size_t setting_get_string_representation_uint_as_enum(
 
 static float recalc_step_based_on_length_of_action(rarch_setting_t *setting)
 {
-   float                     step = setting->step;
+   float                     step = setting->data.number.step;
    struct menu_state *menu_st     = menu_state_get_ptr();
    retro_time_t action_press_time = menu_st->action_press_time;
    if      (action_press_time  > _21_SECONDS)
@@ -1578,7 +1611,7 @@ static int setting_uint_action_left_default(
 
       if (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
       {
-         float min = setting->min;
+         float min = setting->aux.range.min;
          if (overflowed || v < min)
          {
             settings_t *settings = config_get_ptr();
@@ -1586,7 +1619,7 @@ static int setting_uint_action_left_default(
             if (settings &&
                 settings->bools.menu_navigation_wraparound_enable)
             {
-               float max = setting->max;
+               float max = setting->aux.range.max;
                v = (unsigned)max;
             }
             else
@@ -1614,11 +1647,11 @@ static int setting_uint_action_right_default(
 
       if (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
       {
-         float max = setting->max;
+         float max = setting->aux.range.max;
          if (v > max)
          {
             settings_t *settings = config_get_ptr();
-            float           min  = setting->min;
+            float           min  = setting->aux.range.min;
 
             if (settings
                   && settings->bools.menu_navigation_wraparound_enable)
@@ -1657,7 +1690,7 @@ static int setting_uint_action_right_menu_changed_setting_color(
    {
       settings = config_get_ptr();
       if (settings && settings->bools.menu_navigation_wraparound_enable)
-         setting_uint_set(setting, (unsigned)setting->min);
+         setting_uint_set(setting, (unsigned)setting->aux.range.min);
       return 0;
    }
 
@@ -1792,11 +1825,11 @@ static int setting_size_action_left_default(
 
    if (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
    {
-      float min = setting->min;
+      float min = setting->aux.range.min;
       if (overflowed || *setting->value.target.sizet < min)
       {
          settings_t *settings = config_get_ptr();
-         float           max  = setting->max;
+         float           max  = setting->aux.range.max;
 
          if (settings && settings->bools.menu_navigation_wraparound_enable)
             *setting->value.target.sizet = max;
@@ -1823,11 +1856,11 @@ static int setting_size_action_right_default(
 
    if (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
    {
-      float max = setting->max;
+      float max = setting->aux.range.max;
       if (*setting->value.target.sizet > max)
       {
          settings_t *settings = config_get_ptr();
-         float           min  = setting->min;
+         float           min  = setting->aux.range.min;
 
          if (settings && settings->bools.menu_navigation_wraparound_enable)
             *setting->value.target.sizet = min;
@@ -1921,16 +1954,16 @@ static int setting_fraction_action_left_default(
       return -1;
 
    *setting->value.target.fraction =
-      *setting->value.target.fraction - setting->step;
+      *setting->value.target.fraction - setting->data.number.step;
 
    if (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
    {
-      float min       = setting->min;
-      float half_step = setting->step * 0.5f;
+      float min       = setting->aux.range.min;
+      float half_step = setting->data.number.step * 0.5f;
       if (*setting->value.target.fraction < min - half_step)
       {
          settings_t *settings = config_get_ptr();
-         float           max  = setting->max;
+         float           max  = setting->aux.range.max;
 
          if (settings && settings->bools.menu_navigation_wraparound_enable)
             *setting->value.target.fraction = max;
@@ -1954,16 +1987,16 @@ static int setting_fraction_action_right_default(
       return -1;
 
    *setting->value.target.fraction =
-      *setting->value.target.fraction + setting->step;
+      *setting->value.target.fraction + setting->data.number.step;
 
    if (setting->flags & SD_FLAG_ENFORCE_MAXRANGE)
    {
-      float max       = setting->max;
-      float half_step = setting->step * 0.5f;
+      float max       = setting->aux.range.max;
+      float half_step = setting->data.number.step * 0.5f;
       if (*setting->value.target.fraction > max + half_step)
       {
          settings_t *settings = config_get_ptr();
-         float          min   = setting->min;
+         float          min   = setting->aux.range.min;
 
          if (settings && settings->bools.menu_navigation_wraparound_enable)
             *setting->value.target.fraction = min;
@@ -1993,45 +2026,45 @@ static void setting_reset_setting_internal(rarch_setting_t* setting, bool notify
    switch (setting->type)
    {
       case ST_BOOL:
-         *setting->value.target.boolean          = setting->default_value.boolean;
+         *setting->value.target.boolean          = setting->data.number.initial.boolean;
          break;
       case ST_INT:
-         setting_int_set(setting, setting->default_value.integer);
+         setting_int_set(setting, setting->data.number.initial.integer);
          break;
       case ST_UINT:
          setting_uint_set(setting,
-               setting->default_value.unsigned_integer);
+               setting->data.number.initial.unsigned_integer);
          break;
       case ST_SIZE:
-         *setting->value.target.sizet            = setting->default_value.sizet;
+         *setting->value.target.sizet            = setting->data.number.initial.sizet;
          break;
       case ST_FLOAT:
-         *setting->value.target.fraction         = setting->default_value.fraction;
+         *setting->value.target.fraction         = setting->data.number.initial.fraction;
          break;
       case ST_BIND:
          input_config_bind_from_def(
                input_config_bind_edit(setting->index_offset,
-                  setting->bind_type - MENU_SETTINGS_BIND_BEGIN),
-               setting->default_value.keybind);
+                  setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN),
+               setting->data.keybind);
          break;
       case ST_STRING:
       case ST_STRING_OPTIONS:
       case ST_PATH:
       case ST_DIR:
-         if (setting->default_value.string)
+         if (setting->data.string)
          {
             if (setting->type == ST_STRING)
             {
                if (setting->value.target.string)
                   strlcpy(setting->value.target.string,
-                        setting->default_value.string,
+                        setting->data.string,
                         setting->size);
                if (notify && setting->actions->change)
                   setting->actions->change(setting);
             }
             else
                fill_pathname_expand_special(setting->value.target.string,
-                     setting->default_value.string, setting->size);
+                     setting->data.string, setting->size);
          }
          break;
       default:
@@ -2047,11 +2080,14 @@ static void setting_reset_setting(rarch_setting_t *setting)
    setting_reset_setting_internal(setting, true);
 }
 
+static int setting_video_layout_start(rarch_setting_t *setting);
+
 bool menu_setting_reset_to_default(rarch_setting_t *setting)
 {
    if (!setting || !setting->actions)
       return false;
-   if (setting->type == ST_BIND)
+   if (     setting->type == ST_BIND
+         || setting->actions->start == setting_video_layout_start)
    {
       if (!setting->actions->start || setting->actions->start(setting) != 0)
          return false;
@@ -2070,7 +2106,7 @@ bool menu_setting_reset_to_default(rarch_setting_t *setting)
       case ST_STRING_OPTIONS:
       case ST_PATH:
       case ST_DIR:
-         if (!setting->value.target.string || !setting->default_value.string)
+         if (!setting->value.target.string || !setting->data.string)
             return false;
          break;
       default:
@@ -2095,7 +2131,8 @@ static int setting_generic_action_start_default(rarch_setting_t *setting)
 bool menu_setting_start_resets(const rarch_setting_t *setting)
 {
    return setting && setting->actions
-         && setting->actions->start == setting_generic_action_start_default;
+         && (  setting->actions->start == setting_generic_action_start_default
+            || setting->actions->start == setting_video_layout_start);
 }
 
 static size_t setting_get_string_representation_default(rarch_setting_t *setting,
@@ -2138,7 +2175,7 @@ size_t menu_setting_float_repr(rarch_setting_t *setting,
       char *s, size_t len)
 {
    if (setting)
-      return snprintf(s, len, setting->aux.rounding_fraction,
+      return snprintf(s, len, setting_float_format(setting),
             *setting->value.target.fraction);
    return 0;
 }
@@ -2215,7 +2252,7 @@ static size_t menu_setting_bind_repr(rarch_setting_t *setting,
    if (!setting)
       return 0;
    index_offset = setting->index_offset;
-   id           = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+   id           = setting->detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
    keybind      = input_config_bind(index_offset, id);
    if (key)
    {
@@ -2328,9 +2365,16 @@ static VIDEO_NOINLINE const setting_actions_t *setting_default_actions(
    return settings_actions_intern(&actions);
 }
 
+/* Keep in setting_float_format_id order. Fixed-width literals need
+ * no pointer relocations or registration when a list opens. */
+const char setting_float_formats[SETTING_FMT_COUNT][9] = {
+   "", "%.0f", "%.1f", "%.2f", "%.3f", "%.1fx", "%.2fx",
+   "%.3f Hz", "%.1f m", "%.0f deg", "%.1f%%"
+};
+
 static void setting_init_float(rarch_setting_t *row, const char *name,
       const char *short_description, float *target, float default_value,
-      const char *rounding,
+      uint16_t format,
       change_handler_t change_handler, change_handler_t read_handler,
       bool dont_use_enum_idx)
 {
@@ -2352,10 +2396,10 @@ static void setting_init_float(rarch_setting_t *row, const char *name,
    row->name                            = name;
    row->short_description               = short_description;
 
-   row->aux.rounding_fraction           = rounding;
+   row->detail.format                   = format;
 
    row->value.target.fraction           = target;
-   row->default_value.fraction          = default_value;
+   row->data.number.initial.fraction          = default_value;
 
    if (dont_use_enum_idx)
       row->flags = SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION;
@@ -2388,7 +2432,7 @@ static void setting_init_uint(rarch_setting_t *row, const char *name,
    row->short_description               = short_description;
 
    row->value.target.unsigned_integer   = target;
-   row->default_value.unsigned_integer  = default_value;
+   row->data.number.initial.unsigned_integer  = default_value;
 
    if (dont_use_enum_idx)
       row->flags = SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION;
@@ -2403,15 +2447,15 @@ static int setting_int_action_left_default(
       return -1;
 
    {
-      int v = (int)(setting_int_get(setting) - setting->step);
+      int v = (int)(setting_int_get(setting) - setting->data.number.step);
 
       if (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
       {
-         float min = setting->min;
+         float min = setting->aux.range.min;
          if (v < min)
          {
             settings_t *settings = config_get_ptr();
-            float           max  = setting->max;
+            float           max  = setting->aux.range.max;
 
             if (   settings
                 && settings->bools.menu_navigation_wraparound_enable)
@@ -2452,7 +2496,7 @@ static void setting_init_string_value(rarch_setting_t *row,
    row->name                 = name;
    row->short_description    = short_description;
    row->value.target.string  = target;
-   row->default_value.string = default_value;
+   row->data.string = default_value;
 }
 
 static void setting_init_string(rarch_setting_t *row, enum setting_type type,
@@ -2520,7 +2564,7 @@ static void setting_init_bool(rarch_setting_t *row, const char *name,
    row->short_description               = short_description;
 
    row->value.target.boolean            = target;
-   row->default_value.boolean           = default_value;
+   row->data.number.initial.boolean           = default_value;
 
    if (dont_use_enum_idx)
       row->flags = SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION;
@@ -2553,7 +2597,7 @@ static void setting_init_int(rarch_setting_t *row, const char *name,
    row->short_description               = short_description;
 
    row->value.target.integer            = target;
-   row->default_value.integer           = default_value;
+   row->data.number.initial.integer           = default_value;
 
    if (dont_use_enum_idx)
       row->flags = SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION;
@@ -2578,8 +2622,18 @@ struct bind_label_block
    size_t block_size;
 };
 
+/* The list owns the initial storage. A longer translation or a core
+ * description can still spill into a separately owned block. */
+static void setting_label_pool_init(struct bind_label_block *pool,
+      rarch_setting_t *list, const rarch_setting_info_t *info)
+{
+   pool->next       = info->label_bytes ? (char*)(list + info->size) : NULL;
+   pool->remaining  = info->label_bytes;
+   pool->block_size = 512;
+}
+
 /* Reserve writable name storage and copy the description if needed.
- * Only the name owns the block. A zero description size borrows
+ * Only a new block sets the name ownership flag. A zero size borrows
  * a static translation instead of storing a second string. */
 static VIDEO_NOINLINE char *setting_reserve_labels(
       struct setting_labels *labels, const char *description,
@@ -2847,6 +2901,15 @@ static VIDEO_NOINLINE struct setting_labels player_setting_label(
    size_t size;
    char *dst;
 
+   /* The index template borrows the unexpanded player key. */
+   if (!block)
+   {
+      labels.name = format;
+      labels.description = description;
+      labels.flags = 0;
+      return labels;
+   }
+
    /* Format directly into an existing block when the longest key fits.
     * Only the first name owns the block. */
    if (!player->description_size && block->remaining >= sizeof(key))
@@ -2933,7 +2996,7 @@ static VIDEO_NOINLINE void config_float(
       float *target,
       enum msg_hash_enums name_enum_idx,
       enum msg_hash_enums SHORT_enum_idx,
-      float default_value, const char *rounding,
+      float default_value, uint16_t format,
       rarch_setting_group_info_t *group_info,
       rarch_setting_group_info_t *subgroup_info,
       const char *parent_group,
@@ -2947,7 +3010,7 @@ static VIDEO_NOINLINE void config_float(
    setting_init_float(&(*list)[list_info->index++],
          msg_hash_to_str(name_enum_idx),
          msg_hash_to_str(SHORT_enum_idx),
-         target, default_value, rounding,
+         target, default_value, format,
          change_handler, read_handler, false);
    (*list)[list_info->index - 1].ui_type   = ST_UI_TYPE_FLOAT_SPINBOX;
 
@@ -3159,7 +3222,7 @@ static VIDEO_NOINLINE void config_bind_alt(
    row->name                  = labels.name;
    row->short_description     = labels.description;
    row->index_offset          = (uint16_t)player_offset;
-   row->default_value.keybind = default_value;
+   row->data.keybind = default_value;
    row->flags                 = SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION;
    row->free_flags            = labels.flags;
    row->actions               = &actions;
@@ -3250,6 +3313,7 @@ static void end_group(rarch_setting_t **list,
    append_group_marker(list, list_info, ST_END_GROUP, NULL, parent_group);
 }
 
+#ifdef RETROARCH_VALIDATION_DUMPS
 static bool start_sub_group(rarch_setting_t **list,
       rarch_setting_info_t *list_info, const char *name,
       rarch_setting_group_info_t *subgroup_info,
@@ -3268,6 +3332,7 @@ static void end_sub_group(
 {
    append_group_marker(list, list_info, ST_END_SUB_GROUP, NULL, parent_group);
 }
+#endif
 
 /* MENU SETTINGS */
 
@@ -3476,7 +3541,7 @@ static int setting_action_left_retropad_bind(
       return -1;
 
    value = *setting->value.target.integer;
-   max   = (int)setting->max;
+   max   = (int)setting->aux.range.max;
 
    /* input_config_bind_order holds every ID from 0 to max, so a
     * value outside that range (e.g. from a hand-edited config) is
@@ -3493,7 +3558,7 @@ static int setting_action_left_retropad_bind(
        * whose range has one; the others stop or wrap below. */
       if (i > 0)
          *setting->value.target.integer = input_config_bind_order[i - 1];
-      else if (setting->min < 0)
+      else if (setting->aux.range.min < 0)
          *setting->value.target.integer = -1;
    }
 
@@ -3501,7 +3566,7 @@ static int setting_action_left_retropad_bind(
 
    if (setting->flags & SD_FLAG_ENFORCE_MINRANGE)
    {
-      if (overflowed || i < setting->min)
+      if (overflowed || i < setting->aux.range.min)
       {
          settings_t *settings = config_get_ptr();
 
@@ -3525,7 +3590,7 @@ static int setting_action_right_retropad_bind(
       return -1;
 
    value = *setting->value.target.integer;
-   max   = (int)setting->max;
+   max   = (int)setting->aux.range.max;
 
    /* The empty bind and any value outside the range move to the
     * first entry. */
@@ -3549,7 +3614,7 @@ static int setting_action_right_retropad_bind(
       if (i > max)
       {
          settings_t *settings = config_get_ptr();
-         int min              = (int)setting->min;
+         int min              = (int)setting->aux.range.min;
          if (settings && settings->bools.menu_navigation_wraparound_enable)
          {
             if (min < 0)
@@ -3570,8 +3635,8 @@ static void setting_action_ok_menu_changed_setting_color_cb(
    if (line && *line)
    {
       struct menu_state *menu_st = menu_state_get_ptr();
-      const char *label          = menu_st->input_dialog_kb_label_setting;
-      rarch_setting_t *setting   = menu_setting_find(label);
+      rarch_setting_t *setting = menu_setting_find_enum(
+            (enum msg_hash_enums)menu_st->input_dialog_kb_idx);
 
       if (setting)
       {
@@ -3613,7 +3678,7 @@ static int setting_action_ok_menu_changed_setting_color(
    line.label         = setting->short_description;
    line.label_setting = setting->name;
    line.type          = 0;
-   line.idx           = 0;
+   line.idx           = setting->enum_idx;
    line.text_type     = MENU_INPUT_DIALOG_KB_TYPE_TEXT;
    line.cb            = setting_action_ok_menu_changed_setting_color_cb;
 
@@ -3630,8 +3695,8 @@ static void setting_action_ok_color_rgb_cb(void *userdata, const char *line)
    if (line && *line)
    {
       struct menu_state *menu_st  = menu_state_get_ptr();
-      const char *label           = menu_st->input_dialog_kb_label_setting;
-      rarch_setting_t *setting    = menu_setting_find(label);
+      rarch_setting_t *setting = menu_setting_find_enum(
+            (enum msg_hash_enums)menu_st->input_dialog_kb_idx);
 
       if (setting)
       {
@@ -3662,7 +3727,7 @@ static int setting_action_ok_color_rgb(rarch_setting_t *setting, size_t idx,
    line.label         = setting->short_description;
    line.label_setting = setting->name;
    line.type          = 0;
-   line.idx           = 0;
+   line.idx           = setting->enum_idx;
    line.text_type     = MENU_INPUT_DIALOG_KB_TYPE_TEXT;
    line.cb            = setting_action_ok_color_rgb_cb;
 
@@ -4208,6 +4273,55 @@ static size_t setting_get_string_representation_video_screen_layout(
             break;
          case VIDEO_SCREEN_LAYOUT_AUTO:
             msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO;
+            break;
+         case VIDEO_SCREEN_LAYOUT_LARGE_SMALL:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_LARGE_SMALL;
+            break;
+         case VIDEO_SCREEN_LAYOUT_HYBRID:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HYBRID;
+            break;
+         case VIDEO_SCREEN_LAYOUT_SINGLE:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_SINGLE;
+            break;
+         default:
+            return 0;
+      }
+      return setting_copy_message( msg, s, len);
+   }
+   return 0;
+}
+
+static size_t setting_get_string_representation_video_screen_small_position(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (setting)
+   {
+      enum msg_hash_enums msg;
+      switch (*setting->value.target.unsigned_integer)
+      {
+         case VIDEO_SMALL_POSITION_RIGHT_TOP:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_RIGHT_TOP;
+            break;
+         case VIDEO_SMALL_POSITION_RIGHT:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_RIGHT;
+            break;
+         case VIDEO_SMALL_POSITION_RIGHT_BOTTOM:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_RIGHT_BOTTOM;
+            break;
+         case VIDEO_SMALL_POSITION_LEFT_TOP:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_LEFT_TOP;
+            break;
+         case VIDEO_SMALL_POSITION_LEFT:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_LEFT;
+            break;
+         case VIDEO_SMALL_POSITION_LEFT_BOTTOM:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_LEFT_BOTTOM;
+            break;
+         case VIDEO_SMALL_POSITION_ABOVE:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_ABOVE;
+            break;
+         case VIDEO_SMALL_POSITION_BELOW:
+            msg = MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SMALL_POSITION_BELOW;
             break;
          default:
             return 0;
@@ -5452,6 +5566,131 @@ static size_t setting_get_string_representation_video_screen_window_pos(
 }
 #endif
 
+/* Row @id's member of @values and its VIDEO_LAYOUT_PREF_; NULL for any
+ * other row */
+static void *setting_video_layout_member(enum msg_hash_enums id,
+      video_layout_values_t *values, unsigned *pref)
+{
+   switch (id)
+   {
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT:
+         *pref = VIDEO_LAYOUT_PREF_LAYOUT;
+         return &values->layout;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SWAP:
+         *pref = VIDEO_LAYOUT_PREF_SWAP;
+         return &values->swap;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_RATIO:
+         *pref = VIDEO_LAYOUT_PREF_RATIO;
+         return &values->ratio;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_POSITION:
+         *pref = VIDEO_LAYOUT_PREF_SMALL_POSITION;
+         return &values->small_position;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE:
+         *pref = VIDEO_LAYOUT_PREF_SMALL_SIZE;
+         return &values->small_size;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_GAP:
+         *pref = VIDEO_LAYOUT_PREF_GAP;
+         return &values->gap;
+      default:
+         break;
+   }
+   return NULL;
+}
+
+static void setting_video_layout_read(rarch_setting_t *setting)
+{
+   video_layout_values_t values;
+   unsigned pref;
+   if (!setting_video_layout_member(setting->enum_idx, &values, &pref))
+      return;
+   video_driver_screen_layout_get(&values);
+   video_layout_prefs_take(&setting_video_layout_value, &values, pref);
+}
+
+/* Writes only a new value: the menu calls this again after every action,
+ * a Start included */
+static void setting_video_layout_change(rarch_setting_t *setting)
+{
+   video_layout_values_t values;
+   unsigned pref;
+   if (!setting_video_layout_member(setting->enum_idx, &values, &pref))
+      return;
+   video_driver_screen_layout_get(&values);
+   if (     video_layout_prefs_take(&values, &setting_video_layout_value, pref)
+         && video_layout_pref_valid(&values, pref))
+      video_driver_screen_layout_set(VIDEO_LAYOUT_PREF_BIT(pref), &values);
+   setting_video_layout_read(setting);
+}
+
+/* Start: this core's entry goes, or the global value is reset */
+static int setting_video_layout_start(rarch_setting_t *setting)
+{
+   unsigned pref;
+   if (     !setting
+         || !setting_video_layout_member(setting->enum_idx,
+            &setting_video_layout_value, &pref))
+      return -1;
+   video_driver_screen_layout_set(VIDEO_LAYOUT_PREF_BIT(pref), NULL);
+   setting_video_layout_read(setting);
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
+                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   return 0;
+}
+
+/* A layout row steps the copy: with a views core running, its value is
+ * not the global setting's */
+static void setting_video_layout_bind(rarch_setting_t *setting)
+{
+   setting_actions_t actions;
+   unsigned pref;
+   void *member = setting_video_layout_member(setting->enum_idx,
+         &setting_video_layout_value, &pref);
+   if (!member)
+      return;
+   if (setting->type == ST_BOOL)
+      setting->value.target.boolean          = (bool*)member;
+   else if (setting->type == ST_FLOAT)
+      setting->value.target.fraction         = (float*)member;
+   else
+      setting->value.target.unsigned_integer = (unsigned*)member;
+   actions          = *setting->actions;
+   actions.change   = setting_video_layout_change;
+   actions.read     = setting_video_layout_read;
+   actions.start    = setting_video_layout_start;
+   setting->actions = settings_actions_intern(&actions);
+}
+
+/* The rows take what RetroArch uses; true when one moved */
+static bool setting_video_layout_take(void)
+{
+   video_layout_values_t values;
+   unsigned p;
+   bool moved = false;
+   video_driver_screen_layout_get(&values);
+   for (p = 0; p < VIDEO_LAYOUT_PREF_COUNT; p++)
+      if (video_layout_prefs_take(&setting_video_layout_value, &values, p))
+         moved = true;
+   return moved;
+}
+
+/* Game Screens lists its layout's rows: a layout written elsewhere has it
+ * built again, in place, while the menu shows it. A list already to be
+ * built is left alone: after a dropdown pick it is not the one shown. */
+static void setting_video_layout_relist(void)
+{
+   const char *label          = NULL;
+   struct menu_state *menu_st = menu_state_get_ptr();
+   if (     setting_video_layout_value.layout == menu_st->screen_layout_listed
+         || !(menu_st->flags & MENU_ST_FLAG_ALIVE)
+         || (menu_st->flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH))
+      return;
+   menu_entries_get_last_stack(NULL, &label, NULL, NULL, NULL);
+   if (string_is_equal(label,
+            MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST_STR))
+      menu_st->flags |= MENU_ST_FLAG_PREVENT_POPULATE
+                      | MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+}
+
 static bool setting_video_screen_xr_take(unsigned moved);
 
 void menu_setting_video_screens_shown(void)
@@ -5504,6 +5743,9 @@ void menu_setting_video_screens_shown(void)
    }
    if (setting_video_screen_xr_take(moved) || moved)
       disp_get_ptr()->flags |= GFX_DISP_FLAG_FB_DIRTY;
+   if (setting_video_layout_take())
+      disp_get_ptr()->flags |= GFX_DISP_FLAG_FB_DIRTY;
+   setting_video_layout_relist();
 }
 
 #ifdef HAVE_VIDEO_WINDOWS
@@ -7782,6 +8024,14 @@ static size_t setting_get_string_representation_ozone_menu_color_theme(
    return 0;
 }
 
+static size_t setting_get_string_representation_uint_ozone_layout(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   return setting ? setting_copy_message(*setting->value.target.unsigned_integer
+         ? MENU_ENUM_LABEL_VALUE_OZONE_LAYOUT_CLASSIC
+         : MENU_ENUM_LABEL_VALUE_OZONE_LAYOUT_HOME, s, len) : 0;
+}
+
 static size_t setting_get_string_representation_uint_ozone_header_icon(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -9031,8 +9281,8 @@ static int setting_uint_action_left_custom_vp_width(
    if (!settings || !av_info)
       return -1;
 
-   if (width <= setting->min)
-      width = setting->min;
+   if (width <= setting->aux.range.min)
+      width = setting->aux.range.min;
    else if (settings->bools.video_scale_integer)
    {
       struct retro_game_geometry *geom = (struct retro_game_geometry*)
@@ -9078,8 +9328,8 @@ static int setting_uint_action_left_custom_vp_height(
    if (!settings || !av_info)
       return -1;
 
-   if (height <= setting->min)
-      height = setting->min;
+   if (height <= setting->aux.range.min)
+      height = setting->aux.range.min;
    else if (settings->bools.video_scale_integer)
    {
       struct retro_game_geometry *geom =
@@ -9338,8 +9588,8 @@ static int setting_uint_action_right_custom_vp_width(
    if (!settings || !av_info)
       return -1;
 
-   if (width >= setting->max)
-      width = setting->max;
+   if (width >= setting->aux.range.max)
+      width = setting->aux.range.max;
    else if (settings->bools.video_scale_integer)
    {
       struct retro_game_geometry *geom = (struct retro_game_geometry*)
@@ -9373,8 +9623,8 @@ static int setting_uint_action_right_custom_vp_height(
    if (!av_info)
       return -1;
 
-   if (height >= setting->max)
-      height = setting->max;
+   if (height >= setting->aux.range.max)
+      height = setting->aux.range.max;
    else if (settings->bools.video_scale_integer)
    {
       struct retro_game_geometry *geom = (struct retro_game_geometry*)
@@ -11144,9 +11394,9 @@ static VIDEO_NOINLINE void menu_settings_list_current_add_range(
    if ((*list)[idx].type == ST_FLOAT)
       (*list)[idx].ui_type        = ST_UI_TYPE_FLOAT_SLIDER_AND_SPINBOX;
 
-   (*list)[idx].min               = min;
-   (*list)[idx].step              = step;
-   (*list)[idx].max               = max;
+   (*list)[idx].aux.range.min               = min;
+   (*list)[idx].data.number.step              = step;
+   (*list)[idx].aux.range.max               = max;
    if (enforce_minrange_enable)
       (*list)[idx].flags         |= SD_FLAG_ENFORCE_MINRANGE;
    if (enforce_maxrange_enable)
@@ -11199,6 +11449,8 @@ int menu_action_handle_setting(rarch_setting_t *setting,
       setting_video_screen_inset_read(setting);
    if (setting->actions->read == setting_video_screen_draw_read)
       setting_video_screen_draw_read(setting);
+   if (setting->actions->read == setting_video_layout_read)
+      setting_video_layout_read(setting);
    if (setting->actions->read == setting_video_screen_display_read)
       setting_video_screen_display_read(setting);
 
@@ -11220,7 +11472,7 @@ int menu_action_handle_setting(rarch_setting_t *setting,
             /* Select the source before taking the mutable browser copy. */
             info.path = strdup(settings->paths.path_menu_wallpaper[0] &&
                   string_is_equal(name, MENU_ENUM_LABEL_MENU_WALLPAPER_STR)
-                  ? settings->paths.path_menu_wallpaper : setting->default_value.string);
+                  ? settings->paths.path_menu_wallpaper : setting->data.string);
             info.label         = strdup(name);
             info.type          = type;
             info.directory_ptr = selection;
@@ -11314,34 +11566,45 @@ static bool setting_append_list_video_screen_settings(
       rarch_setting_t **list, rarch_setting_info_t *list_info,
       const char *parent_group);
 
-/* Stage three of the menu memory work: the settings list is no
- * longer kept resident.  menu_setting_new() builds the full list
- * once, learns which builder produces each enum and each name, then
- * frees it; builders are rebuilt on demand into a per-session cache
- * when a lookup first needs them.  Standalone builds were proven
- * byte-identical to in-sequence builds for every builder, so the
- * cache serves exactly the rows the flat list held.  Nothing is
- * evicted within a session: pointers handed out live until menu
- * deinit, the same lifetime the flat list gave them. */
-static uint16_t         settings_lazy_bounds[64];
+/* Players and screens each get independent lookup lists. Reserve
+ * room for three scan blocks per list in the one-byte enum index. */
+#define SETTINGS_LIST_CAPACITY 85
+static uint16_t         settings_lazy_bounds[SETTINGS_LIST_CAPACITY];
+static uint8_t          settings_lazy_shift[SETTINGS_LIST_CAPACITY];
+#ifndef RETROARCH_VALIDATION_DUMPS
+static unsigned         settings_lazy_player_base;
+static unsigned         settings_lazy_player_rows;
+/* All players share the same bind suffixes. A row byte is zero for a
+ * hidden bind, one until built, then the stable row offset plus two. */
+static uint8_t settings_bind_rows[MAX_USERS][RARCH_FIRST_META_KEY];
+#define SETTINGS_BIND_SLOTS 128
+typedef char settings_bind_limit[(RARCH_FIRST_META_KEY < SETTINGS_BIND_SLOTS) ? 1 : -1];
+static uint8_t settings_bind_ids[SETTINGS_BIND_SLOTS];
+static unsigned         settings_lazy_screen_base;
+#ifdef HAVE_NETWORKING
+static unsigned         settings_lazy_netplay_variable_rows;
+#endif
+#endif
 static unsigned         settings_lazy_nbuilders;
-static rarch_setting_t *settings_lazy_lists[64];
-static uint8_t         *settings_lazy_enum2b;    /* 1 + builder + 64 * block, zero if absent */
+static unsigned         settings_lazy_peak;
+static rarch_setting_t *settings_lazy_lists[SETTINGS_LIST_CAPACITY];
+static uint16_t        *settings_lazy_pages;
+static uint8_t         *settings_lazy_enum2b;    /* 1 + list + capacity * block, zero if absent */
 static uint16_t         settings_lazy_enum_base;
 static uint16_t         settings_lazy_enum_count;
-/* The bucket supplies the low hash byte. Each entry holds the
- * remaining 24 bits and a six-bit builder index. After a successful
- * lookup bit 6 marks a row offset in bits 7-15. The stable row name
- * supplies the full hash if the remaining hash bits collide. */
-static uint32_t *settings_lazy_names;
+/* Each name uses one tag byte and one aligned 16-bit slot. The
+ * bucket, tag and uncached slot each supply eight hash bits. The
+ * slot stores code * capacity + list. Codes above 255 cache a row
+ * offset after an exact name match. */
+static uint8_t *settings_lazy_tags;
+static uint16_t *settings_lazy_names;
 static uint16_t *settings_lazy_offsets;
 static rarch_setting_t *settings_lazy_token;
 static rarch_setting_t *settings_lazy_last;
 static rarch_setting_t *settings_lazy_recent[256];
 
-static uint32_t settings_lazy_hash(const char *s)
+static uint32_t settings_lazy_hash_tail(uint32_t h, const char *s)
 {
-   uint32_t h = 5381;
    while (*s)
    {
       uint32_t pair = (uint8_t)*s++;
@@ -11357,11 +11620,22 @@ static uint32_t settings_lazy_hash(const char *s)
    return h ^ (h >> 16);
 }
 
-/* Share the startup and collision paths while allowing the common
- * name lookup to inline the hash loop. */
-static VIDEO_NOINLINE uint32_t settings_lazy_hash_shared(const char *s)
+static uint32_t settings_lazy_hash(const char *s)
 {
-   return settings_lazy_hash(s);
+   return settings_lazy_hash_tail(5381, s);
+}
+
+/* Fold the middle bytes into the tag and slot before dropping eight
+ * bits. The low byte still selects the bucket. */
+static INLINE uint32_t settings_lazy_fingerprint(uint32_t h)
+{
+   return (h ^ (h << 8)) & 0xffff00ffu;
+}
+
+/* Keep the rare collision check out of the hot lookup path. */
+static VIDEO_NOINLINE uint32_t settings_lazy_collision_hash(const char *s)
+{
+   return settings_lazy_fingerprint(settings_lazy_hash(s));
 }
 
 static void settings_lazy_free(void)
@@ -11369,7 +11643,7 @@ static void settings_lazy_free(void)
    unsigned k;
    settings_lazy_last = NULL;
    memset(settings_lazy_recent, 0, sizeof(settings_lazy_recent));
-   for (k = 0; k < 64; k++)
+   for (k = 0; k < ARRAY_SIZE(settings_lazy_lists); k++)
    {
       if (settings_lazy_lists[k])
       {
@@ -11380,70 +11654,130 @@ static void settings_lazy_free(void)
    }
    /* The caller frees the token and its trailing lookup tables. */
    settings_lazy_enum_count = 0;
+   settings_lazy_pages      = NULL;
    settings_lazy_enum2b     = NULL;
+   settings_lazy_tags       = NULL;
    settings_lazy_names      = NULL;
    settings_lazy_offsets    = NULL;
    settings_lazy_token      = NULL;
 }
 
-static rarch_setting_t *settings_lazy_learn(rarch_setting_t *list,
-      const rarch_setting_info_t *info)
+/* Only these lookup keys need to survive the builder that owns the
+ * strings. Preserve builder order so duplicate names and IDs resolve
+ * to the same first row as the full list. */
+typedef struct settings_lazy_key
 {
-   /* Reuse spare capacity after the terminator for the second pass.
-    * A full list still works without any scratch allocation. */
-   uint32_t *hashes = (uint32_t*)(list + info->index);
-   size_t capacity = (info->size - info->index) * sizeof(*list) / sizeof(*hashes);
-   size_t cached = 0;
+   /* Byte fields keep the key five bytes without unaligned loads. */
+   uint8_t id[2];
+   uint8_t bucket;
+   uint8_t code;
+   uint8_t tag;
+} settings_lazy_key_t;
+
+/* msg_hash.h guarantees every real ID fits in 15 bits. */
+#define SETTINGS_KEY_UNNAMED 0x8000u
+
+static INLINE void settings_lazy_key_id(settings_lazy_key_t *key, uint16_t id)
+{
+   memcpy(key->id, &id, sizeof(id));
+}
+
+static INLINE void settings_lazy_key_hash(settings_lazy_key_t *key,
+      unsigned id, uint32_t hash)
+{
+   uint32_t h = settings_lazy_fingerprint(hash);
+   settings_lazy_key_id(key, (uint16_t)id);
+   key->bucket = (uint8_t)h;
+   key->code   = (uint8_t)(h >> 16);
+   key->tag    = (uint8_t)(h >> 24);
+}
+
+/* Empty 32-ID ranges share the first, all-zero page. */
+static INLINE unsigned settings_lazy_slot(unsigned slot)
+{
+   return settings_lazy_pages[slot >> 5] + (slot & 31);
+}
+
+static rarch_setting_t *settings_lazy_learn(settings_lazy_key_t *keys,
+      unsigned count, const unsigned *bounds)
+{
    rarch_setting_t *token;
    uint16_t counts[256] = {0};
-   uint32_t i;
-   unsigned k = 0;
+   unsigned i, k;
+   const settings_lazy_key_t *cursor;
    size_t names = 0;
-   /* Message IDs outside the settings range need no builder slots.
-    * MSG_LAST fits in 16 bits by the check in msg_hash.h. */
+   /* One byte per page in the 15-bit key space. Store its byte
+    * cost directly so repeated IDs in a page need no special case. */
+   uint8_t used[SETTINGS_KEY_UNNAMED / 32] = {0};
+   unsigned pages, bytes = 32;
    unsigned first = MSG_LAST;
    unsigned end   = 0;
 
    settings_lazy_free();
-   for (i = 0; list[i].type != ST_NONE; i++)
+   for (i = count; i-- > 0; )
    {
-      unsigned id = (unsigned)list[i].enum_idx;
-      if (list[i].type > ST_GROUP)
-         continue;
-      if (id != MSG_UNKNOWN && id < MSG_LAST)
+      uint16_t raw;
+      unsigned id;
+      memcpy(&raw, keys[i].id, sizeof(raw));
+      id = raw & ~SETTINGS_KEY_UNNAMED;
+      if (id)
       {
+         used[id >> 5] = 32;
          if (id < first)
             first = id;
-         if (id >= end)
-            end = id + 1;
+         if (id > end)
+            end = id;
       }
-      if (list[i].name && names < UINT16_MAX)
+      if (!(raw & SETTINGS_KEY_UNNAMED))
       {
-         uint32_t h = settings_lazy_hash_shared(list[i].name);
-         if (names < capacity)
-            hashes[names] = h;
-         counts[h & 255]++;
+         if (names == UINT16_MAX)
+         {
+            settings_lazy_key_id(&keys[i], (uint16_t)(raw | SETTINGS_KEY_UNNAMED));
+            continue;
+         }
+         counts[keys[i].bucket]++;
          names++;
       }
    }
    if (!end)
       first = 0;
+   else
+   {
+      first &= ~31u;
+      end++;
+   }
+   pages = (end - first + 31) >> 5;
+   for (i = 0; i < pages; i++)
+      bytes += used[(first >> 5) + i];
 
    /* Count first so each bucket can be filled in list order without
     * moving earlier entries. Only the enum map needs zeroing. */
    token = (rarch_setting_t*)malloc(sizeof(*token) +
-         names * sizeof(uint32_t) + 257 * sizeof(uint16_t) + (end - first));
+         names * (sizeof(uint16_t) + 1) + (257 + pages) * sizeof(uint16_t) + bytes);
    if (!token)
       return NULL;
    memset(token, 0, sizeof(*token));
    token->type         = ST_NONE;
    token->actions      = &settings_actions_none;
-   settings_lazy_names = (uint32_t*)(token + 1);
+   settings_lazy_names = (uint16_t*)(token + 1);
    settings_lazy_offsets = (uint16_t*)(settings_lazy_names + names);
-   settings_lazy_enum2b  = (uint8_t*)(settings_lazy_offsets + 257);
+   settings_lazy_pages   = settings_lazy_offsets + 257;
+   settings_lazy_enum2b  = (uint8_t*)(settings_lazy_pages + pages);
+   settings_lazy_tags = settings_lazy_enum2b + bytes;
    settings_lazy_enum_base  = (uint16_t)first;
    settings_lazy_enum_count = (uint16_t)(end - first);
-   memset(settings_lazy_enum2b, 0, end - first);
+   memset(settings_lazy_enum2b, 0, bytes);
+   bytes = 32;
+   for (i = 0; i < pages; i++)
+   {
+      unsigned page = (first >> 5) + i;
+      settings_lazy_pages[i] = 0;
+      if (used[page])
+      {
+         settings_lazy_pages[i] = (uint16_t)bytes;
+         bytes += 32;
+      }
+   }
    settings_lazy_offsets[0] = 0;
    for (i = 0; i < 256; i++)
    {
@@ -11451,21 +11785,32 @@ static rarch_setting_t *settings_lazy_learn(rarch_setting_t *list,
       counts[i] = settings_lazy_offsets[i];
    }
 
-   for (i = 0; list[i].type != ST_NONE; i++)
+   /* Keys grow backwards. Group boundaries supply the list number
+    * without storing it in every key. First registration still wins. */
+   cursor = keys + count;
+   for (k = 0; k < settings_lazy_nbuilders; k++)
    {
-      unsigned slot = (unsigned)list[i].enum_idx - first;
-      while (k + 1 < settings_lazy_nbuilders && i >= settings_lazy_bounds[k])
-         k++;
-      if (list[i].type > ST_GROUP)
-         continue;
-      if (slot < settings_lazy_enum_count && !settings_lazy_enum2b[slot])
-         settings_lazy_enum2b[slot] = (uint8_t)(k + 1);
-      if (names && list[i].name)
+      const settings_lazy_key_t *stop = keys + (count - bounds[k]);
+      while (cursor > stop)
       {
-         uint32_t h = cached < capacity
-               ? hashes[cached++] : settings_lazy_hash_shared(list[i].name);
-         settings_lazy_names[counts[h & 255]++] = (h & ~255u) | k;
-         names--;
+         const settings_lazy_key_t *key = --cursor;
+         uint16_t raw;
+         unsigned id, slot;
+         memcpy(&raw, key->id, sizeof(raw));
+         id = raw & ~SETTINGS_KEY_UNNAMED;
+         slot = id - first;
+         if (id)
+         {
+            slot = settings_lazy_slot(slot);
+            if (!settings_lazy_enum2b[slot])
+               settings_lazy_enum2b[slot] = (uint8_t)(k + 1);
+         }
+         if (!(raw & SETTINGS_KEY_UNNAMED))
+         {
+            unsigned pos = counts[key->bucket]++;
+            settings_lazy_tags[pos] = key->tag;
+            settings_lazy_names[pos] = (uint16_t)(key->code * SETTINGS_LIST_CAPACITY + k);
+         }
       }
    }
    return token;
@@ -11474,26 +11819,26 @@ static rarch_setting_t *settings_lazy_learn(rarch_setting_t *list,
 static rarch_setting_t *settings_lazy_get(unsigned k);
 
 static VIDEO_NOINLINE rarch_setting_t *settings_lazy_find_name(
-      const char *label, uint32_t h, uint32_t *slot)
+      const char *label, uint32_t h, uint16_t *slot)
 {
-   uint32_t entry = *slot;
-   unsigned builder = entry & 63;
+   unsigned code = *slot / SETTINGS_LIST_CAPACITY;
+   unsigned builder = *slot % SETTINGS_LIST_CAPACITY;
    rarch_setting_t *sl;
    rarch_setting_t *setting;
 
-   if (entry & 0x40)
+   if (code >= 256)
    {
       sl = settings_lazy_lists[builder];
-      setting = sl + ((entry >> 7) & 511);
+      setting = sl + (code - 256);
       if (string_is_equal(label, setting->name))
          return setting;
-      /* Only a full hash collision warrants another list scan. */
-      if (settings_lazy_hash_shared(setting->name) != h)
+      /* Only a matching fingerprint warrants another list scan. */
+      if (settings_lazy_collision_hash(setting->name) != h)
          return NULL;
    }
    else
    {
-      if ((entry >> 8) != (h >> 8))
+      if (code != ((h >> 16) & 255))
          return NULL;
       if (!(sl = settings_lazy_get(builder)))
          return NULL;
@@ -11505,14 +11850,61 @@ static VIDEO_NOINLINE rarch_setting_t *settings_lazy_find_name(
          && setting->name
          && string_is_equal(label, setting->name))
       {
-         if (setting - sl < 512)
-            *slot = (h & 0xffff0000u)
-                  | ((uint32_t)(setting - sl) << 7) | 0x40u | builder;
+         if (setting - sl < UINT16_MAX / SETTINGS_LIST_CAPACITY - 256)
+            *slot = (uint16_t)((setting - sl + 256) * SETTINGS_LIST_CAPACITY + builder);
          return setting;
       }
    }
    return NULL;
 }
+
+#ifndef RETROARCH_VALIDATION_DUMPS
+static VIDEO_NOINLINE rarch_setting_t *settings_find_bind(const char *label)
+{
+   const char *suffix = label + 1;
+   unsigned player = 0, slot;
+   if (*suffix < '1' || *suffix > '9')
+      return NULL;
+   do
+   {
+      player = player * 10 + (*suffix++ - '0');
+      if (player > MAX_USERS)
+         return NULL;
+   } while (*suffix >= '0' && *suffix <= '9');
+   if (*suffix++ != '_')
+      return NULL;
+   slot = settings_lazy_hash(suffix) & (SETTINGS_BIND_SLOTS - 1);
+   while (settings_bind_ids[slot])
+   {
+      unsigned id = settings_bind_ids[slot] - 1;
+      uint8_t *row = &settings_bind_rows[player - 1][id];
+      if (*row > 1)
+      {
+         rarch_setting_t *it = settings_lazy_lists[settings_lazy_player_base + player - 1]
+               + (*row - 2);
+         if (string_is_equal(label, it->name))
+            return it;
+      }
+      else if (*row && string_is_equal(suffix, INPUT_CONFIG_BIND_MAP_GET(id)->base))
+      {
+         rarch_setting_t *sl = settings_lazy_get(settings_lazy_player_base + player - 1);
+         if (!sl)
+            return NULL;
+         if (*row > 1)
+         {
+            sl += *row - 2;
+            return string_is_equal(label, sl->name) ? sl : NULL;
+         }
+         for (; sl->type != ST_NONE; sl++)
+            if (sl->type == ST_BIND && sl->name && string_is_equal(label, sl->name))
+               return sl;
+         return NULL;
+      }
+      slot = (slot + 1) & (SETTINGS_BIND_SLOTS - 1);
+   }
+   return NULL;
+}
+#endif
 
 /**
  * menu_setting_find:
@@ -11524,30 +11916,55 @@ static VIDEO_NOINLINE rarch_setting_t *settings_lazy_find_name(
  **/
 rarch_setting_t *menu_setting_find(const char *label)
 {
+   rarch_setting_t *setting;
    uint32_t h;
    const uint16_t *bucket;
-   uint32_t *entry, *end;
+   unsigned pos, end;
 
    if (!label || !settings_lazy_names)
       return NULL;
 
-   h      = settings_lazy_hash(label);
+#ifndef RETROARCH_VALIDATION_DUMPS
+   if (*label == 'p' && (setting = settings_find_bind(label)))
+      goto found;
+#endif
+   h      = settings_lazy_fingerprint(settings_lazy_hash(label));
    bucket = settings_lazy_offsets + (h & 255);
-   entry  = settings_lazy_names + bucket[0];
-   end    = settings_lazy_names + bucket[1];
-   for (; entry < end; entry++)
+   end    = bucket[1];
+   for (pos = bucket[0]; pos < end; pos++)
    {
-      rarch_setting_t *setting;
-      if ((*entry >> 16) != (h >> 16))
+      if (settings_lazy_tags[pos] != (h >> 24))
          continue;
-      if (!(setting = settings_lazy_find_name(label, h, entry)))
-         continue;
-      if (!setting->short_description || !*setting->short_description)
-         return NULL;
-      if (setting->actions->read)
-         setting->actions->read(setting);
-      return setting;
+      if ((setting = settings_lazy_find_name(label, h, settings_lazy_names + pos)))
+         goto found;
    }
+   return NULL;
+
+found:
+   if (!setting->short_description || !*setting->short_description)
+      return NULL;
+   if (setting->actions->read)
+      setting->actions->read(setting);
+   return setting;
+}
+
+static VIDEO_NOINLINE rarch_setting_t *settings_lazy_scan_enum(
+      enum msg_hash_enums enum_idx, unsigned slot, uint8_t b)
+{
+   rarch_setting_t *setting;
+   unsigned k = (b - 1) % SETTINGS_LIST_CAPACITY;
+   if (!(setting = settings_lazy_get(k)))
+      return NULL;
+
+   /* The builder may just have populated the starting block. */
+   b = (uint8_t)(settings_lazy_enum2b[slot] - 1);
+   setting += (b / SETTINGS_LIST_CAPACITY) << settings_lazy_shift[k];
+   for (; setting->type != ST_NONE; setting++)
+      if (setting->enum_idx == enum_idx && setting->type <= ST_GROUP)
+      {
+         settings_lazy_recent[(unsigned)enum_idx % ARRAY_SIZE(settings_lazy_recent)] = setting;
+         return setting;
+      }
    return NULL;
 }
 
@@ -11561,20 +11978,18 @@ static VIDEO_NOINLINE rarch_setting_t *settings_lazy_find_enum(
 
    if (setting && setting->enum_idx == enum_idx)
       return setting;
-   if (slot >= settings_lazy_enum_count || !(b = settings_lazy_enum2b[slot]))
+   if (slot >= settings_lazy_enum_count)
       return NULL;
-   if (!(setting = settings_lazy_get((b - 1) & 63)))
+   slot = settings_lazy_slot(slot);
+   if (!(b = settings_lazy_enum2b[slot]))
       return NULL;
+   return settings_lazy_scan_enum(enum_idx, slot, b);
+}
 
-   /* The builder may just have populated the starting block. */
-   setting += ((settings_lazy_enum2b[slot] - 1) >> 6) * 32;
-   for (; setting->type != ST_NONE; setting++)
-      if (setting->enum_idx == enum_idx && setting->type <= ST_GROUP)
-      {
-         settings_lazy_recent[bucket] = setting;
-         return setting;
-      }
-   return NULL;
+rarch_setting_t *menu_setting_cached_enum(enum msg_hash_enums id)
+{
+   return settings_lazy_last && settings_lazy_last->enum_idx == id
+         ? settings_lazy_last : NULL;
 }
 
 VIDEO_NOINLINE rarch_setting_t *menu_setting_find_enum(enum msg_hash_enums enum_idx)
@@ -12460,7 +12875,7 @@ static size_t setting_video_screen_repr(rarch_setting_t *setting,
    member = setting_video_screen_xr_member(setting->enum_idx,
          &shown.values.xr, &pref);
    if (member && setting->type == ST_FLOAT)
-      return snprintf(s, len, setting->aux.rounding_fraction,
+      return snprintf(s, len, setting_float_format(setting),
             *(float*)member);
    if (member && setting->type == ST_BOOL)
       return strlcpy(s, msg_hash_to_str(*(bool*)member
@@ -13525,7 +13940,7 @@ static void general_write_handler(rarch_setting_t *setting)
          {
             rarch_setting_t *buffer_size_setting = menu_setting_find_enum(MENU_ENUM_LABEL_REWIND_BUFFER_SIZE);
             if (buffer_size_setting)
-               buffer_size_setting->step = (*setting->value.target.unsigned_integer)*1024*1024;
+               buffer_size_setting->data.number.step = (*setting->value.target.unsigned_integer)*1024*1024;
          }
          break;
       case MENU_ENUM_LABEL_CHEAT_MEMORY_SEARCH_SIZE:
@@ -13535,19 +13950,19 @@ static void general_write_handler(rarch_setting_t *setting)
             if (setting)
             {
                *(setting->value.target.unsigned_integer) = 0;
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
             }
             if ((setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_RUMBLE_VALUE)))
             {
                *setting->value.target.unsigned_integer = 0;
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.working_cheat.memory_search_size);
             }
             if ((setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_ADDRESS_BIT_POSITION)))
             {
                int max_bit_position;
                *setting->value.target.unsigned_integer = 0;
                max_bit_position = cheat_manager_state.working_cheat.memory_search_size<3 ? 255 : 0;
-               setting->max     = max_bit_position;
+               setting->aux.range.max     = max_bit_position;
             }
          }
 #endif
@@ -13559,17 +13974,17 @@ static void general_write_handler(rarch_setting_t *setting)
             if (setting)
             {
                *setting->value.target.unsigned_integer = 0;
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
             }
             if ((setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_SEARCH_EQPLUS)))
             {
                *setting->value.target.unsigned_integer = 0;
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
             }
             if ((setting = menu_setting_find_enum(MENU_ENUM_LABEL_CHEAT_SEARCH_EQMINUS)))
             {
                *setting->value.target.unsigned_integer = 0;
-               setting->max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
+               setting->aux.range.max = cheat_manager_get_state_search_size(cheat_manager_state.search_bit_size);
             }
          }
 #endif
@@ -13868,7 +14283,7 @@ static void savestate_slot_size_change_handler(rarch_setting_t *setting)
 
    slot_last = SETTINGS_SAVESTATE_SLOT_SIZE(settings) - 1;
    if ((slot_setting = menu_setting_find_enum(MENU_ENUM_LABEL_STATE_SLOT)))
-      slot_setting->max = (float)slot_last;
+      slot_setting->aux.range.max = (float)slot_last;
 
    if (     !settings->bools.savestate_auto_index
          && settings->ints.state_slot > slot_last)
@@ -14068,21 +14483,21 @@ static void setting_record_buffer_range(rarch_setting_t *setting)
    driver = recording_driver_find(settings->arrays.record_driver);
    if (recording_is_native_gpu(driver))
    {
-      setting->min = recording_native_buffer_min(driver->ident);
-      setting->max = RECORD_GPU_QUEUE_SLOTS;
-      setting->step = 1;
-      setting->offset_by = (unsigned)setting->min;
-      setting->default_value.unsigned_integer = 4;
+      setting->aux.range.min = recording_native_buffer_min(driver->ident);
+      setting->aux.range.max = RECORD_GPU_QUEUE_SLOTS;
+      setting->data.number.step = 1;
+      setting->detail.offset_by = (unsigned)setting->aux.range.min;
+      setting->data.number.initial.unsigned_integer = 4;
       setting_uint_set(setting, recording_native_buffer_count(driver->ident,
                setting_uint_get(setting)));
    }
    else
    {
-      setting->min = MIN_VIDEO_RECORD_FIFO_FRAMES;
-      setting->max = MAX_VIDEO_RECORD_FIFO_FRAMES;
-      setting->step = 4;
-      setting->offset_by = MIN_VIDEO_RECORD_FIFO_FRAMES;
-      setting->default_value.unsigned_integer = DEFAULT_VIDEO_RECORD_FIFO_FRAMES;
+      setting->aux.range.min = MIN_VIDEO_RECORD_FIFO_FRAMES;
+      setting->aux.range.max = MAX_VIDEO_RECORD_FIFO_FRAMES;
+      setting->data.number.step = 4;
+      setting->detail.offset_by = MIN_VIDEO_RECORD_FIFO_FRAMES;
+      setting->data.number.initial.unsigned_integer = DEFAULT_VIDEO_RECORD_FIFO_FRAMES;
       if (setting_uint_get(setting) < MIN_VIDEO_RECORD_FIFO_FRAMES)
          setting_uint_set(setting, MIN_VIDEO_RECORD_FIFO_FRAMES);
    }
@@ -14390,11 +14805,11 @@ typedef struct setting_desc
    float                       min;
    float                       max;
    float                       step;
-   /* Integer default, resolver index, string/directory capacity or path
+   /* Integer default, float format ID, resolver index, string/directory capacity or path
     * offset (into settings_t or the default/filter string pair). */
    int32_t                     def_i;
    float                       def_f;
-   const char                 *text;          /* float format, string/dir default,
+   const char                 *text;          /* string/dir default,
                                                  or path strings (see below) */
    get_string_representation_t repr;           /* NULL = class default    */
    msg_hash_id_t               name_enum;
@@ -14468,8 +14883,8 @@ typedef char setting_desc_class_fits[(SDESC_ACTION < 8) ? 1 : -1];
      (uint16_t)(cmd), (dflags), 0 }
 #define SDESC_FLOAT_ROW_LV(field, label, value, def, _rounding, sd_flags, dflags, cmd) \
    { (uint32_t)offsetof(settings_t, floats.field), SDESC_FLOAT, 0, \
-     0.0f, 0.0f, 0.0f, 0, (float)(def), \
-     (_rounding), NULL, \
+     0.0f, 0.0f, 0.0f, (_rounding), (float)(def), \
+     NULL, NULL, \
      (msg_hash_id_t)MENU_ENUM_LABEL_##label, (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_##value, (uint16_t)(sd_flags), \
      0, 0, 0, 0, 0, 0, \
      (uint16_t)(cmd), (dflags), 0 }
@@ -14516,8 +14931,8 @@ typedef char setting_desc_class_fits[(SDESC_ACTION < 8) ? 1 : -1];
 
 #define SDESC_FLOAT_ROW(field, label, def, _rounding, sd_flags, dflags, cmd, _min, _max, _step, ok, _repr) \
    { (uint32_t)offsetof(settings_t, floats.field), SDESC_FLOAT, 0, \
-     (float)(_min), (float)(_max), (float)(_step), 0, (float)(def), \
-     (_rounding), (_repr), \
+     (float)(_min), (float)(_max), (float)(_step), (_rounding), (float)(def), \
+     NULL, (_repr), \
      (msg_hash_id_t)MENU_ENUM_LABEL_##label, (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_##label, (uint16_t)(sd_flags), \
      (ok), 0, 0, 0, 0, 0, \
      (uint16_t)(cmd), (dflags), 0 }
@@ -14590,8 +15005,8 @@ typedef char setting_desc_class_fits[(SDESC_ACTION < 8) ? 1 : -1];
 
 #define SDESC_FLOAT_ROW_EX(field, label, def, _rounding, sd_flags, dflags, cmd, _min, _max, _step, ok, _repr, _start, _select, _left, _right, _uitype) \
    { (uint32_t)offsetof(settings_t, floats.field), SDESC_FLOAT, (uint8_t)(_uitype), \
-     (float)(_min), (float)(_max), (float)(_step), 0, (float)(def), \
-     (_rounding), (_repr), \
+     (float)(_min), (float)(_max), (float)(_step), (_rounding), (float)(def), \
+     NULL, (_repr), \
      (msg_hash_id_t)MENU_ENUM_LABEL_##label, (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_##label, (uint16_t)(sd_flags), \
      (ok), (_start), (_select), (_left), (_right), 0, \
      (uint16_t)(cmd), (dflags), 0 }
@@ -14719,6 +15134,65 @@ static const setting_desc_fn_t setting_desc_handlers[] = {
 #undef SDX
 };
 
+/* During indexing builders can borrow static descriptor tables
+ * and defer numbered screens and hotkeys in registration order. */
+enum setting_run_type
+{
+   SETTING_RUN_DESC,
+   SETTING_RUN_HOTKEYS,
+   SETTING_RUN_NUMBERED
+};
+
+struct setting_index_run
+{
+   union
+   {
+      const setting_desc_t *desc;
+      const char *format;
+   } source;
+   enum msg_hash_enums base;
+   unsigned count;
+   int at;
+   enum setting_run_type type;
+};
+
+struct screen_index_run
+{
+   const struct screen_setting_desc *rows;
+   unsigned count;
+   unsigned screens;
+};
+
+struct setting_index
+{
+   struct setting_index_run runs[16];
+   /* HDR displays, screen controls and desktop windows. */
+   struct screen_index_run numbered[3];
+   unsigned count;
+   unsigned total;
+   unsigned numbered_count;
+   unsigned numbered_total;
+};
+
+/* Only the lookup index needs the numbered keys at startup. Defer
+ * the run at its insertion point and build no rows or labels for it. */
+static unsigned settings_numbered_count(rarch_setting_info_t *info,
+      const char *format, enum msg_hash_enums base, unsigned count)
+{
+   struct setting_index *index = info->deferred;
+   struct setting_index_run *run;
+   if (!index || index->count == ARRAY_SIZE(index->runs))
+      return count;
+   run = &index->runs[index->count++];
+   run->type = SETTING_RUN_NUMBERED;
+   run->source.format = format;
+   run->base = base;
+   run->at = info->index;
+   run->count = count;
+   index->total += count;
+   return 0;
+}
+
 static void settings_list_add_desc(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info,
@@ -14730,6 +15204,22 @@ static void settings_list_add_desc(
       const char *parent_group)
 {
    unsigned i;
+
+   /* Small tables and overflow use the normal row builder. */
+   if (list_info->deferred && count >= 3)
+   {
+      struct setting_index *index = list_info->deferred;
+      if (index->count < ARRAY_SIZE(index->runs))
+      {
+         struct setting_index_run *run = &index->runs[index->count++];
+         run->source.desc = desc;
+         run->count     = count;
+         run->type      = SETTING_RUN_DESC;
+         run->at        = list_info->index;
+         index->total  += count;
+         return;
+      }
+   }
 
    for (i = 0; i < count; i++)
    {
@@ -14808,7 +15298,7 @@ static void settings_list_add_desc(
                   d->name_enum,
                   d->short_enum,
                   d->def_f,
-                  d->text,
+                  (uint16_t)d->def_i,
                   group_info,
                   subgroup_info,
                   parent_group,
@@ -14912,7 +15402,7 @@ static void settings_list_add_desc(
          s->actions  = settings_actions_intern(&t);
       }
       if (d->offset_by != 0)
-         (*list)[list_info->index - 1].offset_by = d->offset_by;
+         (*list)[list_info->index - 1].detail.offset_by = d->offset_by;
       if (d->desc_flags & SDESC_FLG_HAS_RANGE)
          menu_settings_list_current_add_range(list, list_info,
                d->min, d->max, d->step,
@@ -15011,7 +15501,10 @@ static bool setting_append_list_input_player_options(
 #ifdef HAVE_LIBNX
       memcpy(split_joycon, MENU_ENUM_LABEL_INPUT_SPLIT_JOYCON_STR, joycon_len);
       split_joycon[joycon_len] = '_';
-      memcpy(split_joycon + joycon_len + 1, player.number, number_len + 1);
+      if (!block)
+         memcpy(split_joycon + joycon_len + 1, "%u", 3);
+      else
+         memcpy(split_joycon + joycon_len + 1, player.number, number_len + 1);
       snprintf(label_split_joycon, sizeof(label_split_joycon),
             "%s %u", msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_SPLIT_JOYCON), user + 1);
 
@@ -15245,6 +15738,8 @@ static bool setting_append_list_input_player_options(
 #endif
    }
 
+   /* The lookup index shares binding suffixes across players. */
+   if (block)
    {
       bool input_descriptor_label_show   = settings->bools.input_descriptor_label_show
             && core_has_set_input_descriptor();
@@ -15278,7 +15773,9 @@ static bool setting_append_list_input_player_options(
 
          /* Compare core pointers only during this build. Borrow the
           * list-owned copy for the same bind, including its axis sign. */
-         if (!desc)
+         if (!labels)
+            cached = 0;
+         else if (!desc)
             cached = labels->fallback[i];
          else
             cached = desc == sys_info->input_desc_btn[0][i]
@@ -15324,7 +15821,7 @@ static bool setting_append_list_input_player_options(
          config_bind_alt(list, list_info, user, map->base, description,
                input_config_bind_def(user, i), prefix, prefix_len,
                block, map->base_size, label_size);
-         if (!cached && (*list)[list_info->index - 1].short_description)
+         if (labels && !cached && (*list)[list_info->index - 1].short_description)
          {
             unsigned offset = list_info->index - labels->start;
             if (offset <= UINT16_MAX)
@@ -15335,7 +15832,7 @@ static bool setting_append_list_input_player_options(
                   labels->first_player[i] = (uint16_t)offset;
             }
          }
-         (*list)[list_info->index - 1].bind_type = i + MENU_SETTINGS_BIND_BEGIN;
+         (*list)[list_info->index - 1].detail.bind_type = i + MENU_SETTINGS_BIND_BEGIN;
       }
    }
 
@@ -15381,17 +15878,32 @@ static void setting_append_list_input_port_options(
    settings_t *settings = remap ? config_get_ptr() : NULL;
    const char *format = remap ? MENU_ENUM_LABEL_INPUT_REMAP_PORT_STR
          : MENU_ENUM_LABEL_INPUT_LIBRETRO_DEVICE_STR;
-   const char *description = msg_hash_to_str(remap
-         ? MENU_ENUM_LABEL_VALUE_INPUT_REMAP_PORT
-         : MENU_ENUM_LABEL_VALUE_INPUT_DEVICE_TYPE);
+   const char *description;
    enum msg_hash_enums base = remap ? MENU_ENUM_LABEL_INPUT_REMAP_PORT
          : MENU_ENUM_LABEL_INPUT_LIBRETRO_DEVICE;
    const setting_actions_t *actions = NULL;
    char truncated[64];
-   unsigned user;
+   unsigned user, count;
 
+   group_info.name    = NULL;
+   subgroup_info.name = NULL;
+   START_GROUP(list, list_info, &group_info,
+         remap ? "Mapped Ports" : "Libretro Device Type", parent_group);
+   parent_group = MENU_ENUM_LABEL_SETTINGS_STR;
+   START_SUB_GROUP(list, list_info, "State", &group_info,
+         &subgroup_info, parent_group);
+
+   count = settings_numbered_count(list_info, format, base, MAX_USERS);
+   if (!count)
+   {
+      GROUP_END();
+      return;
+   }
    memset(&player, 0, sizeof(player));
    player.block = block;
+   description = msg_hash_to_str(remap
+         ? MENU_ENUM_LABEL_VALUE_INPUT_REMAP_PORT
+         : MENU_ENUM_LABEL_VALUE_INPUT_DEVICE_TYPE);
    /* Preserve the previous label limit. Only truncated translations
     * need an owned copy since the original lives in a static table. */
    if (strlen(description) >= sizeof(truncated))
@@ -15402,15 +15914,7 @@ static void setting_append_list_input_port_options(
       player.description_size = sizeof(truncated);
    }
 
-   group_info.name    = NULL;
-   subgroup_info.name = NULL;
-   START_GROUP(list, list_info, &group_info,
-         remap ? "Mapped Ports" : "Libretro Device Type", parent_group);
-   parent_group = MENU_ENUM_LABEL_SETTINGS_STR;
-   START_SUB_GROUP(list, list_info, "State", &group_info,
-         &subgroup_info, parent_group);
-
-   for (user = 0; user < MAX_USERS; user++)
+   for (user = 0; user < count; user++)
    {
       rarch_setting_t *setting;
       setting_number_digits(player.number, sizeof(player.number), user + 1);
@@ -15431,18 +15935,6 @@ static void setting_append_list_input_port_options(
    GROUP_END();
 }
 
-/**
- * config_get_audio_resampler_driver_options:
- *
- * Get an enumerated list of all resampler driver names, separated by '|'.
- *
- * Returns: string listing of all resampler driver names, separated by '|'.
- **/
-static const char* config_get_audio_resampler_driver_options(void)
-{
-   return char_list_new_special(STRING_LIST_AUDIO_RESAMPLER_DRIVERS, NULL);
-}
-
 static int directory_action_start_generic(rarch_setting_t *setting)
 {
    if (!setting)
@@ -15450,7 +15942,7 @@ static int directory_action_start_generic(rarch_setting_t *setting)
 
    if (setting->value.target.string)
       strlcpy(setting->value.target.string,
-            setting->default_value.string,
+            setting->data.string,
             setting->size);
    if (setting->actions->change)
       setting->actions->change(setting);
@@ -15458,19 +15950,7 @@ static int directory_action_start_generic(rarch_setting_t *setting)
    return 0;
 }
 
-/**
- * config_get_menu_driver_options:
- *
- * Get an enumerated list of all menu driver names,
- * separated by '|'.
- *
- * Returns: string listing of all menu driver names,
- * separated by '|'.
- **/
-static const char *config_get_menu_driver_options(void)
-{
-   return char_list_new_special(STRING_LIST_MENU_DRIVERS, NULL);
-}
+
 
 
 /* --- Generated settings descriptor tables -------------------------
@@ -16071,6 +16551,11 @@ static const setting_desc_t audio_dev_desc[] = {
 static const setting_desc_t audio_dsp_desc[] = {
 /* GENERATED: rows come from settings_def_audio_dsp_path.h in order. */
 #include "../settings/settings_def_audio_dsp_path.h"
+};
+
+static const setting_desc_t nfc_tag_desc[] = {
+/* GENERATED: rows come from settings_def_nfc_tag_path.h in order. */
+#include "../settings/settings_def_nfc_tag_path.h"
 };
 
 #ifdef HAVE_WASAPI
@@ -17168,12 +17653,63 @@ static const setting_desc_t smbclient_desc_1[] = {
  * (or, for pure descriptor groups, only def-file rows) and one
  * registry entry. */
 
+static void settings_append_ports(rarch_setting_t **list,
+      rarch_setting_info_t *list_info, const char *parent_group,
+      struct bind_label_block *block)
+{
+   setting_append_list_input_port_options(list, list_info,
+         parent_group, false, block);
+   setting_append_list_input_port_options(list, list_info,
+         parent_group, true, block);
+}
+
+#ifndef RETROARCH_VALIDATION_DUMPS
+static void settings_build_ports(
+      settings_t *settings,
+      rarch_setting_t **list, rarch_setting_info_t *list_info,
+      const char *parent_group)
+{
+   struct bind_label_block block;
+   (void)settings;
+   setting_label_pool_init(&block, *list, list_info);
+   settings_append_ports(list, list_info, parent_group, &block);
+}
+#endif
+
+/* Keep the player label pool local to the list that owns its rows.
+ * Main menu and port lookups need not allocate every player's binds. */
+static void settings_build_players(
+      settings_t *settings,
+      rarch_setting_t **list, rarch_setting_info_t *list_info,
+      const char *parent_group)
+{
+#ifdef RETROARCH_VALIDATION_DUMPS
+   struct bind_label_block block = { NULL, 0, 512 };
+   struct player_bind_labels labels = { 0 };
+   unsigned user;
+   (void)settings;
+   labels.start = list_info->index;
+   for (user = 0; user < MAX_USERS; user++)
+      setting_append_list_input_player_options(list, list_info,
+            parent_group, user, &block, &labels);
+   settings_append_ports(list, list_info, parent_group, &block);
+#else
+   struct bind_label_block block;
+   unsigned player = list_info->instance;
+   (void)settings;
+   setting_label_pool_init(&block, *list, list_info);
+   /* Index one layout with static key formats. Each materialized
+    * player owns its names independently of list creation order. */
+   setting_append_list_input_player_options(list, list_info, parent_group,
+         player ? player - 1 : 0, player ? &block : NULL, NULL);
+#endif
+}
+
 static void settings_build_main_menu(
       settings_t *settings,
       rarch_setting_t **list, rarch_setting_info_t *list_info,
       const char *parent_group)
 {
-   unsigned user;
    rarch_setting_group_info_t group_info;
    rarch_setting_group_info_t subgroup_info;
    group_info.name    = NULL;
@@ -17194,7 +17730,7 @@ static void settings_build_main_menu(
                {
                   if ((*list)[mm_row].enum_idx == MENU_ENUM_LABEL_STATE_SLOT)
                   {
-                     (*list)[mm_row].max = (float)
+                     (*list)[mm_row].aux.range.max = (float)
                         (SETTINGS_SAVESTATE_SLOT_SIZE(settings) - 1);
                      break;
                   }
@@ -17285,7 +17821,8 @@ static void settings_build_main_menu(
 
             ADD_DESC(mm_desc_12);
 #ifdef HAVE_LAKKA
-      SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ADVANCED);
+      if (!list_info->deferred)
+         SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ADVANCED);
 #endif
 
 #ifdef HAVE_BLUETOOTH
@@ -17313,22 +17850,10 @@ static void settings_build_main_menu(
             mm_desc_16 + 1, (unsigned)ARRAY_SIZE(mm_desc_16) - 1,
             &group_info, &subgroup_info, parent_group);
 
-      /* These groups share the lifetime of the main menu settings list.
-       * Use the spare space in each label block across group boundaries. */
-      {
-         struct bind_label_block block = { NULL, 0, 512 };
-         struct player_bind_labels labels = { 0 };
-         labels.start = list_info->index;
-         for (user = 0; user < MAX_USERS; user++)
-            setting_append_list_input_player_options(list, list_info,
-                  parent_group, user, &block, &labels);
-
-         setting_append_list_input_port_options(list, list_info,
-               parent_group, false, &block);
-         setting_append_list_input_port_options(list, list_info,
-               parent_group, true, &block);
-      }
-
+#ifdef RETROARCH_VALIDATION_DUMPS
+      /* Preserve the original hierarchy in the full validation list. */
+      settings_build_players(settings, list, list_info, parent_group);
+#endif
       GROUP_END();
    }
 }
@@ -17341,46 +17866,49 @@ static void settings_build_drivers(
    static const struct driver_row
    {
       const char *(*get_default)(void);
-      const char *(*get_options)(void);
       uint32_t offset;
       uint32_t len;
       msg_hash_id_t name;
       msg_hash_id_t value;
+      enum driver_option_type options;
    } rows[] = {
-#define DRIVER_ROW(field, label, driver) \
-      { config_get_default_##driver, config_get_##driver##_driver_options, \
+#define DRIVER_ROW(field, label, driver, kind) \
+      { config_get_default_##driver, \
         offsetof(settings_t, arrays.field), sizeof(((settings_t*)0)->arrays.field), \
-        MENU_ENUM_LABEL_##label, MENU_ENUM_LABEL_VALUE_##label }
-      DRIVER_ROW(input_driver, INPUT_DRIVER, input),
-      DRIVER_ROW(input_joypad_driver, JOYPAD_DRIVER, joypad),
-      DRIVER_ROW(video_driver, VIDEO_DRIVER, video),
-      DRIVER_ROW(audio_driver, AUDIO_DRIVER, audio),
+        MENU_ENUM_LABEL_##label, MENU_ENUM_LABEL_VALUE_##label, kind }
+      DRIVER_ROW(input_driver, INPUT_DRIVER, input, STRING_LIST_INPUT_DRIVERS),
+      DRIVER_ROW(input_joypad_driver, JOYPAD_DRIVER, joypad, STRING_LIST_INPUT_JOYPAD_DRIVERS),
+      DRIVER_ROW(video_driver, VIDEO_DRIVER, video, STRING_LIST_VIDEO_DRIVERS),
+      DRIVER_ROW(audio_driver, AUDIO_DRIVER, audio, STRING_LIST_AUDIO_DRIVERS),
 #ifdef HAVE_MICROPHONE
-      DRIVER_ROW(microphone_driver, MICROPHONE_DRIVER, microphone),
+      DRIVER_ROW(microphone_driver, MICROPHONE_DRIVER, microphone, STRING_LIST_MICROPHONE_DRIVERS),
 #endif
-      DRIVER_ROW(audio_resampler, AUDIO_RESAMPLER_DRIVER, audio_resampler),
+      DRIVER_ROW(audio_resampler, AUDIO_RESAMPLER_DRIVER, audio_resampler, STRING_LIST_AUDIO_RESAMPLER_DRIVERS),
 #ifdef HAVE_MICROPHONE
-      DRIVER_ROW(microphone_resampler, MICROPHONE_RESAMPLER_DRIVER, audio_resampler),
+      DRIVER_ROW(microphone_resampler, MICROPHONE_RESAMPLER_DRIVER, audio_resampler, STRING_LIST_AUDIO_RESAMPLER_DRIVERS),
 #endif
-      DRIVER_ROW(camera_driver, CAMERA_DRIVER, camera),
+      DRIVER_ROW(camera_driver, CAMERA_DRIVER, camera, STRING_LIST_CAMERA_DRIVERS),
 #ifdef HAVE_BLUETOOTH
-      DRIVER_ROW(bluetooth_driver, BLUETOOTH_DRIVER, bluetooth),
+      DRIVER_ROW(bluetooth_driver, BLUETOOTH_DRIVER, bluetooth, STRING_LIST_BLUETOOTH_DRIVERS),
 #endif
 #ifdef HAVE_WIFI
-      DRIVER_ROW(wifi_driver, WIFI_DRIVER, wifi),
+      DRIVER_ROW(wifi_driver, WIFI_DRIVER, wifi, STRING_LIST_WIFI_DRIVERS),
 #endif
-      DRIVER_ROW(location_driver, LOCATION_DRIVER, location),
-      DRIVER_ROW(menu_driver, MENU_DRIVER, menu),
-      DRIVER_ROW(record_driver, RECORD_DRIVER, record),
-      DRIVER_ROW(midi_driver, MIDI_DRIVER, midi),
+      DRIVER_ROW(location_driver, LOCATION_DRIVER, location, STRING_LIST_LOCATION_DRIVERS),
+      DRIVER_ROW(menu_driver, MENU_DRIVER, menu, STRING_LIST_MENU_DRIVERS),
+      DRIVER_ROW(record_driver, RECORD_DRIVER, record, STRING_LIST_RECORD_DRIVERS),
+      DRIVER_ROW(midi_driver, MIDI_DRIVER, midi, STRING_LIST_MIDI_DRIVERS),
 #ifdef HAVE_COMPANION_WIMP
-      DRIVER_ROW(ui_companion_driver, UI_COMPANION_DRIVER, ui_companion),
+      DRIVER_ROW(ui_companion_driver, UI_COMPANION_DRIVER, ui_companion, STRING_LIST_UI_COMPANION_DRIVERS),
 #endif
 #undef DRIVER_ROW
    };
    rarch_setting_group_info_t group_info;
    rarch_setting_group_info_t subgroup_info;
    unsigned i;
+   size_t options_used = 0;
+   char *options_storage = list_info->label_bytes
+         ? (char*)(*list + list_info->size) : NULL;
    group_info.name    = NULL;
    subgroup_info.name = NULL;
 
@@ -17396,9 +17924,25 @@ static void settings_build_drivers(
    {
       const struct driver_row *row = &rows[i];
       const char *default_value    = row->get_default();
-      const char *values           = row->get_options();
+      const char *values = NULL;
+      bool owned = false;
+      size_t written = 0;
+      if (!list_info->indexing)
+      {
+         if (options_storage && options_used < list_info->label_bytes)
+            values = char_list_special_into(row->options,
+                  options_storage + options_used,
+                  list_info->label_bytes - options_used, &written);
+         if (values)
+            options_used += written;
+         else
+         {
+            values = char_list_new_special(row->options, NULL);
+            owned = true;
+         }
+      }
 
-      CONFIG_STRING_OPTIONS(
+      CONFIG_STRING_OPTIONS_BORROWED(
             list, list_info,
             (char*)settings + row->offset,
             row->len,
@@ -17411,6 +17955,8 @@ static void settings_build_drivers(
             parent_group,
             general_write_handler,
             general_read_handler);
+      if (owned)
+         SETTINGS_DATA_LIST_CURRENT_ADD_FREE_FLAGS(list, list_info, SD_FREE_FLAG_VALUES);
       SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_IS_DRIVER);
       {
          rarch_setting_t *entry = &(*list)[list_info->index - 1];
@@ -17733,23 +18279,41 @@ static void settings_build_cloud_sync(
 
             ADD_DESC(cs_desc_0);
 
-      CONFIG_STRING_OPTIONS(
-            list, list_info,
-            settings->arrays.cloud_sync_driver,
-            sizeof(settings->arrays.cloud_sync_driver),
-            MENU_ENUM_LABEL_CLOUD_SYNC_DRIVER,
-            MENU_ENUM_LABEL_VALUE_CLOUD_SYNC_DRIVER,
-            "null",
-            config_get_cloud_sync_driver_options(),
-            &group_info,
-            &subgroup_info,
-            parent_group,
-            general_write_handler,
-            general_read_handler);
-      SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_IS_DRIVER);
-      setting_direction_actions(&(*list)[list_info->index - 1],
-            setting_string_action_left_driver, setting_string_action_right_driver,
-            setting_action_ok_uint, NULL);
+      {
+         const char *values = NULL;
+         bool owned = false;
+         if (!list_info->indexing)
+         {
+            if (list_info->label_bytes)
+               values = char_list_special_into(STRING_LIST_CLOUD_SYNC_DRIVERS,
+                     (char*)(*list + list_info->size), list_info->label_bytes, NULL);
+            if (!values)
+            {
+               values = config_get_cloud_sync_driver_options();
+               owned = true;
+            }
+         }
+
+         CONFIG_STRING_OPTIONS_BORROWED(
+               list, list_info,
+               settings->arrays.cloud_sync_driver,
+               sizeof(settings->arrays.cloud_sync_driver),
+               MENU_ENUM_LABEL_CLOUD_SYNC_DRIVER,
+               MENU_ENUM_LABEL_VALUE_CLOUD_SYNC_DRIVER,
+               "null",
+               values,
+               &group_info,
+               &subgroup_info,
+               parent_group,
+               general_write_handler,
+               general_read_handler);
+         if (owned)
+            SETTINGS_DATA_LIST_CURRENT_ADD_FREE_FLAGS(list, list_info, SD_FREE_FLAG_VALUES);
+         SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_IS_DRIVER);
+         setting_direction_actions(&(*list)[list_info->index - 1],
+               setting_string_action_left_driver, setting_string_action_right_driver,
+               setting_action_ok_uint, NULL);
+      }
 
             ADD_DESC(cs_desc_1);
 
@@ -17805,7 +18369,7 @@ static void settings_build_rewind(
             row->name                = msg_hash_to_str(row->enum_idx);
             row->short_description   = msg_hash_to_str(row->enum_value_idx);
             row->value.target.sizet  = &settings->sizes.rewind_buffer_size;
-            row->default_value.sizet = DEFAULT_REWIND_BUFFER_SIZE;
+            row->data.number.initial.sizet = DEFAULT_REWIND_BUFFER_SIZE;
             row->actions             = &actions;
             menu_settings_list_current_add_range(list, list_info,
                   1024 * 1024, 1024 * 1024 * 1024,
@@ -18292,6 +18856,52 @@ static VIDEO_NOINLINE void setting_format_screen_labels(
    setting_format_numbered_label(pair, msg_hash_to_str(title), screen + 1);
 }
 
+struct screen_setting_desc
+{
+   const char *name;
+   enum msg_hash_enums row;
+   enum msg_hash_enums label;
+};
+
+/* Return the exclusive screen limit. The full dump walks every
+ * screen, the index borrows descriptors and a lazy list builds one. */
+static unsigned settings_screen_count(rarch_setting_info_t *info,
+      const struct screen_setting_desc *rows, unsigned count, unsigned screens)
+{
+#ifdef RETROARCH_VALIDATION_DUMPS
+   (void)info;
+   (void)rows;
+   (void)count;
+   return screens;
+#else
+   struct setting_index *index = info->deferred;
+   struct screen_index_run *run;
+   if (!index)
+      return info->instance <= screens ? info->instance : 0;
+   run = &index->numbered[index->numbered_count++];
+   run->rows = rows;
+   run->count = count;
+   run->screens = screens;
+   index->numbered_total += count * screens;
+   return 0;
+#endif
+}
+
+/* Stereo 3D's and Game Screens' rows, the layout ones bound */
+static void setting_append_list_video_stereo(
+      settings_t *settings,
+      rarch_setting_t **list, rarch_setting_info_t *list_info,
+      rarch_setting_group_info_t *group_info,
+      rarch_setting_group_info_t *subgroup_info,
+      const char *parent_group)
+{
+   int i = list_info->index;
+   settings_list_add_desc(list, list_info, settings, stereo_desc,
+         ARRAY_SIZE(stereo_desc), group_info, subgroup_info, parent_group);
+   for (; i < list_info->index; i++)
+      setting_video_layout_bind(&(*list)[i]);
+}
+
 /* Each screen's Display, then its Corner, Size and Opacity, then its
  * Shader, Filter and Integer Scale */
 static void setting_append_list_video_screen_display(
@@ -18300,12 +18910,7 @@ static void setting_append_list_video_screen_display(
       rarch_setting_group_info_t *subgroup_info,
       const char *parent_group)
 {
-   static const struct
-   {
-      const char *name;
-      enum msg_hash_enums row;
-      enum msg_hash_enums label;
-   } rows[] = {
+   static const struct screen_setting_desc rows[] = {
       { MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_STR,
         MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY,
         MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_DISPLAY },
@@ -18335,7 +18940,10 @@ static void setting_append_list_video_screen_display(
    const setting_actions_t *draw    = NULL;
    const setting_actions_t *shader  = NULL;
    unsigned screen;
-   for (screen = 0; screen < RETRO_VIDEO_VIEWS_MAX; screen++)
+   unsigned count = settings_screen_count(list_info, rows,
+         ARRAY_SIZE(rows), RETRO_VIDEO_VIEWS_MAX);
+   for (screen = list_info->instance ? list_info->instance - 1 : 0;
+         screen < count; screen++)
    {
       char number[16];
       struct screen_setting_labels *pair = list_info->screen_labels;
@@ -18453,12 +19061,7 @@ static void setting_append_list_video_screen_windows(
       const char *parent_group)
 {
 #ifndef VIDEO_WINDOWS_PLACED
-   static const struct
-   {
-      const char *name;
-      enum msg_hash_enums row;
-      enum msg_hash_enums label;
-   } rows[] = {
+   static const struct screen_setting_desc rows[] = {
       { MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_STR,
         MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS,
         MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS },
@@ -18482,7 +19085,10 @@ static void setting_append_list_video_screen_windows(
    const setting_actions_t *size       = NULL;
    const setting_actions_t *position   = NULL;
    unsigned screen;
-   for (screen = 0; screen < RETRO_VIDEO_VIEWS_MAX; screen++)
+   unsigned count = settings_screen_count(list_info, rows,
+         ARRAY_SIZE(rows), RETRO_VIDEO_VIEWS_MAX);
+   for (screen = list_info->instance ? list_info->instance - 1 : 0;
+         screen < count; screen++)
    {
       unsigned r;
       char number[16];
@@ -18552,6 +19158,8 @@ static void setting_append_list_video_screen_windows(
    }
 #endif
 
+   if (list_info->instance)
+      return;
    CONFIG_STRING(
          list, list_info,
          settings->arrays.video_menu_display,
@@ -18572,15 +19180,12 @@ static void setting_append_list_video_screen_windows(
          setting_string_action_ok_video_screen_display, setting_get_string_representation_video_screen_display);
 }
 
-/* A display's page rows, on the display its page was opened for, then
- * Video > HDR's row for each display */
-static void setting_append_list_video_hdr_displays(
+static void setting_append_video_hdr_controls(
       rarch_setting_t **list, rarch_setting_info_t *list_info,
       rarch_setting_group_info_t *group_info,
       rarch_setting_group_info_t *subgroup_info,
       const char *parent_group)
 {
-   unsigned i;
    CONFIG_UINT(
          list, list_info,
          &setting_video_hdr_display_values[0],
@@ -18628,22 +19233,61 @@ static void setting_append_list_video_hdr_displays(
    menu_settings_list_current_add_range(list, list_info,
          0, 1000, 10, true, true);
    SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_hdr_display_nits)
+}
 
-   for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+/* A display's page rows, on the display its page was opened for, then
+ * Video > HDR's row for each display */
+static void setting_append_list_video_hdr_displays(
+      rarch_setting_t **list, rarch_setting_info_t *list_info,
+      rarch_setting_group_info_t *group_info,
+      rarch_setting_group_info_t *subgroup_info,
+      const char *parent_group)
+{
+   static const struct screen_setting_desc hdr = {
+      MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_STR,
+      MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS,
+      MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_SETTINGS
+   };
+   unsigned count;
+   unsigned i;
+   if (!list_info->instance)
+      setting_append_video_hdr_controls(list, list_info,
+            group_info, subgroup_info, parent_group);
+   count = settings_screen_count(list_info, &hdr, 1, VIDEO_HDR_DISPLAYS_MAX);
+   for (i = list_info->instance ? list_info->instance - 1 : 0; i < count; i++)
    {
       struct screen_setting_labels *pair = list_info->screen_labels;
       char number[16];
       setting_number_digits(number, sizeof(number), i + 1);
-      setting_format_screen_labels(pair,
-            MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_STR,
-            MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_SETTINGS, number, i);
+      setting_format_screen_labels(pair, hdr.name, hdr.label, number, i);
       CONFIG_ACTION_ALT(list, list_info, pair->name, pair->label,
             group_info, subgroup_info, parent_group);
       (*list)[list_info->index - 1].index_offset = i;
       MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
-            (enum msg_hash_enums)
-            (MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS + i));
+            (enum msg_hash_enums)(hdr.row + i));
    }
+}
+#endif
+
+#ifndef RETROARCH_VALIDATION_DUMPS
+static void settings_build_screen(rarch_setting_t **list,
+      rarch_setting_info_t *info)
+{
+   struct screen_setting_labels labels = {0};
+   rarch_setting_group_info_t group = { NULL };
+   rarch_setting_group_info_t subgroup = { NULL };
+   const char *parent = MENU_ENUM_LABEL_SETTINGS_STR;
+   setting_label_pool_init(&labels.block, *list, info);
+   info->screen_labels = &labels;
+#ifdef HAVE_VIDEO_WINDOWS
+   setting_append_list_video_hdr_displays(list, info, &group, &subgroup, parent);
+#endif
+   setting_append_list_video_screen_display(list, info, &group, &subgroup, parent);
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+   setting_append_list_video_screen_windows(config_get_ptr(), list, info,
+         &group, &subgroup, parent);
+#endif
+   info->screen_labels = NULL;
 }
 #endif
 
@@ -18652,7 +19296,9 @@ static void settings_build_video(
       rarch_setting_t **list, rarch_setting_info_t *list_info,
       const char *parent_group)
 {
+#ifdef RETROARCH_VALIDATION_DUMPS
    struct screen_setting_labels screen_labels;
+#endif
    rarch_setting_group_info_t group_info;
    rarch_setting_group_info_t subgroup_info;
    group_info.name    = NULL;
@@ -18791,7 +19437,7 @@ static void settings_build_video(
                   MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_POLLED,
                   MENU_ENUM_LABEL_VALUE_VIDEO_REFRESH_RATE_POLLED,
                   actual_refresh_rate,
-                  "%.3f Hz",
+                  SETTING_FMT_HZ,
                   &group_info,
                   &subgroup_info,
                   parent_group,
@@ -18914,13 +19560,15 @@ static void settings_build_video(
 
          END_SUB_GROUP(list, list_info, parent_group);
 
-         /* Generated HDR and screen rows share the lifetime of the video list. */
+#ifdef RETROARCH_VALIDATION_DUMPS
+         /* Full validation lists share one label pool across displays. */
          screen_labels.block.next = NULL;
          screen_labels.block.remaining = 0;
          screen_labels.block.block_size = 512;
          screen_labels.name = NULL;
          screen_labels.label = NULL;
          list_info->screen_labels = &screen_labels;
+#endif
          if ((video_driver_get_disp_flags() & VIDEO_FLAG_HDR_SUPPORT))
          {
             START_SUB_GROUP(list, list_info, "HDR", &group_info, &subgroup_info, parent_group);
@@ -18981,7 +19629,8 @@ static void settings_build_video(
 
          START_SUB_GROUP(list, list_info, "Stereo 3D & Screens", &group_info, &subgroup_info, parent_group);
 
-         ADD_DESC(stereo_desc);
+         setting_append_list_video_stereo(settings, list, list_info,
+               &group_info, &subgroup_info, parent_group);
          setting_append_list_video_screen_display(list, list_info,
                &group_info, &subgroup_info, parent_group);
 #ifdef HAVE_VIDEO_WINDOWS
@@ -19120,8 +19769,6 @@ static void settings_build_video(
 
    }
 }
-
-
 
 static void settings_build_audio(
       settings_t *settings,
@@ -19372,7 +20019,7 @@ static void settings_build_input(
             SETTINGS_ACTION_SET(read, &(*list)[list_info->index - 1], &general_read_handler)
             SETTINGS_ACTION_SET(change, &(*list)[list_info->index - 1], &general_write_handler)
             SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_android_physical_keyboard)
-            (*list)[list_info->index - 1].default_value.string      = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE);
+            (*list)[list_info->index - 1].data.string      = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE);
          }
       }
 
@@ -19464,7 +20111,7 @@ static void settings_build_input(
                   general_read_handler);
             setting_ok_repr_actions(&(*list)[list_info->index - 1],
                   setting_action_ok_uint, setting_get_string_representation_max_users);
-            (*list)[list_info->index - 1].offset_by = 1;
+            (*list)[list_info->index - 1].detail.offset_by = 1;
             menu_settings_list_current_add_range(list, list_info, 1, 100, 1, true, true);
 #endif
 #ifdef HAVE_SDL3
@@ -19537,12 +20184,19 @@ static void settings_build_input(
 
             ADD_DESC(inp_desc_13);
 
+         if (settings_numbered_count(list_info, NULL,
+                  MENU_ENUM_LABEL_INPUT_USER_1_BINDS, MAX_USERS))
          {
             unsigned user;
+            struct screen_setting_labels pair;
             char binds_label[NAME_MAX_LENGTH];
             const char *val_input_user_binds =
                   msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_USER_BINDS);
 
+            pair.name = NULL;
+            pair.label = NULL;
+            setting_label_pool_init(&pair.block, *list, list_info);
+            list_info->screen_labels = &pair;
             for (user = 0; user < MAX_USERS; user++)
             {
                snprintf(binds_label, sizeof(binds_label),
@@ -19563,6 +20217,7 @@ static void settings_build_input(
                MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
                      (enum msg_hash_enums)(MENU_ENUM_LABEL_INPUT_USER_1_BINDS + user));
             }
+            list_info->screen_labels = NULL;
          }
 
          GROUP_END();
@@ -19618,7 +20273,7 @@ static void settings_build_recording(
             update_streaming_url_write_handler,
             general_read_handler);
          SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-         (*list)[list_info->index - 1].offset_by = 1;
+         (*list)[list_info->index - 1].detail.offset_by = 1;
          menu_settings_list_current_add_range(list, list_info, 1, 65536, 1, true, true);
 
 
@@ -19676,6 +20331,19 @@ static void settings_build_input_hotkey(
          START_SUB_GROUP(list, list_info, "State", &group_info, &subgroup_info,
                parent_group);
 
+         /* The bind map already owns the names needed by the index. */
+         if (list_info->deferred)
+         {
+            struct setting_index *index = list_info->deferred;
+            struct setting_index_run *run = &index->runs[index->count++];
+            run->type = SETTING_RUN_HOTKEYS;
+            run->at   = list_info->index;
+            index->total += RARCH_BIND_LIST_END - RARCH_FIRST_META_KEY;
+#ifndef HAVE_COMPANION_WIMP
+            index->total--;
+#endif
+         }
+         else
          for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
          {
             const struct input_bind_map *map = INPUT_CONFIG_BIND_MAP_GET(i);
@@ -19693,7 +20361,7 @@ static void settings_build_input_hotkey(
                   input_config_bind_def(0, i),
                   NULL, 0, NULL, 0, 0);
             (*list)[list_info->index - 1].ui_type        = ST_UI_TYPE_BIND_BUTTON;
-            (*list)[list_info->index - 1].bind_type      = i + MENU_SETTINGS_BIND_BEGIN;
+            (*list)[list_info->index - 1].detail.bind_type      = i + MENU_SETTINGS_BIND_BEGIN;
             MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
                   (enum msg_hash_enums)(MENU_ENUM_LABEL_INPUT_HOTKEY_BIND_BEGIN + i));
          }
@@ -19836,7 +20504,7 @@ ADD_DESC(frame_throttli_desc_2);
             general_read_handler);
       (*list)[list_info->index - 1].ui_type   = ST_UI_TYPE_UINT_COMBOBOX;
       SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-      (*list)[list_info->index - 1].offset_by = 1;
+      (*list)[list_info->index - 1].detail.offset_by = 1;
       SETTINGS_ACTION_SET(change, &(*list)[list_info->index - 1], runahead_change_handler)
       menu_settings_list_current_add_range(list, list_info, 1, MAX_RUNAHEAD_FRAMES, 1, true, true);
 #endif
@@ -19905,10 +20573,7 @@ static void settings_build_onscreen_notifications(
 }
 
 #ifdef HAVE_OVERLAY
-/* Start on an overlay preset row: back to what a fresh configuration
- * has, which on mobile is the bundled gamepad (or keyboard), as touch
- * devices have no other controls, and elsewhere no overlay. The row's
- * default string is where its file browser opens, not a preset. */
+/* Reset to the built-in gamepad. Only mobile bundles an OSK preset. */
 static int setting_overlay_preset_action_start(rarch_setting_t *setting)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
@@ -19919,9 +20584,9 @@ static int setting_overlay_preset_action_start(rarch_setting_t *setting)
    if (!setting || !setting->value.target.string)
       return -1;
    setting->value.target.string[0] = '\0';
-#ifdef RARCH_MOBILE
    if (setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_PRESET)
       strlcpy(setting->value.target.string, OVERLAY_V2_BUILTIN_PATH, setting->size);
+#ifdef RARCH_MOBILE
    else if (*settings->paths.directory_overlay)
       fill_pathname_join_special(setting->value.target.string,
             settings->paths.directory_overlay, FILE_PATH_DEFAULT_OSK_OVERLAY,
@@ -20028,8 +20693,6 @@ static void settings_build_osk_overlay(
    }
 }
 
-
-
 static void settings_build_menu(
       settings_t *settings,
       rarch_setting_t **list, rarch_setting_info_t *list_info,
@@ -20123,15 +20786,19 @@ static void settings_build_menu(
             || string_is_equal(settings->arrays.menu_driver, "ozone"))
       {
             ADD_DESC(menu_desc_12);
+         /* Only materialized lists need action overrides. */
+         if (!list_info->deferred)
+         {
 #ifdef RARCH_MOBILE
-         /* We don't want mobile users being able to switch this off. */
-         setting_direction_actions(&(*list)[list_info->index - 1],
-               NULL, NULL,
-               NULL, NULL);
-         SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], NULL)
+            /* We don't want mobile users being able to switch this off. */
+            setting_direction_actions(&(*list)[list_info->index - 1],
+                  NULL, NULL,
+                  NULL, NULL);
+            SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], NULL)
 #else
-         setting_bool_refresh_actions(&(*list)[list_info->index - 1]);
+            setting_bool_refresh_actions(&(*list)[list_info->index - 1]);
 #endif
+         }
       }
 
       if (string_is_equal(settings->arrays.menu_driver, "xmb"))
@@ -20361,8 +21028,8 @@ static void settings_build_menu(
                general_write_handler,
                general_read_handler);
          SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-         (*list)[list_info->index - 1].offset_by = 30;
-         menu_settings_list_current_add_range(list, list_info, (*list)[list_info->index - 1].offset_by, 100, 1, true, true);
+         (*list)[list_info->index - 1].detail.offset_by = 30;
+         menu_settings_list_current_add_range(list, list_info, (*list)[list_info->index - 1].detail.offset_by, 100, 1, true, true);
       }
 
       if (     memcmp(settings->arrays.menu_driver, "glui", 5) == 0
@@ -20383,8 +21050,6 @@ static void settings_build_menu(
       GROUP_END();
    }
 }
-
-
 
 static void settings_build_power_management(
       settings_t *settings,
@@ -20790,7 +21455,7 @@ static void settings_build_cheevos_appearance(
          MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_PADDING_H,
          MENU_ENUM_LABEL_VALUE_CHEEVOS_APPEARANCE_PADDING_H,
          DEFAULT_CHEEVOS_APPEARANCE_PADDING_H,
-         "%.2f",
+         SETTING_FMT_2,
          &group_info,
          &subgroup_info,
          parent_group,
@@ -20805,7 +21470,7 @@ static void settings_build_cheevos_appearance(
          MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_PADDING_V,
          MENU_ENUM_LABEL_VALUE_CHEEVOS_APPEARANCE_PADDING_V,
          DEFAULT_CHEEVOS_APPEARANCE_PADDING_V,
-         "%.2f",
+         SETTING_FMT_2,
          &group_info,
          &subgroup_info,
          parent_group,
@@ -20944,8 +21609,8 @@ static void settings_build_core_updater(
                   general_read_handler);
             (*list)[list_info->index - 1].ui_type   = ST_UI_TYPE_UINT_COMBOBOX;
             SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-            (*list)[list_info->index - 1].offset_by = 1;
-            menu_settings_list_current_add_range(list, list_info, (*list)[list_info->index - 1].offset_by, 500, 1, true, true);
+            (*list)[list_info->index - 1].detail.offset_by = 1;
+            menu_settings_list_current_add_range(list, list_info, (*list)[list_info->index - 1].detail.offset_by, 500, 1, true, true);
       }
 #endif
 #endif
@@ -20996,7 +21661,7 @@ static void settings_build_netplay(
 
       {
 #if defined(HAVE_NETWORKING)
-         unsigned user;
+         unsigned user, devices;
          const char *dev_req_format = msg_hash_to_str(
                MENU_ENUM_LABEL_VALUE_NETPLAY_REQUEST_DEVICE_I);
          /* The internal key ends in %u. Only the display text is translated. */
@@ -21065,15 +21730,17 @@ static void settings_build_netplay(
 
             ADD_DESC(np_desc_4);
 
-         pair.block.next = NULL;
-         pair.block.remaining = 0;
-         /* Smaller batches than player bindings, with only two short
-          * strings per user. Limit slack in the final block. */
+         /* Keep the common case in the same allocation as the rows.
+          * Long translations can still use separate owned blocks. */
+         setting_label_pool_init(&pair.block, *list, list_info);
          pair.block.block_size = 384;
          list_info->screen_labels = &pair;
          memcpy(pair.scratch, MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICE_I_STR,
                dev_prefix_len);
-         for (user = 0; user < MAX_USERS; user++)
+         devices = settings_numbered_count(list_info,
+               MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICE_I_STR,
+               MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICE_1, MAX_USERS);
+         for (user = 0; user < devices; user++)
          {
             setting_network_labels(&pair, dev_prefix_len, dev_req_format, user + 1);
             /* Descriptor holdout: dynamic runtime label through the ALT macro. */
@@ -21121,7 +21788,7 @@ static void settings_build_netplay(
                NULL,
                NULL);
          SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-         (*list)[list_info->index - 1].offset_by = 1;
+         (*list)[list_info->index - 1].detail.offset_by = 1;
          menu_settings_list_current_add_range(list, list_info, 0, 65535, 1, true, true);
          SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
          SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ADVANCED);
@@ -21140,7 +21807,7 @@ static void settings_build_netplay(
                NULL,
                NULL);
          SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_uint)
-         (*list)[list_info->index - 1].offset_by = 1;
+         (*list)[list_info->index - 1].detail.offset_by = 1;
          menu_settings_list_current_add_range(list, list_info, 0, 65535, 1, true, true);
          SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
          SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ADVANCED);
@@ -21157,6 +21824,9 @@ static void settings_build_netplay(
             list_info->screen_labels = &pair;
             memcpy(pair.scratch, MENU_ENUM_LABEL_NETWORK_REMOTE_ENABLE_STR, base_len);
             memcpy(pair.scratch + base_len, "_user_p", sizeof("_user_p") - 1);
+            max_users = settings_numbered_count(list_info,
+                  MENU_ENUM_LABEL_NETWORK_REMOTE_ENABLE_STR,
+                  MENU_ENUM_LABEL_NETWORK_REMOTE_USER_1_ENABLE, max_users);
             for (user = 0; user < max_users; user++)
             {
                setting_network_labels(&pair, prefix_len, val_network_remote_enable,
@@ -21646,6 +22316,7 @@ static void settings_build_directory(
       START_SUB_GROUP(list, list_info, "State", &group_info, &subgroup_info, parent_group);
 
                      ADD_DESC(dir_desc_0);
+                     ADD_DESC(nfc_tag_desc);
       if (string_is_not_equal(settings->arrays.record_driver, "null"))
       {
          /* Descriptor holdout: value target outside settings_t. */
@@ -22197,6 +22868,10 @@ static bool setting_append_list_video_screen_settings(
 #define SETTINGS_BUILDER(fn) { fn, NULL, 0, MSG_UNKNOWN, MSG_UNKNOWN, MSG_UNKNOWN }
 static const settings_build_entry_t settings_build_registry[] = {
    SETTINGS_BUILDER(settings_build_main_menu),
+#ifndef RETROARCH_VALIDATION_DUMPS
+   SETTINGS_BUILDER(settings_build_players),
+   SETTINGS_BUILDER(settings_build_ports),
+#endif
    SETTINGS_BUILDER(settings_build_drivers),
    SETTINGS_BUILDER(settings_build_core),
    SETTINGS_BUILDER(settings_build_configuration),
@@ -22328,6 +23003,12 @@ static const settings_build_entry_t settings_build_registry[] = {
 };
 #undef SETTINGS_BUILDER
 
+/* The video list is followed by one list per numbered screen. */
+typedef char settings_builder_count_check[
+      ARRAY_SIZE(settings_build_registry) + MAX_USERS - 1
+      + RETRO_VIDEO_VIEWS_MAX <= SETTINGS_LIST_CAPACITY
+      && SETTINGS_LIST_CAPACITY * 3 <= UINT8_MAX ? 1 : -1];
+
 static void setting_append_list(settings_t *settings, unsigned index,
       rarch_setting_t **list, rarch_setting_info_t *list_info,
       const char *parent_group)
@@ -22339,15 +23020,10 @@ static void setting_append_list(settings_t *settings, unsigned index,
       settings_build_desc_group(entry, settings, list, list_info, parent_group);
 }
 
-void menu_setting_free(rarch_setting_t *setting)
+static void menu_setting_free_rows(rarch_setting_t *setting,
+      const rarch_setting_t *end)
 {
-   if (!setting)
-      return;
-
-   if (setting == settings_lazy_token)
-      settings_lazy_free();
-
-   for (; setting->type != ST_NONE; setting++)
+   for (; setting != end && setting->type != ST_NONE; setting++)
    {
       unsigned flags = setting->free_flags;
       if (!(flags & (SD_FREE_FLAG_VALUES | SD_FREE_FLAG_NAME | SD_FREE_FLAG_SHORT)))
@@ -22371,6 +23047,15 @@ void menu_setting_free(rarch_setting_t *setting)
    }
 }
 
+void menu_setting_free(rarch_setting_t *setting)
+{
+   if (!setting)
+      return;
+   if (setting == settings_lazy_token)
+      settings_lazy_free();
+   menu_setting_free_rows(setting, NULL);
+}
+
 #define MENU_SETTING_INITIALIZE(list, _pos) \
 { \
    unsigned pos                                   = _pos; \
@@ -22380,28 +23065,71 @@ void menu_setting_free(rarch_setting_t *setting)
    (*&list)[pos].enum_value_idx                   = MSG_UNKNOWN; \
    (*&list)[pos].type                             = ST_NONE; \
    (*&list)[pos].index_offset                     = 0; \
-   (*&list)[pos].offset_by                        = 0; \
-   (*&list)[pos].bind_type                        = 0; \
+   (*&list)[pos].detail.offset_by                        = 0; \
+   (*&list)[pos].detail.bind_type                        = 0; \
    (*&list)[pos].size                             = 0; \
-   (*&list)[pos].step                             = 0.0f; \
+   (*&list)[pos].data.number.step                             = 0.0f; \
    (*&list)[pos].flags                            = 0; \
    (*&list)[pos].free_flags                       = 0; \
-   (*&list)[pos].min                              = 0.0; \
-   (*&list)[pos].max                              = 0.0; \
-   (*&list)[pos].aux.rounding_fraction                = NULL; \
+   (*&list)[pos].aux.range.min                              = 0.0; \
+   (*&list)[pos].aux.range.max                              = 0.0; \
+   (*&list)[pos].aux.values                       = NULL; \
    (*&list)[pos].name                             = NULL; \
    (*&list)[pos].short_description                = NULL; \
    (*&list)[pos].actions                          = &settings_actions_none; \
-   (*&list)[pos].default_value.fraction           = 0.0f; \
+   (*&list)[pos].data.number.initial.fraction           = 0.0f; \
    (*&list)[pos].value.target.fraction            = NULL; \
    (*&list)[pos].cmd_trigger_idx                  = CMD_EVENT_NONE; \
 }
+
+#ifndef RETROARCH_VALIDATION_DUMPS
+#ifdef HAVE_NETWORKING
+/* These rows depend on settings that can change after the index was built. */
+static unsigned settings_netplay_variable_rows(const settings_t *settings)
+{
+   unsigned rows = 0;
+#ifdef HAVE_NETWORK_CMD
+   rows = settings->uints.input_max_users;
+   if (rows > MAX_USERS)
+      rows = MAX_USERS;
+#endif
+#ifdef HAVE_SMBCLIENT
+   if (settings->bools.settings_show_smb_client)
+      rows += ARRAY_SIZE(np_desc_0);
+#endif
+   (void)settings;
+   return rows;
+}
+#endif
+
+/* Only hidden binds vary after indexing. Count them against the live
+ * descriptors before taking pointers into the allocation. */
+static unsigned settings_player_row_count(const settings_t *settings,
+      unsigned user)
+{
+   unsigned rows = settings_lazy_player_rows;
+   if (settings->bools.input_descriptor_hide_unbound
+         && settings->bools.input_descriptor_label_show
+         && core_has_set_input_descriptor())
+   {
+      const rarch_system_info_t *sys = &runloop_state_get_ptr()->system;
+      unsigned i;
+      for (i = 0; i < RARCH_LIGHTGUN_BIND_LIST_END; i++)
+         if (string_is_empty(sys->input_desc_btn[user][i]))
+            rows--;
+   }
+   return rows;
+}
+#endif
 
 static rarch_setting_t *settings_lazy_get(unsigned k)
 {
    rarch_setting_t *sl;
    rarch_setting_info_t li = {0};
-   unsigned start;
+   unsigned start, builder = k;
+#ifndef RETROARCH_VALIDATION_DUMPS
+   bool screen;
+#endif
 
    if (k >= settings_lazy_nbuilders)
       return NULL;
@@ -22414,39 +23142,116 @@ static rarch_setting_t *settings_lazy_get(unsigned k)
    li.index = 0;
    li.size  = settings_lazy_bounds[k] >= start
          ? settings_lazy_bounds[k] - start + 1 : 32;
-   if (!(sl = (rarch_setting_t*)malloc(li.size * sizeof(*sl))))
+#ifndef RETROARCH_VALIDATION_DUMPS
+   /* Only lists with a known final row count can own inline labels.
+    * Budget for the common translated screen labels and numbered keys.
+    * Two-digit player numbers add one byte per generated name. */
+   screen = k >= settings_lazy_screen_base
+         && k < settings_lazy_screen_base + RETRO_VIDEO_VIEWS_MAX;
+   if (screen)
+   {
+      li.instance = k - settings_lazy_screen_base + 1;
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+      li.label_bytes = 640;
+#else
+      li.label_bytes = 384;
+#endif
+   }
+   else if (k >= settings_lazy_player_base
+         && k < settings_lazy_player_base + MAX_USERS)
+   {
+      builder = settings_lazy_player_base;
+      li.instance = k - builder + 1;
+      li.size = settings_player_row_count(config_get_ptr(), li.instance - 1) + 1;
+      li.label_bytes = li.instance < 10 ? 800 : 864;
+   }
+   else
+   {
+      if (k >= settings_lazy_screen_base)
+         builder -= RETRO_VIDEO_VIEWS_MAX;
+      if (k >= settings_lazy_player_base)
+         builder -= MAX_USERS - 1;
+      if (settings_build_registry[builder].build == settings_build_ports)
+         li.label_bytes = 784;
+      else if (settings_build_registry[builder].build == settings_build_input)
+         li.label_bytes = MAX_USERS * 48;
+      else if (settings_build_registry[builder].build == settings_build_drivers)
+         li.label_bytes = 512;
+#ifdef HAVE_NETWORKING
+      else if (settings_build_registry[builder].build == settings_build_netplay)
+      {
+         unsigned rows = settings_netplay_variable_rows(config_get_ptr());
+         if (rows > settings_lazy_netplay_variable_rows)
+            li.size += rows - settings_lazy_netplay_variable_rows;
+         li.label_bytes = MAX_USERS * 72;
+      }
+#endif
+#ifdef HAVE_CLOUDSYNC
+      else if (settings_build_registry[builder].build == settings_build_cloud_sync)
+         li.label_bytes = 64;
+#endif
+   }
+#endif
+   sl = (rarch_setting_t*)malloc(li.size * sizeof(*sl) + li.label_bytes);
+   if (!sl && li.label_bytes)
+   {
+      li.label_bytes = 0;
+      sl = (rarch_setting_t*)malloc(li.size * sizeof(*sl));
+   }
+   if (!sl)
       return NULL;
-
-   setting_append_list(config_get_ptr(), k, &sl, &li, MENU_ENUM_LABEL_MAIN_MENU_STR);
+#ifndef RETROARCH_VALIDATION_DUMPS
+   if (screen)
+      settings_build_screen(&sl, &li);
+   else
+#endif
+      setting_append_list(config_get_ptr(), builder, &sl, &li, MENU_ENUM_LABEL_MAIN_MENU_STR);
    if (li.index == li.size && !SETTINGS_LIST_APPEND_internal(&sl, &li))
    {
+      menu_setting_free_rows(sl, sl + li.index);
       free(sl);
       return NULL;
    }
    MENU_SETTING_INITIALIZE(sl, li.index);
    li.index++;
-   if (li.index < li.size)
+   if (!li.label_bytes && li.index < li.size)
    {
       rarch_setting_t *trimmed = (rarch_setting_t*)realloc(sl,
             li.index * sizeof(*sl));
       if (trimmed)
          sl = trimmed;
    }
-   /* Learn offsets from the actual rows, which can differ from the
-    * startup list. Walk backwards so the first of any twins wins.
-    * Builder 63 cannot encode block three without wrapping to zero. */
-   if (li.index > 33 && k < 63)
+   /* Three scan blocks per list fit in the one-byte enum map.
+    * Walk backwards so the first of any twins wins. */
+   if (li.index > 5)
    {
       size_t i = li.index - 1;
+      unsigned shift = 2;
+      while (((i - 1) >> shift) >= 3)
+         shift++;
+      settings_lazy_shift[k] = (uint8_t)shift;
       while (i)
       {
          unsigned slot;
          i--;
+#ifndef RETROARCH_VALIDATION_DUMPS
+         if (sl[i].type == ST_BIND && k - settings_lazy_player_base < MAX_USERS
+               && sl[i].name && i <= UINT8_MAX - 2)
+         {
+            unsigned id = sl[i].detail.bind_type - MENU_SETTINGS_BIND_BEGIN;
+            uint8_t *rows = settings_bind_rows[k - settings_lazy_player_base];
+            if (id < RARCH_FIRST_META_KEY && rows[id])
+               rows[id] = (uint8_t)(i + 2);
+         }
+#endif
          slot = (unsigned)sl[i].enum_idx - settings_lazy_enum_base;
-         if (sl[i].type <= ST_GROUP && slot < settings_lazy_enum_count
-               && ((settings_lazy_enum2b[slot] - 1u) & 63) == k)
+         if (sl[i].type > ST_GROUP || slot >= settings_lazy_enum_count)
+            continue;
+         slot = settings_lazy_slot(slot);
+         if (settings_lazy_enum2b[slot]
+               && (settings_lazy_enum2b[slot] - 1u) % SETTINGS_LIST_CAPACITY == k)
             settings_lazy_enum2b[slot] = (uint8_t)(k + 1 +
-                  ((i < 96 ? i / 32 : 3) << 6));
+                  ((i >> shift) * SETTINGS_LIST_CAPACITY));
       }
    }
    settings_lazy_lists[k] = sl;
@@ -22993,6 +23798,7 @@ static const settings_desc_table_t settings_desc_registry[] = {
 #endif
 #endif
    { dir_desc_0, (uint16_t)ARRAY_SIZE(dir_desc_0) },
+   { nfc_tag_desc, (uint16_t)ARRAY_SIZE(nfc_tag_desc) },
    { dir_desc_1, (uint16_t)ARRAY_SIZE(dir_desc_1) },
    { dir_desc_2, (uint16_t)ARRAY_SIZE(dir_desc_2) },
    { privacy_desc_0, (uint16_t)ARRAY_SIZE(privacy_desc_0) },
@@ -23029,41 +23835,373 @@ static const setting_desc_t *settings_master_find(enum msg_hash_enums e)
 }
 #endif /* RETROARCH_VALIDATION_DUMPS */
 
-static rarch_setting_t *menu_setting_new_internal(rarch_setting_info_t *list_info)
+static INLINE void settings_lazy_key_init(settings_lazy_key_t *key,
+      unsigned id, const char *name)
+{
+   if (id >= MSG_LAST)
+      id = MSG_UNKNOWN;
+   if (name)
+      settings_lazy_key_hash(key, id, settings_lazy_hash(name));
+   else
+      settings_lazy_key_id(key, (uint16_t)(id | SETTINGS_KEY_UNNAMED));
+}
+
+#ifndef RETROARCH_VALIDATION_DUMPS
+/* Player and screen key formats have one %u and fit the 64-byte label slot.
+ * Once the number is consumed, resume the ordinary hash at the next
+ * pair boundary. */
+static uint32_t settings_numbered_hash(const char *format, const char *number)
+{
+   uint32_t h = 5381;
+   while (*number)
+   {
+      unsigned pair = 0;
+      unsigned i;
+      for (i = 0; i < 2; i++)
+      {
+         unsigned c;
+         if (format[0] == '%' && format[1] == 'u')
+         {
+            c = (uint8_t)*number++;
+            if (!*number)
+               format += 2;
+         }
+         else if (*format)
+            c = (uint8_t)*format++;
+         else
+            break;
+         pair = (pair << 8) | c;
+      }
+      if (!i)
+         break;
+      h = h * 2654435761u + pair;
+   }
+   return settings_lazy_hash_tail(h, format);
+}
+
+static settings_lazy_key_t *settings_index_desc(settings_lazy_key_t *keys,
+      const setting_desc_t *desc, unsigned count)
+{
+   unsigned j;
+   for (j = 0; j < count; j++)
+   {
+      enum msg_hash_enums id = (enum msg_hash_enums)desc[j].name_enum;
+      settings_lazy_key_init(--keys, id, msg_hash_to_str(id));
+   }
+   return keys;
+}
+
+static settings_lazy_key_t *settings_index_run(settings_lazy_key_t *keys,
+      const struct setting_index_run *run)
+{
+   unsigned r;
+   if (run->type == SETTING_RUN_HOTKEYS)
+   {
+      for (r = RARCH_FIRST_META_KEY; r < RARCH_BIND_LIST_END; r++)
+      {
+#ifndef HAVE_COMPANION_WIMP
+         if (r == RARCH_UI_COMPANION_TOGGLE)
+            continue;
+#endif
+         settings_lazy_key_init(--keys,
+               (enum msg_hash_enums)(MENU_ENUM_LABEL_INPUT_HOTKEY_BIND_BEGIN + r),
+               INPUT_CONFIG_BIND_MAP_GET(r)->base);
+      }
+      return keys;
+   }
+   if (run->type == SETTING_RUN_NUMBERED)
+   {
+      const char *format = run->source.format;
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORK_CMD)
+      /* This key alone supplies a bare prefix instead of a %u format. */
+      char remote[sizeof(MENU_ENUM_LABEL_NETWORK_REMOTE_ENABLE_STR)
+            + sizeof("_user_p%u") - 1];
+      if (run->base == MENU_ENUM_LABEL_NETWORK_REMOTE_USER_1_ENABLE)
+      {
+         size_t len = sizeof(MENU_ENUM_LABEL_NETWORK_REMOTE_ENABLE_STR) - 1;
+         memcpy(remote, format, len);
+         memcpy(remote + len, "_user_p%u", sizeof("_user_p%u"));
+         format = remote;
+      }
+#endif
+      /* Input bind keys have consecutive enums with individual names. */
+      if (!format)
+      {
+         for (r = 0; r < run->count; r++)
+            settings_lazy_key_init(--keys, run->base + r,
+                  msg_hash_to_str(run->base + r));
+         return keys;
+      }
+      for (r = 0; r < run->count; r++)
+      {
+         char number[16];
+         setting_number_digits(number, sizeof(number), r + 1);
+         settings_lazy_key_hash(--keys, run->base + r,
+               settings_numbered_hash(format, number));
+      }
+      return keys;
+   }
+   return settings_index_desc(keys, run->source.desc, run->count);
+}
+
+/* Index each screen in the same order used to build its list. */
+static settings_lazy_key_t *settings_index_screen(settings_lazy_key_t *keys,
+      const struct setting_index *index, unsigned screen)
 {
    unsigned i;
-   settings_t *settings                 = config_get_ptr();
-   const char *root                     = NULL;
-   rarch_setting_t **list_ptr           = NULL;
-   rarch_setting_t *list                = (rarch_setting_t*)
-      malloc(list_info->size * sizeof(*list));
-
-   if (!list)
-      return NULL;
-
-   root                                 = MENU_ENUM_LABEL_MAIN_MENU_STR;
-
-   /* Each append writes a complete setting. Only the terminator
-    * needs separate initialization. */
-   for (i = 0; i < ARRAY_SIZE(settings_build_registry); i++)
+   char number[16];
+   setting_number_digits(number, sizeof(number), screen + 1);
+   for (i = 0; i < index->numbered_count; i++)
    {
-      setting_append_list(settings, i, &list, list_info, root);
-      settings_lazy_bounds[i] = (uint16_t)list_info->index;
+      const struct screen_index_run *run = &index->numbered[i];
+      unsigned r;
+      if (screen >= run->screens)
+         continue;
+      for (r = 0; r < run->count; r++)
+         settings_lazy_key_hash(--keys, run->rows[r].row + screen,
+               settings_numbered_hash(run->rows[r].name, number));
    }
-   settings_lazy_nbuilders = (unsigned)ARRAY_SIZE(settings_build_registry);
+   return keys;
+}
 
-   list_ptr = &list;
-
-   if (!SETTINGS_LIST_APPEND(list_ptr, list_info))
+/* Index the static suffixes once, independent of player number. */
+static void settings_index_binds(void)
+{
+   unsigned i;
+   memset(settings_bind_ids, 0, sizeof(settings_bind_ids));
+   for (i = 0; i < RARCH_FIRST_META_KEY; i++)
    {
-      free(list);
-      return NULL;
+      unsigned slot = settings_lazy_hash(INPUT_CONFIG_BIND_MAP_GET(i)->base) & (SETTINGS_BIND_SLOTS - 1);
+      while (settings_bind_ids[slot])
+         slot = (slot + 1) & (SETTINGS_BIND_SLOTS - 1);
+      settings_bind_ids[slot] = (uint8_t)(i + 1);
    }
+}
 
-   MENU_SETTING_INITIALIZE(list, list_info->index);
-   list_info->index++;
+static settings_lazy_key_t *settings_index_players(settings_lazy_key_t *keys,
+      const settings_t *settings, const rarch_setting_t *rows, int span,
+      unsigned *total, const settings_lazy_key_t *end, unsigned *bounds)
+{
+   unsigned user;
+   bool hide = settings->bools.input_descriptor_hide_unbound
+         && settings->bools.input_descriptor_label_show
+         && core_has_set_input_descriptor();
+   settings_index_binds();
+   memset(settings_bind_rows, 1, sizeof(settings_bind_rows));
+   for (user = 0; user < MAX_USERS; user++)
+   {
+      int j;
+      char number[sizeof(((struct player_setting_labels*)0)->number)];
+      setting_number_digits(number, sizeof(number), user + 1);
+      settings_lazy_key_init(--keys, MSG_UNKNOWN,
+            msg_hash_to_str((enum msg_hash_enums)
+               (MENU_ENUM_LABEL_INPUT_USER_1_BINDS + user)));
+      for (j = 1; j < span; j++)
+      {
+         const rarch_setting_t *item = rows + j;
+         unsigned id;
+         if (item->type > ST_GROUP)
+            continue;
+         id = item->enum_idx ? item->enum_idx + user : MSG_UNKNOWN;
+         if (item->name)
+            settings_lazy_key_hash(--keys, id, settings_numbered_hash(item->name, number));
+         else
+            settings_lazy_key_id(--keys, (uint16_t)(id | SETTINGS_KEY_UNNAMED));
+      }
+      *total += span + RARCH_FIRST_META_KEY;
+      if (hide)
+      {
+         const rarch_system_info_t *sys = &runloop_state_get_ptr()->system;
+         for (j = 0; j < RARCH_LIGHTGUN_BIND_LIST_END; j++)
+            if (string_is_empty(sys->input_desc_btn[user][j]))
+            {
+               settings_bind_rows[user][j] = 0;
+               (*total)--;
+            }
+      }
+      bounds[user] = (unsigned)(end - keys);
+      settings_lazy_bounds[settings_lazy_player_base + user] = (uint16_t)*total;
+   }
+   return keys;
+}
+#endif
 
-   return list;
+static rarch_setting_t *menu_setting_new_internal(rarch_setting_t **list)
+{
+   rarch_setting_info_t info = {0, 80, NULL, 0, NULL, 0, false, 0};
+   settings_t *settings = config_get_ptr();
+   settings_lazy_key_t *keys = NULL;
+   unsigned count = 0, total = 0;
+   unsigned k, peak = settings_lazy_peak;
+   /* One boundary per lazy list, including each player. */
+   unsigned bounds[SETTINGS_LIST_CAPACITY];
+   unsigned lists = 0;
+   rarch_setting_t *token = NULL;
+#ifndef RETROARCH_VALIDATION_DUMPS
+   struct setting_index deferred;
+   info.indexing = true;
+#ifdef HAVE_NETWORKING
+   settings_lazy_netplay_variable_rows = settings_netplay_variable_rows(settings);
+#endif
+#endif
+
+   /* Rows grow from the front and compact keys from the back. Reuse
+    * the peak of their combined live storage on subsequent builds.
+    * Start with room for a typical main menu and its deferred keys. */
+   if (settings_lazy_peak > 32)
+      info.size = settings_lazy_peak;
+   *list = (rarch_setting_t*)malloc(info.size * sizeof(**list));
+   if (!*list && info.size > 32)
+   {
+      info.size = 32;
+      *list = (rarch_setting_t*)malloc(info.size * sizeof(**list));
+   }
+   if (!*list)
+      goto error;
+
+   for (k = 0; k < ARRAY_SIZE(settings_build_registry); k++)
+   {
+      int i = info.index;
+      settings_lazy_key_t *end;
+      unsigned rows;
+#ifndef RETROARCH_VALIDATION_DUMPS
+      const settings_build_entry_t *group = &settings_build_registry[k];
+      unsigned run = 0;
+      deferred.count = deferred.total = 0;
+      deferred.numbered_count = deferred.numbered_total = 0;
+      info.deferred = (group->build == settings_build_video
+            || group->build == settings_build_ports
+            || group->build == settings_build_main_menu
+            || group->build == settings_build_input
+            || group->build == settings_build_input_hotkey
+            || group->build == settings_build_menu
+            || group->build == settings_build_directory
+            || group->build == settings_build_netplay
+            || group->build == settings_build_user_interface)
+            ? &deferred : NULL;
+
+      /* Descriptor groups retain their title and end marker. */
+      if (!group->build)
+         rows = group->count + 2;
+      else
+#endif
+      {
+         setting_append_list(settings, k, list, &info, MENU_ENUM_LABEL_MAIN_MENU_STR);
+         rows = info.index - i;
+#ifndef RETROARCH_VALIDATION_DUMPS
+         rows += deferred.total;
+         if (group->build == settings_build_players)
+            rows = MAX_USERS * info.index;
+#endif
+      }
+      /* Leave the active builder intact until all its names have been
+       * hashed. Reserve one key per possible row, including deferred ones. */
+      {
+         unsigned slots, needed;
+         unsigned capacity = count + rows;
+#ifndef RETROARCH_VALIDATION_DUMPS
+         capacity += deferred.numbered_total;
+#endif
+         slots = (capacity * sizeof(*keys) + sizeof(**list) - 1)
+               / sizeof(**list);
+         /* Leave one row for the validation list terminator. */
+         needed = info.index + slots + 1;
+         if (needed > peak)
+            peak = needed;
+         while (needed > info.size + info.reserved)
+            if (!SETTINGS_LIST_APPEND_internal(list, &info))
+            {
+               menu_setting_free_rows(*list, *list + info.index);
+               goto error;
+            }
+         info.size += info.reserved;
+         end = (settings_lazy_key_t*)(*list + info.size);
+         keys = end - count;
+         info.reserved = slots;
+         info.size -= slots;
+      }
+#ifndef RETROARCH_VALIDATION_DUMPS
+      if (group->build == settings_build_players)
+      {
+         settings_lazy_player_base = lists;
+         settings_lazy_player_rows = info.index + RARCH_FIRST_META_KEY;
+         keys = settings_index_players(keys, settings, *list, info.index,
+               &total, end, bounds + lists);
+         lists += MAX_USERS;
+         count = (unsigned)(end - keys);
+         menu_setting_free_rows(*list, *list + info.index);
+         info.index = 0;
+         continue;
+      }
+#endif
+      total += rows;
+#ifndef RETROARCH_VALIDATION_DUMPS
+      if (!group->build)
+      {
+         settings_lazy_key_init(--keys, group->idx_label,
+               msg_hash_to_str((enum msg_hash_enums)group->value_label));
+         keys = settings_index_desc(keys, group->rows, group->count);
+         count = (unsigned)(end - keys);
+         bounds[lists] = count;
+         settings_lazy_bounds[lists++] = (uint16_t)total;
+         continue;
+      }
+#endif
+      for (; i < info.index; i++)
+      {
+         const rarch_setting_t *row = *list + i;
+#ifndef RETROARCH_VALIDATION_DUMPS
+         /* Adjacent deferred runs share an insertion point. */
+         while (run < deferred.count && i == deferred.runs[run].at)
+            keys = settings_index_run(keys, &deferred.runs[run++]);
+#endif
+         if (row->type <= ST_GROUP)
+            settings_lazy_key_init(--keys, row->enum_idx, row->name);
+      }
+#ifndef RETROARCH_VALIDATION_DUMPS
+      /* Names may share a block. Release only after the entire group
+       * has been hashed, then reuse the rows for the next builder. */
+      menu_setting_free_rows(*list, *list + info.index);
+      info.index = 0;
+#endif
+      count = (unsigned)(end - keys);
+      bounds[lists] = count;
+      settings_lazy_bounds[lists++] = (uint16_t)total;
+#ifndef RETROARCH_VALIDATION_DUMPS
+      if (group->build == settings_build_video)
+      {
+         unsigned screen;
+         settings_lazy_screen_base = lists;
+         for (screen = 0; screen < RETRO_VIDEO_VIEWS_MAX; screen++)
+         {
+            const settings_lazy_key_t *start = keys;
+            keys = settings_index_screen(keys, &deferred, screen);
+            total += (unsigned)(start - keys);
+            count = (unsigned)(end - keys);
+            bounds[lists] = count;
+            settings_lazy_bounds[lists++] = (uint16_t)total;
+         }
+      }
+#endif
+   }
+   settings_lazy_nbuilders = lists;
+   settings_lazy_peak = peak;
+   token = settings_lazy_learn(keys, count, bounds);
+#ifdef RETROARCH_VALIDATION_DUMPS
+   {
+      rarch_setting_t *full = *list;
+      MENU_SETTING_INITIALIZE(full, info.index);
+   }
+#else
+   free(*list);
+   *list = NULL;
+#endif
+   return token;
+
+error:
+   free(*list);
+   *list = NULL;
+   return NULL;
 }
 
 /**
@@ -23169,30 +24307,30 @@ static void menu_setting_validation_dump(rarch_setting_t *list)
       {
          case ST_BOOL:
             snprintf(dflt, sizeof(dflt), "%d",
-                  s->default_value.boolean ? 1 : 0);
+                  s->data.number.initial.boolean ? 1 : 0);
             break;
          case ST_INT:
             snprintf(dflt, sizeof(dflt), "%d",
-                  s->default_value.integer);
+                  s->data.number.initial.integer);
             break;
          case ST_UINT:
             snprintf(dflt, sizeof(dflt), "%u",
-                  s->default_value.unsigned_integer);
+                  s->data.number.initial.unsigned_integer);
             break;
          case ST_SIZE:
             snprintf(dflt, sizeof(dflt), "%u",
-                  (unsigned)s->default_value.sizet);
+                  (unsigned)s->data.number.initial.sizet);
             break;
          case ST_FLOAT:
             snprintf(dflt, sizeof(dflt), "%.6g",
-                  s->default_value.fraction);
+                  s->data.number.initial.fraction);
             break;
          case ST_PATH:
          case ST_DIR:
          case ST_STRING:
          case ST_STRING_OPTIONS:
             snprintf(dflt, sizeof(dflt), "%s",
-                  s->default_value.string ? s->default_value.string : "");
+                  s->data.string ? s->data.string : "");
             break;
          default:
             break;
@@ -23221,20 +24359,20 @@ static void menu_setting_validation_dump(rarch_setting_t *list)
             (int)s->enum_value_idx,
             (unsigned)s->flags,
             (unsigned)s->free_flags,
-            (double)s->min,
-            (double)s->max,
-            (double)s->step,
-            (int)s->offset_by,
+            (double)((s->type >= ST_BOOL && s->type <= ST_FLOAT) ? s->aux.range.min : 0.0f),
+            (double)((s->type >= ST_BOOL && s->type <= ST_FLOAT) ? s->aux.range.max : 0.0f),
+            (double)((s->flags & SD_FLAG_HAS_RANGE) ? s->data.number.step : 0.0f),
+            (int)(s->type == ST_BIND || s->type == ST_FLOAT ? 0 : s->detail.offset_by),
             (int)s->ui_type,
             (int)s->browser_selection_type,
             (int)s->cmd_trigger_idx,
             (unsigned)s->size,
             dflt,
-            (s->type == ST_FLOAT && s->aux.rounding_fraction)
-                  ? s->aux.rounding_fraction : "",
+            (s->type == ST_FLOAT && setting_float_format(s))
+                  ? setting_float_format(s) : "",
             ok_tag, left_tag, rght_tag, strt_tag, sel_tag,
             s->short_description ? s->short_description : "",
-            (s->type != ST_FLOAT && s->aux.values)
+            ((s->type == ST_ACTION || (s->type >= ST_PATH && s->type <= ST_STRING_OPTIONS)) && s->aux.values)
                   ? s->aux.values : "",
             repr);
    }
@@ -23246,20 +24384,14 @@ static void menu_setting_validation_dump(rarch_setting_t *list)
 rarch_setting_t *menu_setting_new(void)
 {
    rarch_setting_t *list           = NULL;
-   rarch_setting_t *token          = NULL;
-   rarch_setting_info_t list_info = {0, 32, NULL};
+   rarch_setting_t *token          = menu_setting_new_internal(&list);
 
-   list = menu_setting_new_internal(&list_info);
-
-   if (!list)
+   if (!token)
+   {
+      menu_setting_free(list);
+      free(list);
       return NULL;
-
-   /* Learn which builder owns each enum and name, then let the full
-    * list go; builders rebuild on demand into the session cache.
-    * The dumps run while the full list is still alive - the
-    * displaylist dump resolves its settings through the cache and so
-    * validates the lazy path against the full build every run. */
-   token = settings_lazy_learn(list, &list_info);
+   }
 
 #if defined(RETROARCH_VALIDATION_DUMPS)
    /* Descriptor-index referee: for every enum-bearing entry the
@@ -23338,15 +24470,17 @@ rarch_setting_t *menu_setting_new(void)
             if (mm_tgt <= 3)
                fprintf(stderr, "REFEREE target: %s\n", e->name);
          }
-         if (memcmp(&one->default_value, &e->default_value,
-               sizeof(one->default_value)))
+         if (memcmp(&one->data, &e->data,
+               sizeof(one->data)))
          {
             mm_def++; diff = true;
             if (mm_def <= 3)
                fprintf(stderr, "REFEREE default: %s\n", e->name);
          }
-         if (one->min != e->min || one->max != e->max
-               || one->step != e->step)
+         if (((one->type >= ST_BOOL && one->type <= ST_FLOAT)
+               && (one->aux.range.min != e->aux.range.min
+               || one->aux.range.max != e->aux.range.max))
+               || ((one->flags & SD_FLAG_HAS_RANGE) && one->data.number.step != e->data.number.step))
          {
             mm_rng++; diff = true;
             if (mm_rng <= 20)
@@ -23411,10 +24545,9 @@ rarch_setting_t *menu_setting_new(void)
    }
    menu_setting_validation_dump(list);
    menu_displaylist_validation_dump(list);
-#endif
-
    menu_setting_free(list);
    free(list);
+#endif
 
    /* The caller owns this terminator and the tables following it. */
    settings_lazy_token = token;

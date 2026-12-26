@@ -14,6 +14,7 @@
 
 #include "../../../configuration.h"
 #include "../../../tasks/tasks_internal.h"
+#include "../../../tasks/task_file_transfer.h"
 
 void RARCH_LOG(const char *fmt, ...)
 {
@@ -85,7 +86,8 @@ void *task_push_webdav_stat(const char *url, bool head,
    /* The caller owns this until the task completes; nothing here does,
     * so release it now and keep the harness leak-clean under ASan. */
    free(user_data);
-   return NULL;
+   /* started, or the driver would free it too */
+   return &webdav_stub_stat_calls;
 }
 
 void *task_push_webdav_mkdir(const char *url, bool suppress,
@@ -104,6 +106,18 @@ void *task_push_webdav_put_stream(const char *url,
    (void)url; (void)source; (void)rewind; (void)source_data; (void)len;
    (void)suppress; (void)headers; (void)cb; (void)user_data;
    unreachable("task_push_webdav_put_stream");
+   return NULL;
+}
+
+void *task_push_http_transfer_with_content(const char *url,
+      const char *method, const void *content, size_t content_len,
+      const char *content_type, bool mute, bool headers_accept_err,
+      const char *headers, retro_task_callback_t cb, void *user_data)
+{
+   (void)content; (void)content_len; (void)content_type; (void)mute;
+   (void)headers_accept_err;
+   (void)url; (void)method; (void)headers; (void)cb; (void)user_data;
+   unreachable("task_push_http_transfer_with_content");
    return NULL;
 }
 
@@ -127,8 +141,10 @@ void *task_push_http_transfer_with_headers(const char *url, bool mute,
 
 void *task_push_http_download_staged_file(const char *url,
       const char *path, bool mute, const char *title, const char *headers,
+      task_http_tap_t tap, void *tap_data,
       retro_task_callback_t cb, void *user_data)
 {
+   (void)tap; (void)tap_data;
    (void)url; (void)path; (void)mute; (void)title; (void)headers;
    (void)cb; (void)user_data;
    unreachable("task_push_http_download_staged_file");
@@ -153,4 +169,11 @@ void *task_push_webdav_copy(const char *url, const char *dest,
    (void)user_data;
    unreachable("task_push_webdav_copy");
    return NULL;
+}
+
+/* The server is gone, by the driver's word */
+unsigned stub_silences;
+void cloud_sync_silent(void)
+{
+   stub_silences++;
 }

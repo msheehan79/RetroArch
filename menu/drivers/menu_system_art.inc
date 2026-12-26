@@ -1936,6 +1936,7 @@ void menu_tiles_media_icon(const char *path, struct texture_image *image)
    image->pixels = p;
    image->width = image->height = MENU_ART_SIZE;
    image->supports_rgba = rgba;
+   menu_icon_reduce(image, icon_policy.grid_limit);
 }
 
 #undef OZ_BOX
@@ -2068,7 +2069,7 @@ static void menu_art_material(uint32_t *p, unsigned id)
       uint32_t lower = menu_art_mix(accent,0x101627,48*(side-1-y)/side);
       int dy = MAX(0,side/2-1-2*(int)y);
       int radius = side*7/16;
-      unsigned limit = y < pad ? side/2 : pad;
+      unsigned limit = y < pad ? side/2u : pad;
       for (x = 0; x < limit; x++)
       {
          int dx = MAX(0,side/2-1-2*(int)x);
@@ -2372,24 +2373,26 @@ static void menu_art_hardware(uint32_t *p, unsigned id, enum menu_art_style styl
 #include "menu_monochrome.inc"
 #endif
 
+#include "../../gfx/gfx_mono_edge.h"
+
 /* Mark crossings in the destination's 4 x 8 sample masks. Propagating
  * parity across each row preserves holes without a second image buffer. */
 static bool menu_system_outline(uint32_t *p, unsigned id)
 {
-   unsigned count, i, first = 0, y, end;
-   const uint32_t *points = menu_system_contour(id, &count);
+   struct gfx_mono_resume resume = {0};
+   uint32_t first, next;
+   unsigned count, i, y, end;
+   const uint16_t *points = menu_system_contour(id, &count);
    const int unit = 4096 / (MENU_ART_SIZE * 8);
    if (!points)
       return false;
+   first = next = gfx_mono_vertex(&points, &resume, 0);
    for (i = 0; i < count; i++)
    {
-      uint32_t a = points[i], b;
+      uint32_t a, b;
       int x0, x1, y0, y1, dx, span, numerator;
-      if (a & (1u << 26))
-         first = i;
-      b = i + 1 == count || (points[i + 1] & (1u << 26))
-            ? points[first] : points[i + 1];
-      if ((a & 0x3ffe000u) > (b & 0x3ffe000u))
+      gfx_mono_edge(&points, &resume, count - i, &first, &next, &a, &b);
+      if ((a >> 13) > (b >> 13))
       {
          uint32_t tmp = a;
          a = b;
@@ -2410,7 +2413,7 @@ static bool menu_system_outline(uint32_t *p, unsigned id)
       if ((x0 + unit) / (2 * unit) == (x1 + unit) / (2 * unit))
       {
          unsigned x = (x0 + unit) / (2 * unit);
-         uint32_t mask = (15u << (x & 3) & 15u) * 0x11111111u;
+         uint32_t mask = gfx_icon_crossing(x) * 0x11111111u;
          if (x >= MENU_ART_SIZE * 4)
             continue;
          while (y < end)
@@ -2431,7 +2434,7 @@ static bool menu_system_outline(uint32_t *p, unsigned id)
          unsigned x = numerator / (2 * unit * span);
          if (x < MENU_ART_SIZE * 4)
             p[(y >> 3) * MENU_ART_SIZE + (x >> 2)] ^=
-                  (15u << (x & 3) & 15u) << (4 * (y & 7));
+                  gfx_icon_crossing(x) << (4 * (y & 7));
       }
    }
    for (y = 0; y < MENU_ART_SIZE; y++)
@@ -2443,7 +2446,7 @@ static bool menu_system_outline(uint32_t *p, unsigned id)
        * share one colour, even on a partially covered scanline. */
       for (i = 0; i < MENU_ART_SIZE; i += 8, p += 8)
       {
-         uint32_t carry = ((parity >> 3) & 0x11111111u) * 15u;
+         uint32_t carry = gfx_icon_carry(parity);
          if (!(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]))
          {
             uint32_t color = carry == 0 ? 0xffffffu :
@@ -2462,7 +2465,7 @@ static bool menu_system_outline(uint32_t *p, unsigned id)
             for (j = 0; j < 8; j++)
             {
                uint32_t mask = p[j];
-               p[j] = mask ^ (((parity >> 3) & 0x11111111u) * 15u);
+               p[j] = mask ^ gfx_icon_carry(parity);
                parity ^= mask;
             }
             /* Once parity is known the eight colours are independent. */

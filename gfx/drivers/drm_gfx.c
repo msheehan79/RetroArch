@@ -47,6 +47,7 @@
 #include "../video_views.h"
 #include "../video_views_cpu.h"
 #include "../video_turn.h"
+#include "../video_frame_held.h"
 #include "../font_driver.h"
 #ifdef HAVE_OVERLAY
 #include "../../input/input_overlay.h"
@@ -250,6 +251,10 @@ struct drm_surface
    unsigned hw_rot;
    /* The page the next frame is written into */
    unsigned flip_page;
+   /* The page the last frame was written into, and that frame, for its
+    * redraws */
+   struct drm_page *held_page;
+   video_frame_held_t frame_held;
    /* A page went to the core to render into */
    bool lent;
 };
@@ -348,6 +353,8 @@ struct drm_video
 {
    /* Abstract surface management stuff */
    struct drm_surface *main_surface;
+   /* The one it replaced, until the frame that did it is drawn */
+   struct drm_surface *replaced_surface;
    struct drm_surface *menu_surface;
    /* A core's views composed for the plane to scale to the screen */
    struct drm_surface *views_surface;
@@ -2478,13 +2485,17 @@ whole:
    return false;
 }
 
-static bool drm_frame(void *data, const void *frame,
+static bool drm_frame_body(void *data, const void *frame,
       unsigned dims, uint64_t frame_count, unsigned pitch, const char *msg,
       video_frame_info_t *video_info)
 {
    unsigned width = VIDEO_SCALE_W(dims);
    unsigned height = VIDEO_SCALE_H(dims);
    struct drm_video *_drmvars = data;
+   struct drm_surface *main_surface;
+   struct drm_page *next;
+   bool plain;
+   bool held;
 #ifdef HAVE_MENU
    bool menu_is_alive         = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
 #endif
@@ -2565,7 +2576,8 @@ static bool drm_frame(void *data, const void *frame,
       /* The cached frame can point into a page the core rendered to */
       if (old_surface && old_surface->lent)
          video_driver_cached_frame_retire();
-      drm_surface_free(_drmvars, &old_surface);
+      /* So can this frame, a part of the page: it goes once drawn */
+      _drmvars->replaced_surface = old_surface;
    }
 
 #ifdef HAVE_MENU
@@ -2609,10 +2621,33 @@ static bool drm_frame(void *data, const void *frame,
       }
    }
 
+   /* The frame drawn again is in a page already, unless the message or
+    * the overlay is drawn over it. The menu closing and a plane placed
+    * again put the next page up, so there it is to be in that one. */
+   main_surface = _drmvars->main_surface;
+   next         = &main_surface->pages[main_surface->flip_page];
+   plain        = !_drmvars->msg;
+#ifdef HAVE_OVERLAY
+   if (     _drmvars->ov.enabled && _drmvars->ov.count
+         && _drmvars->ov.mode == DRM_OVERLAY_BLEND)
+      plain     = false;
+#endif
+   held         = plain
+      && (main_surface->held_page == next
+            || (!_drmvars->menu_active && !_drmvars->plane_dirty))
+      && video_frame_held_is(&main_surface->frame_held, frame, dims, pitch,
+            video_info);
+
    /* Update main surface: locate free page, blit and flip. Under the
     * menu it is not shown: the next is written over it, and it goes up
     * when the menu closes. */
-   drm_surface_update(_drmvars, frame, pitch, _drmvars->main_surface);
+   if (!held)
+   {
+      drm_surface_update(_drmvars, frame, pitch, main_surface);
+      main_surface->held_page = next;
+      video_frame_held_set(&main_surface->frame_held,
+            plain ? frame : NULL, dims, pitch, video_info);
+   }
    if (!_drmvars->menu_active)
    {
       if (_drmvars->plane_dirty)
@@ -2621,11 +2656,22 @@ static bool drm_frame(void *data, const void *frame,
          drm_plane_setup(_drmvars->main_surface);
       }
       else
-         drm_page_flip(_drmvars->main_surface);
+         drm_page_flip_to(main_surface, main_surface->held_page);
    }
    _drmvars->msg = NULL;
    drm_fmem_sweep(_drmvars);
    return true;
+}
+
+static bool drm_frame(void *data, const void *frame,
+      unsigned dims, uint64_t frame_count, unsigned pitch, const char *msg,
+      video_frame_info_t *video_info)
+{
+   struct drm_video *v = (struct drm_video*)data;
+   bool ret            = drm_frame_body(data, frame, dims, frame_count,
+         pitch, msg, video_info);
+   drm_surface_free(v, &v->replaced_surface);
+   return ret;
 }
 
 static void drm_set_texture_enable(void *data, bool state, bool full_screen)
@@ -2788,6 +2834,9 @@ static bool drm_get_current_software_framebuffer(void *data,
 
    buf              = &s->pages[s->flip_page].buf;
    s->lent          = true;
+   /* The core writes over what it holds */
+   if (s->held_page == &s->pages[s->flip_page])
+      s->frame_held.held_src = NULL;
    fb->data         = buf->map;
    fb->pitch        = buf->stride;
    fb->format       = v->rgb32

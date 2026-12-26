@@ -17,6 +17,12 @@
 
 #include <boolean.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <retro_common_api.h>
+#include <retro_inline.h>
 #include <streams/file_stream.h>
 
 RETRO_BEGIN_DECLS
@@ -32,6 +38,38 @@ RETRO_BEGIN_DECLS
  * upload replaces) leave this one alone: it is rewritten every sync. */
 #define CLOUD_SYNC_SERVER_MANIFEST "manifest.server"
 
+/* A file's version on the server, for replacing it only if no other
+ * device has since, where the driver can ask that of the server
+ * (CLOUD_SYNC_DRIVER_FLG_VERSIONS). The caller's, until the handler runs.
+ * A read leaves what it read here. An update replaces only this version
+ * - with an empty @etag, only if there is no file - or whatever is there
+ * when it is not known; it leaves the new file's version, or @refused
+ * when the server's was another. A free removes only this version, and
+ * is @refused the same way.
+ *
+ * @have is the MD5, in hex, of a file the caller has already, or empty:
+ * a read may answer that the server's is that file (@same, with no file
+ * handed over) where it can tell without sending it.
+ *
+ * @md5 is that of the file a read hands over, where its driver took it
+ * as the file came (CLOUD_SYNC_DRIVER_FLG_HASHES), and empty otherwise:
+ * the file need not be read again for it. After an update it is that of
+ * the file as it was sent, or as the server says it has it, which can be
+ * another than it was before: it may have been written to meanwhile. */
+typedef struct
+{
+   char etag[160];
+   char have[33];
+   char md5[33];
+   bool known;
+   bool refused;
+   bool same;
+} cloud_sync_version_t;
+
+/* Backups are named by the second. A name that is taken is left alone
+ * and the next tried: <name>-2, up to this. */
+#define CLOUD_SYNC_BACKUP_NAMES 9
+
 typedef void (*cloud_sync_complete_handler_t)(void *user_data, const char *path, bool success, RFILE *file);
 
 typedef struct cloud_sync_driver
@@ -39,9 +77,10 @@ typedef struct cloud_sync_driver
    bool (*cloud_sync_begin)(cloud_sync_complete_handler_t cb, void *user_data);
    bool (*cloud_sync_end)(cloud_sync_complete_handler_t cb, void *user_data);
 
-   bool (*cloud_sync_read)(const char *path, const char *file, cloud_sync_complete_handler_t cb, void *user_data);
-   bool (*cloud_sync_update)(const char *path, RFILE *file, cloud_sync_complete_handler_t cb, void *user_data);
-   bool (*cloud_sync_free)(const char *path, cloud_sync_complete_handler_t cb, void *user_data);
+   /* @version may be NULL */
+   bool (*cloud_sync_read)(const char *path, const char *file, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data);
+   bool (*cloud_sync_update)(const char *path, RFILE *file, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data);
+   bool (*cloud_sync_free)(const char *path, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data);
 
    const char *ident;
    unsigned flags;
@@ -51,12 +90,81 @@ typedef struct cloud_sync_driver
     * settings - a blocking driver's calls run on a worker, and one may
     * still be running when the frontend frees them on exit. */
    void (*cloud_sync_capture)(void);
+
+   /* Optional. Writes to @file a line for each file the server has, its
+    * manifest and the backups it keeps aside: the key, and after a tab
+    * each, the file's version (cloud_sync_version_t::etag) and its MD5 in
+    * hex where the server says them. The handler gets the file open, or
+    * success with none where the server has no files. All or nothing: a
+    * list with a file missing is a failure. */
+   bool (*cloud_sync_list)(const char *file, cloud_sync_complete_handler_t cb, void *user_data);
 } cloud_sync_driver_t;
 
 /* The driver's calls block on the network until they are done and
  * call back before returning (SMB, NFS). With threads they are run on
  * a worker, and their results are handed back by cloud_sync_poll(). */
 #define CLOUD_SYNC_DRIVER_FLG_BLOCKING (1 << 0)
+/* The driver reads and writes cloud_sync_version_t; without it, it is
+ * handed none. */
+#define CLOUD_SYNC_DRIVER_FLG_VERSIONS (1 << 1)
+/* The driver leaves cloud_sync_version_t::md5 on a read and an update, and
+ * is handed the version for that and for @have alone when it keeps none. */
+#define CLOUD_SYNC_DRIVER_FLG_HASHES   (1 << 2)
+
+/* Whether @name is one a driver gives the copy it keeps of a file,
+ * beside it: <name>-<yymmdd-hhmmss>, or that and -2 to
+ * -CLOUD_SYNC_BACKUP_NAMES. */
+static INLINE bool cloud_sync_backup_name(const char *name)
+{
+   size_t i, _len = strlen(name);
+   if (     _len > 15 && name[_len - 2] == '-'
+         && name[_len - 1] >= '2' && name[_len - 1] <= '0' + CLOUD_SYNC_BACKUP_NAMES)
+      _len -= 2;
+   if (_len < 15 || name[_len - 14] != '-' || name[_len - 7] != '-')
+      return false;
+   for (i = _len - 13; i < _len; i++)
+      if (i != _len - 7 && (name[i] < '0' || name[i] > '9'))
+         return false;
+   return true;
+}
+
+/* The 16 bytes of an MD5 as 32 hex digits into @s (33 bytes). */
+static INLINE void cloud_sync_md5_hex(char *s, const unsigned char *digest)
+{
+   static const char hex[] = "0123456789abcdef";
+   unsigned          i;
+   for (i = 0; i < 16; i++)
+   {
+      s[i * 2]     = hex[digest[i] >> 4];
+      s[i * 2 + 1] = hex[digest[i] & 15];
+   }
+   s[32] = '\0';
+}
+
+/* A version for a share, which names none of its own: the file's MD5,
+ * then its size and when it was written, as the share has them. */
+
+/* That of the file of @v->md5, into @v->etag. */
+static INLINE void cloud_sync_stat_version(cloud_sync_version_t *v,
+      uint64_t size, uint64_t mtime, uint32_t nsec)
+{
+   v->known = true;
+   snprintf(v->etag, sizeof(v->etag), "%s:%" PRIu64 ":%" PRIu64 ".%09u",
+         v->md5, size, mtime, (unsigned)nsec);
+}
+
+/* Whether a file is still that version by size and time alone. Not that
+ * it is another when not: a time can change by itself, and one in whole
+ * seconds does not tell two writes apart. Then its MD5, the first 32 of
+ * @v->etag, does. */
+static INLINE bool cloud_sync_stat_same(const cloud_sync_version_t *v,
+      uint64_t size, uint64_t mtime, uint32_t nsec)
+{
+   char s[64];
+   snprintf(s, sizeof(s), ":%" PRIu64 ":%" PRIu64 ".%09u",
+         size, mtime, (unsigned)nsec);
+   return nsec && strlen(v->etag) > 32 && !strcmp(v->etag + 32, s);
+}
 
 typedef struct
 {
@@ -64,6 +172,10 @@ typedef struct
 } cloud_sync_driver_state_t;
 
 cloud_sync_driver_state_t *cloud_sync_state_get_ptr(void);
+
+/* For a driver that doesn't block: a call of its own failed for having
+ * waited all there is to wait (http_transfer_data_t::silent). */
+void cloud_sync_silent(void);
 
 extern cloud_sync_driver_t cloud_sync_webdav;
 #ifdef HAVE_SSL
@@ -110,9 +222,11 @@ void cloud_sync_capture(void);
 bool cloud_sync_begin(cloud_sync_complete_handler_t cb, void *user_data);
 bool cloud_sync_end(cloud_sync_complete_handler_t cb, void *user_data);
 
-bool cloud_sync_read(const char *path, const char *file, cloud_sync_complete_handler_t cb, void *user_data);
-bool cloud_sync_update(const char *path, RFILE *file, cloud_sync_complete_handler_t cb, void *user_data);
-bool cloud_sync_free(const char *path, cloud_sync_complete_handler_t cb, void *user_data);
+bool cloud_sync_read(const char *path, const char *file, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data);
+bool cloud_sync_update(const char *path, RFILE *file, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data);
+bool cloud_sync_free(const char *path, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data);
+/* False where the driver cannot list what the server has */
+bool cloud_sync_list(const char *file, cloud_sync_complete_handler_t cb, void *user_data);
 
 /**
  * cloud_sync_poll:

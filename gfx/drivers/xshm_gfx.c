@@ -44,6 +44,9 @@
 #include "../common/x11_common.h"
 #include "../font_driver.h"
 #include "../video_views.h"
+#include "../video_frame_held.h"
+#include "../common/cpu_readback.h"
+#include "../common/cpu_menu_memory.h"
 #include "../video_views_cpu.h"
 #include "../../configuration.h"
 #include "../../frontend/frontend_driver.h"
@@ -64,6 +67,8 @@ struct xshm_image
    /* Sent, and the server not yet done reading it */
    bool pending;
    bool clean;
+   /* The frame or its views, and nothing over them */
+   bool bare;
 };
 
 typedef struct xshm
@@ -83,17 +88,22 @@ typedef struct xshm
 
    struct
    {
-      /* A copy of the menu's texture, and that scaled to where it is
-       * drawn */
+      /* The menu's texture: a copy, or in menu_mem, and that scaled to
+       * where it is drawn, at scaled_dims, 0 until it is */
+      const void *source;
       void *frame;
       uint32_t *scaled;
       size_t frame_size;
       size_t scaled_size;
+      unsigned scaled_dims;
       unsigned dims;
       enum scaler_pix_fmt fmt;
       float alpha;
       bool enable;
+      /* Not drawn into the image shown as it is now */
+      bool changed;
    } menu;
+   gfx_cpu_menu_memory_t menu_mem;
 
    void *font;
    const font_renderer_driver_t *font_driver;
@@ -113,6 +123,17 @@ typedef struct xshm
    bool smooth;
    bool fullscreen;
    bool direct_seen;
+   /* The frame the image shown holds, the menu over it or nothing, for
+    * its redraws */
+   video_frame_held_t frame_held;
+   /* For a core that sends dupes: the last frame as it was before the
+    * menu or text went over it, and how it was laid out */
+   uint32_t *under;
+   unsigned under_dims;
+   bool dupes;
+   bool last_views;
+   bool last_per_eye;
+   bool held_menu;
 } xshm_t;
 
 /* The image's rows, in bytes */
@@ -147,8 +168,10 @@ static void xshm_images_free(xshm_t *xshm)
       im->image   = NULL;
       im->pending = false;
       im->clean   = false;
+      im->bare    = false;
    }
-   xshm->fbptr = NULL;
+   xshm->fbptr               = NULL;
+   xshm->frame_held.held_src = NULL;
 }
 
 /* The X server's answer to attaching a segment: a remote server cannot
@@ -442,22 +465,29 @@ static void xshm_draw_menu(xshm_t *xshm, int x0, int y0, int width,
    int cx1            = (x0 + width  > xshm->width)  ? xshm->width  : x0 + width;
    int cy1            = (y0 + height > xshm->height) ? xshm->height : y0 + height;
 
-   if (!xshm->menu.frame || !mw || !mh || width <= 0 || height <= 0
+   if (!xshm->menu.source || !mw || !mh || width <= 0 || height <= 0
          || cx1 <= cx0 || cy1 <= cy0)
       return;
-   if (size > xshm->menu.scaled_size)
+   /* Scaled once for each menu frame and size */
+   if (xshm->menu.scaled_dims != VIDEO_SCALE_PACK(width, height))
    {
-      uint32_t *grown = (uint32_t*)realloc(xshm->menu.scaled, size);
-      if (!grown)
+      xshm->menu.scaled_dims = 0;
+      if (size > xshm->menu.scaled_size)
+      {
+         uint32_t *grown = (uint32_t*)realloc(xshm->menu.scaled, size);
+         if (!grown)
+            return;
+         xshm->menu.scaled      = grown;
+         xshm->menu.scaled_size = size;
+      }
+      if (!(ctx = video_views_cpu_scaler(&xshm->cpu, xshm->menu.fmt,
+               SCALER_TYPE_BILINEAR, (int)mw, (int)mh, (int)(mw * bpp),
+               width, height, width * (int)sizeof(uint32_t))))
          return;
-      xshm->menu.scaled      = grown;
-      xshm->menu.scaled_size = size;
+      scaler_ctx_scale_direct(ctx, xshm->menu.scaled, xshm->menu.source);
+      if (VIDEO_SCALE_FITS(width, height))
+         xshm->menu.scaled_dims = VIDEO_SCALE_PACK(width, height);
    }
-   if (!(ctx = video_views_cpu_scaler(&xshm->cpu, xshm->menu.fmt,
-            SCALER_TYPE_BILINEAR, (int)mw, (int)mh, (int)(mw * bpp),
-            width, height, width * (int)sizeof(uint32_t))))
-      return;
-   scaler_ctx_scale_direct(ctx, xshm->menu.scaled, xshm->menu.frame);
    if (alpha > 256)
       alpha = 256;
    for (y = cy0; y < cy1; y++)
@@ -471,6 +501,11 @@ static void xshm_draw_menu(xshm_t *xshm, int x0, int y0, int width,
          unsigned r, g, b;
          if (!a)
             continue;
+         if (a >= 255)
+         {
+            *out = *src & 0xffffff;
+            continue;
+         }
          r    = (((*src >> 16) & 0xff) * a
               + ((*out >> 16) & 0xff) * (255 - a)) / 255;
          g    = (((*src >>  8) & 0xff) * a
@@ -654,6 +689,88 @@ error:
    return NULL;
 }
 
+/* @im to the window */
+static void xshm_image_put(xshm_t *xshm, struct xshm_image *im)
+{
+   if (xshm->use_shm)
+   {
+      /* Its completion says when it may be drawn into again */
+      XShmPutImage(xshm->dpy, g_x11_win, xshm->gc, im->image,
+            0, 0, 0, 0, xshm->width, xshm->height, True);
+      im->pending = true;
+   }
+   else
+      XPutImage(xshm->dpy, g_x11_win, xshm->gc, im->image,
+            0, 0, 0, 0, xshm->width, xshm->height);
+   XFlush(xshm->dpy);
+   xshm->shown = (unsigned)(im - xshm->images);
+}
+
+/* The frame drawn again under the same menu, or none: the image shown
+ * holds it */
+static bool xshm_frame_again(xshm_t *xshm, const void *frame,
+      unsigned dims, unsigned pitch, const char *msg,
+      const video_frame_info_t *info)
+{
+   struct xshm_image *im = &xshm->images[xshm->shown];
+   if (     info->views.num_views || (msg && *msg)
+         || xshm->menu.enable != xshm->held_menu
+         || (xshm->menu.enable ? xshm->menu.changed : info->statistics_show))
+      return false;
+   video_driver_update_viewport(&xshm->vp, false, true, true);
+   if (     im->clean_pos  != xshm->vp.pos
+         || im->clean_dims != xshm->vp.dims
+         || !video_frame_held_is(&xshm->frame_held, frame, dims, pitch, info))
+      return false;
+   /* The server may be reading it for the window already */
+   if (!im->pending)
+      xshm_image_put(xshm, im);
+   return true;
+}
+
+/* The last frame's image into @im, for a dupe to have the menu and text
+ * over it. False when only what went over it is left. */
+static bool xshm_frame_under(xshm_t *xshm, struct xshm_image *im)
+{
+   const struct xshm_image *shown = &xshm->images[xshm->shown];
+   const void *src                = NULL;
+   if (shown->bare)
+      src = shown->image->data;
+   else if (xshm->under
+         && xshm->under_dims == VIDEO_SCALE_PACK(xshm->width, xshm->height))
+      src = xshm->under;
+   if (!src)
+      return false;
+   if (src != im->image->data)
+      memcpy(im->image->data, src,
+            (size_t)xshm->height * XSHM_STRIDE(xshm));
+   im->bare  = true;
+   im->clean = false;
+   return true;
+}
+
+/* Before anything goes over the frame in @im */
+static void xshm_frame_covered(xshm_t *xshm, struct xshm_image *im)
+{
+   unsigned dims = VIDEO_SCALE_PACK(xshm->width, xshm->height);
+   if (!im->bare)
+      return;
+   im->bare = false;
+   if (!xshm->dupes)
+      return;
+   if (xshm->under_dims != dims)
+   {
+      free(xshm->under);
+      xshm->under_dims = 0;
+      if (!(xshm->under = (uint32_t*)malloc(
+                  (size_t)xshm->height * XSHM_STRIDE(xshm))))
+         return;
+      xshm->under_dims = dims;
+   }
+   memcpy(xshm->under, im->image->data,
+         (size_t)xshm->height * XSHM_STRIDE(xshm));
+}
+
 static bool xshm_frame(void *data, const void *frame,
       unsigned dims, uint64_t frame_count,
       unsigned pitch, const char *msg, video_frame_info_t *video_info)
@@ -670,6 +787,8 @@ static bool xshm_frame(void *data, const void *frame,
    const video_views_layout_t *layout = &video_info->views_layout;
 #ifdef HAVE_MENU
    bool menu_is_alive = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
+
+   menu_driver_frame(menu_is_alive, video_info);
 #endif
 
    /* The images follow the window's size */
@@ -679,10 +798,33 @@ static bool xshm_frame(void *data, const void *frame,
       return false;
    /* Drawn only into an image the server is done reading. While it is
     * behind on all of them the frame goes unshown, never waited for. */
-   if (!(im = xshm_image_next(xshm)))
+   im = xshm_image_next(xshm);
+   if (xshm_frame_again(xshm, frame, dims, pitch, msg, video_info))
+   {
+      x11_update_title(NULL);
+      return true;
+   }
+   if (!im)
    {
       video_info->frame_not_consumed = true;
       return true;
+   }
+   if (!frame)
+   {
+      struct xshm_image *shown = &xshm->images[xshm->shown];
+      bool over                = xshm->menu.enable
+         || video_info->statistics_show || (msg && *msg);
+      xshm->dupes              = true;
+      /* The last frame stays up. So does what is over it, once, where
+       * the frame was not kept for this; the menu is drawn regardless. */
+      if (     (!over && shown->bare)
+            || (  !xshm_frame_under(xshm, im) && !xshm->menu.enable))
+      {
+         if (!shown->pending)
+            xshm_image_put(xshm, shown);
+         x11_update_title(NULL);
+         return true;
+      }
    }
    xshm->fbptr = (uint32_t*)im->image->data;
 
@@ -722,18 +864,31 @@ static bool xshm_frame(void *data, const void *frame,
          im->clean_pos  = dst.pos;
          im->clean_dims = dst.dims;
       }
+      im->bare           = true;
+      xshm->last_views   = views;
+      xshm->last_per_eye = per_eye;
    }
    else if (!frame)
    {
-      memset(xshm->fbptr, 0, (size_t)xshm->height * XSHM_STRIDE(xshm));
-      im->clean = false;
+      views   = xshm->last_views;
+      per_eye = xshm->last_per_eye;
+      if (!im->bare)
+      {
+         memset(xshm->fbptr, 0,
+               (size_t)xshm->height * XSHM_STRIDE(xshm));
+         im->clean = false;
+      }
    }
    else
+   {
       im->clean = false;
+      im->bare  = false;
+   }
+
+   if (xshm->menu.enable || video_info->statistics_show || (msg && *msg))
+      xshm_frame_covered(xshm, im);
 
 #ifdef HAVE_MENU
-   menu_driver_frame(menu_is_alive, video_info);
-
    if (xshm->menu.enable)
    {
       unsigned a;
@@ -800,18 +955,13 @@ static bool xshm_frame(void *data, const void *frame,
          }
    }
 
-   if (xshm->use_shm)
-   {
-      /* Its completion says when it may be drawn into again */
-      XShmPutImage(xshm->dpy, g_x11_win, xshm->gc, im->image,
-            0, 0, 0, 0, xshm->width, xshm->height, True);
-      im->pending = true;
-   }
-   else
-      XPutImage(xshm->dpy, g_x11_win, xshm->gc, im->image,
-            0, 0, 0, 0, xshm->width, xshm->height);
-   XFlush(xshm->dpy);
-   xshm->shown = (unsigned)(im - xshm->images);
+   xshm_image_put(xshm, im);
+   /* The menu over the frame is kept with it, not text or views */
+   video_frame_held_set(&xshm->frame_held,
+         (im->clean || (xshm->menu.enable && !views && !(msg && *msg)))
+         ? frame : NULL, dims, pitch, video_info);
+   xshm->held_menu    = xshm->menu.enable;
+   xshm->menu.changed = false;
 
    x11_update_title(NULL);
 
@@ -845,6 +995,8 @@ static void xshm_free(void *data)
       xshm->font_driver->free(xshm->font);
    video_views_cpu_free(&xshm->cpu);
    free(xshm->canvas);
+   free(xshm->under);
+   gfx_cpu_menu_memory_destroy(&xshm->menu_mem);
    free(xshm->menu.frame);
    free(xshm->menu.scaled);
    free(xshm);
@@ -853,16 +1005,45 @@ static void xshm_free(void *data)
 static void xshm_poke_set_filtering(void *data, unsigned index, bool smooth, bool ctx_scaling)
 {
    xshm_t *xshm = (xshm_t*)data;
-   if (xshm)
-      xshm->smooth = smooth;
+   if (!xshm)
+      return;
+   xshm->smooth              = smooth;
+   xshm->frame_held.held_src = NULL;
 }
 
 /* The viewport is laid out every frame */
 static void xshm_poke_set_aspect_ratio(void *data, unsigned aspect_ratio_idx) { }
 static void xshm_poke_apply_state_changes(void *data) { }
 
-/* The menu's texture, copied: the menu may write it again before the
- * frame that draws it */
+#ifdef HAVE_THREADS
+/* Menu frames the threaded wrapper has RGUI compose here, drawn from
+ * where they lie */
+static void *xshm_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   xshm_t *xshm = (xshm_t*)data;
+   return gfx_cpu_menu_memory_alloc(xshm ? &xshm->menu_mem : NULL, size, id);
+}
+
+/* The one shown is scaled again when the window changes */
+static bool xshm_menu_mem_ready(void *data, uintptr_t id)
+{
+   const xshm_t *xshm = (const xshm_t*)data;
+   return !xshm || (uintptr_t)xshm->menu.source != id;
+}
+
+static void xshm_menu_mem_free(void *data, uintptr_t id)
+{
+   xshm_t *xshm = (xshm_t*)data;
+   if (!xshm)
+      return;
+   if ((uintptr_t)xshm->menu.source == id)
+      xshm->menu.source = NULL;
+   gfx_cpu_menu_memory_free(&xshm->menu_mem, id);
+}
+#endif
+
+/* The menu's texture, copied when it is not in menu_mem: the menu may
+ * write it again before the frame that draws it */
 static void xshm_poke_set_texture_frame(void *data,
       const void *frame, bool rgb32,
       unsigned dims, float alpha)
@@ -871,18 +1052,25 @@ static void xshm_poke_set_texture_frame(void *data,
    size_t size  = VIDEO_SCALE_AREA(dims) * (rgb32 ? 4 : 2);
    if (!xshm || !frame || !size)
       return;
-   if (size > xshm->menu.frame_size)
+   if (!gfx_cpu_menu_memory_holds(&xshm->menu_mem, frame))
    {
-      void *grown = realloc(xshm->menu.frame, size);
-      if (!grown)
-         return;
-      xshm->menu.frame      = grown;
-      xshm->menu.frame_size = size;
+      if (size > xshm->menu.frame_size)
+      {
+         void *grown = realloc(xshm->menu.frame, size);
+         if (!grown)
+            return;
+         xshm->menu.frame      = grown;
+         xshm->menu.frame_size = size;
+      }
+      memcpy(xshm->menu.frame, frame, size);
+      frame = xshm->menu.frame;
    }
-   memcpy(xshm->menu.frame, frame, size);
-   xshm->menu.dims  = dims;
-   xshm->menu.fmt   = rgb32 ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGBA4444;
-   xshm->menu.alpha = alpha;
+   xshm->menu.source      = frame;
+   xshm->menu.scaled_dims = 0;
+   xshm->menu.changed     = true;
+   xshm->menu.dims        = dims;
+   xshm->menu.fmt         = rgb32 ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGBA4444;
+   xshm->menu.alpha       = alpha;
 }
 
 static void xshm_poke_texture_enable(void *data,
@@ -925,33 +1113,36 @@ static void xshm_viewport_info(void *data, struct video_viewport *vp)
       *vp = xshm->vp;
 }
 
-/* The viewport's pixels in the image the last frame was composed in,
- * bottom row first as BGR24 */
-static bool xshm_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+/* The viewport's pixels in the image the last frame was composed in */
+static bool xshm_read_rows(xshm_t *xshm, uint8_t *buffer, bool bgrx)
 {
-   int x, y, vx, vy, vw, vh;
-   xshm_t *xshm = (xshm_t*)data;
    if (!xshm || !xshm->fbptr)
       return false;
-   vx = VIDEO_POS_X(xshm->vp.pos);
-   vy = VIDEO_POS_Y(xshm->vp.pos);
-   vw = (int)VIDEO_SCALE_W(xshm->vp.dims);
-   vh = (int)VIDEO_SCALE_H(xshm->vp.dims);
-   for (y = vh - 1; y >= 0; y--)
-   {
-      for (x = 0; x < vw; x++)
-      {
-         uint32_t px = 0;
-         int sx      = vx + x;
-         int sy      = vy + y;
-         if (sx >= 0 && sy >= 0 && sx < xshm->width && sy < xshm->height)
-            px = xshm->fbptr[(size_t)sy * xshm->width + sx];
-         *buffer++ = (uint8_t)(px);
-         *buffer++ = (uint8_t)(px >> 8);
-         *buffer++ = (uint8_t)(px >> 16);
-      }
-   }
+   cpu_readback(buffer, &xshm->vp, xshm->fbptr,
+         VIDEO_SCALE_PACK(xshm->width, xshm->height), bgrx);
    return true;
+}
+
+static bool xshm_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+{
+   (void)is_idle;
+   return xshm_read_rows((xshm_t*)data, buffer, false);
+}
+
+static bool xshm_read_viewport_bgrx(void *data, uint8_t *buffer,
+      bool is_idle, bool *bottom_up)
+{
+   (void)is_idle;
+   *bottom_up = false;
+   return xshm_read_rows((xshm_t*)data, buffer, true);
+}
+
+/* On the wrapper's thread, of the frame it has just drawn */
+static bool xshm_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   *bottom_up = !bgrx;
+   return xshm_read_rows((xshm_t*)data, buffer, bgrx);
 }
 
 static void xshm_grab_mouse_toggle(void *data) { }
@@ -986,7 +1177,50 @@ static video_poke_interface_t xshm_video_poke_interface = {
    NULL, /* set_hdr_paper_white_nits */
    NULL, /* set_hdr_expand_gamut */
    NULL, /* set_hdr_scanlines */
-   NULL  /* set_hdr_subpixel_layout */
+   NULL, /* set_hdr_subpixel_layout */
+   NULL, /* supports_texture_format */
+   NULL, /* load_texture_compressed */
+   NULL, /* present_last */
+   NULL, /* get_last_present_time */
+   NULL, /* hw_ring_install */
+   NULL, /* hw_ring_fence_new */
+   NULL, /* hw_ring_fence_free */
+   NULL, /* hw_ring_fence_signal */
+   NULL, /* hw_ring_fence_wait */
+   NULL, /* hw_ring_capture */
+   NULL, /* hw_ring_present_slot */
+   NULL, /* hw_ring_context_new */
+   NULL, /* hw_ring_context_free */
+   NULL, /* hw_ring_framebuffer */
+   NULL, /* update_texture */
+   NULL, /* get_swap_interval_cap */
+   NULL, /* texture_lend */
+   NULL, /* texture_lend_ready */
+   NULL, /* get_last_present_wait */
+   NULL, /* set_view_count */
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   xshm_menu_mem_ready,
+   xshm_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   xshm_record_read,
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   xshm_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void xshm_get_poke_interface(void *data,
@@ -1021,6 +1255,13 @@ video_driver_t video_xshm = {
    NULL, /* shader_load_begin */
    NULL, /* shader_load_step */
 #ifdef HAVE_GFX_WIDGETS
-   NULL  /* gfx_widgets_enabled */
+   NULL, /* gfx_widgets_enabled */
 #endif
+   NULL, /* invalidate_hw_render_cache */
+   NULL, /* read_viewport_hdr */
+   NULL, /* font_backend */
+#ifdef HAVE_OPENXR
+   NULL, /* set_vr_content_info */
+#endif
+   xshm_read_viewport_bgrx
 };

@@ -86,6 +86,7 @@ $(GEN): $(WASAPI_SRC)
 	    -e 's|#include "../common/mmdevice_common_inline.h"||' \
 	    -e 's|#include "../common/wasapi.h"||' \
 	    -e 's|#include "../audio_driver.h"|#include "../../../audio/audio_driver.h"|' \
+	    -e 's|#include "../device_list.h"|#include "../../../audio/device_list.h"|' \
 	    -e 's|#include "../../verbosity.h"|#include "../../../verbosity.h"|' \
 	    -e 's|#include "../../configuration.h"|#include "../../../configuration.h"|' \
 	    $< > $@
@@ -106,8 +107,10 @@ stubs_retroarch.o: ../../../state_manager.h ../../../core_info.h ../../../conten
 $(TARGET): $(OBJS)
 	$(CC) -o$@ $(OBJS) $(LDFLAGS)
 
+# Under ThreadSanitizer the lane with a core submitting from a thread
+# of its own is the one that has two threads to report on.
 check: $(TARGET)
-	./$(TARGET)
+	$(if $(findstring thread,$(SANITIZER)),DM_ONLY=inlinethread )./$(TARGET)
 
 clean:
 	rm -rf $(SAMPLE_OBJDIR)

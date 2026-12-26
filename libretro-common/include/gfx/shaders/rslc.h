@@ -101,10 +101,29 @@ enum rslc_dst
                             150, the push block as a second uniform block,
                             a location on every in and out */
    RSLC_DST_REFLECT,     /* tables only */
-   RSLC_DST_DXBC         /* RSLC_EXTENDED: a Direct3D bytecode container of
+   RSLC_DST_DXBC,        /* RSLC_EXTENDED: a Direct3D bytecode container of
                             shader model opts.version = 40 / 41 / 50, in
                             the result's spirv / spirv_len words */
+   RSLC_DST_DXIL,        /* RSLC_EXTENDED: a DXIL container (shader model
+                            6.0, for Direct3D 12) of the stage the
+                            bytecode of shader model 5.0 is: the same
+                            registers and signatures.  Vertex,
+                            fragment, geometry and compute stages,
+                            with the buffers and images they write and
+                            workgroup memory.  In spirv / spirv_len;
+                            the container's own byte count, spirv[6],
+                            is the length to hand Direct3D */
+   RSLC_DST_AIR          /* RSLC_AIR: a .metallib of the stage, for
+                            newLibraryWithData, with the interface the
+                            MSL has, opts.version one of RSLC_AIR_*.  In
+                            spirv / spirv_len, which are its length.  A
+                            stage it has no form of is refused, and the
+                            caller takes the MSL */
 };
+
+/* What an RSLC_DST_AIR library is for */
+#define RSLC_AIR_MACOS 0   /* macOS 10.13 */
+#define RSLC_AIR_IOS   1   /* iOS and tvOS 11, on a device */
 
 /* Scalar base of a reflected member or I/O slot. */
 enum rslc_base

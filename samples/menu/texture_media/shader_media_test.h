@@ -62,7 +62,7 @@ static void media_shader_check(struct menu_state *menu_st, test_viewer_t *viewer
    bool movie = getenv("MEDIA_TEST_SHADER_MOVIE") != NULL;
    void *session = thumbnail->anim_sess;
    unsigned r = 255, g = movie ? 165 : 0, b = 0;
-   menu_entry_t entry;
+   struct menu_row_view entry;
 #define MEDIA_SAME() (movie ? session && thumbnail->anim_sess == session \
       : thumbnail->texture == texture)
    CHECK("CLI shader applies to a coreless red image", media_shader_wait(menu_st, 255 - r, 255 - g, 255 - b));
@@ -191,6 +191,7 @@ static void media_shader_check(struct menu_state *menu_st, test_viewer_t *viewer
          render(menu_st);
          if (!movie)
          {
+            unsigned step;
             gfx_media_target_t *target = &viewer->media.controls.target;
             CHECK("enter dual view", target->spread
                   && target->spread(target->user, target->source_path));
@@ -200,6 +201,37 @@ static void media_shader_check(struct menu_state *menu_st, test_viewer_t *viewer
                render(menu_st);
             }
             CHECK("dual view ready", thumbnail->spread);
+            render(menu_st);
+            CHECK("spread starts on the second file", thumbnail->document_page == 1);
+            CHECK("dual view consumes Home", test_action(viewer, MENU_ACTION_SCROLL_HOME)
+                  == MENU_ACTION_NOOP);
+            for (tick = 0; tick < 300 && thumbnail->document_page; tick++)
+            {
+               task_queue_check();
+               render(menu_st);
+            }
+            CHECK("Home displays the first pair", thumbnail->spread
+                  && thumbnail->document_page == 0 && test_showing(viewer)
+                  && thumbnail->status == GFX_THUMBNAIL_STATUS_AVAILABLE);
+            /* Three files leave one picture in the last spread. Try
+             * both boundaries before returning to the first pair. */
+            for (step = 0; step < 4; step++)
+            {
+               unsigned expected = step < 2 ? 2 : 0;
+               CHECK("dual view consumes horizontal navigation",
+                     test_action(viewer, step < 2 ? MENU_ACTION_RIGHT : MENU_ACTION_LEFT)
+                     == MENU_ACTION_NOOP);
+               for (tick = 0; tick < 300; tick++)
+               {
+                  task_queue_check();
+                  render(menu_st);
+                  if (!thumbnail->spread_job && thumbnail->document_page == expected)
+                     break;
+               }
+               CHECK("navigate by pairs without leaving dual view",
+                     thumbnail->spread && thumbnail->document_page == expected
+                     && test_showing(viewer));
+            }
             texture = thumbnail->texture;
          }
          CHECK("open the viewer shader picker",

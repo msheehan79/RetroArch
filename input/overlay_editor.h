@@ -9,8 +9,17 @@ enum overlay_editor_property
    OVERLAY_EDIT_SHAPE, OVERLAY_EDIT_DISPLAY, OVERLAY_EDIT_FILL, OVERLAY_EDIT_STROKE,
    OVERLAY_EDIT_STROKE_WIDTH, OVERLAY_EDIT_BINDING, OVERLAY_EDIT_ANIM_TRIGGER,
    OVERLAY_EDIT_ANIM_MS, OVERLAY_EDIT_ANIM_SCALE, OVERLAY_EDIT_ANIM_OPACITY,
-   OVERLAY_EDIT_HIT_WIDTH, OVERLAY_EDIT_HIT_HEIGHT
+   OVERLAY_EDIT_HIT_WIDTH, OVERLAY_EDIT_HIT_HEIGHT,
+   OVERLAY_EDIT_LED, OVERLAY_EDIT_LED_COLOR, OVERLAY_EDIT_LED_OPACITY, OVERLAY_EDIT_OPACITY,
+   OVERLAY_EDIT_DEPTH, OVERLAY_EDIT_SLIDE, OVERLAY_EDIT_DETENT, OVERLAY_EDIT_DIGITAL_THRESHOLD,
+   OVERLAY_EDIT_RADIUS, OVERLAY_EDIT_GRADIENT, OVERLAY_EDIT_PULSE
 };
+#define OVERLAY_EDITOR_SHAPES "circle", "square", "rounded-rect", "paddle-left", \
+   "paddle-right", "diamond", "hexagon", "octagon", "capsule"
+#define OVERLAY_EDITOR_PALETTE 0x282828ffu, 0xc0c0c0ffu, 0xffffffffu, 0x000000ffu, \
+   0x00000000u, 0xe75d65ffu, 0x559de0ffu, 0x72bc84ffu, 0xe8c05affu
+bool overlay_editor_choose_color(unsigned index, enum overlay_editor_property prop, uint32_t color);
+bool overlay_editor_choose_shape(unsigned index, const char *name);
 bool overlay_editor_open(void);
 bool overlay_editor_busy(void);
 bool overlay_editor_loading(void);
@@ -20,6 +29,27 @@ unsigned overlay_editor_count(void);
 unsigned overlay_editor_group_parent(unsigned index);
 const char *overlay_editor_name(unsigned index);
 void overlay_editor_page(int delta);
+unsigned overlay_editor_page_count(void);
+unsigned overlay_editor_page_index(void);
+const char *overlay_editor_page_label(unsigned page);
+bool overlay_editor_select_page(unsigned page);
+bool overlay_editor_new_page(bool portrait);
+bool overlay_editor_duplicate_page(void);
+unsigned overlay_editor_rotation_partner(void);
+bool overlay_editor_rotation_candidate(unsigned page);
+bool overlay_editor_has_rotation_override(void);
+bool overlay_editor_pair_rotation(unsigned page);
+bool overlay_editor_clear_rotation(void);
+bool overlay_editor_duplicate_pair(void);
+bool overlay_editor_fit_page(void);
+bool overlay_editor_page_linked(void);
+bool overlay_editor_rename_page(const char *name);
+bool overlay_editor_can_link(unsigned index);
+/* Returns page count when no destination is available. */
+unsigned overlay_editor_page_target(unsigned index);
+bool overlay_editor_link_page(unsigned index, unsigned page);
+bool overlay_editor_unlink_page(unsigned index);
+bool overlay_editor_remove_page(void);
 float overlay_editor_aspect(void);
 const char *overlay_editor_page_name(void);
 void input_overlay_editor_suspend(bool suspend);
@@ -29,24 +59,101 @@ const char *overlay_editor_value(unsigned index, enum overlay_editor_property pr
       char *buf, size_t size);
 bool overlay_editor_can_adjust(unsigned index, enum overlay_editor_property prop);
 bool overlay_editor_adjust(unsigned index, enum overlay_editor_property prop, int delta);
+/* A saturated step leaves the preview and undo history intact. */
+bool overlay_editor_adjust_step(unsigned index, enum overlay_editor_property prop,
+      int delta, bool *at_limit);
 bool overlay_editor_bounds(unsigned index, bool visual, float *cx, float *cy,
       float *half_w, float *half_h);
+bool overlay_editor_match_touch(unsigned index);
 bool overlay_editor_hitbox(unsigned index, float *cx, float *cy, float *half_w, float *half_h);
+void overlay_editor_pedal_offset(unsigned index, float *dx, float *dy);
+void overlay_editor_feel(unsigned index, unsigned *depth, unsigned *threshold,
+      unsigned *digital);
 void overlay_editor_animation(unsigned index, unsigned *trigger, unsigned *ms, float *scale, float *opacity);
 bool overlay_editor_save_copy(void);
+#define OVERLAY_EDITOR_ADJUST_STEP 0.005f
+enum overlay_arrange_action
+{
+   OVERLAY_ARRANGE_ROW,
+   OVERLAY_ARRANGE_COLUMN,
+   OVERLAY_ARRANGE_SPACE_X,
+   OVERLAY_ARRANGE_SPACE_Y,
+   OVERLAY_ARRANGE_GROW,
+   OVERLAY_ARRANGE_SHRINK,
+   OVERLAY_ARRANGE_GROUP,
+   OVERLAY_ARRANGE_UNGROUP,
+   OVERLAY_ARRANGE_LOCK,
+   OVERLAY_ARRANGE_UNLOCK,
+   OVERLAY_ARRANGE_FRONT,
+   OVERLAY_ARRANGE_BACK
+};
+bool overlay_editor_arrange(unsigned index, const bool *marked, unsigned count,
+      enum overlay_arrange_action action, unsigned *first, unsigned *total);
+bool overlay_editor_locked(unsigned index);
+bool overlay_editor_grouped(unsigned index);
+unsigned overlay_editor_binding_count(void);
+const char *overlay_editor_binding_label(unsigned option);
+bool overlay_editor_can_bind(unsigned index);
+bool overlay_editor_bind(unsigned index, unsigned option);
 bool overlay_editor_move_selection(const bool *selected, unsigned count, float dx, float dy);
 bool overlay_editor_place(unsigned index, float cx, float cy);
 bool overlay_editor_resize(unsigned index, float half_w, float half_h);
 void overlay_editor_begin_gesture(void);
 void overlay_editor_end_gesture(void);
 bool overlay_editor_undo(void);
+bool overlay_editor_can_undo(void);
+bool overlay_editor_can_discard(void);
+bool overlay_editor_can_redo(void);
+bool overlay_editor_redo(void);
 bool overlay_editor_discard(void);
 bool overlay_editor_copy_selection(const bool *selected, unsigned count);
 bool overlay_editor_copy(unsigned index);
+#ifdef HAVE_RQR
+struct editor_clip_control;
+#define OVERLAY_QR_BINDING_MAX 64
+typedef char overlay_qr_binding_t[OVERLAY_QR_BINDING_MAX + sizeof(" + LED 32 -> ") + 63];
+enum overlay_qr_error
+{
+   OVERLAY_QR_OK, OVERLAY_QR_UNSUPPORTED, OVERLAY_QR_RASTER,
+   OVERLAY_QR_TOO_MANY, OVERLAY_QR_TOO_LARGE
+};
+size_t overlay_editor_qr_write_page(char *out, size_t cap, enum overlay_qr_error *error);
+const char *overlay_editor_qr_page_name(const struct editor_clip_control *selection);
+size_t overlay_editor_qr_write(char *out, size_t cap, unsigned index,
+      const bool *marked, enum overlay_qr_error *error);
+/* Borrows text during parsing. Release the result with overlay_editor_qr_free. */
+struct editor_clip_control *overlay_editor_qr_read(const char *text);
+/* Copy only the requested bindings and return the total control count. */
+unsigned overlay_editor_qr_page(const struct editor_clip_control *selection,
+      unsigned first, overlay_qr_binding_t *rows, unsigned limit);
+/* The returned page name belongs to the pending selection. */
+const char *overlay_editor_qr_missing_target(const struct editor_clip_control *selection);
+void overlay_editor_qr_free(struct editor_clip_control *selection);
+bool overlay_editor_qr_insert(struct editor_clip_control *selection,
+      float x, float y, unsigned *index);
+#endif
 bool overlay_editor_paste(float x, float y, unsigned *new_index);
+bool overlay_editor_add_led_at(float x, float y, unsigned *new_index);
+bool overlay_editor_add_at(float x, float y, unsigned *new_index);
 bool overlay_editor_add(unsigned *new_index);
+/* A NULL mask transfers only index. On success select the appended range. */
+bool overlay_editor_transfer(unsigned page, bool move, unsigned index,
+      const bool *selected, unsigned count, unsigned *added);
 bool overlay_editor_remove_selection(const bool *selected, unsigned count);
 bool overlay_editor_remove(unsigned index);
+#ifdef HAVE_RPNG
+struct texture_image;
+#define OVERLAY_IMPORT_MAX 32
+bool overlay_editor_import(struct texture_image *images, unsigned count,
+      float x, float y, unsigned width, unsigned height, bool replace,
+      unsigned *selection);
+/* Caller owns the candidate. Applying borrows it for the duration of the call. */
+char *overlay_editor_trace_candidate(unsigned index);
+bool overlay_editor_apply_trace(unsigned index, const char *candidate);
+bool overlay_editor_rotate(unsigned index);
+bool overlay_editor_background(unsigned index);
+bool overlay_editor_preview(const char *art, struct texture_image *image);
+#endif
 bool overlay_editor_save(void);
 bool overlay_editor_reset(void);
 #endif

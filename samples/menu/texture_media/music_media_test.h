@@ -586,7 +586,7 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
             void *saved = rows->list[selected].userdata;
             materialui_node_t row = {0};
             materialui_node_t *replacement;
-            menu_entry_t entry;
+            struct menu_row_view entry;
             unsigned header = disp_get_ptr()->header_height;
             unsigned row_y = header + 32;
             unsigned g;
@@ -595,9 +595,9 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
             };
             unsigned edge = 1280 - VIDEO_SCALE_W(mui->nav_bar_layout_dims) - mui->browser_pane_width;
             /* The null driver does not draw the rows. Supply a hit box. */
-            row.y = mui->scroll_y;
-            row.entry_width = edge;
-            row.entry_height = 64;
+            row.layout.y = mui->scroll_y;
+            row.layout.entry_width = edge;
+            row.layout.entry_height = 64;
             MENU_ENTRY_INITIALIZE(entry);
             menu_entry_get(&entry, 0, selected, NULL, true);
             rows->list[selected].userdata = &row;
@@ -698,9 +698,9 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
                materialui_list_insert(mui, rows, "new.wav", "", "", added, FILE_TYPE_MUSIC);
                replacement = (materialui_node_t*)rows->list[added].userdata;
                MUSIC_REQUIRE(replacement);
-               replacement->y = mui->scroll_y + blank_y - header - 32;
-               replacement->entry_width = edge;
-               replacement->entry_height = 64;
+               replacement->layout.y = mui->scroll_y + blank_y - header - 32;
+               replacement->layout.entry_width = edge;
+               replacement->layout.entry_height = 64;
                materialui_pointer_up(mui, edge / 2, blank_y, added,
                      MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
                MUSIC_REQUIRE(menu_st->selection_ptr == selected);
@@ -721,9 +721,9 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
                   rows->size - 1, FILE_TYPE_MUSIC);
             replacement = (materialui_node_t*)rows->list[rows->size - 1].userdata;
             MUSIC_REQUIRE(replacement);
-            replacement->y = row.y;
-            replacement->entry_width = row.entry_width;
-            replacement->entry_height = row.entry_height;
+            replacement->layout.y = row.layout.y;
+            replacement->layout.entry_width = row.layout.entry_width;
+            replacement->layout.entry_height = row.layout.entry_height;
             rows->list[selected].userdata = replacement;
             materialui_pointer_up(mui, edge / 2, row_y, selected,
                   MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
@@ -754,9 +754,9 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
                   materialui_list_insert(mui, rows, "held.wav", "", "", added, FILE_TYPE_MUSIC);
                   replacement = (materialui_node_t*)rows->list[added].userdata;
                   MUSIC_REQUIRE(replacement);
-                  replacement->y = row.y + (moved ? 0 : row.entry_height);
-                  replacement->entry_width = row.entry_width;
-                  replacement->entry_height = row.entry_height;
+                  replacement->layout.y = row.layout.y + (moved ? 0 : row.layout.entry_height);
+                  replacement->layout.entry_width = row.layout.entry_width;
+                  replacement->layout.entry_height = row.layout.entry_height;
                   if (moved)
                      rows->list[selected].userdata = saved;
                   menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
@@ -810,9 +810,9 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
                   selected, rows->list[selected].type);
             replacement = (materialui_node_t*)rows->list[selected].userdata;
             MUSIC_REQUIRE(replacement);
-            replacement->y = row.y;
-            replacement->entry_width = row.entry_width;
-            replacement->entry_height = row.entry_height;
+            replacement->layout.y = row.layout.y;
+            replacement->layout.entry_width = row.layout.entry_width;
+            replacement->layout.entry_height = row.layout.entry_height;
             materialui_pointer_up(mui, edge / 2, row_y, selected,
                   MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
 
@@ -831,7 +831,7 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
             materialui_list_insert(mui, rows, "refreshed.wav", "", "",
                   selected, FILE_TYPE_MUSIC);
             MUSIC_REQUIRE(rows->list[selected].userdata == replacement);
-            free(replacement);
+            menu_rows_free_userdata(rows, selected);
             rows->list[selected].userdata = saved;
             MUSIC_REQUIRE(!test_showing(mui) && art_ready(menu_st));
             puts("PASS: a rebuilt row cannot inherit a pending tap");
@@ -846,7 +846,7 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
             unsigned edge = 720 - 720 / tabs;
             unsigned nav_y;
             unsigned nav_x = 1280 - VIDEO_SCALE_W(mui->nav_bar_layout_dims) / 2;
-            menu_entry_t entry;
+            struct menu_row_view entry;
             MUSIC_REQUIRE(mui->nav_bar.location == MUI_NAV_BAR_LOCATION_RIGHT
                   && mui->nav_bar.back_tab.enabled);
             MENU_ENTRY_INITIALIZE(entry);

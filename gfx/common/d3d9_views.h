@@ -28,6 +28,8 @@
  *                              register of its views_c, from @src's
  *                              main_fragment at shader model 2; false
  *                              if it can't be made
+ *   D3D9V_PS_PRECOMPILED       defined where @src is only a name, for
+ *                              a driver with the shaders compiled
  *   D3D9V_PS_FREE(d3d, i)      views.ps[i] let go
  *   D3D9V_PS_BIND(d3d, i)      views.ps[i] bound
  *   D3D9V_PER_SCREEN           defined where each view takes its
@@ -45,7 +47,9 @@
 
 #include "../video_views.h"
 #include "../video_defines.h"
+#ifndef D3D9V_PS_PRECOMPILED
 #include "../drivers/d3d_sm2_shaders/views_sm2.hlsl.h"
+#endif
 
 /* What a frame's placement draws read: the frame, @pitch bytes a row,
  * its texture, that's size, filter and rotation, and the rectangle each
@@ -609,7 +613,7 @@ static void D3D9V_FN(views_render)(d3d9_video_t *d3d,
    IDirect3DDevice9_SetTexture(d3d->dev, 0, NULL);
    IDirect3DDevice9_SetPixelShader(d3d->dev, NULL);
    if (!video_views_layout_same(&d3d->views.layout, layout))
-      d3d->views.layout = *layout;
+      video_views_layout_copy(&d3d->views.layout, layout);
 }
 
 /* Moves UI drawing into the UI layer, laid out at one eye's size */
@@ -725,6 +729,7 @@ static void D3D9V_FN(set_view_count)(void *data, unsigned count)
 #undef D3D9V_FN
 #undef D3D9V_TAG
 #undef D3D9V_PS_MAKE
+#undef D3D9V_PS_PRECOMPILED
 #undef D3D9V_PS_FREE
 #undef D3D9V_PS_BIND
 #undef D3D9V_PER_SCREEN

@@ -78,6 +78,217 @@ int main(int argc, char **argv)
    CHECK(rsmb_stat(c, "rsmb_test_dir", &st) == 0 && st.is_dir, "stat directory");
    CHECK(rsmb_mkdir(c, "no_such_parent/child") == -ENOENT, "mkdir missing parent");
    CHECK(rsmb_unlink(c, "rsmb_test_dir") == 0, "remove directory");
+   CHECK(rsmb_unlink(c, "rsmb_test_dir") == -ENOENT, "remove missing");
+
+   /* a rename onto a name that is taken, refused and not */
+   for (i = 0; i < 2; i++)
+   {
+      f = rsmb_open(c, i ? "rsmb_ren_b" : "rsmb_ren_a", RSMB_O_WRONLY | RSMB_O_CREAT | RSMB_O_TRUNC);
+      CHECK(f && rsmb_write(c, f, "abc", i + 1) == (int64_t)i + 1 && rsmb_close(c, f) == 0, "create for rename");
+   }
+   CHECK(rsmb_rename(c, "rsmb_ren_a", "rsmb_ren_b", 0) == -EEXIST, "rename onto a taken name");
+   CHECK(rsmb_stat(c, "rsmb_ren_a", &st) == 0 && st.size == 1
+         && rsmb_stat(c, "rsmb_ren_b", &st) == 0 && st.size == 2, "both as they were");
+   CHECK(rsmb_rename(c, "rsmb_ren_a", "rsmb_ren_b", 1) == 0, "rename over a file");
+   CHECK(rsmb_stat(c, "rsmb_ren_a", &st) == -ENOENT
+         && rsmb_stat(c, "rsmb_ren_b", &st) == 0 && st.size == 1, "replaced");
+   CHECK(rsmb_rename(c, "rsmb_ren_b", "rsmb_ren_a", 0) == 0, "rename to a free name");
+   CHECK(rsmb_rename(c, "rsmb_ren_b", "rsmb_ren_a", 1) == -ENOENT, "rename a missing file");
+   CHECK(rsmb_unlink(c, "rsmb_ren_a") == 0, "remove the renamed");
+
+   /* a file in one message, and what it is then: as a look says it is */
+   {
+      static const size_t sizes[] = { 0, 1, 8192, RSMB_PUT_MAX };
+      uint8_t *data = (uint8_t*)malloc(RSMB_PUT_MAX);
+      size_t   n;
+      CHECK(data, "memory");
+      for (i = 0; i < 4; i++)
+      {
+         struct rsmb_stat put;
+         uint8_t *to = rsmb_put_begin(c, "rsmb_put", sizes[i]);
+         int      rc;
+         CHECK(to, "a small file goes in one message");
+         for (n = 0; n < sizes[i]; n++)
+            to[n] = (uint8_t)(n * 7 + i);
+         rc = rsmb_put_end(c, &put);
+         CHECK(rc == 0 && put.size == sizes[i] && !put.is_dir, "written");
+         CHECK(rsmb_stat(c, "rsmb_put", &st) == 0 && st.size == sizes[i]
+               && st.mtime == put.mtime && st.mtime_nsec == put.mtime_nsec, "as it is found to be");
+         f = rsmb_open(c, "rsmb_put", RSMB_O_RDONLY);
+         CHECK(f && (!sizes[i] || rsmb_read(c, f, data, sizes[i]) == (int64_t)sizes[i])
+               && rsmb_close(c, f) == 0, "read back");
+         for (n = 0; n < sizes[i]; n++)
+            CHECK(data[n] == (uint8_t)(n * 7 + i), "its content");
+         /* and in pieces */
+         f = rsmb_open(c, "rsmb_put", RSMB_O_WRONLY | RSMB_O_CREAT | RSMB_O_TRUNC);
+         CHECK(f && (!sizes[i] || rsmb_write(c, f, data, sizes[i]) == (int64_t)sizes[i]), "written in pieces");
+         CHECK(rsmb_close_stat(c, f, &put) == 0 && put.size == sizes[i], "closed, and what it is");
+         CHECK(rsmb_stat(c, "rsmb_put", &st) == 0
+               && st.mtime == put.mtime && st.mtime_nsec == put.mtime_nsec, "as it is found to be");
+      }
+      free(data);
+      CHECK(!rsmb_put_begin(c, "rsmb_put", RSMB_PUT_MAX + 1), "a large one does not");
+      CHECK(rsmb_put_begin(c, "no_such_dir/rsmb_put", 1) && rsmb_put_end(c, &st) == -ENOENT, "no directory");
+      CHECK(rsmb_put_begin(c, "rsmb_put", 5) != NULL, "one that is not sent");
+      CHECK(rsmb_unlink(c, "rsmb_put") == 0, "leaves nothing behind");
+   }
+
+   /* a file opened with what it has: none, some, and more than comes */
+   {
+      static const size_t sizes[] = { 0, 1, 65536, 1000000, 3000001 };
+      uint8_t *want = (uint8_t*)malloc(2 * 3000002);
+      uint8_t *have = want + 3000002;
+      size_t   n, at;
+      CHECK(want, "memory");
+      for (n = 0; n < sizes[4]; n++)
+         want[n] = (uint8_t)((n * 2654435761u) >> 9);
+      for (i = 0; i < 5; i++)
+      {
+         struct rsmb_stat was;
+         const uint8_t   *data;
+         size_t           len;
+         int              error;
+         f = rsmb_open(c, "rsmb_get", RSMB_O_WRONLY | RSMB_O_CREAT | RSMB_O_TRUNC);
+         CHECK(f, "create");
+         for (at = 0; at < sizes[i]; )
+         {
+            int64_t put = rsmb_write(c, f, want + at, sizes[i] - at);
+            CHECK(put > 0, "write");
+            at += (size_t)put;
+         }
+         CHECK(rsmb_close(c, f) == 0 && rsmb_stat(c, "rsmb_get", &was) == 0, "written");
+         /* and again, without waiting for each piece */
+         f = rsmb_open(c, "rsmb_get", RSMB_O_WRONLY | RSMB_O_CREAT | RSMB_O_TRUNC);
+         CHECK(f, "create");
+         for (at = 0; at < sizes[i]; at += n)
+         {
+            uint8_t *to;
+            n = i == 3 ? 70001 : sizes[i] - at;
+            if (n > sizes[i] - at)
+               n = sizes[i] - at;
+            to = rsmb_write_place(c, f, &n);
+            CHECK(to && n, "a place for it");
+            memcpy(to, want + at, n);
+            CHECK(rsmb_write_send(c, f, n) == 0, "sent");
+         }
+         CHECK(rsmb_tell(f) == (int64_t)sizes[i], "where it is then");
+         if (i & 1)
+            CHECK(rsmb_write_wait(c) == 0, "and written");
+         CHECK(rsmb_close_stat(c, f, &was) == 0 && was.size == sizes[i], "closed");
+         f = rsmb_open_read(c, "rsmb_get", &st, &data, &len, &error);
+         CHECK(f && !error && st.size == sizes[i] && st.mtime == was.mtime
+               && st.mtime_nsec == was.mtime_nsec, "opened, and what it is");
+         CHECK(len == sizes[i] || (len >= 65536 && len < sizes[i]), "with content");
+         if (len)
+            memcpy(have, data, len);
+         at = len;
+         while (at < sizes[i])
+         {
+            int64_t got = rsmb_read(c, f, have + at, sizes[i] - at);
+            CHECK(got > 0, "and the rest");
+            at += (size_t)got;
+         }
+         CHECK(!memcmp(want, have, sizes[i]), "its content");
+         rsmb_close_later(c, f);
+         CHECK(rsmb_stat(c, "rsmb_get", &st) == 0 && st.size == sizes[i], "a call after one that is not waited for");
+      }
+      {
+         const uint8_t *data;
+         size_t         len;
+         int            error;
+         CHECK(!rsmb_open_read(c, "no_such", &st, &data, &len, &error) && error == -ENOENT, "missing");
+         CHECK(!rsmb_open_read(c, "/", &st, &data, &len, &error) && error == -1, "a directory");
+      }
+      free(want);
+      CHECK(rsmb_unlink(c, "rsmb_get") == 0, "remove it");
+   }
+
+   /* a directory that is there while it is held */
+   {
+      int error;
+      struct rsmb_file *held = rsmb_mkdir_held(c, "rsmb_held", &error);
+      CHECK(held && !error, "made");
+      CHECK(!rsmb_mkdir_held(c, "rsmb_held", &error) && error == -EEXIST, "once");
+      CHECK(rsmb_mkdir(c, "rsmb_held") == -EEXIST, "by either name");
+      CHECK(rsmb_stat(c, "rsmb_held", &st) == 0 && st.is_dir && st.mtime, "there");
+      rsmb_close_later(c, held);
+      held = rsmb_mkdir_held(c, "rsmb_held", &error);
+      CHECK(held && !error, "and free again right after");
+      CHECK(rsmb_close(c, held) == 0 && rsmb_stat(c, "rsmb_held", &st) == -ENOENT, "and gone");
+      CHECK(!rsmb_mkdir_held(c, "no_such/rsmb_held", &error) && error == -ENOENT, "nowhere to be");
+   }
+
+   /* a session that was lost, which the server has not missed: what it
+    * holds goes as the next one names it, and not before. Not a guest's,
+    * who could be anyone */
+   if (!getenv("SMB_GUEST"))
+   {
+      struct rsmb_ctx  *lost = c;
+      struct rsmb_file *held;
+      int               error;
+      CHECK((held = rsmb_mkdir_held(lost, "rsmb_held", &error)), "held");
+      for (i = 0; i < 2; i++)
+      {
+         CHECK((c = rsmb_new()), "another");
+         rsmb_set_credentials(c, argv[3], argv[4], argc > 5 ? argv[5] : "");
+         rsmb_set_timeout(c, 5);
+         if (getenv("SMB_KRB_REALM"))
+            rsmb_set_kerberos(c, getenv("SMB_KRB_REALM"), getenv("SMB_KRB_KDC"),
+                  getenv("SMB_KRB_PORT") ? (uint16_t)atoi(getenv("SMB_KRB_PORT")) : 0);
+         if (getenv("SMB_PORT"))
+            rsmb_set_port(c, (uint16_t)atoi(getenv("SMB_PORT")));
+         if (i)
+            rsmb_set_previous(c, rsmb_get_session(lost));
+         CHECK(rsmb_connect(c, argv[1], argv[2]) == 0, "connect");
+         CHECK(rsmb_mkdir(c, "rsmb_held") == (i ? 0 : -EEXIST), "there until it is named");
+         if (!i)
+            rsmb_free(c);
+      }
+      CHECK(rsmb_unlink(c, "rsmb_held") == 0, "and free");
+      CHECK(rsmb_stat(lost, "rsmb_held", &st) < 0, "the other is no more");
+      rsmb_free(lost);                /* and @held with it */
+   }
+
+   /* a copy made by the server: of nothing, of a little, and of more than
+    * one request takes */
+   {
+      static const size_t sizes[] = { 0, 1, 0x100000, 17 * 0x100000 + 5 };
+      struct rsmb_stat was;
+      uint8_t *data = (uint8_t*)malloc(sizes[3] * 2);
+      size_t   n, at;
+      CHECK(data, "memory");
+      for (n = 0; n < sizes[3]; n++)
+         data[n] = (uint8_t)((n * 2654435761u) >> 13);
+      for (i = 0; i < 4; i++)
+      {
+         f = rsmb_open(c, "rsmb_cp_a", RSMB_O_WRONLY | RSMB_O_CREAT | RSMB_O_TRUNC);
+         CHECK(f, "create for copy");
+         for (at = 0; at < sizes[i]; at += n)
+         {
+            n = sizes[i] - at < 60000 ? sizes[i] - at : 60000;
+            CHECK(rsmb_write(c, f, data + at, n) == (int64_t)n, "write for copy");
+         }
+         CHECK(rsmb_close(c, f) == 0 && rsmb_stat(c, "rsmb_cp_a", &was) == 0, "written");
+         CHECK(rsmb_copy(c, "rsmb_cp_a", "rsmb_cp_b") == 0, "copy");
+         CHECK(rsmb_stat(c, "rsmb_cp_b", &st) == 0 && st.size == sizes[i]
+               && st.mtime == was.mtime && st.mtime_nsec == was.mtime_nsec, "its size and date");
+         f = rsmb_open(c, "rsmb_cp_b", RSMB_O_RDONLY);
+         CHECK(f, "open the copy");
+         for (at = 0; at < sizes[i]; at += n)
+         {
+            int64_t got = rsmb_read(c, f, data + sizes[3] + at, 60000);
+            CHECK(got > 0, "read the copy");
+            n = (size_t)got;
+         }
+         CHECK(rsmb_close(c, f) == 0 && !memcmp(data, data + sizes[3], sizes[i]), "the copy's content");
+         CHECK(rsmb_copy(c, "rsmb_cp_a", "rsmb_cp_b") == -EEXIST, "copy onto a taken name");
+         CHECK(rsmb_unlink(c, "rsmb_cp_b") == 0, "remove the copy");
+      }
+      free(data);
+      CHECK(rsmb_unlink(c, "rsmb_cp_a") == 0, "remove the copied");
+      CHECK(rsmb_copy(c, "rsmb_cp_a", "rsmb_cp_b") == -ENOENT
+            && rsmb_stat(c, "rsmb_cp_b", &st) == -ENOENT, "copy of a missing file");
+   }
 
    for (i = 0; i < sizeof(big); i++)
       big[i] = (uint8_t)(i * 31 + 7);

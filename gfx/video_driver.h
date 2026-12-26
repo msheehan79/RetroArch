@@ -567,6 +567,7 @@ typedef struct video_frame_menu_settings
    uint32_t flags; /* enum video_frame_menu_flags */
    bool     backdrop_blur;
    bool     disable_search_button;
+   bool     xmb_hide_submenu_background_icons;
    /* Derived: whether path_menu_xmb_font is the FILE_PATH_UNKNOWN
     * placeholder, i.e. no custom menu font is configured. The path
     * itself stays out of the per-frame snapshot; the one frame-path
@@ -830,7 +831,6 @@ typedef struct video_frame_info
    /* This frame's views and where each is drawn. views.num_views is 0
     * when the frame is drawn whole. */
    video_views_map_t views;
-   video_views_layout_t views_layout;
    video_views_layout_settings_t views_settings;
 #ifdef HAVE_THREADS
    unsigned cached_replay;
@@ -864,6 +864,9 @@ typedef struct video_frame_info
    bool headset_menu_follow;
    /* The last frame sent again (paused, menu), not a new core frame. */
    bool frame_repeat;
+   /* Threaded wrapper: names the frame's pixels, the same id only for the
+    * same ones; 0 when it has none. Its buffers' addresses do not. */
+   uint32_t frame_pixels_id;
    /* Backend output: success without consuming the supplied frame. */
    bool frame_not_consumed;
    /* Edit mode moves the headset's items: the menu's quad stays up. */
@@ -871,7 +874,14 @@ typedef struct video_frame_info
    /* The tracked eyes' views, which the headset shows as its
     * projection; -1 while it shows none. */
    int headset_eye[2];
+   /* Last, as its placements are: VIDEO_FRAME_INFO_BYTES() */
+   video_views_layout_t views_layout;
 } video_frame_info_t;
+
+/* The bytes of @info that are in use */
+#define VIDEO_FRAME_INFO_BYTES(info) \
+   (offsetof(video_frame_info_t, views_layout) \
+    + VIDEO_VIEWS_LAYOUT_BYTES((info)->views_layout.num_placements))
 
 enum gfx_ctx_shared_kind
 {
@@ -1220,6 +1230,35 @@ typedef struct video_frame_memory
    retro_atomic_int_t *cache_exposed;
 } video_frame_memory_t;
 
+/* A frame on its way back from the GPU (read_viewport_begin). The driver
+ * may draw on before it is read. */
+typedef struct video_readback
+{
+   void *handle;
+   /* NULL, or for who began it alone, on that thread: whether wait() and
+    * wait_hdr() do not block any more, or fail. It is asked until it says
+    * so, before either is called; with @block it may wait for that. The
+    * thread is release()'s too then. */
+   bool (*poll)(void *handle, bool block);
+   /* Any thread, and may block until the GPU is there: the topmost of the
+    * rows, 32-bit B,G,R,X, and in *@pitch the bytes from one down to the
+    * next, less than none where they lie from the bottom up. They stay the
+    * driver's, and good until release(). NULL when the read failed. */
+   const void *(*wait)(void *handle, ptrdiff_t *pitch);
+   /* Instead of wait() for a frame that is HDR: the same rows as RGB of 16
+    * bits a channel, packed, into @rgb, and what a PNG says of them */
+   bool (*wait_hdr)(void *handle, uint16_t *rgb,
+         struct rpng_hdr_metadata *meta);
+   /* Any thread, unless there is a poll(); once, whether or not it was
+    * waited for */
+   void (*release)(void *handle);
+   unsigned dims;                /* VIDEO_SCALE_PACK, of what is visible */
+   /* It is made of the driver's device and has to be released before the
+    * driver is freed. Without, it outlives the driver. */
+   bool holds_driver;
+} video_readback_t;
+
+struct record_video_lease;
 typedef struct video_poke_interface
 {
    uint32_t (*get_flags)(void *data);
@@ -1569,6 +1608,36 @@ typedef struct video_poke_interface
     * loaded. The driver may present on, as after hw_context_destroying.
     * The main thread calls it, or waits while the video thread runs it. */
    void (*hw_context_destroyed)(void *data);
+
+   /* Which frame the time get_last_present_time() last gave is of, by
+    * the driver's own count of the frames it drew; 0 when the driver
+    * cannot tell. A driver whose reports arrive late or several at a
+    * time has this: two reports are then this many frames apart, where
+    * without it they are taken as one frame apart. Read right after
+    * get_last_present_time(), on its thread. */
+   uint32_t (*get_last_present_frame)(void *data);
+
+   /* A screenshot that does not hold up its caller: draws the cached
+    * frame, as read_viewport does, and sets the visible part of the
+    * viewport on its way into @rb, which waits for it later. The caller
+    * releases it. With @hdr an HDR frame may come as one (wait_hdr);
+    * without, it is tonemapped. False when nothing was begun; read_viewport is the way
+    * then. A driver with this draws in read_viewport and
+    * read_viewport_hdr too: a screenshot does not draw ahead of them. */
+   bool (*read_viewport_begin)(void *data, video_readback_t *rb, bool hdr);
+
+   /* Optional, on the video thread. Immutable white menu masks drawn
+    * as ordinary sprites only. Return independently unloadable handles
+    * for every image, or false with no resources retained. */
+   bool (*load_menu_masks)(void *data, const struct texture_image *images,
+         unsigned count, enum texture_filter_type filter, uintptr_t *ids);
+
+   /* Optional threaded recording. False requests record_read. True
+    * with NULL pixels means nothing ready. Otherwise lend packed
+    * top-down BGRX with 64 bytes of padding after the frame. The
+    * owner and release callback must outlive the driver. */
+   bool (*record_acquire)(void *data, unsigned dims,
+         const uint8_t **pixels, struct record_video_lease *lease);
 } video_poke_interface_t;
 
 /* dims is the frame's size, VIDEO_SCALE_PACK'd; msg is for showing a
@@ -1724,6 +1793,9 @@ typedef struct video_driver
     * screenshot: three uint16_t per pixel (R,G,B, host order) written to
     * @buffer (which must hold width*height*6 bytes), bottom-up like
     * read_viewport, without the HDR->SDR tone-map that read_viewport applies.
+    * With a NULL buffer, report whether the current output mode allows
+    * HDR capture without rendering, reading pixels or writing metadata.
+    * A subsequent read can still fail if the mode or viewport changes.
     * Fills *out_meta with the colour-space metadata to tag the PNG (PQ /
     * Rec.2020 etc.). Returns false if HDR read-back is unavailable (the
     * caller then falls back to the ordinary SDR read_viewport); a NULL vtable
@@ -1779,11 +1851,13 @@ typedef struct video_driver
 /* What the headset's host says of it. */
 enum video_xr_headset_bits
 {
-   /* Its frames reach the headset. */
+   /* Its session is alive and the driver doesn't hide it. */
    VIDEO_XR_HEADSET_PRESENTING = (1 << 0),
    VIDEO_XR_HEADSET_FOCUSED    = (1 << 1),
    /* The pose calls answer: a core's RETRO_VIDEO_VIEWS_STATUS_HMD. */
-   VIDEO_XR_HEADSET_TRACKING   = (1 << 2)
+   VIDEO_XR_HEADSET_TRACKING   = (1 << 2),
+   /* The headset shows its frames. */
+   VIDEO_XR_HEADSET_VISIBLE    = (1 << 3)
 };
 
 /* What owns the OpenXR session: the desktop's XR thread, or a Quest
@@ -1878,6 +1952,10 @@ typedef struct video_window_bounds
 typedef struct video_window_layout_key
 {
    float single_aspect;
+   float ratio;
+   unsigned gap;
+   unsigned small_position;
+   unsigned small_size;
    unsigned core_gen;
    unsigned screens;
    unsigned dims;
@@ -2066,9 +2144,15 @@ typedef struct
     * estimate is measured from the display rather than the frame loop;
     * 0 when it is not, or before the driver reports one. */
    retro_time_t last_present_time;
+   /* The frame that present was of, where the driver counts them
+    * (get_last_present_frame); 0 where it does not. */
+   uint32_t last_present_frame;
    /* Where the most recent frame-time sample came from: the display's
     * reported present times (true) or the frame loop (false). Stats. */
    bool frame_time_from_display;
+   /* Nonzero for viewport recording. The fallback buffer is only
+    * needed when neither the wrapper nor the recorder lends storage. */
+   size_t record_gpu_size;
    uint8_t *record_gpu_buffer;
    /* By console, the frame it last handed over: a borrow of its core's
     * memory until it hands over another, resets or unloads (a duplicate
@@ -2479,6 +2563,8 @@ typedef struct
    unsigned views_split_core;
    /* The screens the last snapshot drew with pixels, a bit a screen */
    unsigned views_drawn;
+   /* The core's emphasis as the layouts take it, main thread */
+   video_views_emphasis_t views_emphasis;
    /* The view count the driver instance was last told. */
    unsigned views_driver_count;
    /* The status video_driver_views_status_changed() last saw. */
@@ -2603,6 +2689,9 @@ typedef struct
    retro_atomic_int_t hdr_main_read;
    bool hdr_main_set;
    bool hdr_main_held;
+   /* Device-local capacity reported at driver init, in MiB. Zero
+    * means unknown. Never add shared system memory to this figure. */
+   unsigned local_memory_mb;
 } video_driver_state_t;
 
 typedef struct video_frame_delay_auto
@@ -3011,6 +3100,37 @@ unsigned video_driver_screen_get(unsigned screen, video_screen_values_t *out);
  * of 0, Default, clears the core's entry too. */
 void video_driver_screen_set(unsigned screen, unsigned bits,
       const video_screen_values_t *values);
+/* Main thread. The layout settings as RetroArch uses them: a global one
+ * out of its range is its default. */
+void video_driver_screen_layout_get(video_layout_values_t *out);
+/* Main thread. Writes the VIDEO_LAYOUT_PREF_BIT()s @bits of @values where
+ * video_driver_screen_set() writes. NULL @values clears the core's
+ * entries, or sets the global ones to their defaults. */
+void video_driver_screen_layout_set(unsigned bits,
+      const video_layout_values_t *values);
+
+enum video_layout_result
+{
+   VIDEO_LAYOUT_DONE = 0,
+   VIDEO_LAYOUT_ONE_SCREEN,   /* fewer than two roots, or no views drawn */
+   VIDEO_LAYOUT_SESSION,      /* local multiplayer has no swap */
+   VIDEO_LAYOUT_HEADSET,      /* nor has a headset */
+   VIDEO_LAYOUT_ONE_EACH,     /* a screen a display: a swap still shows */
+   VIDEO_LAYOUT_NONE_TICKED
+};
+
+/* Main thread. Trades the places of the last frame's two main screens,
+ * on one display or two, or trades them back; an enum
+ * video_layout_result, nothing written but for DONE. */
+unsigned video_driver_screens_swap(void);
+/* Main thread. Switches to the next layout of @ticked, a bit a
+ * VIDEO_SCREEN_LAYOUT_; in a session or with a headset Vertical,
+ * Horizontal and Auto are all there are. An enum video_layout_result,
+ * nothing written but for DONE: then @layout is the layout in use now,
+ * the same one when no other is ticked. */
+unsigned video_driver_screen_layout_next(unsigned ticked,
+      unsigned *layout);
+
 /* Main thread, only while screen_prefs.in_use: screen @screen's Shader
  * set to the file @path, kept as given. */
 void video_driver_screen_set_shader(unsigned screen, const char *path);
@@ -3407,6 +3527,10 @@ void video_driver_cache_context_ack_clear(void);
 
 void video_driver_reinit(int flags);
 
+/* The next video_driver_reinit() is to recover from a lost GPU device: no
+ * context is kept over it (hw_render.cache_context). Main thread. */
+void video_driver_hw_device_lost_note(void);
+
 /* Lends the window title published since the last call, or with
  * @held the one lent last when none is new; NULL when there is none.
  * Called by the thread that draws only. The string stays valid until
@@ -3770,6 +3894,10 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
  * Video frame render callback function.
  **/
 void video_driver_frame(const void *data, unsigned width,
+      unsigned height, size_t pitch);
+/* Present a temporary software frame without replacing the cached core
+ * frame. The producer owns the pixels through the call. */
+void video_driver_frame_transient(const void *data, unsigned width,
       unsigned height, size_t pitch);
 /* By instance slot (core_instance.h); slot 0's is the function itself. */
 extern const retro_video_refresh_t video_driver_frame_slot[];

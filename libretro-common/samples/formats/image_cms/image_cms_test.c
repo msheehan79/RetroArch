@@ -14,6 +14,7 @@
 #include <zlib.h>
 
 #include <boolean.h>
+#include <retro_endianness.h>
 #include <formats/image.h>
 #include <formats/image_cms.h>
 #include <formats/rpng.h>
@@ -358,12 +359,14 @@ static uint8_t *make_png(unsigned w, unsigned h, int ct, unsigned depth,
    return b.p;
 }
 
+static bool raw_colour;
+
 /* Decoded through the facade's order; @step > 0 raises the frontier
  * that many bytes at a time */
-static uint32_t *decode(uint8_t *png, size_t len, bool rgba, int want10,
-      size_t step, unsigned *w, unsigned *h)
+static uint32_t *decode_batch(uint8_t *png, size_t len, bool rgba, int want10,
+      size_t step, unsigned *w, unsigned *h, struct rpng_pool *pool)
 {
-   rpng_t  *r     = rpng_alloc();
+   rpng_t  *r     = pool ? rpng_alloc_pooled(pool) : rpng_alloc();
    void    *out   = NULL;
    size_t   avail = step ? step : len;
    int      ret   = IMAGE_PROCESS_NEXT, guard = 0;
@@ -372,6 +375,7 @@ static uint32_t *decode(uint8_t *png, size_t len, bool rgba, int want10,
       rpng_set_avail(r, avail);
    if (want10)
       rpng_set_want_10bit(r, 1);
+   rpng_set_raw_colour(r, raw_colour);
    if (!rpng_start(r))
    {
       rpng_free(r);
@@ -402,6 +406,12 @@ static uint32_t *decode(uint8_t *png, size_t len, bool rgba, int want10,
    return (uint32_t*)out;
 }
 
+static uint32_t *decode(uint8_t *png, size_t len, bool rgba, int want10,
+      size_t step, unsigned *w, unsigned *h)
+{
+   return decode_batch(png, len, rgba, want10, step, w, h, NULL);
+}
+
 struct seen { uint32_t *img; unsigned w, h, told; };
 
 static bool seen_size(void *u, unsigned w, unsigned h)
@@ -418,7 +428,12 @@ static void seen_done(void *u, unsigned y, const uint8_t *px)
    struct seen *s = (struct seen*)u;
    if (y < s->h)
    {
-      memcpy(s->img + (size_t)y * s->w, px, (size_t)s->w * 4);
+      /* Rows are bytes, an image is words */
+      uint32_t *row = s->img + (size_t)y * s->w;
+      unsigned  x;
+      for (x = 0; x < s->w; x++, px += 4)
+         row[x] = (uint32_t)px[0]         | ((uint32_t)px[1] <<  8)
+                | ((uint32_t)px[2] << 16) | ((uint32_t)px[3] << 24);
       s->told++;
    }
 }
@@ -461,6 +476,7 @@ static bool same_as(const uint32_t *got, uint32_t *plain, size_t n,
 
 static void test_png(void)
 {
+   struct rpng_pool pool = {0};
    struct tags t;
    unsigned    w = 37, h = 23, ww, hh, told = 0;
    size_t      len, plen, n = (size_t)37 * 23;
@@ -498,6 +514,23 @@ static void test_png(void)
       free(plain_png);
    }
 
+   /* Abandon a decode with an active inflater, then reuse the same
+    * pool for the colour-managed images below. */
+   {
+      rpng_t *r = rpng_alloc_pooled(&pool);
+      void *out = NULL;
+      png = make_png(w, h, 2, 8, 0, NULL, &len);
+      if (r && png && rpng_set_buf_ptr(r, png, len) && rpng_start(r))
+         while (rpng_iterate_image(r))
+            ;
+      CHECK(r && rpng_is_valid(r)
+            && rpng_process_image(r, &out, len, &ww, &hh, false) == IMAGE_PROCESS_NEXT,
+            "abandon a pooled PNG after process initialization");
+      rpng_free(r);
+      free(out);
+      free(png);
+   }
+
    /* iCCP P3 over each colour type and both orders; the palette one
     * is converted on its palette, the rest by rows */
    for (i = 0; i < 5; i++)
@@ -519,8 +552,42 @@ static void test_png(void)
                   "PNG colour type %d iCCP (%s): rows through the profile",
                   cts[i], rgba ? "RGBA" : "ARGB");
             CHECK(same_as(got, plain, n, c, rgba), what);
+            free(got);
+            got = decode_batch(png, len, rgba, 0, 0, &ww, &hh, &pool);
+            /* same_as already converted the reference pixels in place. */
+            CHECK(same_as(got, plain, n, NULL, rgba), "pooled ICC and scanline scratch");
             image_cms_free(c);
          }
+         free(got);
+         free(plain);
+         free(png);
+         free(plain_png);
+      }
+   rpng_pool_release(&pool);
+
+   /* As stored, on request: no colour type or depth is converted */
+   for (i = 0; i < 5; i++)
+      for (k = 0; k < 4; k++)
+      {
+         static const uint32_t p3_chrm[8] = { 31270, 32900, 68000, 32000,
+            26500, 69000, 15000, 6000 };
+         unsigned depth = (k & 2) && cts[i] != 3 ? 16 : 8;
+         char what[96];
+         memset(&t, 0, sizeof(t));
+         t.which   = (k & 1) ? (C_GAMA | C_CHRM) : C_ICCP;
+         t.gama    = 100000;
+         memcpy(t.chrm, p3_chrm, sizeof(p3_chrm));
+         t.icc     = (cts[i] & 2) ? icc_p3 : icc_gray;
+         t.icc_len = (cts[i] & 2) ? sizeof(icc_p3) : sizeof(icc_gray);
+         png       = make_png(w, h, cts[i], depth, 0, &t, &len);
+         plain_png = make_png(w, h, cts[i], depth, 0, NULL, &plen);
+         plain     = decode(plain_png, plen, true, 0, 0, &ww, &hh);
+         raw_colour = true;
+         got       = decode(png, len, true, 0, 0, &ww, &hh);
+         raw_colour = false;
+         snprintf(what, sizeof(what), "PNG colour type %d, %u bits, %s: as stored",
+               cts[i], depth, (k & 1) ? "gAMA + cHRM" : "iCCP");
+         CHECK(same_as(got, plain, n, NULL, true), what);
          free(got);
          free(plain);
          free(png);
@@ -851,6 +918,19 @@ static uint8_t *jdecode(const uint8_t *jpg, size_t len, int way, bool rgba,
       }
       return seen.img;
    }
+#ifdef MSB_FIRST
+   {
+      /* An image is words */
+      uint32_t *px = (uint32_t*)out;
+      size_t    i;
+      for (i = 0; i < (size_t)*w * *h; i++)
+      {
+         uint32_t v = px[i];
+         px[i] = (v >> 24) | ((v >> 8) & 0xFF00u)
+               | ((v << 8) & 0xFF0000u) | (v << 24);
+      }
+   }
+#endif
    return (uint8_t*)out;
 }
 
@@ -937,6 +1017,7 @@ static uint32_t *wdecode(const uint8_t *webp, size_t len, int rows_way,
    rows.done = wseen_done;
    rows.user = &seen;
    rwebp_set_buf_ptr(r, copy, len);
+   rwebp_set_raw_colour(r, raw_colour);
    if (rows_way)
       rwebp_set_rows(r, &rows);
    while (     (ret = rwebp_process_image(r, &out, len, w, h, rgba))
@@ -994,6 +1075,18 @@ static void webp_still(const char *name, const uint8_t *tagged, size_t tlen,
          snprintf(what, sizeof(what), "%s, %s (%s)", name,
                way ? "rwebp_set_rows" : "whole", rgba ? "RGBA" : "ARGB");
          CHECK(ok, what);
+         free(got);
+         free(ref);
+
+         /* As stored, on request */
+         ref        = wdecode(plain, plen, way, rgba, &pw, &ph);
+         raw_colour = true;
+         got        = wdecode(tagged, tlen, way, rgba, &w, &h);
+         raw_colour = false;
+         snprintf(what, sizeof(what), "%s, %s (%s): as stored", name,
+               way ? "rwebp_set_rows" : "whole", rgba ? "RGBA" : "ARGB");
+         CHECK(got && ref && w == pw && h == ph
+               && !memcmp(got, ref, (size_t)w * h * 4), what);
          free(got);
          free(ref);
       }
@@ -1156,7 +1249,10 @@ static void test_rows_exact(void)
    image_cms_t *cms[2];
    image_cms_t *c10[2];
    uint32_t src[37], a[37], b[37], want[37];
-   uint8_t  by[37 * 4], s8[37 * 4];
+   uint8_t  s8[37 * 4];
+#ifndef MSB_FIRST
+   uint8_t  by[37 * 4];
+#endif
    size_t   n, i;
    int      bad = 0, k, rgba;
    struct image_cms_space sp;

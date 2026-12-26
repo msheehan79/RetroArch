@@ -36,6 +36,7 @@ static video_driver_state_t video_st;
 video_driver_state_t *video_state_get_ptr(void) { return &video_st; }
 static unsigned retires;
 void video_driver_cached_frame_retire(void) { retires++; }
+bool video_driver_thread_wrapper_active(void) { return false; }
 static unsigned output_dims;
 void video_driver_set_output_dims(unsigned dims) { output_dims = dims; }
 static enum rarch_display_type display_type;
@@ -703,10 +704,11 @@ static unsigned failures;
    printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static uint32_t frame_px[640 * 480];
+static video_frame_info_t plain_info;
 
 static void core_frame(struct drm_video *v, unsigned w, unsigned h)
 {
-   drm_frame(v, frame_px, VIDEO_SCALE_PACK(w, h), 0, w * 4, NULL, NULL);
+   drm_frame(v, frame_px, VIDEO_SCALE_PACK(w, h), 0, w * 4, NULL, &plain_info);
 }
 
 /* The source pixel shown at (ox, oy) of a @w x @h frame turned @rot
@@ -980,7 +982,7 @@ int main(void)
          for (y = 0; y < h; y++)
             for (x = 0; x < w; x++)
                wide[y * 360 + x] = frame_px[y * w + x] ^ 0xffffffu;
-         drm_frame(v, wide, VIDEO_SCALE_PACK(w, h), 0, 360 * 4, NULL, NULL);
+         drm_frame(v, wide, VIDEO_SCALE_PACK(w, h), 0, 360 * 4, NULL, &plain_info);
          row = s->pages[!s->flip_page].buf.map;
          for (y = 0; y < h; y += 7, row += 7 * s->pages[0].buf.stride)
             for (x = 0; x < w; x += 13)
@@ -1008,7 +1010,7 @@ int main(void)
       for (y = 0; y < h; y++)
          ((uint32_t*)((uint8_t*)fb.data + y * fb.pitch))[0] = 0xabcdefu + y;
       drm_frame(v, fb.data, VIDEO_SCALE_PACK(w, h), 0, (unsigned)fb.pitch,
-            NULL, NULL);
+            NULL, &plain_info);
       CHECK(plane_fb == lent_fb, "the lent page goes to the plane");
       CHECK(((uint32_t*)((uint8_t*)fb.data + 5 * fb.pitch))[0] == 0xabcdefu + 5,
             "what the core rendered is what is shown");
@@ -1025,7 +1027,7 @@ int main(void)
 
       /* A dupe changes nothing and does not crash */
       lent_fb = plane_fb;
-      drm_frame(v, NULL, VIDEO_SCALE_PACK(w, h), 0, 0, NULL, NULL);
+      drm_frame(v, NULL, VIDEO_SCALE_PACK(w, h), 0, 0, NULL, &plain_info);
       CHECK(plane_fb == lent_fb && v->main_surface == s,
             "a duped frame leaves the plane on the frame it shows");
 
@@ -1043,6 +1045,28 @@ int main(void)
       core_frame(v, 320, 240);
       CHECK(retires == 1, "the cache was retired %u times before the lent pages went",
             retires);
+      /* A part of the lent page pushed, its borders cropped: a new
+       * surface takes it, and the page it lies in outlives the copy */
+      {
+         unsigned maps, bad = 0;
+         fb.width  = 320;
+         fb.height = 240;
+         CHECK(drm_get_current_software_framebuffer(v, &fb), "the page is lent");
+         for (y = 0; y < 240; y++)
+            for (x = 0; x < 320; x++)
+               ((uint32_t*)((uint8_t*)fb.data + y * fb.pitch))[x] = y * 1000 + x;
+         maps = maps_alive;
+         drm_frame(v, (uint8_t*)fb.data + 4 * fb.pitch + 8 * 4,
+               VIDEO_SCALE_PACK(304, 232), 0, (unsigned)fb.pitch, NULL, &plain_info);
+         s = v->main_surface;
+         row = s->pages[!s->flip_page].buf.map;
+         for (y = 0; y < 232; y++, row += s->pages[0].buf.stride)
+            for (x = 0; x < 304; x++)
+               if (((const uint32_t*)row)[x] != (y + 4) * 1000 + x + 8)
+                  bad++;
+         CHECK(!bad, "%u pixels of the part pushed are wrong", bad);
+         CHECK(maps_alive == maps, "the old surface was left behind");
+      }
       retires = 0;
       core_frame(v, 640, 480);
       CHECK(retires == 0, "a surface never lent retires nothing (%u)", retires);
@@ -1479,7 +1503,7 @@ int main(void)
       CHECK(pp[0].rot == DRM_MODE_ROTATE_0, "the menu is shown unturned");
       drm_set_texture_enable(v, false, false);
       CHECK(pp[0].rot == DRM_MODE_ROTATE_180, "and the frame turned after it");
-      drm_frame(v, NULL, VIDEO_SCALE_PACK(64, 32), 0, 256, NULL, NULL);
+      drm_frame(v, NULL, VIDEO_SCALE_PACK(64, 32), 0, 256, NULL, &plain_info);
       drm_gfx_free(v);
    }
    CHECK(pp[0].rot == DRM_MODE_ROTATE_0, "the plane is left unturned");
@@ -1634,7 +1658,7 @@ int main(void)
          for (y = 0; y < h; y++)
             for (x = 0; x < w; x++)
                ((uint32_t*)(mem[k] + y * fp))[x] = (k << 20) | (y << 8) | x;
-      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
       s  = v->main_surface;
       fb = plane_fb;
       CHECK(s && s->current_page && s->current_page->buf.map == mem[0]
@@ -1645,14 +1669,14 @@ int main(void)
       CHECK(s && s->pages[0].buf.map && !((uint32_t*)s->pages[0].buf.map)[1]
             && !((uint32_t*)s->pages[1].buf.map)[1],
             "and nothing was copied");
-      drm_frame(v, mem[1], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+      drm_frame(v, mem[1], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
       CHECK(drm_frame_mem_ready(v, id[0]) && !drm_frame_mem_ready(v, id[1]),
             "once off the screen it is written again");
-      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
       CHECK(plane_fb == fb && fb_alive[fb], "its framebuffer is kept");
       /* A frame inside the buffer: from where it starts */
       drm_frame(v, mem[1] + fp, VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL,
-            NULL);
+            &plain_info);
       CHECK(fb_offset[plane_fb] == fp && v->main_surface->current_page
             && v->main_surface->current_page->buf.map == mem[1] + fp,
             "a frame inside a buffer is scanned out from its start");
@@ -1661,25 +1685,25 @@ int main(void)
       {
          uint32_t shown_fb = plane_fb;
          unsigned b0       = blanks;
-         drm_frame(v, mem[1], VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL, NULL);
+         drm_frame(v, mem[1], VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL, &plain_info);
          CHECK(blanks == b0 && fb_alive[shown_fb]
                && v->main_surface->current_page->buf.map != mem[1],
                "the framebuffer shown was removed for a frame placed otherwise"
                " in its buffer (%u blanks)", blanks - b0);
          drm_frame(v, mem[1] + fp, VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL,
-               NULL);
+               &plain_info);
       }
       /* Freed while shown: kept until the plane leaves it */
       drm_frame_mem_free(v, id[1]);
       CHECK(fb_alive[plane_fb] && !blanks, "freed while shown, it stays");
-      drm_frame(v, mem[2], VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL, NULL);
+      drm_frame(v, mem[2], VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL, &plain_info);
       CHECK(!v->fmem[id[1] - 1].base && !blanks,
             "and goes once the plane has left it");
       id[1] = drm_frame_mem_alloc(v, 448 * h, &id[1], NULL, NULL)
          ? id[1] : 0;
       /* Without vsync: never the one on its way either */
       drm_set_nonblock_state(v, true, false, 0);
-      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL, NULL);
+      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h - 1), 0, fp, NULL, &plain_info);
       CHECK(flight && !drm_frame_mem_ready(v, id[0])
             && !drm_frame_mem_ready(v, id[2]),
             "the buffer on its way and the one shown are not written");
@@ -1693,9 +1717,9 @@ int main(void)
       pitch_align   = 128;
       {
          unsigned c0 = next_fb, a0;
-         drm_frame(v, mem[2], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+         drm_frame(v, mem[2], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
          a0 = addfb_calls;
-         drm_frame(v, mem[2], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+         drm_frame(v, mem[2], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
          CHECK(addfb_calls == a0, "a refused pitch is not asked again");
          s = v->main_surface;
          CHECK(s && s->current_page && s->current_page >= s->pages
@@ -1710,13 +1734,13 @@ int main(void)
       /* Turned by the copy: copied */
       pp[0].has_rot = 0;
       drm_set_rotation(v, 1);
-      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
       s = v->main_surface;
       CHECK(s && s->rot == 1 && s->current_page >= s->pages
             && s->current_page < s->pages + s->numpages,
             "a frame the copy turns is copied");
       drm_set_rotation(v, 0);
-      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, NULL);
+      drm_frame(v, mem[0], VIDEO_SCALE_PACK(w, h), 0, fp, NULL, &plain_info);
       drm_gfx_free(v);
    }
    pitch_align = 1;
@@ -1928,6 +1952,86 @@ int main(void)
    if (failures == before)
       printf("   ok   on-screen messages drawn where they are seen\n");
 
+
+   /* The cached frame redrawn goes up from the page it is in; under the
+    * menu it is copied once for the page shown when that closes */
+   info.font_enable = true;
+   for (i = 0; i < 2; i++)
+   {
+      static video_frame_info_t vi;
+      struct retro_framebuffer fb;
+      unsigned k, n = 64 * 32;
+#define SHOWN() (((const uint32_t*)v->main_surface->current_page->buf.map)[70])
+#define PUSH(px, again, msg) do { for (k = 0; k < n; k++) frame_px[k] = (px); \
+      vi.frame_repeat = (again); \
+      drm_frame(v, frame_px, VIDEO_SCALE_PACK(64, 32), 0, 256, msg, &vi); \
+      vblank(); drm_flip_drain(0); } while (0)
+      vi.font_size      = 32.0f;
+      vi.font_msg_pos_x = 0.0f;
+      vi.font_msg_pos_y = 0.0f;
+      if (!(v = (struct drm_video*)drm_init(&info)))
+         break;
+      drm_set_nonblock_state(v, i == 1, false, 1);
+      PUSH(1, false, NULL);
+      PUSH(2, false, NULL);
+      for (k = 0; k < 5; k++)
+      {
+         unsigned at = plane_fb, kk = k;
+         PUSH(3, true, NULL);
+         k = kk;
+         CHECK(plane_fb == at && SHOWN() == 2,
+               "redraw %u: copied again (%u)", k, SHOWN());
+      }
+      PUSH(4, false, NULL);
+      CHECK(SHOWN() == 4, "a new frame is copied (%u)", SHOWN());
+      /* A message is drawn over a copy, and goes with it */
+      PUSH(5, true, "A");
+      CHECK(SHOWN() == 5, "a redraw with a message is copied (%u)", SHOWN());
+      PUSH(6, true, NULL);
+      CHECK(SHOWN() == 6, "and the one after it (%u)", SHOWN());
+      PUSH(7, true, NULL);
+      CHECK(SHOWN() == 6, "but not the next (%u)", SHOWN());
+      /* The menu: what shows when it closes is the frame */
+      drm_set_texture_enable(v, true, false);
+      drm_set_texture_frame(v, frame_px, true, VIDEO_SCALE_PACK(32, 24), 1.0f);
+      PUSH(8, true, NULL);
+      PUSH(9, true, NULL);
+      drm_set_texture_enable(v, false, false);
+      CHECK(SHOWN() == 8, "copied once under the menu (%u)", SHOWN());
+      PUSH(10, true, NULL);
+      CHECK(SHOWN() == 8, "and kept when it closes (%u)", SHOWN());
+      /* The plane placed again puts the next page up */
+      v->plane_dirty = true;
+      PUSH(11, true, NULL);
+      CHECK(SHOWN() == 11, "the plane placed again shows the frame (%u)",
+            SHOWN());
+      /* The core rendered into the page it was lent: shown from there
+       * again, and still there when the next one is lent */
+      memset(&fb, 0, sizeof(fb));
+      fb.width = 64; fb.height = 32;
+      CHECK(drm_get_current_software_framebuffer(v, &fb), "a page is lent");
+      if (fb.data)
+      {
+         void *held = fb.data;
+         for (k = 0; k < fb.pitch / 4 * 32; k++)
+            ((uint32_t*)fb.data)[k] = 12;
+         vi.frame_repeat = false;
+         drm_frame(v, held, VIDEO_SCALE_PACK(64, 32), 0,
+               (unsigned)fb.pitch, NULL, &vi);
+         vblank(); drm_flip_drain(0);
+         vi.frame_repeat = true;
+         drm_frame(v, held, VIDEO_SCALE_PACK(64, 32), 0,
+               (unsigned)fb.pitch, NULL, &vi);
+         vblank(); drm_flip_drain(0);
+         CHECK(SHOWN() == 12 && v->main_surface->current_page->buf.map
+               == (uint8_t*)held, "a lent page is shown again as it is");
+         CHECK(drm_get_current_software_framebuffer(v, &fb)
+               && fb.data != held, "the page shown is not lent");
+      }
+      drm_gfx_free(v);
+   }
+   if (failures == before)
+      printf("   ok   the cached frame redrawn is not copied again\n");
 
    if (failures)
    {

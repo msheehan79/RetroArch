@@ -52,8 +52,10 @@ const char *core_session_rom(unsigned console);
  * reload named them after ROM 0. */
 void core_session_names(void);
 
-/* Console 0 asked for SET_HW_RENDER: the session closes. */
+/* Console 0's SET_HW_RENDER asked for a context that the consoles cannot
+ * share: the session closes, unless a later one is granted. */
 void core_session_refuse_hw_render(void);
+void core_session_grant_hw_render(void);
 
 /* Console 0's game loaded: consoles 1+ start loading side by side. */
 void core_session_game_loaded(void);
@@ -92,6 +94,15 @@ size_t core_session_serialize_size(unsigned console);
 bool core_session_serialize(unsigned console, void *data, size_t len);
 bool core_session_unserialize(unsigned console, const void *data,
       size_t len);
+
+/* Run-ahead's state of the whole session, kept in memory between two of
+ * its frames: every console's state, then the link bus. Taken and given
+ * back between iterations' frames, main thread only. The size is 0 for a
+ * console that has none. A session linked by packets has no state: its
+ * run-ahead ends at the first one. */
+size_t core_session_ahead_size(void);
+bool core_session_ahead_save(void *data, size_t len);
+bool core_session_ahead_load(const void *data, size_t len);
 
 /* After console 0's retro_reset: consoles 1..N-1's, in order. */
 void core_session_reset(void);

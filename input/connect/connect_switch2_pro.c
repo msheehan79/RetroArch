@@ -34,7 +34,7 @@
 #include <retro_atomic.h>
 #include <retro_miscellaneous.h>
 
-#include "joypad_connection.h"
+#include "pad_motors.h"
 #include "../common/pad_motion.h"
 #include "../input_defines.h"
 
@@ -48,17 +48,16 @@
 
 struct hidpad_switch2_pro_data
 {
+   hidpad_motors_t requested;
+   uint16_t motors[2]; /* last encoded by the poll */
    struct pad_connection *connection;
    hid_driver_t *driver;
-   uint32_t slot;
    /* the RetroPad's buttons, then Home, Capture, C and the right and
     * left grips as 16 to 20; the sticks as 0 to 3 */
    input_pad_view_t view;
    /* the sticks' reach either way, widened as they go further */
    int16_t reach_up[4];
    int16_t reach_down[4];
-   retro_atomic_int_t requested[2]; /* strong, weak: written by the core */
-   uint16_t motors[2]; /* last encoded by the poll */
    uint8_t rumble_report[SWITCH2_PRO_REPORT_LEN];
    uint8_t sequence;
    uint8_t since_sent;  /* reports since rumble last went */
@@ -83,11 +82,10 @@ static void *hidpad_switch2_pro_init(void *data, uint32_t slot,
             calloc(1, sizeof(struct hidpad_switch2_pro_data))))
       return NULL;
 
-   retro_atomic_int_init(&device->requested[0], 0);
-   retro_atomic_int_init(&device->requested[1], 0);
+   hidpad_motors_init(&device->requested);
    device->connection = connection;
    device->driver     = driver;
-   device->slot       = slot;
+   (void)slot;
    /* most sticks reach further; the first push that far widens it */
    for (i = 0; i < 4; i++)
    {
@@ -159,7 +157,7 @@ static void hidpad_switch2_pro_decode(struct hidpad_switch2_pro_data *device,
          r[14] | ((r[15] & 0x0f) << 8), false);
    device->view.axes[3] = hidpad_switch2_pro_scale(device, 3,
          (r[15] >> 4) | (r[16] << 4), true);
-   pad_view_set_buttons(&device->view, b, (r[6] & 0x10) != 0);
+   hidpad_update_buttons(&device->view.buttons, b, (r[6] & 0x10) != 0);
 }
 
 /* As SDL: the sensor clock ticks microseconds on most pads, and the
@@ -208,10 +206,8 @@ static void hidpad_switch2_pro_send_rumble(
    static const unsigned high_freq = 0x187;
    static const unsigned low_freq  = 0x112;
    uint8_t *r = device->rumble_report;
-   uint16_t strong = (uint16_t)retro_atomic_load_relaxed_int(
-         &device->requested[0]);
-   uint16_t weak = (uint16_t)retro_atomic_load_relaxed_int(
-         &device->requested[1]);
+   uint16_t strong = retro_atomic_load_relaxed_u16(&device->requested.strong);
+   uint16_t weak = retro_atomic_load_relaxed_u16(&device->requested.weak);
 
    if (strong != device->motors[0] || weak != device->motors[1])
    {
@@ -254,17 +250,6 @@ static void hidpad_switch2_pro_packet_handler(void *data,
       hidpad_switch2_pro_send_rumble(device);
 }
 
-static void hidpad_switch2_pro_set_rumble(void *data,
-      enum retro_rumble_effect effect, uint16_t strength)
-{
-   struct hidpad_switch2_pro_data *device =
-      (struct hidpad_switch2_pro_data*)data;
-   unsigned idx = (effect == RETRO_RUMBLE_STRONG) ? 0 : 1;
-
-   if (device)
-      retro_atomic_store_relaxed_int(&device->requested[idx], strength);
-}
-
 static void hidpad_switch2_pro_get_buttons(void *data, input_bits_t *state)
 {
    struct hidpad_switch2_pro_data *device =
@@ -295,7 +280,7 @@ static int32_t hidpad_switch2_pro_button(void *data, uint16_t joykey)
 {
    struct hidpad_switch2_pro_data *device =
       (struct hidpad_switch2_pro_data*)data;
-   if (!device || joykey > 31)
+   if (!device || joykey >= 256)
       return 0;
    return BIT256_GET(device->view.buttons, joykey) ? 1 : 0;
 }
@@ -340,7 +325,7 @@ pad_connection_interface_t pad_connection_switch2_pro = {
    hidpad_switch2_pro_init,
    hidpad_switch2_pro_deinit,
    hidpad_switch2_pro_packet_handler,
-   hidpad_switch2_pro_set_rumble,
+   hidpad_set_rumble,
    hidpad_switch2_pro_get_buttons,
    hidpad_switch2_pro_get_axis,
    hidpad_switch2_pro_get_name,

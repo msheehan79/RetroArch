@@ -54,6 +54,7 @@
 #include "common/input_ignore_devices.h"
 #include "common/overlay_contact.h"
 #ifdef HAVE_OVERLAY
+#include "overlay_v2_builtin.h"
 #include "../led/led_defines.h"
 #endif
 #include "../gfx/gfx_instrument.h"
@@ -96,6 +97,9 @@
 
 #ifdef HAVE_MENU
 #include "../menu/menu_driver.h"
+#ifdef HAVE_RQR
+#include "../menu/menu_qr.h"
+#endif
 #ifdef HAVE_CORE_SIGNATURES
 #include "../core_trust_runtime.h"
 #endif
@@ -4495,16 +4499,51 @@ static void input_remote_poll(input_driver_state_t *input_st,
 #endif
 
 /* ===== BEGIN input turbo and hold =====
- * Hold and turbo applied to RetroPad button @id of @port, whose
+ * Advance active release pulses once after an emulated frame. */
+void input_hold_frame_advance(hold_buttons_t *hold)
+{
+   unsigned ports = hold->release_ports;
+   while (ports)
+   {
+      unsigned port = (unsigned)compat_ctz(ports);
+      uint16_t low  = hold->release_low[port];
+      uint16_t high = hold->release_high[port];
+
+      /* Simultaneous saturating decrement: 11 -> 10 -> 01 -> 00. */
+      hold->release_low[port]  = high & ~low;
+      hold->release_high[port] = high & low;
+      if (!high)
+         hold->release_ports &= ~(1U << port);
+      ports &= ports - 1;
+   }
+}
+
+/* Hold and turbo applied to RetroPad button @id of @port, whose
  * plain pressed state is @res; returns the state the core reads. */
 static int16_t input_turbo_hold_apply(
       turbo_buttons_t *turbo, hold_buttons_t *hold,
       const settings_t *settings,
       unsigned port, unsigned id, int16_t res)
 {
+   int32_t button_mask      = 1 << id;
    uint8_t turbo_period     = settings->uints.input_turbo_period;
    uint8_t turbo_duty_cycle = settings->uints.input_turbo_duty_cycle;
    uint8_t turbo_mode       = settings->uints.input_turbo_mode;
+
+   /* A plain press of a held button gets a short release pulse. */
+   if (!res)
+      hold->button_pressed[port] &= ~button_mask;
+   else if (!(hold->button_pressed[port] & button_mask))
+   {
+      hold->button_pressed[port] |= button_mask;
+      if (     !hold->frame_enable[port]
+            && (hold->enable[port] & button_mask))
+      {
+         hold->release_low[port]  |= button_mask;
+         hold->release_high[port] |= button_mask;
+         hold->release_ports      |= 1U << port;
+      }
+   }
 
    /* Apply hold button logic.
     * When hold modifier is pressed, tapping buttons toggles their held state.
@@ -4521,17 +4560,20 @@ static int16_t input_turbo_hold_apply(
    {
       /* Hold modifier is pressed - handle toggle on rising edge */
       if (!res)
-         hold->hold_pressed[port] &= ~(1 << id);
-      else if (!(hold->hold_pressed[port] & (1 << id)))
+         hold->hold_pressed[port] &= ~button_mask;
+      else if (!(hold->hold_pressed[port] & button_mask))
       {
          /* Rising edge - toggle hold for this button */
-         hold->hold_pressed[port] |= (1 << id);
-         hold->enable[port] ^= (1 << id);
+         hold->hold_pressed[port] |= button_mask;
+         hold->enable[port] ^= button_mask;
+         hold->release_low[port]  &= ~button_mask;
+         hold->release_high[port] &= ~button_mask;
+         if (!(hold->release_low[port] | hold->release_high[port]))
+            hold->release_ports &= ~(1U << port);
       }
    }
 
-   /* Apply hold effect: if button is held and not physically pressed */
-   if (!res && (hold->enable[port] & (1 << id)))
+   if (!res && (hold->enable[port] & button_mask))
       res = 1;
 
    /* Apply turbo button if activated. */
@@ -4541,7 +4583,7 @@ static int16_t input_turbo_hold_apply(
          && !settings->bools.input_turbo_allow_dpad
          && id >= RETRO_DEVICE_ID_JOYPAD_UP
          && id <= RETRO_DEVICE_ID_JOYPAD_RIGHT)
-      return res;
+      goto report;
 
    if (turbo_duty_cycle == 0)
       turbo_duty_cycle = turbo_period / 2;
@@ -4565,7 +4607,7 @@ static int16_t input_turbo_hold_apply(
 
       /* Single button modes only care about the defined button. */
       if (id != remap_button)
-         return res;
+         goto report;
 
       /* Pressing turbo bind toggles turbo button on or off.
        * Holding the button will pass through, else
@@ -4660,7 +4702,10 @@ static int16_t input_turbo_hold_apply(
       }
    }
 
-   return res;
+report:
+   /* Keep the forced release out of the turbo state machine. */
+   return ((hold->release_low[port] | hold->release_high[port]) & button_mask)
+         ? 0 : res;
 }
 /* ===== END input turbo and hold ===== */
 
@@ -4880,7 +4925,17 @@ static int16_t input_state_device(
                         res = ret;
 
 #ifdef HAVE_OVERLAY
-                        if (     (input_st->overlay_ptr)
+                        if (idx == RETRO_DEVICE_INDEX_ANALOG_BUTTON && port == 0
+                              && (id == RETRO_DEVICE_ID_JOYPAD_L2 || id == RETRO_DEVICE_ID_JOYPAD_R2)
+                              && input_st->overlay_ptr
+                              && (input_st->overlay_ptr->flags & INPUT_OVERLAY_ALIVE))
+                        {
+                           int16_t pressure = INPUT_OVERLAY_ST(input_st->overlay_ptr)->triggers[
+                                 id == RETRO_DEVICE_ID_JOYPAD_R2];
+                           if (pressure > res)
+                              res = pressure;
+                        }
+                        else if (input_st->overlay_ptr
                               && (input_st->overlay_ptr->flags & INPUT_OVERLAY_ALIVE)
                               && (port == 0)
                               && (idx != RETRO_DEVICE_INDEX_ANALOG_BUTTON)
@@ -5340,6 +5395,7 @@ static bool input_state_device_mask_plain(
 
    /* as the hold rule leaves it with no modifier pressed */
    input_st->hold_btns.hold_pressed[port] = 0;
+   input_st->hold_btns.button_pressed[port] = 0;
 
    *out = (int16_t)(res & 0xffff);
    return true;
@@ -6001,6 +6057,8 @@ static bool input_overlay_add_inputs_inner(overlay_desc_t *desc,
 
          /* fall-through */
 
+      case OVERLAY_TYPE_ANALOG_L2:
+      case OVERLAY_TYPE_ANALOG_R2:
       case OVERLAY_TYPE_DPAD_AREA:
       case OVERLAY_TYPE_ABXY_AREA:
          return (desc->touch_mask != 0);
@@ -6212,6 +6270,16 @@ static void input_overlay_get_analog_state(
    static float x_center[2];
    static float y_center[2];
 
+   /* Anchor steering to touchdown so grabbing off-centre never turns
+    * the car. Ignore vertical drift even with stick recentering enabled. */
+   if (desc->flags & OVERLAY_DESC_HORIZONTAL)
+   {
+      out->analog[base] = input_overlay_steer(desc, x, first_touch);
+      *x_dist = desc->range_x * (out->analog[base] / 32767.0f);
+      *y_dist = 0.0f;
+      return;
+   }
+
    if (first_touch)
    {
       unsigned recenter_zone =  /* [0,100] */
@@ -6407,6 +6475,13 @@ static bool input_overlay_poll(
       use_range_mod = (old_touch_idx != -1)
             && BIT32_GET(desc->old_touch_mask, old_touch_idx);
 
+      /* A second finger crossing the wheel cannot reset its origin. */
+      if ((desc->flags & OVERLAY_DESC_HORIZONTAL)
+            && !use_range_mod && (desc->old_touch_mask || desc->touch_mask)
+            && (desc->type == OVERLAY_TYPE_ANALOG_LEFT ||
+                desc->type == OVERLAY_TYPE_ANALOG_RIGHT))
+         continue;
+
       if (!input_overlay_coords_inside_hitbox(desc, x, y, use_range_mod))
          continue;
 
@@ -6435,6 +6510,17 @@ static bool input_overlay_poll(
       switch (desc->type)
       {
          case OVERLAY_TYPE_BUTTONS:
+            if (ol->active->motions && ol->active->motions[i].threshold)
+            {
+               struct overlay_v2_motion *m = &ol->active->motions[i];
+               /* Bottom is rest, top is fully depressed. Wait for exclusive
+                * hitbox arbitration before contributing the button mask. */
+               float t = desc->range_y > 0.0f ? 0.5f - y_dist / (2 * desc->range_y) : 0.0f;
+               int16_t travel = (int16_t)(clamp_float(t, 0.0f, 1.0f) * 32767);
+               if (travel > m->travel)
+                  m->travel = travel;
+               break;
+            }
             bits_or_bits(out->buttons.data,
                   desc->button_mask.data,
                   ARRAY_SIZE(desc->button_mask.data));
@@ -6469,6 +6555,30 @@ static bool input_overlay_poll(
                         desc->eightway_config, &out->buttons, touch_idx,
                         x_dist, y_dist, touch_scale,
                         settings->uints.input_overlay_contact_scale);
+            }
+            break;
+         case OVERLAY_TYPE_ANALOG_L2:
+         case OVERLAY_TYPE_ANALOG_R2:
+            {
+               int16_t travel = input_overlay_pedal(desc, x_dist, y_dist);
+               out->triggers[desc->type == OVERLAY_TYPE_ANALOG_R2] = travel;
+               /* Two pedals may share a binding. Only this pedal's own
+                * touches should drive its appearance and detent. */
+               if ((ol->active->flags & OVERLAY_HAS_TRAVEL)
+                     && travel > ol->active->motions[i].travel)
+                  ol->active->motions[i].travel = travel;
+            }
+            /* The pedal face travels less than the finger so the user
+             * can still see the track endpoints under their thumb. */
+            if (desc->flags & OVERLAY_DESC_HORIZONTAL)
+            {
+               x_dist = 0.25f * clamp_float(x_dist, -desc->range_x, desc->range_x);
+               y_dist = 0.0f;
+            }
+            else
+            {
+               x_dist = 0.0f;
+               y_dist = 0.25f * clamp_float(y_dist, -desc->range_y, desc->range_y);
             }
             break;
          case OVERLAY_TYPE_ANALOG_RIGHT:
@@ -6520,9 +6630,22 @@ static void input_overlay_update_desc_geom(input_overlay_t *ol,
    {
       float w = desc->mod_w * scale;
       float h = desc->mod_h * scale;
-      ol->iface->vertex_geom(ol->iface_data, desc->image_index,
-            desc->mod_x + desc->delta_x + (desc->mod_w - w) * 0.5f,
-            desc->mod_y + desc->delta_y + (desc->mod_h - h) * 0.5f, w, h);
+      float x = desc->mod_x + (desc->mod_w - w) * 0.5f;
+      float y = desc->mod_y + (desc->mod_h - h) * 0.5f;
+      if (desc->rotation_range)
+      {
+         float travel = desc->range_x * ol->active->mod_w;
+         float turn = travel > 0.0f ? desc->delta_x / travel : 0.0f;
+         if (ol->iface->vertex_rotate)
+            ol->iface->vertex_rotate(ol->iface_data, desc->image_index,
+                  x, y, w, h, turn * desc->rotation_range * (float)(M_PI / 180.0));
+         else
+            ol->iface->vertex_geom(ol->iface_data, desc->image_index,
+                  x + turn * w * 0.05f, y, w, h);
+      }
+      else
+         ol->iface->vertex_geom(ol->iface_data, desc->image_index,
+               x + desc->delta_x, y + desc->delta_y, w, h);
       desc->sent_dx = desc->delta_x;
       desc->sent_dy = desc->delta_y;
       if (m)
@@ -6675,11 +6798,13 @@ void input_overlay_animate(input_overlay_t *ol, retro_time_t now)
 }
 #endif
 
-/* ledN_map while the overlay LED driver is the LED driver, else NULL:
- * nothing is hidden. */
-static const unsigned *input_overlay_led_map(void)
+/* Explicit procedural indicators stay dark when the LED driver is off.
+ * The alpha pass ignores the slot map for packs with named LEDs. */
+static const unsigned *input_overlay_led_map(const input_overlay_t *ol)
 {
-   if (!(input_driver_st.flags & INP_FLAG_OVERLAY_LEDS))
+   if (!(input_driver_st.flags & INP_FLAG_OVERLAY_LEDS)
+         && !(ol && ol->active && (ol->flags & INPUT_OVERLAY_HAS_LEDS)
+            && (ol->active->flags & OVERLAY_HAS_SHAPES)))
       return NULL;
    return config_get_ptr()->uints.led_map;
 }
@@ -6697,7 +6822,7 @@ static void input_overlay_post_poll(
    size_t i;
 
    input_overlay_alpha_pass(ol, opacity, show_input, opacity,
-         input_driver_st.overlay_leds_lit, input_overlay_led_map());
+         input_driver_st.overlay_leds_lit, input_overlay_led_map(ol));
 
    for (i = 0; i < ol->active->size; i++)
    {
@@ -7037,6 +7162,8 @@ void input_overlay_next_move_touch_masks(input_overlay_t *ol)
    const struct overlay *next   = ol->overlays + ol->next_index;
    size_t i, j;
 
+   if (active != next)
+      input_overlay_reset_travel(ol->active);
    for (i = 0; i < active->size; i++)
    {
       struct overlay_desc *desc = active->descs + i;
@@ -7092,7 +7219,7 @@ static void input_overlay_poll_clear(
 void input_overlay_set_alpha_mod(input_overlay_t *ol, float mod)
 {
    input_overlay_alpha_pass(ol, mod, false, mod,
-         input_driver_st.overlay_leds_lit, input_overlay_led_map());
+         input_driver_st.overlay_leds_lit, input_overlay_led_map(ol));
 }
 
 static void input_overlay_free_images(input_overlay_t *ol)
@@ -7238,50 +7365,16 @@ void input_overlay_auto_rotate_(
       bool input_overlay_enable,
       input_overlay_t *ol)
 {
-   size_t i;
-   enum overlay_orientation screen_orientation         = OVERLAY_ORIENTATION_PORTRAIT;
-   enum overlay_orientation active_overlay_orientation = OVERLAY_ORIENTATION_NONE;
-   bool tmp                                            = false;
-
-   /* Sanity check */
+   bool tmp = false;
    if (!ol || !(ol->flags & INPUT_OVERLAY_ALIVE) || !input_overlay_enable)
       return;
 
-   /* Get current screen orientation */
-   if (VIDEO_SCALE_W(output_dims) > VIDEO_SCALE_H(output_dims))
-      screen_orientation = OVERLAY_ORIENTATION_LANDSCAPE;
-
-   /* Get orientation of active overlay */
-   if (*ol->active->name)
-   {
-      if (strstr(ol->active->name, "landscape"))
-         active_overlay_orientation = OVERLAY_ORIENTATION_LANDSCAPE;
-      else if (strstr(ol->active->name, "portrait"))
-         active_overlay_orientation = OVERLAY_ORIENTATION_PORTRAIT;
-      else /* Sanity check */
-         return;
-   }
-   else /* Sanity check */
-      return;
-
-   /* If screen and overlay have the same orientation,
-    * no action is required */
-   if (screen_orientation == active_overlay_orientation)
-      return;
-
-   /* Only explicitly named targets can switch orientation. */
-   for (i = 0; i < ol->active->size; i++)
-   {
-      const overlay_desc_t *desc = &ol->active->descs[i];
-      if (desc->flags & (screen_orientation == OVERLAY_ORIENTATION_PORTRAIT
-               ? OVERLAY_DESC_TARGET_PORTRAIT : OVERLAY_DESC_TARGET_LANDSCAPE))
-      {
-         /* Passing false prevents recursive auto-rotation. */
-         ol->next_index = desc->next_index;
-         command_event(CMD_EVENT_OVERLAY_NEXT, &tmp);
-         break;
-      }
-   }
+   /* Passing false prevents recursive auto-rotation. */
+   if (input_overlay_rotation_destination(ol->active,
+            VIDEO_SCALE_W(output_dims) > VIDEO_SCALE_H(output_dims)
+            ? OVERLAY_ORIENTATION_LANDSCAPE : OVERLAY_ORIENTATION_PORTRAIT,
+            &ol->next_index))
+      command_event(CMD_EVENT_OVERLAY_NEXT, &tmp);
 }
 
 /**
@@ -7724,6 +7817,8 @@ INPUT_NOINLINE static void input_poll_overlay(
    int i, j;
    input_overlay_t *ol                      = (input_overlay_t*)ol_data;
    int blocked_touch_idx                    = -1;
+   bool pedal_click                         = false;
+   uint32_t pedal_released                  = 0;
    uint16_t ptrdev_touch_mask               = 0;
    uint16_t hitbox_touch_mask               = 0;
    bool button_pressed                      = false;
@@ -7890,6 +7985,9 @@ INPUT_NOINLINE static void input_poll_overlay(
                for (j = 0; j < 4; j++)
                   if (polled_data.analog[j])
                      ol_state->analog[j] = polled_data.analog[j];
+               for (j = 0; j < 2; j++)
+                  if (polled_data.triggers[j] > ol_state->triggers[j])
+                     ol_state->triggers[j] = polled_data.triggers[j];
             }
 
             hitbox_touch_mask |= (1 << i);
@@ -7912,6 +8010,42 @@ INPUT_NOINLINE static void input_poll_overlay(
       if (ptr_state->device_mask & (1 << RETRO_DEVICE_MOUSE))
          input_overlay_poll_mouse(settings, &ptr_state->mouse, ol,
                ptr_state->count, old_ptr_count);
+   }
+
+   if (ol->active->flags & OVERLAY_HAS_TRAVEL)
+   {
+      size_t d;
+      for (d = 0; d < ol->active->size; d++)
+      {
+         struct overlay_v2_motion *m = &ol->active->motions[d];
+         struct overlay_desc *desc = &ol->active->descs[d];
+         bool pedal = desc->type == OVERLAY_TYPE_ANALOG_L2 ||
+               desc->type == OVERLAY_TYPE_ANALOG_R2;
+         if (!m->threshold && !m->digital_threshold && !(pedal && m->depth))
+         {
+            m->travel = 0;
+            continue;
+         }
+         if (!desc->touch_mask || (ol->flags & INPUT_OVERLAY_BLOCKED))
+            m->travel = 0;
+         if (overlay_v2_detent(m) && pedal)
+            pedal_click = true;
+         if (m->digital_threshold)
+         {
+            bool held = m->digital_pressed;
+            if (input_overlay_trigger_click(ol_state, m, desc->type))
+               pedal_click = true;
+            if (held && !m->digital_pressed)
+               BIT32_SET(pedal_released, desc->type == OVERLAY_TYPE_ANALOG_R2
+                     ? RETRO_DEVICE_ID_JOYPAD_R2 : RETRO_DEVICE_ID_JOYPAD_L2);
+         }
+         if (!pedal && m->latched)
+            bits_or_bits(ol_state->buttons.data, desc->button_mask.data,
+                  ARRAY_SIZE(desc->button_mask.data));
+         if (m->depth)
+            m->visual_scale = 1.0f - (m->travel / 32767.0f) * (m->depth * 0.01f);
+         m->travel = 0;
+      }
    }
 
    /* Only touches set overlay keys. Keep the release poll, then
@@ -8086,8 +8220,13 @@ INPUT_NOINLINE static void input_poll_overlay(
       size_t d;
       retro_time_t now = cpu_features_get_time_usec();
       for (d = 0; d < ol->active->size; d++)
-         overlay_v2_motion_sample(&ol->active->motions[d], now,
-               ol->active->descs[d].touch_mask != 0);
+      {
+         struct overlay_v2_motion *m = &ol->active->motions[d];
+         enum overlay_type type = ol->active->descs[d].type;
+         if (!m->depth || (!m->threshold && type != OVERLAY_TYPE_ANALOG_L2
+               && type != OVERLAY_TYPE_ANALOG_R2))
+            overlay_v2_motion_sample(m, now, ol->active->descs[d].touch_mask != 0);
+      }
    }
    if (button_pressed || ol_state->touch_count)
       input_overlay_post_poll(ol,
@@ -8095,21 +8234,15 @@ INPUT_NOINLINE static void input_poll_overlay(
    else
       input_overlay_poll_clear(ol, opacity);
 
-   /* Create haptic feedback for any change in button/key state,
-    * unless touch_count decreased. */
+   /* A deliberate threshold crossing still counts when a different
+    * finger lifts in the same poll. Coalesce both stages into one tick. */
    if (     input->keypress_vibrate
          && settings->bools.vibrate_on_keypress
          && ol_state->touch_count
-         && ol_state->touch_count >= old_ol_state->touch_count)
-   {
-      if (     osk_state_changed
-            || bits_any_different(
-                     ol_state->buttons.data,
-                     old_ol_state->buttons.data,
-                     ARRAY_SIZE(old_ol_state->buttons.data))
-         )
-         input->keypress_vibrate();
-   }
+         && (pedal_click || (ol_state->touch_count >= old_ol_state->touch_count
+               && (osk_state_changed || input_overlay_feedback_changed(
+                     ol_state, old_ol_state, pedal_released)))))
+      input->keypress_vibrate();
 
    old_hitbox_touch_mask  = hitbox_touch_mask;
    old_ptrdev_touch_mask  = ptrdev_touch_mask;
@@ -9040,20 +9173,19 @@ void *input_driver_init_wrap(input_driver_t *input, const char *name)
     * starting lists its own, if it can tell them apart */
    input_config_clear_keyboard_display_names();
    input_config_clear_mouse_info();
-   /* and so are the keyboards the ports' pins are looked up among */
-   memset(input_driver_st.keyboard_identity, 0,
-         sizeof(input_driver_st.keyboard_identity));
+   /* Only the listed identities are read. The driver fills them anew. */
    memset(input_driver_st.keyboard_choice, 0,
          sizeof(input_driver_st.keyboard_choice));
    input_driver_st.keyboard_identities = 0;
    input_driver_st.keyboard_absent     = 0;
-   memset(input_driver_st.mouse_identity, 0,
-         sizeof(input_driver_st.mouse_identity));
    input_driver_st.mouse_identities    = 0;
    input_driver_st.mouse_pinned        = 0;
    input_driver_st.mouse_absent        = 0;
    if ((ret = input->init(name)))
    {
+      /* Sensor enables belong to the previous driver instance. Let the
+       * next poll replay any outstanding core or shader requests. */
+      input_driver_st.frontend_sensors_enabled = false;
       input_driver_init_joypads();
       return ret;
    }
@@ -10517,7 +10649,6 @@ void input_keyboard_pins_set_devices(const char (*base)[64], unsigned n)
 
    if (n > MAX_INPUT_DEVICES)
       n = MAX_INPUT_DEVICES;
-   memset(input_st->keyboard_identity, 0, sizeof(input_st->keyboard_identity));
    if (n)
       input_pins_identities(input_st->keyboard_identity, base, n);
    input_st->keyboard_identities = n;
@@ -10562,8 +10693,8 @@ void input_keyboard_pin_from_index(unsigned port)
 static void input_mouse_pins_resolve(void)
 {
    unsigned port;
-   int16_t choice[MAX_USERS];
    input_driver_state_t *input_st = &input_driver_st;
+   int16_t *choice                = input_st->mouse_choice;
    settings_t *settings           = config_get_ptr();
    uint16_t was_absent            = input_st->mouse_absent;
 
@@ -10581,18 +10712,15 @@ static void input_mouse_pins_resolve(void)
    for (port = 0; port < MAX_USERS; port++)
    {
       const char *pin = settings->arrays.input_mouse_device[port];
-      unsigned k;
+      unsigned k = (unsigned)choice[port];
 
-      input_st->mouse_choice[port] = choice[port];
       if (!pin[0])
          continue;
       input_st->mouse_pinned |= (uint16_t)(1 << port);
 
-      for (k = 0; k < input_st->mouse_identities; k++)
-         if (     input_st->mouse_identity[k][0]
-               && string_is_equal(input_st->mouse_identity[k], pin))
-            break;
-      if (k < input_st->mouse_identities)
+      /* A missing pin can resolve to its numeric fallback. */
+      if (     k < input_st->mouse_identities
+            && string_is_equal(input_st->mouse_identity[k], pin))
       {
          /* the number shown follows the mouse */
          if (settings->uints.input_mouse_index[port] != k)
@@ -10621,7 +10749,6 @@ void input_mouse_pins_set_devices(const char (*base)[64], unsigned n)
 
    if (n > MAX_INPUT_DEVICES)
       n = MAX_INPUT_DEVICES;
-   memset(input_st->mouse_identity, 0, sizeof(input_st->mouse_identity));
    if (n)
       input_pins_identities(input_st->mouse_identity, base, n);
    input_st->mouse_identities = n;
@@ -10682,6 +10809,13 @@ bool input_driver_has_keypress_vibrate(void)
 {
    const input_driver_t *input = input_driver_st.current_driver;
    return input && input->keypress_vibrate;
+}
+
+void input_driver_keypress_vibrate(void)
+{
+   const input_driver_t *input = input_driver_st.current_driver;
+   if (input && input->keypress_vibrate && config_get_ptr()->bools.vibrate_on_keypress)
+      input->keypress_vibrate();
 }
 
 uint64_t input_driver_get_capabilities(void)
@@ -13909,29 +14043,49 @@ const char *input_config_get_mouse_display_name(unsigned port)
    return input_st->input_mouse_info[port].display_name;
 }
 
+/* Filter into the driver's record. Leave it alone for an empty name. */
+static bool input_device_display_name_ascii(char *dst, size_t size,
+      const char *name)
+{
+   size_t len = 0;
+   if (!name)
+      return false;
+   for (; *name && len + 1 < size; name++)
+   {
+      unsigned char c = (unsigned char)*name;
+      if (c >= 0x20 && c < 0x7f && (len || c != ' '))
+         dst[len++] = (char)c;
+   }
+   if (!len)
+      return false;
+   while (len && dst[len - 1] == ' ')
+      len--;
+   dst[len] = '\0';
+   return true;
+}
+
 void input_config_set_mouse_display_name(unsigned port, const char *name)
 {
-   char name_ascii[NAME_MAX_LENGTH];
-   input_driver_state_t *input_st = &input_driver_st;
-
-   name_ascii[0] = '\0';
-
-   /* Strip non-ASCII characters */
-   if (name && *name)
+   if (port < MAX_INPUT_DEVICES)
    {
-      string_copy_only_ascii(name_ascii, name);
-      string_trim_whitespace(name_ascii);
+      input_mouse_info_t *info = &input_driver_st.input_mouse_info[port];
+      input_device_display_name_ascii(info->display_name,
+            sizeof(info->display_name), name);
    }
-
-   if (*name_ascii)
-      strlcpy(input_st->input_mouse_info[port].display_name, name_ascii,
-            sizeof(input_st->input_mouse_info[port].display_name));
 }
 
 void input_config_clear_mouse_info(void)
 {
-   input_driver_state_t *input_st = &input_driver_st;
-   memset(input_st->input_mouse_info, 0, sizeof(input_st->input_mouse_info));
+   unsigned i;
+   for (i = 0; i < MAX_INPUT_DEVICES; i++)
+   {
+      input_mouse_info_t *info = &input_driver_st.input_mouse_info[i];
+      info->display_name[0] = '\0';
+      info->device[0]       = '\0';
+      info->vid             = 0;
+      info->pid             = 0;
+      info->hidden          = false;
+   }
 }
 
 void input_config_set_mouse_device(unsigned idx, const char *device,
@@ -14013,25 +14167,15 @@ uint16_t input_config_get_keyboard_pid(unsigned idx)
 
 void input_config_set_keyboard_display_name(unsigned idx, const char *name)
 {
-   char name_ascii[NAME_MAX_LENGTH];
-   input_driver_state_t *input_st = &input_driver_st;
-
+   input_keyboard_info_t *info;
    if (idx >= MAX_INPUT_DEVICES)
       return;
 
-   name_ascii[0] = '\0';
-
-   /* Strip non-ASCII characters, as for mice */
-   if (name && *name)
-   {
-      string_copy_only_ascii(name_ascii, name);
-      string_trim_whitespace(name_ascii);
-   }
-
+   info = &input_driver_st.input_keyboard_info[idx];
    /* a keyboard with no name is still a keyboard */
-   strlcpy(input_st->input_keyboard_info[idx].display_name,
-         *name_ascii ? name_ascii : "N/A",
-         sizeof(input_st->input_keyboard_info[idx].display_name));
+   if (!input_device_display_name_ascii(info->display_name,
+            sizeof(info->display_name), name))
+      strlcpy(info->display_name, "N/A", sizeof(info->display_name));
 }
 
 const char *input_config_get_keyboard_display_name(unsigned idx)
@@ -14386,6 +14530,7 @@ static void input_overlay_enable_(bool enable)
        * them (input_overlay_video_teardown), the driver still there. */
       ol->iface = NULL;
 
+      input_overlay_reset_travel(ol->active);
       memset(ol->overlay_states, 0, sizeof(ol->overlay_states));
       memset(&ol->pointer_state, 0, sizeof(input_overlay_pointer_state_t));
    }
@@ -14506,7 +14651,7 @@ void input_overlay_set_led(int led, bool lit)
    if (     ol && ol->active
          && input_st->overlay_leds_lit != was)
       input_overlay_hide_leds(ol, input_st->overlay_leds_lit,
-            input_overlay_led_map());
+            input_overlay_led_map(ol));
 }
 
 static bool input_overlay_want_hidden(void)
@@ -14876,6 +15021,8 @@ static void input_overlay_loaded(retro_task_t *task,
 
 static const char *input_overlay_path(bool want_osk)
 {
+   const struct playlist_entry *entry = NULL;
+   const char *preferred;
    static char   system_overlay_path[PATH_MAX_LENGTH] = {0};
    char          overlay_directory[PATH_MAX_LENGTH];
    const char *a = NULL;
@@ -14896,35 +15043,32 @@ static const char *input_overlay_path(bool want_osk)
    a = path_get(RARCH_PATH_CORE);
    if (!a || !*a)
       return settings->paths.path_overlay;
-   /* Let's go hunting */
+   if (playlist && content_path && *content_path)
+      playlist_get_index_by_path(playlist, content_path, &entry);
+   core_info_get_current_core(&core_info);
+   preferred = overlay_builtin_preferred(settings->paths.path_overlay,
+         entry ? entry->db_name : NULL, core_info ? core_info->databases : NULL,
+         content_path ? path_get_extension(content_path) : NULL);
+   if (preferred)
+      return preferred;
+
+   /* File presets retain the existing Named_Overlays lookup. */
    fill_pathname_expand_special(overlay_directory,
          settings->paths.directory_overlay,
          sizeof(overlay_directory));
-
-   /* Try based on the playlist entry first */
-   if (playlist)
+   if (entry && entry->db_name)
    {
-      if (content_path && *content_path)
-      {
-         const struct playlist_entry *entry = NULL;
-         playlist_get_index_by_path(playlist, content_path, &entry);
-         if (entry && entry->db_name)
-         {
-            size_t _len = fill_pathname_join_special_ext(system_overlay_path,
-                  overlay_directory, SYSTEM_OVERLAY_DIR, entry->db_name, "",
-                  sizeof(system_overlay_path));
-            char *ext = path_get_extension_mutable(system_overlay_path);
-            if (!ext)
-               ext = system_overlay_path + _len;
-            strlcpy_lit(ext, ".cfg", 5);
-            if (path_is_valid(system_overlay_path))
-               return system_overlay_path;
-         }
-      }
+      size_t _len = fill_pathname_join_special_ext(system_overlay_path,
+            overlay_directory, SYSTEM_OVERLAY_DIR, entry->db_name, "",
+            sizeof(system_overlay_path));
+      char *ext = path_get_extension_mutable(system_overlay_path);
+      if (!ext)
+         ext = system_overlay_path + _len;
+      strlcpy_lit(ext, ".cfg", 5);
+      if (path_is_valid(system_overlay_path))
+         return system_overlay_path;
    }
 
-   /* Maybe the core info will have some clues... */
-   core_info_get_current_core(&core_info);
    if (core_info)
    {
       size_t name_len;
@@ -15003,6 +15147,13 @@ void input_overlay_init(void)
       return;
 #endif
 
+#ifdef HAVE_MENU
+   /* Closing the canvas can also request a reload before menu exit. */
+   if (!want_osk && menu_state_get_ptr()->overlay_reload_pending
+         && (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
+      return;
+#endif
+
    /* Cancel if overlays disabled or task already done */
    if (     !settings->bools.input_overlay_enable
          || ( want_hidden && overlay_hidden)
@@ -15032,6 +15183,15 @@ void input_overlay_reload_preset(void)
 {
    input_overlay_deinit();
    input_overlay_load_generation++;
+#ifdef HAVE_MENU
+   /* Save and restore select a gameplay preset. Loading it here would
+    * put its controls over the editor and capture menu touches. */
+   if (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE)
+   {
+      menu_state_get_ptr()->overlay_reload_pending = true;
+      return;
+   }
+#endif
    input_overlay_init();
 }
 
@@ -18509,6 +18669,14 @@ bool input_driver_libretro_input_blocked(void)
    return (input_driver_st.flags & INP_FLAG_BLOCK_LIBRETRO_INPUT) != 0;
 }
 
+void input_driver_block_libretro_input(bool block)
+{
+   if (block)
+      input_driver_st.flags |=  INP_FLAG_BLOCK_LIBRETRO_INPUT;
+   else
+      input_driver_st.flags &= ~INP_FLAG_BLOCK_LIBRETRO_INPUT;
+}
+
 bool input_driver_hotkey_blocked(void)
 {
    return (input_driver_st.flags & INP_FLAG_BLOCK_HOTKEY) != 0;
@@ -18938,6 +19106,30 @@ void input_driver_set_platform_menu_button(bool held)
 /* The pointer view is compiled once per poll. */
 static unsigned input_poll_generation = 1;   /* declared above, for the keys */
 
+#ifdef HAVE_OVERLAY
+input_overlay_t *input_driver_editor_overlay(const char *path)
+{
+   input_driver_state_t *st = input_state_get_ptr();
+   input_overlay_t *ol = st->overlay_ptr;
+   if (ol && (!path || (ol->path && !strcmp(path, ol->path))))
+      return ol;
+   return st->overlay_cache_ptr;
+}
+#endif
+
+/* Return whether additional contacts should cancel a Tiles tap. Only an
+ * unambiguous second press supplies a position for the two-finger gesture. */
+bool input_driver_additional_touch(unsigned device, uint32_t *pos, bool *has_pos)
+{
+   int count = input_driver_device_state(0, device, 0,
+         RETRO_DEVICE_ID_POINTER_COUNT);
+   *has_pos = count == 2 && input_driver_device_state(0, device, 1,
+         RETRO_DEVICE_ID_POINTER_PRESSED);
+   if (*has_pos)
+      *pos = input_driver_device_pos(0, device, 1);
+   return count >= 2;
+}
+
 const input_pointer_view_t *input_driver_pointer_view(void)
 {
    static input_pointer_view_t view;
@@ -19040,17 +19232,17 @@ uint32_t input_driver_device_pos(unsigned port, unsigned device,
 {
    rarch_joypad_info_t joypad_info;
    input_driver_state_t *input_st          = &input_driver_st;
-   const input_device_driver_t *joypad     = INPUT_JOYPAD_FOR_READ(
-         input_st, input_st->primary_joypad);
+   const input_device_driver_t *joypad;
    bool mouse     = device == RARCH_DEVICE_MOUSE_SCREEN
                  || device == RETRO_DEVICE_MOUSE;
    uint32_t held;
-   int16_t x, y;
+   int x, y;
 
    /* published by the driver at the poll: one read, no call into it */
    if (input_pointer_frame_pos(port, device, idx, &held))
       return held;
 
+   joypad = INPUT_JOYPAD_FOR_READ(input_st, input_st->primary_joypad);
    joypad_info.joy_idx        = 0;
    joypad_info.auto_binds     = NULL;
    joypad_info.axis_threshold = 0.0f;
@@ -19069,13 +19261,13 @@ int16_t input_driver_device_state(unsigned port,
 {
    rarch_joypad_info_t joypad_info;
    input_driver_state_t *input_st          = &input_driver_st;
-   const input_device_driver_t *joypad     = INPUT_JOYPAD_FOR_READ(
-         input_st, input_st->primary_joypad);
+   const input_device_driver_t *joypad;
    int16_t held;
 
    if (input_pointer_frame_read(port, device, idx, id, &held))
       return held;
 
+   joypad = INPUT_JOYPAD_FOR_READ(input_st, input_st->primary_joypad);
    joypad_info.joy_idx        = 0;
    joypad_info.auto_binds     = NULL;
    joypad_info.axis_threshold = 0.0f;
@@ -19085,6 +19277,16 @@ int16_t input_driver_device_state(unsigned port,
          joypad, &joypad_info,
          NULL,
          port, device, idx, id);
+}
+
+static void input_bind_capture_joypad_info(rarch_joypad_info_t *info,
+      unsigned joy_idx)
+{
+   if (joy_idx >= MAX_USERS)
+      joy_idx = 0;
+   info->axis_threshold = config_get_ptr()->floats.input_axis_threshold;
+   info->joy_idx        = joy_idx;
+   info->auto_binds     = input_autoconf_binds[joy_idx];
 }
 
 /* The same for the capture of a bind. A mouse is read from the pointer
@@ -19097,19 +19299,11 @@ int16_t input_driver_bind_capture_state(unsigned joy_idx, unsigned port,
    rarch_joypad_info_t joypad_info;
    int16_t held;
    input_driver_state_t *input_st          = &input_driver_st;
-   settings_t *settings                    = config_get_ptr();
-   const input_device_driver_t *joypad     = input_st->primary_joypad;
 
    /* a driver that publishes its mice does not answer for them */
    if (     device == RETRO_DEVICE_MOUSE
          && input_pointer_frame_read(port, device, idx, id, &held))
       return held;
-
-   if (joy_idx >= MAX_USERS)
-      joy_idx                 = 0;
-   joypad_info.axis_threshold = settings->floats.input_axis_threshold;
-   joypad_info.joy_idx        = joy_idx;
-   joypad_info.auto_binds     = input_autoconf_binds[joy_idx];
 
    if (     device == RETRO_DEVICE_JOYPAD && port < MAX_USERS
          && input_st->current_driver->keys_down)
@@ -19121,9 +19315,10 @@ int16_t input_driver_bind_capture_state(unsigned joy_idx, unsigned port,
       return input_analog_from_keys(input_st->current_driver,
             input_st->current_data, port, idx, id);
 
+   input_bind_capture_joypad_info(&joypad_info, joy_idx);
    return input_st->current_driver->input_state(
          input_st->current_data,
-         joypad, &joypad_info,
+         input_st->primary_joypad, &joypad_info,
          (const retro_keybind_set *)input_config_binds,
          port, device, idx, id);
 }
@@ -19176,10 +19371,16 @@ void input_driver_bind_capture_keys(unsigned joy_idx, uint32_t *down)
 #endif
    }
    else
+   {
+      rarch_joypad_info_t joypad_info;
+      input_bind_capture_joypad_info(&joypad_info, joy_idx);
       for (b = RETROK_BACKSPACE; b < RETROK_LAST; b++)
-         if (input_driver_bind_capture_state(joy_idx, 0,
-                  RETRO_DEVICE_KEYBOARD, 0, b))
+         if (input_st->current_driver->input_state(input_st->current_data,
+                  input_st->primary_joypad, &joypad_info,
+                  (const retro_keybind_set *)input_config_binds,
+                  0, RETRO_DEVICE_KEYBOARD, 0, b))
             down[b >> 5] |= (1u << (b & 31));
+   }
 
    /* and those held in a companion window, which the driver cannot
     * see; those let go meanwhile are seen this once */
@@ -22789,9 +22990,16 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
    else
    {
 #ifdef HAVE_MENU
+#ifdef HAVE_RQR
+      if (menu_qr_key(down, code, input_keyboard_command_modifier(mod),
+               (mod & RETROKMOD_SHIFT) != 0))
+         return;
+#endif
 #ifdef HAVE_OVERLAY
-      if ((code == RETROK_c || code == RETROK_v)
-            && menu_overlay_canvas_clip_key(down, code == RETROK_v,
+      if ((code == RETROK_c || code == RETROK_v || code == RETROK_z
+               || code == RETROK_y || code == RETROK_t || code == RETROK_r
+               || code == RETROK_b)
+            && menu_overlay_canvas_key(down, code,
                !(mod & RETROKMOD_SHIFT) && input_keyboard_command_modifier(mod)))
          return;
 #endif

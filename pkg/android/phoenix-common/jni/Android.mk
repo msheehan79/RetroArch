@@ -94,6 +94,15 @@ LOCAL_MODULE := retroarch-activity
 LOCAL_SRC_FILES  +=	$(RARCH_DIR)/griffin/griffin.c \
 							$(RARCH_DIR)/griffin/griffin_cpp.cpp
 
+ifeq ($(HAVE_RQR),1)
+   DEFINES += -DHAVE_RQR
+   LOCAL_SRC_FILES += $(RARCH_DIR)/libretro-common/formats/qr/rqr.c \
+                      $(RARCH_DIR)/libretro-common/formats/qr/rqr_scan.c \
+                      $(RARCH_DIR)/gfx/gfx_display_qr.c \
+                      $(RARCH_DIR)/menu/menu_qr.c
+endif
+
+
 ifeq ($(HAVE_CRYPTO),1)
    DEFINES += -DHAVE_CRYPTO
    ifeq ($(HAVE_KEYCHAIN),1)
@@ -243,7 +252,7 @@ endif
 DEFINES += -DHAVE_7ZIP \
 	   \
 	   -DHAVE_SL \
-	   -DHAVE_AAUDIO \
+	   -DHAVE_AAUDIO -DHAVE_MICROPHONE \
 	   -DHAVE_RAC3
 
 ifeq ($(HAVE_CHEEVOS),1)
@@ -260,7 +269,7 @@ ifeq ($(HAVE_RETRONFS),1)
 endif
 
 ifeq ($(HAVE_OPENXR),1)
-DEFINES += -DHAVE_OPENXR -DXR_OS_ANDROID -DXR_USE_PLATFORM_ANDROID
+DEFINES += -DHAVE_OPENXR -DXR_USE_PLATFORM_ANDROID
 endif
 
 # Custom Vulkan driver packages: sideloaded arm64 builds only.
@@ -296,6 +305,9 @@ LOCAL_CPPFLAGS := -fexceptions -fpermissive -std=gnu++11 -fno-rtti -Wno-reorder 
 LOCAL_CFLAGS := $(subst -O3,-O2,$(LOCAL_CFLAGS))
 
 LOCAL_LDLIBS	 := -landroid -lEGL $(GLES_LIB) $(LOGGER_LDLIBS) -ldl
+ifeq ($(HAVE_RQR),1)
+   LOCAL_LDLIBS += -ljnigraphics
+endif
 LOCAL_C_INCLUDES := \
 		    $(LOCAL_PATH)/$(RARCH_DIR)/libretro-common/include \
 		    $(LOCAL_PATH)/$(RARCH_DIR)/deps \
@@ -307,13 +319,7 @@ INCLUDE_DIRS     := \
 
 ifeq ($(HAVE_OPENXR),1)
 OPENXR_DIR := $(RARCH_DIR)/deps/openxr
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/$(OPENXR_DIR)/include \
-		    $(LOCAL_PATH)/$(OPENXR_DIR)/src \
-		    $(LOCAL_PATH)/$(OPENXR_DIR)/src/common \
-		    $(LOCAL_PATH)/$(OPENXR_DIR)/src/loader
-# The vendored OpenXR loader is C++17; later -std wins over the global
-# gnu++11 above, and the rest of the C++ in this build compiles as 17.
-LOCAL_CPPFLAGS += -std=gnu++17
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/$(OPENXR_DIR)/include
 endif
 
 ifeq ($(HAVE_CHEEVOS),1)

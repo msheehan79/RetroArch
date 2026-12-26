@@ -50,6 +50,7 @@
 #include "../../../menu/menu_driver.h"
 #include "../../../menu/menu_entries.h"
 #include "../../../menu/menu_displaylist.h"
+#include "../../../menu/menu_cbs.h"
 #include "../../../input/input_driver.h"
 #include "../../../playlist.h"
 #include "../../../configuration.h"
@@ -57,6 +58,7 @@
 #include "../../../frontend/frontend_driver.h"
 #include <time/rtime.h>
 #include <file/config_file.h>
+#include <file/file_path.h>
 
 static unsigned failures = 0;
 
@@ -255,6 +257,24 @@ static size_t open_playlists_screen(void)
  * carry a file path in the label slot, whose label) contains
  * @needle, through the real dispatcher and whatever action_ok the
  * menu bound to that entry. */
+static bool press_ok_at(size_t index)
+{
+   char entry_path_text[NAME_MAX_LENGTH];
+   char entry_value_text[NAME_MAX_LENGTH];
+   struct menu_row_view entry;
+   menu_rows_t *list = selection_buf();
+   if (!list || index >= list->size)
+      return false;
+   menu_state_get_ptr()->selection_ptr = index;
+   MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = entry_path_text;
+   entry.value_buffer = entry_value_text;
+   entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED;
+   menu_entry_get(&entry, 0, index, NULL, true);
+   menu_entry_action(&entry, index, MENU_ACTION_OK);
+   return true;
+}
+
 static bool press_ok_on_match(const char *needle, bool match_label)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
@@ -269,19 +289,15 @@ static bool press_ok_on_match(const char *needle, bool match_label)
       const char *s = match_label ? buf->list[i].label : buf->list[i].path;
       if (s && strstr(s, needle))
       {
-         menu_entry_t entry;
+         struct menu_row_view entry;
+         struct menu_row_text fields;
          menu_st->selection_ptr = i;
          MENU_ENTRY_INITIALIZE(entry);
-         /* The macro zeroes flags, and menu_entry_get() fills only
-          * what the flags enable - so without these the action is
-          * handed an empty path and the rebuild that follows
-          * dereferences it.  Same set the menu enables before it
-          * dispatches an action. */
+         entry.path_buffer = fields.path;
+         entry.value_buffer = fields.value;
          entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED
                       | MENU_ENTRY_FLAG_LABEL_ENABLED
-                      | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                      | MENU_ENTRY_FLAG_VALUE_ENABLED
-                      | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+                      | MENU_ENTRY_FLAG_VALUE_ENABLED;
          menu_entry_get(&entry, 0, i, NULL, true);
          menu_entry_action(&entry, i, MENU_ACTION_OK);
          return true;
@@ -367,7 +383,7 @@ static void lane_entry_past_end(void)
 {
    unsigned had     = failures;
    menu_rows_t *buf = selection_buf();
-   menu_entry_t entry;
+   struct menu_row_view entry;
 
    CHECK(buf && buf->size > 0, "no entry list to read past");
    if (buf && buf->size > 0)
@@ -408,6 +424,64 @@ static size_t open_screen(enum menu_displaylist_ctl_state type,
    menu_displaylist_process(&info);
    menu_displaylist_info_free(&info);
    return buf->size;
+}
+
+static struct menu_row horizontal_cold_row;
+
+static size_t horizontal_cold_selection(void *data)
+{
+   (void)data;
+   return 1;
+}
+
+static size_t horizontal_cold_size(void *data, enum menu_list_type type)
+{
+   (void)data; (void)type;
+   return 0;
+}
+
+static void *horizontal_cold_entry(void *data, enum menu_list_type type,
+      unsigned index)
+{
+   (void)data;
+   return type == MENU_LIST_HORIZONTAL && index == 0 ? &horizontal_cold_row : NULL;
+}
+
+/* A horizontal tab must expose a loading row even before the first
+ * cached playlist exists, so ordinary menu frames can refresh it. */
+static void lane_horizontal_cold_playlist(void)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   const menu_ctx_driver_t *saved = menu->driver_ctx;
+   menu_ctx_driver_t driver = *saved;
+   size_t count;
+   driver.ident = "xmb";
+   driver.list_get_selection = horizontal_cold_selection;
+   driver.list_get_size = horizontal_cold_size;
+   driver.list_get_entry = horizontal_cold_entry;
+   memset(&horizontal_cold_row, 0, sizeof(horizontal_cold_row));
+   horizontal_cold_row.path = (char*)path_basename(path_n64);
+   horizontal_cold_row.type = FILE_TYPE_PLAYLIST_COLLECTION;
+   playlist_free_cached();
+   menu->driver_ctx = &driver;
+   count = open_screen(DISPLAYLIST_HORIZONTAL, MENU_ENUM_LABEL_HORIZONTAL_MENU_STR,
+         MENU_ENUM_LABEL_HORIZONTAL_MENU, "");
+   CHECK(playlist_init_cached_pending(), "horizontal cold load exercises the deferred reader");
+   CHECK(count > 0, "first horizontal visit must retain a selectable loading row");
+   if (count)
+   {
+      run_until_loaded();
+      CHECK(selection_buf()->size == 1500,
+            "horizontal cold load finishes without visiting another tab");
+      count = open_screen(DISPLAYLIST_HORIZONTAL, MENU_ENUM_LABEL_HORIZONTAL_MENU_STR,
+            MENU_ENUM_LABEL_HORIZONTAL_MENU, "");
+      CHECK(count > 0, "warm horizontal visit retains its first batch");
+      run_until_loaded();
+      CHECK(selection_buf()->size == 1500,
+            "warm and first horizontal visits show the same playlist");
+   }
+   menu->driver_ctx = saved;
+   playlist_free_cached();
 }
 
 /* What a selection change does: the menu driver records it. */
@@ -492,8 +566,10 @@ static void press_back(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
    size_t sel                 = menu_st->selection_ptr;
-   menu_entry_t entry;
+   char entry_path_text[NAME_MAX_LENGTH];
+   struct menu_row_view entry;
    MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = entry_path_text;
    entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
    menu_entry_get(&entry, 0, sel, NULL, true);
    menu_entry_action(&entry, sel, MENU_ACTION_CANCEL);
@@ -1160,6 +1236,397 @@ static void lane_info_entry_without_path(void)
       fprintf(stderr, "[pass] info-entry-without-path lane\n");
 }
 
+
+static bool choose_playlist_view(bool group, unsigned choice)
+{
+   menu_rows_t *list;
+   menu_file_list_cbs_t *cbs;
+   menu_action_ok_playlist_view_options(0);
+   run_frame();
+   list = selection_buf();
+   if (!list || list->size != 2)
+      return false;
+   if (!select_and_press_ok(group ? "Group By" : "Sort By"))
+      return false;
+   run_frame();
+   list = selection_buf();
+   if (!list || choice >= list->size)
+      return false;
+   cbs = (menu_file_list_cbs_t*)list->list[choice].actiondata;
+   if (!cbs || !cbs->action_ok)
+      return false;
+   cbs->action_ok(list->list[choice].path, list->list[choice].label,
+         list->list[choice].type, choice, list->list[choice].entry_idx);
+   CHECK(!(menu_state_get_ptr()->flags & MENU_ST_FLAG_PREVENT_POPULATE),
+         "view choice must update menu depth after leaving Options");
+   run_frame();
+   run_until_loaded();
+   return true;
+}
+
+
+static void lane_xmb_builtin_view(enum menu_displaylist_ctl_state type,
+      const char *label, enum msg_hash_enums id, const char *path,
+      bool alphabetical, const char *system)
+{
+   FILE *file;
+   menu_rows_t *list;
+   size_t prefix = strlen(fixture_dir);
+   struct menu_state *menu_st = menu_state_get_ptr();
+   CHECK(!strncmp(path, fixture_dir, prefix) && path[prefix] == '/',
+         "builtin fixture stays in its temporary directory");
+   if (strncmp(path, fixture_dir, prefix) || path[prefix] != '/')
+      return;
+   file = fopen(path, "wb");
+   CHECK(file != NULL, "write builtin view fixture");
+   if (!file)
+      return;
+   fputs("{\"items\":[{\"path\":\"/games/same/z.rom\",\"label\":\"Zulu\"},"
+         "{\"path\":\"/games/same/a.rom\",\"label\":\"Alpha\"}]}", file);
+   fclose(file);
+   playlist_free_cached();
+   open_screen(type, label, id, path);
+   run_until_loaded();
+   list = selection_buf();
+   CHECK(list->size == 2 && list->list[0].entry_idx == (alphabetical ? 1u : 0u),
+         "%s retains its existing default ordering", system);
+   CHECK(choose_playlist_view(true, PLAYLIST_VIEW_GROUP_FOLDER), "group builtin %s", system);
+   CHECK(select_and_press_ok("same"), "open builtin folder %s", system);
+   run_until_loaded();
+   list = selection_buf();
+   CHECK(list->size == 2 && list->list[0].entry_idx == (alphabetical ? 1u : 0u),
+         "%s group retains its default ordering", system);
+   CHECK(string_is_equal(menu_st->thumbnail_path_data->system, system),
+         "%s groups retain the builtin thumbnail system", system);
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_ORIGINAL), "builtin original order");
+   CHECK(selection_buf()->list[0].entry_idx == 0, "builtin original source order");
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_DEFAULT), "builtin default order");
+   CHECK(selection_buf()->list[0].entry_idx == (alphabetical ? 1u : 0u),
+         "builtin Default ordering is preserved inside a group");
+   CHECK(choose_playlist_view(true, PLAYLIST_VIEW_GROUP_NONE), "builtin All");
+   press_back();
+}
+
+static void check_xmb_group_navigation(void)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_rows_t *list;
+   size_t source, narrowed, filtered_source;
+   unsigned term;
+   CHECK(press_ok_at(1), "open a non-first group folder");
+   run_until_loaded();
+   list = selection_buf();
+   CHECK(list->size == 600, "non-first group retains its 600 games");
+   set_selection(17);
+   source = list->list[17].entry_idx;
+   CHECK(search_for("00"), "open group search");
+   narrowed = selection_buf()->size;
+   CHECK(narrowed > 0 && narrowed < 600, "group search filters instead of jumping to a match");
+   if (menu_entries_search_get_terms() && narrowed > 1 && narrowed < 600)
+   {
+      set_selection(1);
+      filtered_source = selection_buf()->list[1].entry_idx;
+      CHECK(search_for("000"), "open nested group search");
+      CHECK(selection_buf()->size > 0 && selection_buf()->size < narrowed,
+            "nested search narrows only the current group");
+      press_back();
+      run_until_loaded();
+      list = selection_buf();
+      CHECK(list->size == narrowed && list->list[menu->selection_ptr].entry_idx == filtered_source,
+            "Back from a nested search restores its selected game");
+   }
+   for (term = 0; term < MENU_SEARCH_FILTER_MAX_TERMS && menu_entries_search_get_terms(); term++)
+   {
+      press_back();
+      run_until_loaded();
+   }
+   CHECK(!menu_entries_search_get_terms(), "Back clears the group's search terms");
+   list = selection_buf();
+   CHECK(list->size == 600 && list->list[menu->selection_ptr].entry_idx == source,
+         "leaving search restores the selected game inside its group");
+   CHECK(press_ok_at(17), "open a non-first grouped game's actions");
+   CHECK(menu->driver_data->rpl_entry_selection_ptr == source,
+         "grouped game actions retain the source index after searching");
+   press_back();
+   run_until_loaded();
+   CHECK(selection_buf()->size == 600 && menu->selection_ptr == 17,
+         "Back from game actions restores its position in the group");
+   press_back();
+   run_until_loaded();
+   CHECK(selection_buf()->size == 3 && menu->selection_ptr == 1,
+         "Back from a group restores the non-first folder");
+}
+
+static void check_xmb_group_scroll_and_reload(const char *path)
+{
+   static const char *names[] = {"Zulu A", "Alpha A", "Mike A", "Zulu B", "Alpha B", "Mike B", "Foreign A", "Foreign B"};
+   struct menu_state *menu = menu_state_get_ptr();
+   bool scroll = menu->scroll.mode;
+   struct menu_row_view entry;
+   unsigned i;
+   FILE *file = fopen(path, "wb");
+   CHECK(file != NULL, "create grouped alphabet fixture");
+   if (!file)
+      return;
+   fputs("{\"view_group_mode\":2,\"view_sort_mode\":2,\"items\":[", file);
+   for (i = 0; i < ARRAY_SIZE(names); i++)
+      fprintf(file, "%s{\"path\":\"/games/%u.rom\",\"label\":\"%s\",\"core_name\":\"Core %s\"}",
+            i ? "," : "", i, names[i], i < 6 ? "One" : "Two");
+   fputs("]}", file);
+   fclose(file);
+   playlist_free_cached();
+   open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR, MSG_UNKNOWN, path);
+   run_until_loaded();
+   CHECK(select_and_press_ok("Core One"), "open alphabet group");
+   run_until_loaded();
+   CHECK(selection_buf()->size == 6 && string_is_equal(selected_title(), "Alpha A"),
+         "ascending group contains only its own sorted games");
+   menu->scroll.mode = MENU_SCROLL_START_LETTER;
+   MENU_ENTRY_INITIALIZE(entry);
+   menu_entry_action(&entry, menu->selection_ptr, MENU_ACTION_SCROLL_DOWN);
+   CHECK(string_is_equal(selected_title(), "Mike A"), "ascending group jumps to the next letter");
+   menu_entry_action(&entry, menu->selection_ptr, MENU_ACTION_SCROLL_DOWN);
+   CHECK(string_is_equal(selected_title(), "Zulu A"), "ascending group reaches its last letter");
+   menu_entry_action(&entry, menu->selection_ptr, MENU_ACTION_SCROLL_UP);
+   CHECK(string_is_equal(selected_title(), "Mike A"), "alphabet jump back stays inside the group");
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_TITLE_DESCENDING), "reverse grouped alphabet");
+   CHECK(string_is_equal(selected_title(), "Zulu B"), "descending group starts at Z");
+   menu_entry_action(&entry, menu->selection_ptr, MENU_ACTION_SCROLL_DOWN);
+   CHECK(string_is_equal(selected_title(), "Mike B"), "descending group follows its display alphabet");
+   menu->scroll.mode = scroll;
+   press_back();
+   run_until_loaded();
+   press_back();
+   playlist_free_cached();
+   open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR, MSG_UNKNOWN, path);
+   run_until_loaded();
+   CHECK(playlist_get_view_group_mode(playlist_get_cached()) == PLAYLIST_VIEW_GROUP_CORE
+         && playlist_get_view_sort_mode(playlist_get_cached()) == PLAYLIST_VIEW_SORT_TITLE_DESCENDING,
+         "group and sort preferences survive a fresh playlist load");
+   CHECK(select_and_press_ok("Core One"), "reopen saved group");
+   run_until_loaded();
+   CHECK(selection_buf()->size == 6 && selection_buf()->list[0].entry_idx == 3,
+         "reloaded group keeps descending display order and source identity");
+   CHECK(search_for("Mike"), "search before leaving the current group");
+   CHECK(selection_buf()->size == 2, "current group search is active");
+   CHECK(choose_playlist_view(true, PLAYLIST_VIEW_GROUP_NONE), "All from a searched group");
+   {
+      menu_rows_t *stack = MENU_LIST_GET(menu->entries.list, 0);
+      bool in_folder = string_is_equal(stack->list[stack->size - 1].label,
+            MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER_STR);
+      CHECK(!in_folder && !menu_entries_search_get_terms() && selection_buf()->size == 8,
+            "changing grouping leaves both the folder and its search scope");
+      if (in_folder)
+      {
+         press_back();
+         run_until_loaded();
+      }
+   }
+   press_back();
+   unlink(path);
+}
+
+static void lane_xmb_playlist_views(void)
+{
+   char path[640];
+   FILE *file;
+   unsigned i, mode;
+   struct menu_state *menu_st = menu_state_get_ptr();
+   const menu_ctx_driver_t *saved = menu_st->driver_ctx;
+   menu_ctx_driver_t driver = *saved;
+   bool alphabetical = config_get_ptr()->bools.playlist_sort_alphabetical;
+   unsigned remember = config_get_ptr()->uints.menu_remember_selection;
+   menu_rows_t *list;
+   /* Keep the headless driver's rendering hooks, exercise XMB's shared
+    * displaylists and ordinary menu actions. XMB geometry has its own fixture. */
+   driver.ident = "xmb";
+   /* RGUI's private remembered cursor must not override XMB's view. */
+   config_get_ptr()->uints.menu_remember_selection = MENU_REMEMBER_SELECTION_OFF;
+   menu_st->driver_ctx = &driver;
+   config_get_ptr()->bools.playlist_sort_alphabetical = true;
+   snprintf(path, sizeof(path), "%s/xmb_views.lpl", fixture_dir);
+   file = fopen(path, "wb");
+   CHECK(file != NULL, "create mixed playlist");
+   if (!file)
+      goto done;
+   fputs("{\"default_core_name\":\"Fallback Core\",\"items\":[", file);
+   for (i = 0; i < 1800; i++)
+      fprintf(file, "%s{\"path\":\"%s%u.rom\",\"label\":\"Game %04u\","
+            "\"core_name\":\"%s\",\"db_name\":\"%s\"}", i ? "," : "",
+            i % 3 == 0 ? "/games/one/set/" : i % 3 == 1 ? "/games/two/set/" : "single",
+            i, 1800 - i, i % 3 == 0 ? "Core A" : i % 3 == 1 ? "Core B" : "DETECT",
+            i % 3 == 0 ? "System A.lpl" : i % 3 == 1 ? "System B.lpl" : "");
+   fputs("]}", file);
+   fclose(file);
+   open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR,
+         MSG_UNKNOWN, path);
+   run_until_loaded();
+   playlist_set_view_sort_mode(playlist_get_cached(), PLAYLIST_VIEW_SORT_TITLE);
+   menu_st->selection_ptr = 0;
+   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   run_frame();
+   list = selection_buf();
+   CHECK(menu_displaylist_staged_pending() && list->size < 1800,
+         "sorted playlist exposes its first batch before staging completes");
+   if (list->size && menu_displaylist_staged_pending())
+   {
+      size_t source = list->list[1].entry_idx;
+      menu_st->selection_ptr = 1;
+      run_until_loaded();
+      list = selection_buf();
+      CHECK(list->list[menu_st->selection_ptr].entry_idx == source,
+            "staged title sorting retains a game selected below the first row");
+   }
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_TITLE), "choose ascending");
+   CHECK(menu_st->selection_ptr == 0, "ascending load stays at the completed list head");
+   list = selection_buf();
+   CHECK(list->size == 1800 && list->list[0].entry_idx == 1799,
+         "ascending view preserves original source indices");
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_ORIGINAL), "choose playlist order");
+   CHECK(selection_buf()->list[0].entry_idx == 0, "playlist order overrides global alphabetical preference");
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_DEFAULT), "choose existing default");
+   CHECK(selection_buf()->list[0].entry_idx == 1799, "Default retains the existing alphabetical preference");
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_TITLE_DESCENDING), "choose descending");
+   CHECK(selection_buf()->list[0].entry_idx == 0, "descending source identity");
+   for (mode = PLAYLIST_VIEW_GROUP_SYSTEM; mode < PLAYLIST_VIEW_GROUP_LAST; mode++)
+   {
+      CHECK(choose_playlist_view(true, mode), "choose group mode %u", mode);
+      list = selection_buf();
+      CHECK(list->size == 3, "group mode %u has %u folders", mode, (unsigned)list->size);
+      for (i = 0; i < list->size; i++)
+         CHECK(list->list[i].type == FILE_TYPE_DIRECTORY, "group is a folder");
+      CHECK(select_and_press_ok(mode == PLAYLIST_VIEW_GROUP_CORE ? "Fallback Core"
+               : mode == PLAYLIST_VIEW_GROUP_SYSTEM ? "Unknown" : "No Content Folder"),
+            "open missing-metadata group %u", mode);
+      run_until_loaded();
+      list = selection_buf();
+      CHECK(list->size == 600, "missing-metadata group retains its entries");
+      {
+         menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+         CHECK(stack->list[stack->size - 1].type == FILE_TYPE_DIRECTORY,
+               "group submenus retain the folder icon identity");
+      }
+      {
+         char title[128] = {0};
+         const char *expected = mode == PLAYLIST_VIEW_GROUP_CORE ? "Fallback Core"
+               : mode == PLAYLIST_VIEW_GROUP_SYSTEM ? "Unknown" : "No Content Folder";
+         menu_entries_get_title(title, sizeof(title));
+         CHECK(string_is_equal(title, expected), "group title: '%s', expected '%s'", title, expected);
+      }
+      for (i = 0; i < list->size; i++)
+         CHECK(list->list[i].entry_idx % 3 == 2, "missing-metadata group filter");
+      press_back();
+      run_until_loaded();
+      check_xmb_group_navigation();
+      if (mode == PLAYLIST_VIEW_GROUP_FOLDER)
+      {
+         CHECK(press_ok_on_match("/games/two/set", true), "open folder by full key");
+         run_until_loaded();
+         list = selection_buf();
+         CHECK(list->size == 600, "folder includes only its 600 entries");
+         for (i = 0; i < list->size; i++)
+            CHECK(list->list[i].entry_idx % 3 == 1,
+                  "same basename folders must not merge");
+         CHECK(select_and_press_ok("Game"), "open grouped content actions");
+         CHECK(menu_st->driver_data->rpl_entry_selection_ptr == 1,
+               "grouped action targets original playlist index");
+         list = selection_buf();
+         CHECK(list->size > 2 && string_is_equal(list->list[0].label, MENU_ENUM_LABEL_RUN_STR)
+               && menu_st->selection_ptr == 0
+               && list->list[0].entry_idx == menu_st->driver_data->rpl_entry_selection_ptr
+               && string_is_equal(list->list[list->size - 2].path, "Sort By")
+               && string_is_equal(list->list[list->size - 1].path, "Group By"),
+               "game actions default to Run and keep view controls below content actions");
+         press_back();
+         run_until_loaded();
+         CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_TITLE), "sort inside group");
+         list = selection_buf();
+         CHECK(list->size == 600 && list->list[0].entry_idx == 1798,
+               "sorting keeps the current group filter");
+         CHECK(choose_playlist_view(true, PLAYLIST_VIEW_GROUP_NONE), "All from inside group");
+         CHECK(selection_buf()->size == 1800, "All returns to root flat playlist");
+      }
+   }
+   press_back();
+   open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR,
+         MSG_UNKNOWN, path);
+   run_until_loaded();
+   list = selection_buf();
+   CHECK(list->size == 1800 && list->list[0].entry_idx == 1799,
+         "view preferences persist on reload");
+   {
+      const struct playlist_entry *entry;
+      playlist_get_index(playlist_get_cached(), 0, &entry);
+      CHECK(entry && string_is_equal(entry->label, "Game 1800"),
+            "view changes never rewrite saved game order");
+   }
+   press_back();
+   unlink(path);
+   check_xmb_group_scroll_and_reload(path);
+   CHECK(write_playlist(path, "/games/head", 1800), "create descending first-row fixture");
+   playlist_free_cached();
+   open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR, MSG_UNKNOWN, path);
+   run_until_loaded();
+   CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_TITLE_DESCENDING), "descending first-row choice");
+   list = selection_buf();
+   CHECK(menu_st->selection_ptr == 0 && list->size == 1800,
+         "Z-A stays at the first row when the full list replaces its preview");
+   for (i = 0; i < list->size; i++)
+      CHECK(list->list[i].entry_idx == 1799 - i, "Z-A contains every source entry exactly once");
+   press_back();
+   open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR, MSG_UNKNOWN, path);
+   run_until_loaded();
+   CHECK(menu_st->selection_ptr == 0 && selection_buf()->list[0].entry_idx == 1799,
+         "a saved Z-A view opens at its actual first entry");
+   press_back();
+   unlink(path);
+   file = fopen(path, "wb");
+   CHECK(file != NULL, "create many-folder fixture");
+   if (file)
+   {
+      fputs("{\"view_group_mode\":3,\"items\":[", file);
+      for (i = 0; i < 130; i++)
+         fprintf(file, "%s{\"path\":\"/games/%u/set/game.rom\",\"label\":\"Game\"}",
+               i ? "," : "", i);
+      fputs("]}", file);
+      fclose(file);
+      playlist_free_cached();
+      open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR, MSG_UNKNOWN, path);
+      run_until_loaded();
+      list = selection_buf();
+      CHECK(list->size == 130, "growing group index retains distinct full folder keys");
+      for (i = 0; i < list->size; i++)
+         CHECK(list->list[i].type == FILE_TYPE_DIRECTORY && list->list[i].entry_idx == i,
+               "rehashing keeps every group's original entry");
+      press_back();
+   }
+   unlink(path);
+   file = fopen(path, "wb");
+   CHECK(file != NULL, "create empty playlist");
+   if (file)
+   {
+      fputs("{\"items\":[]}", file);
+      fclose(file);
+      playlist_free_cached();
+      open_screen(DISPLAYLIST_PLAYLIST, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST_STR, MSG_UNKNOWN, path);
+      run_until_loaded();
+      CHECK(choose_playlist_view(true, PLAYLIST_VIEW_GROUP_SYSTEM), "empty playlist Group By");
+      CHECK(choose_playlist_view(false, PLAYLIST_VIEW_SORT_ORIGINAL), "empty playlist Sort By");
+      CHECK(playlist_size(playlist_get_cached()) == 0, "view preferences never create content entries");
+      press_back();
+   }
+   unlink(path);
+   lane_xmb_builtin_view(DISPLAYLIST_HISTORY, MENU_ENUM_LABEL_LOAD_CONTENT_HISTORY_STR,
+         MENU_ENUM_LABEL_LOAD_CONTENT_HISTORY, config_get_ptr()->paths.path_content_history,
+         false, "history");
+   lane_xmb_builtin_view(DISPLAYLIST_FAVORITES, MENU_ENUM_LABEL_DEFERRED_FAVORITES_LIST_STR,
+         MSG_UNKNOWN, config_get_ptr()->paths.path_content_favorites, true, "favorites");
+done:
+   menu_st->driver_ctx = saved;
+   config_get_ptr()->bools.playlist_sort_alphabetical = alphabetical;
+   config_get_ptr()->uints.menu_remember_selection = remember;
+}
+
 int main(int argc, char *argv[])
 {
    char cmd[700];
@@ -1181,7 +1648,7 @@ int main(int argc, char *argv[])
    /* where the frontend keeps the history under this playlist
     * directory: read once at startup */
    snprintf(path_hist, sizeof(path_hist), "%s/builtin", fixture_dir);
-   mkdir(path_hist, 0755);
+   path_mkdir(path_hist);
    snprintf(path_hist, sizeof(path_hist), "%s/builtin/content_history.lpl",
          fixture_dir);
    if (   !write_playlist(path_n64, "/games/n64", 1500)
@@ -1245,6 +1712,17 @@ int main(int argc, char *argv[])
    /* Only now: everything above ran on ordinary I/O. */
    saf_vfs_install();
 
+   if (argc > 1 && string_is_equal(argv[1], "--horizontal-cold"))
+   {
+      lane_horizontal_cold_playlist();
+      goto finished;
+   }
+
+   if (argc > 1 && string_is_equal(argv[1], "--xmb-views"))
+   {
+      lane_xmb_playlist_views();
+      goto finished;
+   }
    lane_never_empty();
    lane_entry_past_end();
    lane_frames_alone_finish_the_read();
@@ -1260,7 +1738,10 @@ int main(int argc, char *argv[])
    lane_temporary_playlist_sort();
    lane_staged_title_order();
    lane_info_entry_without_path();
+   lane_xmb_playlist_views();
+   lane_horizontal_cold_playlist();
 
+finished:
    CHECK(saf_read_calls > 0,
          "the short-read VFS was never used - this run did not "
          "exercise the Android timing it exists for");

@@ -40,10 +40,15 @@
 #include <streams/file_stream.h>
 #include <retro_miscellaneous.h>
 #endif
+#if defined(HAVE_GCD) || defined(HAVE_THREADS)
+#include <retro_atomic.h>
+#if defined(HAVE_GCD) && !defined(RETRO_ATOMIC_BACKEND_VOLATILE)
+#define IMAGE_SET_GCD_POOL
+#endif
+#endif
 #ifdef HAVE_GCD
 #include <dispatch/dispatch.h>
 #elif defined(HAVE_THREADS)
-#include <retro_atomic.h>
 #include <rthreads/rthreads.h>
 #include <features/features_cpu.h>
 #if defined(_WIN32) && !defined(_XBOX)
@@ -57,7 +62,11 @@
 #endif
 #endif
 
-#if !defined(HAVE_GCD) && defined(HAVE_THREADS)
+static void image_texture_load_one(unsigned i, void *ud);
+static void image_texture_load_batch_item(unsigned i, void *ud,
+      struct image_png_batch *batch);
+
+#if defined(IMAGE_SET_GCD_POOL) || (!defined(HAVE_GCD) && defined(HAVE_THREADS))
 /* The next index a worker takes */
 typedef struct
 {
@@ -68,11 +77,10 @@ typedef struct
    unsigned n;
 } image_texture_set_t;
 
-static void image_texture_load_one(unsigned i, void *ud);
-
 static void image_texture_set_worker(void *data)
 {
    image_texture_set_t *set = (image_texture_set_t*)data;
+   struct image_png_batch batch = {0};
 #ifdef RPNG_WORKER_POOL
    struct rpng_worker worker = {0};
    struct rpng_worker *prev = NULL;
@@ -84,8 +92,13 @@ static void image_texture_set_worker(void *data)
       unsigned i = (unsigned)retro_atomic_fetch_add_int(&set->next, 1);
       if (i >= set->n)
          break;
-      set->fn(i, set->ud);
+      if (set->fn == image_texture_load_one)
+         image_texture_load_batch_item(i, set->ud, &batch);
+      else
+         set->fn(i, set->ud);
    }
+   if (set->fn == image_texture_load_one)
+      image_png_batch_release(&batch);
 #ifdef RPNG_WORKER_POOL
    if (set->fn == image_texture_load_one)
    {
@@ -95,7 +108,9 @@ static void image_texture_set_worker(void *data)
    }
 #endif
 }
+#endif
 
+#if !defined(HAVE_GCD) && defined(HAVE_THREADS)
 static void image_texture_set_thread(void *data)
 {
    image_texture_set_t *set = (image_texture_set_t*)data;
@@ -123,12 +138,14 @@ void image_texture_set_run(unsigned n,
 
 static void image_texture_set_run_internal(unsigned n,
       void (*fn)(unsigned i, void *ud), void *ud,
-      void (*thread_done)(void), void (*on_caller)(void*), void *arg)
+      void (*thread_done)(void), void (*on_caller)(void*), void *arg,
+      bool pooled)
 {
    unsigned i;
    /* A dispatch pool's threads live on, and their pools with them:
     * bounded, as the task queue's own are */
    (void)thread_done;
+   (void)pooled;
    if (!n || !fn)
       return;
 #ifdef HAVE_GCD
@@ -136,6 +153,25 @@ static void image_texture_set_run_internal(unsigned n,
    {
       if (on_caller)
          on_caller(arg);
+#ifdef IMAGE_SET_GCD_POOL
+      if (fn == image_texture_load_one)
+      {
+         /* dispatch_apply joins before returning. Capture the pointer
+          * so all blocks claim work from the same cursor, with private
+          * decoder storage released when each block finishes. */
+         image_texture_set_t set;
+         image_texture_set_t *shared = &set;
+         set.fn = fn;
+         set.ud = ud;
+         set.n  = n;
+         set.thread_done = NULL;
+         retro_atomic_int_init(&set.next, 0);
+         dispatch_apply(n < 8 ? n : 8,
+               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+               ^(size_t at) { (void)at; image_texture_set_worker(shared); });
+         return;
+      }
+#endif
       dispatch_apply(n,
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
             ^(size_t at) { fn((unsigned)at, ud); });
@@ -161,10 +197,9 @@ static void image_texture_set_run_internal(unsigned n,
          if (spawned > n - 1)
             spawned = n - 1;
 #ifdef IMAGE_SET_WIN_POOL
-         /* Menu icon sets arrive in successive small batches. Reuse
-          * system workers for file decoding only. Other callbacks may
-          * rely on private threads. Join before releasing the stack set. */
-         if (fn == image_texture_load_one)
+         /* Only decoders and callbacks that explicitly allow shared
+          * workers may run here. Join before releasing the stack set. */
+         if (fn == image_texture_load_one || pooled)
          {
             PTP_WORK work = CreateThreadpoolWork(image_texture_set_work, &set, NULL);
             if (work)
@@ -176,6 +211,11 @@ static void image_texture_set_run_internal(unsigned n,
                image_texture_set_worker(&set);
                WaitForThreadpoolWorkCallbacks(work, TRUE);
                CloseThreadpoolWork(work);
+               return;
+            }
+            if (pooled)
+            {
+               image_texture_set_worker(&set);
                return;
             }
          }
@@ -194,15 +234,47 @@ static void image_texture_set_run_internal(unsigned n,
 #endif
    if (on_caller)
       on_caller(arg);
-   for (i = 0; i < n; i++)
-      fn(i, ud);
+   if (fn == image_texture_load_one && n > 1)
+   {
+      struct image_png_batch batch = {0};
+      for (i = 0; i < n; i++)
+         image_texture_load_batch_item(i, ud, &batch);
+      image_png_batch_release(&batch);
+   }
+   else
+      for (i = 0; i < n; i++)
+         fn(i, ud);
 }
 
 void image_texture_set_run_ex(unsigned n,
       void (*fn)(unsigned i, void *ud), void *ud,
       void (*thread_done)(void))
 {
-   image_texture_set_run_internal(n, fn, ud, thread_done, NULL, NULL);
+   image_texture_set_run_internal(n, fn, ud, thread_done, NULL, NULL, false);
+}
+
+/* Small raster batches do not justify creating private threads. */
+bool image_texture_set_has_pool(void)
+{
+#if defined(IMAGE_SET_WIN_POOL) || defined(HAVE_GCD)
+   return true;
+#else
+   return false;
+#endif
+}
+
+void image_texture_set_run_pooled(unsigned n,
+      void (*fn)(unsigned i, void *ud), void *ud)
+{
+#if defined(IMAGE_SET_WIN_POOL) || defined(HAVE_GCD)
+   image_texture_set_run_internal(n, fn, ud, NULL, NULL, NULL, true);
+#else
+   unsigned i;
+   if (!fn)
+      return;
+   for (i = 0; i < n; i++)
+      fn(i, ud);
+#endif
 }
 
 typedef struct
@@ -256,18 +328,26 @@ typedef struct
 {
    struct texture_image *img;
    const image_texture_request_t *req;
+   struct image_png_batch *batch;
 } image_set_png_t;
 
 static void image_set_decode_png(const uint8_t *data, size_t len, void *ud)
 {
    image_set_png_t *png = (image_set_png_t*)ud;
-   if (!image_texture_load_buffer_request(png->img, IMAGE_TYPE_PNG,
-            data, len, png->req, NULL, NULL))
+   if (!image_texture_load_buffer_sink_pooled(png->batch ? &png->batch->pool : NULL,
+            NULL, NULL, png->img, IMAGE_TYPE_PNG, data, len, png->req,
+            NULL, NULL, NULL, 0, NULL))
       png->img->pixels = NULL;
 }
 #endif
 
 static void image_texture_load_one(unsigned i, void *ud)
+{
+   image_texture_load_batch_item(i, ud, NULL);
+}
+
+static void image_texture_load_batch_item(unsigned i, void *ud,
+      struct image_png_batch *batch)
 {
    image_texture_load_set_t *set = (image_texture_load_set_t*)ud;
    struct texture_image *img     = &set->imgs[i];
@@ -275,6 +355,7 @@ static void image_texture_load_one(unsigned i, void *ud)
    if (set->archive_only && set->paths[i] && *set->paths[i])
    {
       image_set_png_t png;
+      png.batch = batch;
       png.img = img;
       png.req = set->req;
       if (file_archive_batch_visit(&set->batch, set->paths[i],
@@ -283,8 +364,8 @@ static void image_texture_load_one(unsigned i, void *ud)
    }
 #endif
    if (     !set->paths[i] || !*set->paths[i]
-         || !image_texture_load_request(img, set->paths[i], set->req,
-            NULL, NULL))
+         || !image_texture_load_request_sink_batch(batch, img, set->paths[i],
+            set->req, NULL, NULL, NULL, 0, NULL))
       img->pixels = NULL;
 }
 
@@ -341,7 +422,7 @@ void image_texture_load_set_split(const char *const *paths,
    }
    if (head < n)
       image_texture_set_run_internal(n - head, image_texture_load_one, &set,
-            data_transfer_pool_flush, work, ud);
+            data_transfer_pool_flush, work, ud, false);
    else if (work)
       work(ud);
 #ifdef HAVE_ASSET_MOUNTS

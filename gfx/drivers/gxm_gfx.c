@@ -25,10 +25,11 @@
 #include <psp2/common_dialog.h>
 
 #include <retro_inline.h>
+#include "../common/video_mvp.h"
 #include <encodings/utf.h>
 #include <string/stdstring.h>
 #include <formats/image.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -43,6 +44,7 @@
 
 #include "../font_driver.h"
 #include "../video_driver.h"
+#include "../video_frame_held.h"
 
 #include <defines/psp_defines.h>
 
@@ -168,10 +170,15 @@ typedef struct vita_video
    /* The size of the frame the core last handed over, packed. */
    unsigned dims;
    SceGxmTextureFilter tex_filter;
+   /* The size of a loan the core pushed a part of: not lent again */
+   unsigned declined_dims;
+   /* The frame the texture holds, for its redraws */
+   video_frame_held_t frame_held;
 
    video_viewport_t vp;
 
-   math_matrix_4x4 mvp, mvp_no_rot;
+   math_matrix_4x4 mvp_no_rot;
+   float rotation_cos, rotation_sin;
 
    vita_menu_t menu;
 
@@ -279,7 +286,9 @@ static SceUID patcherFragmentUsseUid;
 static SceUID linearIndicesUid;
 static uint16_t *linearIndices = NULL;
 
-static float gxm_ortho_matrix[4*4];
+static float gxm_ortho_matrix[16] = {
+   0, 0, 0, 0,  0, 0, 0, 0,  0, 0, -2, 0,  -1, 1, 1, 1
+};
 static SceGxmContext *gxm_context = NULL;
 static SceGxmVertexProgram *gxm_colorVertexProgram = NULL;
 static SceGxmFragmentProgram *gxm_colorFragmentProgram = NULL;
@@ -338,8 +347,6 @@ static void vertex_usse_free(SceUID uid);
 static void gxm_render_overlay(void *data);
 static uintptr_t gxm_load_texture(void *video_data, void *data,
       bool threaded, enum texture_filter_type filter_type);
-static void gxm_set_projection(vita_video_t *vita,
-      struct video_ortho *ortho, bool allow_rotate);
 
 
 static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
@@ -425,28 +432,10 @@ static void fragment_usse_free(SceUID uid)
    sceKernelFreeMemBlock(uid);
 }
 
-static void matrix_init_orthographic(float *m, float left, float right,
-      float bottom, float top, float z_near, float z_far)
+static void gxm_update_ortho(void)
 {
-   m[0x0] = 2.0f/(right-left);
-   m[0x4] = 0.0f;
-   m[0x8] = 0.0f;
-   m[0xC] = -(right+left)/(right-left);
-
-   m[0x1] = 0.0f;
-   m[0x5] = 2.0f/(top-bottom);
-   m[0x9] = 0.0f;
-   m[0xD] = -(top+bottom)/(top-bottom);
-
-   m[0x2] = 0.0f;
-   m[0x6] = 0.0f;
-   m[0xA] = -2.0f/(z_far-z_near);
-   m[0xE] = (z_far+z_near)/(z_far-z_near);
-
-   m[0x3] = 0.0f;
-   m[0x7] = 0.0f;
-   m[0xB] = 0.0f;
-   m[0xF] = 1.0f;
+   gxm_ortho_matrix[0] =  2.0f / VIDEO_SCALE_W(video_mode_data.dims);
+   gxm_ortho_matrix[5] = -2.0f / VIDEO_SCALE_H(video_mode_data.dims);
 }
 
 
@@ -549,9 +538,7 @@ static int gxm_switch_video_mode(gxm_video_mode_t video_mode)
    /* create the render target */
    sceGxmCreateRenderTarget(&renderTargetParams, &renderTarget);
 
-   matrix_init_orthographic(gxm_ortho_matrix, 0.0f,
-         VIDEO_SCALE_W(video_mode_data.dims),
-         VIDEO_SCALE_H(video_mode_data.dims), 0.0f, 0.0f, 1.0f);
+   gxm_update_ortho();
 
    return 0;
 }
@@ -1023,9 +1010,7 @@ static int gxm_init_internal(unsigned int temp_pool_size,
       &poolUid);
 
 
-   matrix_init_orthographic(gxm_ortho_matrix, 0.0f,
-         VIDEO_SCALE_W(video_mode_data.dims),
-         VIDEO_SCALE_H(video_mode_data.dims), 0.0f, 0.0f, 1.0f);
+   gxm_update_ortho();
 
    backBufferIndex = 0;
    frontBufferIndex = 0;
@@ -1068,10 +1053,6 @@ static void gxm_draw_rectangle(float x, float y, float w, float h,
       4 * sizeof(gxm_color_vertex_t), /* 4 vertices */
       sizeof(gxm_color_vertex_t));
 
-   uint16_t *indices = (uint16_t *)gxm_pool_memalign(
-      4 * sizeof(uint16_t), /* 4 indices */
-      sizeof(uint16_t));
-
    vertices[0].x = x;
    vertices[0].y = y;
    vertices[0].z = +0.5f;
@@ -1092,11 +1073,6 @@ static void gxm_draw_rectangle(float x, float y, float w, float h,
    vertices[3].z = +0.5f;
    vertices[3].color = color;
 
-   indices[0] = 0;
-   indices[1] = 1;
-   indices[2] = 2;
-   indices[3] = 3;
-
    sceGxmSetVertexProgram(gxm_context, gxm_colorVertexProgram);
    sceGxmSetFragmentProgram(gxm_context, gxm_colorFragmentProgram);
 
@@ -1107,7 +1083,7 @@ static void gxm_draw_rectangle(float x, float y, float w, float h,
 
    sceGxmSetVertexStream(gxm_context, 0, vertices);
    sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP,
-         SCE_GXM_INDEX_FORMAT_U16, indices, 4);
+         SCE_GXM_INDEX_FORMAT_U16, linearIndices, 4);
 }
 
 static void gxm_set_clip_rectangle(int x_min, int y_min, int x_max, int y_max)
@@ -1456,17 +1432,13 @@ static void gxm_draw_texture_tint_part_scale(
 }
 
 static void gxm_draw_texture_scale_rotate(const gxm_texture_t *texture,
-      float x, float y, float x_scale, float y_scale, float rad)
+      float x, float y, float x_scale, float y_scale, float c, float s)
 {
-   float center_y_scaled;
-   float center_x_scaled;
-   float h;
-   float w;
-   int i;
-   float s;
-   float c;
-   const float center_x = sceGxmTextureGetWidth(&texture->gxm_tex)  / 2.0f;
-   const float center_y = sceGxmTextureGetHeight(&texture->gxm_tex) / 2.0f;
+   float cx = x_scale * (sceGxmTextureGetWidth(&texture->gxm_tex) * 0.5f);
+   float cy = y_scale * (sceGxmTextureGetHeight(&texture->gxm_tex) * 0.5f);
+   float xc = cx * c, xs = cx * s;
+   float yc = cy * c, ys = cy * s;
+   unsigned i;
    void *vertex_wvp_buffer;
    gxm_texture_vertex_t *vertices;
 
@@ -1481,44 +1453,15 @@ static void gxm_draw_texture_scale_rotate(const gxm_texture_t *texture,
       4 * sizeof(gxm_texture_vertex_t), /* 4 vertices */
       sizeof(gxm_texture_vertex_t));
 
-   w = x_scale * sceGxmTextureGetWidth(&texture->gxm_tex);
-   h = y_scale * sceGxmTextureGetHeight(&texture->gxm_tex);
-   center_x_scaled = x_scale * center_x;
-   center_y_scaled = y_scale * center_y;
-
-   vertices[0].x = -center_x_scaled;
-   vertices[0].y = -center_y_scaled;
-   vertices[0].z = +0.5f;
-   vertices[0].u = 0.0f;
-   vertices[0].v = 0.0f;
-
-   vertices[1].x = -center_x_scaled + w;
-   vertices[1].y = -center_y_scaled;
-   vertices[1].z = +0.5f;
-   vertices[1].u = 1.0f;
-   vertices[1].v = 0.0f;
-
-   vertices[2].x = -center_x_scaled;
-   vertices[2].y = -center_y_scaled + h;
-   vertices[2].z = +0.5f;
-   vertices[2].u = 0.0f;
-   vertices[2].v = 1.0f;
-
-   vertices[3].x = -center_x_scaled + w;
-   vertices[3].y = -center_y_scaled + h;
-   vertices[3].z = +0.5f;
-   vertices[3].u = 1.0f;
-   vertices[3].v = 1.0f;
-
-   c = cosf(rad);
-   s = sinf(rad);
-   for (i = 0; i < 4; ++i)
+   /* Opposite corners share the same four signed products. Write the
+    * final coordinates directly into the GPU vertex stream. */
+   for (i = 0; i < 4; i++)
    {
-      /* Rotate and translate */
-      float _x      = vertices[i].x;
-      float _y      = vertices[i].y;
-      vertices[i].x = _x*c - _y*s + x + center_x_scaled;
-      vertices[i].y = _x*s + _y*c + y + center_y_scaled;
+      vertices[i].x = ((i & 1) ? xc : -xc) - ((i & 2) ? ys : -ys) + x + cx;
+      vertices[i].y = ((i & 1) ? xs : -xs) + ((i & 2) ? yc : -yc) + y + cy;
+      vertices[i].z = 0.5f;
+      vertices[i].u = (float)(i & 1);
+      vertices[i].v = (float)(i >> 1);
    }
 
    /* Set the texture to the TEXUNIT0 */
@@ -1856,16 +1799,15 @@ static void gxm_font_render_message(
 static void gxm_set_viewport_wrapper(void *data, unsigned dims,
       bool force_full, bool allow_rotate)
 {
-   struct video_ortho ortho  = {0, 1, 0, 1, -1, 1};
    vita_video_t *vita        = (vita_video_t*)data;
 
+   (void)allow_rotate;
    vita->vp.full_dims   = dims;
    video_driver_update_viewport(&vita->vp, force_full,
    vita->keep_aspect, true);
 
    gxm_set_viewport(VIDEO_POS_X(vita->vp.pos), VIDEO_POS_Y(vita->vp.pos), VIDEO_SCALE_W(vita->vp.dims),
    VIDEO_SCALE_H(vita->vp.dims));
-   gxm_set_projection(vita, &ortho, allow_rotate);
 }
 
 static void gxm_font_render_msg(
@@ -1977,6 +1919,7 @@ static void *gxm_gfx_init(const video_info_t *video)
 
    if (!vita)
       return NULL;
+   video_mvp_unit(vita->mvp_no_rot.data, 0);
 
 
    gxm_init_internal((1 * 1024 * 1024), SCE_GXM_MULTISAMPLE_4X,
@@ -2120,11 +2063,24 @@ static void gxm_common_dialog_update(void)
 static void gxm_upload_frame(vita_video_t *vita, const void *frame,
       unsigned dims, unsigned pitch)
 {
+   gxm_texture_t *replaced = NULL;
+
    if (vita->dims != dims && vita->texture)
    {
+      /* A part of the texture the core was lent: that goes once the
+       * frame is copied out of it, and is not lent at that size again,
+       * or both would be made anew every frame */
+      const uint8_t *base = (const uint8_t*)
+         sceGxmTextureGetData(&vita->texture->gxm_tex);
+      if (     (const uint8_t*)frame >= base
+            && (const uint8_t*)frame < base
+               + (size_t)gxm_texture_get_stride(vita->texture)
+               * VIDEO_SCALE_H(vita->dims))
+         vita->declined_dims = vita->dims;
       if (gxm_initialized)
          sceGxmFinish(gxm_context);
-      gxm_free_texture(vita->texture);
+      video_driver_cached_frame_retire();
+      replaced      = vita->texture;
       vita->texture = NULL;
    }
 
@@ -2134,7 +2090,10 @@ static void gxm_upload_frame(vita_video_t *vita, const void *frame,
       vita->texture = gxm_create_empty_texture_format(VIDEO_SCALE_W(dims),
             VIDEO_SCALE_H(dims), vita->format);
       if (!vita->texture)
+      {
+         gxm_free_texture(replaced);
          return;
+      }
       gxm_texture_set_filters(vita->texture, vita->tex_filter,
             vita->tex_filter);
    }
@@ -2144,6 +2103,7 @@ static void gxm_upload_frame(vita_video_t *vita, const void *frame,
          VIDEO_SCALE_W(dims)
          * ((vita->format == SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB) ? 4 : 2),
          VIDEO_SCALE_H(dims));
+   gxm_free_texture(replaced);
 }
 
 static bool gxm_frame(void *data, const void *frame,
@@ -2163,9 +2123,17 @@ static bool gxm_frame(void *data, const void *frame,
    bool statistics_show                   = video_info->statistics_show;
    struct font_params *osd_params         = (struct font_params*)&video_info->osd_stat_params;
 
-   if (frame && !(vita->texture
-            && sceGxmTextureGetData(&vita->texture->gxm_tex) == frame))
+   /* A frame drawn into the texture itself, lent, is there already */
+   if (frame && !(vita->texture && vita->dims == dims
+            && pitch == gxm_texture_get_stride(vita->texture)
+            && sceGxmTextureGetData(&vita->texture->gxm_tex) == frame)
+         && !video_frame_held_is(&vita->frame_held, frame, dims, pitch,
+            video_info))
+   {
       gxm_upload_frame(vita, frame, dims, pitch);
+      video_frame_held_set(&vita->frame_held,
+            vita->texture ? frame : NULL, dims, pitch, video_info);
+   }
 
    if (vita->should_resize)
       gxm_update_viewport(vita);
@@ -2202,14 +2170,18 @@ static bool gxm_frame(void *data, const void *frame,
                temp_height / (float)VIDEO_SCALE_H(vita->dims));
       else
       {
-         const float radian = 270 * 0.0174532925f;
-         const float rad = vita->rotation * radian;
          float scalex = VIDEO_SCALE_W(vita->vp.dims)
             / (float)VIDEO_SCALE_W(vita->dims);
          float scaley = VIDEO_SCALE_H(vita->vp.dims)
             / (float)VIDEO_SCALE_H(vita->dims);
-         gxm_draw_texture_scale_rotate(vita->texture,VIDEO_POS_X(vita->vp.pos),
-               VIDEO_POS_Y(vita->vp.pos), scalex, scaley, rad);
+         if (vita->rotation)
+            gxm_draw_texture_scale_rotate(vita->texture,
+                  VIDEO_POS_X(vita->vp.pos), VIDEO_POS_Y(vita->vp.pos),
+                  scalex, scaley, vita->rotation_cos, vita->rotation_sin);
+         else
+            gxm_draw_texture_scale(vita->texture,
+                  VIDEO_POS_X(vita->vp.pos), VIDEO_POS_Y(vita->vp.pos),
+                  scalex, scaley);
       }
    }
 
@@ -2405,49 +2377,17 @@ static void gxm_free(void *data)
    }
 }
 
-static void gxm_set_projection(vita_video_t *vita,
-      struct video_ortho *ortho, bool allow_rotate)
-{
-   static math_matrix_4x4 rot     = {
-      { 0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    0.0f ,
-        0.0f,     0.0f,    0.0f,    1.0f }
-   };
-   float radians, cosine, sine;
-
-   /* Calculate projection. */
-   matrix_4x4_ortho(vita->mvp_no_rot, ortho->left, ortho->right,
-         ortho->bottom, ortho->top, ortho->znear, ortho->zfar);
-
-   if (!allow_rotate)
-   {
-      vita->mvp = vita->mvp_no_rot;
-      return;
-   }
-
-   radians                 = M_PI * vita->rotation / 180.0f;
-   cosine                  = cosf(radians);
-   sine                    = sinf(radians);
-   MAT_ELEM_4X4(rot, 0, 0) = cosine;
-   MAT_ELEM_4X4(rot, 0, 1) = -sine;
-   MAT_ELEM_4X4(rot, 1, 0) = sine;
-   MAT_ELEM_4X4(rot, 1, 1) = cosine;
-   matrix_4x4_multiply(vita->mvp, rot, vita->mvp_no_rot);
-}
-
 static void gxm_set_rotation(void *data,
       unsigned rotation)
 {
-  vita_video_t *vita       = (vita_video_t*)data;
-  struct video_ortho ortho = {0, 1, 0, 1, -1, 1};
+   vita_video_t *vita = (vita_video_t*)data;
 
-  if (!vita)
-     return;
+   if (!vita)
+      return;
 
-  vita->rotation           = rotation;
-  vita->should_resize      = true;
-  gxm_set_projection(vita, &ortho, true);
+   video_mvp_quarter_turn(0u - rotation, &vita->rotation_cos, &vita->rotation_sin);
+   vita->rotation      = rotation;
+   vita->should_resize = true;
 }
 
 static void gxm_viewport_info(void *data,
@@ -2616,6 +2556,10 @@ static bool gxm_get_current_sw_framebuffer(void *data,
 {
    vita_video_t *vita = (vita_video_t*)data;
 
+   if (vita->declined_dims == VIDEO_SCALE_PACK(framebuffer->width,
+            framebuffer->height))
+      return false;
+
    if (     !vita->texture
          || (vita->dims != VIDEO_SCALE_PACK(framebuffer->width,
                   framebuffer->height)))
@@ -2624,6 +2568,8 @@ static bool gxm_get_current_sw_framebuffer(void *data,
       {
          if (gxm_initialized)
             sceGxmFinish(gxm_context);
+         /* The cached frame can point into it */
+         video_driver_cached_frame_retire();
          gxm_free_texture(vita->texture);
          vita->texture = NULL;
       }
@@ -2633,10 +2579,14 @@ static bool gxm_get_current_sw_framebuffer(void *data,
       vita->texture = gxm_create_empty_texture_format(
             VIDEO_SCALE_W(vita->dims), VIDEO_SCALE_H(vita->dims),
             vita->format);
+      if (!vita->texture)
+         return false;
       gxm_texture_set_filters(vita->texture,
             vita->tex_filter,vita->tex_filter);
    }
 
+   /* The core writes over what it holds */
+   vita->frame_held.held_src = NULL;
    framebuffer->data         = sceGxmTextureGetData(&vita->texture->gxm_tex);
    framebuffer->pitch        = gxm_texture_get_stride(vita->texture);
    framebuffer->format       = vita->rgb32

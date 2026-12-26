@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include <queues/task_queue.h>
+#include <rthreads/rthreads.h>
 #include <string/stdstring.h>
 
 #include "../../../gfx/gfx_widgets.h"
@@ -689,6 +690,15 @@ static void test_status_length(void)
    gfx_widgets_deinit(false);
 }
 
+static void progress_burst(void *data)
+{
+   unsigned i;
+   unsigned priority = *(unsigned*)data;
+   for (i = 0; i < 4096; i++)
+      gfx_widget_set_progress_message(priority == 3 ? "High" : "Low",
+            100, priority, (int8_t)(i % 101));
+}
+
 static void test_progress_priority(void)
 {
    extern unsigned stub_timer_starts;
@@ -734,7 +744,103 @@ static void test_progress_priority(void)
    text_record_reset();
    pump(1);
    CHECK(y_of("After fade") >= 0, "fade releases active priority");
+   {
+      unsigned high = 3, low = 1;
+      sthread_t *writer = sthread_create(progress_burst, &high);
+      CHECK(writer != NULL, "start concurrent progress writer");
+      progress_burst(&low);
+      if (writer)
+         sthread_join(writer);
+      text_record_reset();
+      pump(1);
+      CHECK(y_of("High") >= 0, "highest priority survives concurrent bursts");
+   }
    gfx_widget_set_progress_message("Pending", 100, 3, 100);
+   gfx_widgets_deinit(false);
+}
+
+static void notification_burst(void *data)
+{
+   unsigned i;
+   const char *text = (const char*)data;
+   for (i = 0; i < 4096; i++)
+   {
+      gfx_widget_set_generic_message(text, 100);
+      gfx_widget_set_libretro_message(text, 100);
+   }
+}
+
+static void test_notification_burst(void)
+{
+   extern bool stub_finish_animation;
+   char first[] = "First writer";
+   char second[] = "Second writer";
+   unsigned i;
+   sthread_t *writer;
+   if (!widgets_up())
+   {
+      CHECK(false, "notification widgets init");
+      return;
+   }
+   stub_finish_animation = true;
+   writer = sthread_create(notification_burst, first);
+   CHECK(writer != NULL, "start concurrent notification writer");
+   notification_burst(second);
+   for (i = 0; i < 8; i++)
+   {
+      text_record_reset();
+      pump(1);
+   }
+   if (writer)
+      sthread_join(writer);
+   gfx_widget_set_generic_message("Final generic", 100);
+   gfx_widget_set_libretro_message("Final core", 100);
+   text_record_reset();
+   pump(2);
+   CHECK(y_of("Final generic") >= 0 && y_of("Final core") >= 0,
+         "both widgets accept replacements after concurrent bursts");
+   stub_finish_animation = false;
+   gfx_widgets_deinit(false);
+}
+
+static void test_generic_message(void)
+{
+   extern bool stub_finish_animation;
+   extern size_t last_measured_draw_len;
+   char message[640] = "Newest";
+   if (!widgets_up())
+   {
+      CHECK(false, "generic widget init");
+      return;
+   }
+   stub_finish_animation = true;
+   gfx_widget_set_generic_message_fixed("Load ", "Old", "", "100%", 100);
+   gfx_widget_set_generic_message_progress("89%");
+   gfx_widget_set_generic_message(message, 200);
+   memset(message, 'x', sizeof(message) - 1);
+   message[sizeof(message) - 1] = 0;
+   text_record_reset();
+   pump(2);
+   CHECK(y_of("Newest") >= 0 && y_of("89%") < 0, "generic replacement clears label");
+   gfx_widget_set_generic_message_progress("42%");
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("Newest") >= 0 && y_of("42%") < 0, "generic plain text ignores progress");
+   gfx_widget_set_generic_message_fixed("Load ", "Shader", "", "100%", 100);
+   gfx_widget_set_generic_message_progress("10%");
+   gfx_widget_set_generic_message_progress("25%");
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("Load Shader") >= 0 && y_of("25%") >= 0, "generic fixed text and latest label");
+   gfx_widget_set_generic_message_progress(NULL);
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("Load Shader") >= 0 && y_of("25%") < 0, "generic clear keeps title");
+   gfx_widget_set_generic_message(message, 100);
+   pump(1);
+   CHECK(last_measured_draw_len == 511, "generic text stays bounded");
+   gfx_widget_set_generic_message_fixed("Load ", "Pending", "", "", 100);
+   stub_finish_animation = false;
    gfx_widgets_deinit(false);
 }
 
@@ -768,9 +874,41 @@ static void test_libretro_message(void)
    gfx_widgets_deinit(false);
 }
 
+static void test_volume_icons(void)
+{
+   extern bool stub_capture_icons;
+   extern unsigned stub_icon_count, stub_icon_files;
+   extern unsigned stub_icon_ink[MENU_WIDGETS_ICON_LAST];
+   stub_capture_icons = true;
+   if (!widgets_up())
+   {
+      CHECK(false, "volume icon init");
+      stub_capture_icons = false;
+      return;
+   }
+   CHECK(stub_icon_count == MENU_WIDGETS_ICON_LAST && !stub_icon_files,
+         "shared icons render without disk assets");
+   CHECK(stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MUTE] &&
+         stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MIN] &&
+         stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MIN] < stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MED] &&
+         stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MED] < stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MAX],
+         "volume icons add waves with gain");
+   gfx_widget_volume_update_and_show(-3.0f, false);
+   pump(1);
+   CHECK(stub_icon_count == MENU_WIDGETS_ICON_LAST, "volume change reuses icons");
+   dispwidget_get_ptr()->active = true;
+   gfx_widgets_reload_assets();
+   dispwidget_get_ptr()->active = false;
+   CHECK(stub_icon_count == 2 * MENU_WIDGETS_ICON_LAST && !stub_icon_files,
+         "asset reload regenerates shared icons once");
+   gfx_widgets_deinit(false);
+   stub_capture_icons = false;
+}
+
 static void test_volume_labels(void)
 {
    extern unsigned stub_timer_starts;
+   unsigned i;
    if (!widgets_up())
    {
       CHECK(false, "volume widget init");
@@ -778,7 +916,8 @@ static void test_volume_labels(void)
    }
    pump(1);
    stub_timer_starts = 0;
-   gfx_widget_volume_update_and_show(0.0f, false);
+   for (i = 0; i < 4096; i++)
+      gfx_widget_volume_update_and_show(-3.5f, (i & 1) != 0);
    gfx_widget_volume_update_and_show(6.0f, true);
    gfx_widget_volume_update_and_show(-6.0f, false);
    text_record_reset();
@@ -787,6 +926,7 @@ static void test_volume_labels(void)
    CHECK(y_of("-6.0 dB") >= 0 && y_of("50%") >= 0, "latest volume wins");
    text_record_reset();
    pump(1);
+   CHECK(stub_timer_starts == 1, "idle frame leaves timer alone");
    CHECK(y_of("-6.0 dB") >= 0 && y_of("50%") >= 0, "volume persists");
    gfx_widget_volume_update_and_show(6.0f, true);
    text_record_reset();
@@ -812,7 +952,10 @@ int main(void)
    test_status_handoff();
    test_status_length();
    test_progress_priority();
+   test_notification_burst();
+   test_generic_message();
    test_libretro_message();
+   test_volume_icons();
    test_volume_labels();
    test_progress_labels(false);
    test_progress_labels(true);

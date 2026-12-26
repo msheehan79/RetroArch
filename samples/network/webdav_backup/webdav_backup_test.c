@@ -110,7 +110,7 @@ static void run_update(const char *path, bool destructive,
 
    stub_has_pending       = false;
    stub_pending.overlapped = false;
-   webdav_update(path, rfile, on_done, run);
+   webdav_update(path, rfile, NULL, on_done, run);
 
    while (stub_has_pending && run->steps < MAX_STEPS)
    {
@@ -294,6 +294,652 @@ static void test_collection_cache(void)
    CHECK(!webdav_dir_find(st, BASE "saves/01/", NULL), "reset clears collections");
 }
 
+/* Answers a MOVE or DELETE with @status and the rest with 201; the first
+ * @challenge request, if any, gets a Digest challenge first */
+static void serve_all(run_t *run, int status, const char *challenge)
+{
+   while (stub_has_pending && run->steps < MAX_STEPS)
+   {
+      http_transfer_data_t resp;
+      stub_request_t req = stub_pending;
+      bool last          = !strcmp(req.method, "MOVE")
+                        || !strcmp(req.method, "DELETE");
+
+      stub_has_pending = false;
+      snprintf(run->trace[run->steps++], sizeof(run->trace[0]),
+            "%s %s", req.method, rel(req.url));
+      memset(&resp, 0, sizeof(resp));
+      resp.status = last ? status : 201;
+      if (challenge && !strcmp(req.method, challenge))
+      {
+         challenge    = NULL;
+         resp.status  = 401;
+         resp.headers = challenge_headers;
+      }
+      req.cb(NULL, &resp, req.user_data, NULL);
+   }
+}
+
+static void start_fresh(run_t *run, bool destructive)
+{
+   webdav_state_t *webdav_st = webdav_state_get_ptr();
+   memset(run, 0, sizeof(*run));
+   config_get_ptr()->bools.cloud_sync_destructive = destructive;
+   webdav_cleanup_digest();
+   webdav_st->basic        = true;
+   webdav_dirs_free(webdav_st);
+   stub_has_pending        = false;
+   stub_fail_start         = 0;
+}
+
+/* A file that is already gone from the server is removed */
+static void test_delete_already_gone(void)
+{
+   static const int status[] = { 204, 404, 410, 403, 409, 500 };
+   unsigned i, destructive;
+   run_t    run;
+
+   for (destructive = 0; destructive < 2; destructive++)
+      for (i = 0; i < sizeof(status) / sizeof(status[0]); i++)
+      {
+         bool want = status[i] == 204 || status[i] == 404 || status[i] == 410;
+         start_fresh(&run, destructive != 0);
+         CHECK(webdav_delete("saves/a.srm", NULL, on_done, &run), "delete must start");
+         serve_all(&run, status[i], NULL);
+         CHECK(run.calls == 1 && run.success == want,
+               "%s: %d must report %s once, got %u reports, success %d",
+               destructive ? "DELETE" : "MOVE", status[i],
+               want ? "success" : "failure", run.calls, run.success);
+      }
+}
+
+/* A request that cannot start is reported, wherever in the sequence it
+ * is: unreported, the sync would wait for it for good. */
+static void test_requests_that_cannot_start(const char *tmp)
+{
+   /* upload, delete to deleted/, delete, and each with a challenge */
+   static const struct { bool upload, destructive; const char *challenge; }
+   c[] = {
+      { true,  false, NULL },    { false, false, NULL },
+      { false, true,  NULL },    { true,  false, "MKCOL" },
+      { true,  false, "COPY" },  { true,  false, "PUT" },
+      { false, false, "MOVE" },  { false, true,  "DELETE" }
+   };
+   unsigned n, op;
+   run_t    run;
+
+   for (op = 0; op < sizeof(c) / sizeof(c[0]); op++)
+      for (n = 1; n < MAX_STEPS; n++)
+      {
+         RFILE *rfile = NULL;
+         bool   fired, started;
+
+         start_fresh(&run, c[op].destructive);
+         stub_fail_start = n;
+         if (c[op].upload)
+         {
+            rfile   = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ,
+                  RETRO_VFS_FILE_ACCESS_HINT_NONE);
+            started = webdav_update("saves/a.srm", rfile, NULL, on_done, &run);
+         }
+         else
+            started = webdav_delete("saves/a.srm", NULL, on_done, &run);
+         serve_all(&run, 201, c[op].challenge);
+         fired           = !stub_fail_start;
+         stub_fail_start = 0;
+         if (rfile)
+            filestream_close(rfile);
+         CHECK(run.calls + !started == 1 && (run.calls && run.success) == !fired,
+               "op %u, request %u: %u reports, success %d", op, n,
+               run.calls, run.success);
+         if (!fired)
+            break;
+      }
+
+   start_fresh(&run, false);
+   strlcpy(config_get_ptr()->arrays.webdav_url, BASE,
+         sizeof(config_get_ptr()->arrays.webdav_url));
+   stub_fail_start = 1;
+   CHECK(!webdav_sync_begin(on_done, &run) && !run.calls,
+         "a sync whose first request cannot start must not begin");
+   stub_fail_start = 0;
+}
+
+/* A backup's name that is taken: the server says 412 and the next is
+ * tried, on COPY (an upload) and on MOVE (a delete). */
+static void test_backup_name_taken(const char *tmp)
+{
+   static const int busy[] = { 1, 3, 8, 9, 100 };
+   unsigned i, op;
+
+   for (i = 0; i < sizeof(busy) / sizeof(busy[0]); i++)
+      for (op = 0; op < 2; op++)
+      {
+         run_t    run;
+         RFILE   *rfile = NULL;
+         unsigned asked = 0;
+         bool     want  = busy[i] < CLOUD_SYNC_BACKUP_NAMES;
+
+         start_fresh(&run, false);
+         if (op)
+            webdav_delete("saves/a.srm", NULL, on_done, &run);
+         else
+         {
+            rfile = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ,
+                  RETRO_VFS_FILE_ACCESS_HINT_NONE);
+            webdav_update("saves/a.srm", rfile, NULL, on_done, &run);
+         }
+         while (stub_has_pending && run.steps++ < MAX_STEPS)
+         {
+            http_transfer_data_t resp;
+            stub_request_t req = stub_pending;
+
+            stub_has_pending   = false;
+            memset(&resp, 0, sizeof(resp));
+            resp.status        = 201;
+            if (!strcmp(req.method, op ? "MOVE" : "COPY"))
+            {
+               const char *name = rel(req.dest) + STRLEN_CONST("deleted/saves/a.srm-yymmdd-hhmmss");
+               char        end[8] = "";
+               if (asked)
+                  snprintf(end, sizeof(end), "-%u", asked + 1);
+               CHECK(!strcmp(name, end), "try %u goes to %s, wanted it to end in \"%s\"",
+                     asked + 1, rel(req.dest), end);
+               if (asked++ < (unsigned)busy[i])
+                  resp.status = 412;
+            }
+            else if (!strcmp(req.method, "PUT"))
+               CHECK(want, "%d names taken: nothing kept, so nothing may be replaced", busy[i]);
+            req.cb(NULL, &resp, req.user_data, NULL);
+         }
+         CHECK(run.calls == 1 && run.success == want
+               && asked == (want ? busy[i] + 1u : CLOUD_SYNC_BACKUP_NAMES),
+               "%s, %d names taken: %u tries, %u reports, success %d",
+               op ? "MOVE" : "COPY", busy[i], asked, run.calls, run.success);
+         if (rfile)
+            filestream_close(rfile);
+      }
+}
+
+/* Files uploaded side by side into one directory: each collection is
+ * asked for by one request at a time. With @fail that many of them are
+ * answered 500, and one file each fails, no more; @silent, the first gets
+ * no answer, and none of the files that wait for it asks again. */
+static void test_side_by_side(const char *tmp, unsigned fail, bool silent)
+{
+   static stub_request_t queue[64];
+   run_t    run[5];
+   RFILE   *rfile[5];
+   unsigned i, done, puts_seen = 0, mkcols = 0, ok = 0;
+
+   start_fresh(&run[0], true);
+   stub_silences = 0;
+   stub_queue  = queue;
+   stub_queued = 0;
+   for (i = 0; i < 5; i++)
+   {
+      char path[32];
+      memset(&run[i], 0, sizeof(run[i]));
+      snprintf(path, sizeof(path), "saves/core/%u.srm", i);
+      rfile[i] = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ,
+            RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      webdav_update(path, rfile[i], NULL, on_done, &run[i]);
+   }
+   for (done = 0; done < stub_queued && stub_queued < 60; done++)
+   {
+      http_transfer_data_t resp;
+      stub_request_t      *req = &queue[done];
+      memset(&resp, 0, sizeof(resp));
+      resp.status = 201;
+      if (!strcmp(req->method, "MKCOL"))
+      {
+         for (i = done + 1; i < stub_queued; i++)
+            CHECK(strcmp(queue[i].method, "MKCOL") || strcmp(queue[i].url, req->url),
+                  "%s is asked for twice at once", rel(req->url));
+         if (mkcols++ < fail)
+            resp.status = 500;
+         else if (silent)
+         {
+            resp.status = -1;
+            resp.silent = true;
+         }
+      }
+      else
+         puts_seen++;
+      req->cb(NULL, &resp, req->user_data, NULL);
+   }
+   stub_queue = NULL;
+   for (i = 0; i < 5; i++)
+   {
+      CHECK(run[i].calls == 1, "file %u: %u reports", i, run[i].calls);
+      ok += run[i].success;
+      filestream_close(rfile[i]);
+   }
+   if (silent)
+   {
+      CHECK(!ok && mkcols == 1 && !puts_seen && stub_silences
+            && !webdav_state_get_ptr()->mkdirs,
+            "no answer: %u files uploaded, %u MKCOLs, %u PUTs, told %u times",
+            ok, mkcols, puts_seen, stub_silences);
+      return;
+   }
+   CHECK(!stub_silences, "a server that answers is not silent");
+   CHECK(ok == 5 - fail && puts_seen == ok && !webdav_state_get_ptr()->mkdirs,
+         "%u MKCOLs failed: %u of 5 files uploaded with %u PUTs", fail, ok, puts_seen);
+   CHECK(mkcols == fail + (fail < 5 ? 2 : 0), "%u MKCOLs failed: %u sent", fail, mkcols);
+}
+
+static void on_read(void *user_data, const char *path, bool success,
+      RFILE *file)
+{
+   (void)user_data; (void)path; (void)success;
+   if (file)
+      filestream_close(file);
+}
+
+/* Answers the request pending with @status and @headers */
+static void reply(int status, char *headers)
+{
+   http_transfer_data_t resp;
+   stub_request_t       req = stub_pending;
+   CHECK(stub_has_pending, "a request must be pending");
+   stub_has_pending = false;
+   memset(&resp, 0, sizeof(resp));
+   resp.status  = status;
+   resp.headers = headers;
+   req.cb(NULL, &resp, req.user_data, NULL);
+}
+
+/* A file is replaced only as its caller last saw it: a read leaves its
+ * version, an upload names it and leaves the new one, and one given no
+ * version asks for nothing. */
+static void test_version_condition(const char *tmp)
+{
+   /* a header block: each line and its NUL, and the closing NUL */
+   static char strong[] = "Content-Length: 2\0ETag: \"v1\"\0";
+   static char weak[]   = "Content-Length: 2\0ETag: W/\"v1\"\0";
+   static char none[]   = "Content-Length: 2\0";
+   static char put2[]   = "etag: \"v2\"\0";
+   static const struct { int status; char *headers; const char *want; bool known; } c[] = {
+      { 200, strong, "If-Match: \"v1\"\r\n",  true  },
+      { 404, NULL,   "If-None-Match: *\r\n", true  },
+      { 200, weak,   NULL,                   false },
+      { 200, none,   NULL,                   false },
+      { 500, NULL,   NULL,                   false }
+   };
+   static const char *paths[] = { CLOUD_SYNC_SERVER_MANIFEST, "a.srm" };
+   unsigned             i, p;
+   run_t                run;
+   RFILE               *rfile;
+   cloud_sync_version_t v;
+
+   for (i = 0; i < 2 * sizeof(c) / sizeof(c[0]); i++)
+   {
+      p = i & 1;
+      i >>= 1;
+      start_fresh(&run, true);
+      filestream_write_file(tmp, "[]", 2);
+      memset(&v, 0xff, sizeof(v));
+      v.refused = false;
+      webdav_read(paths[p], tmp, &v, on_read, NULL);
+      reply(c[i].status, c[i].headers);
+      CHECK(v.known == c[i].known && !v.refused
+            && !strcmp(v.etag, i ? "" : "\"v1\""),
+            "case %u: read as %d \"%s\"", i, v.known, v.etag);
+      rfile = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      /* Without a version, whatever is there is replaced */
+      webdav_update(paths[p], rfile, NULL, on_done, &run);
+      CHECK(!strstr(stub_pending.headers, "If-"), "no version, no condition");
+      reply(201, NULL);
+      v.md5[0] = '\0';
+      webdav_update(paths[p], rfile, &v, on_done, &run);
+      CHECK(strstr(stub_pending.headers, "Authorization: ") == stub_pending.headers,
+            "case %u: the credentials come first, got %s", i, stub_pending.headers);
+      if (c[i].want)
+         CHECK(strstr(stub_pending.headers, c[i].want) != NULL
+               && !strcmp(strstr(stub_pending.headers, c[i].want), c[i].want),
+               "case %u: wanted %s in %s", i, c[i].want, stub_pending.headers);
+      else
+         CHECK(!strstr(stub_pending.headers, "If-"), "case %u: no condition, got %s",
+               i, stub_pending.headers);
+
+      /* Written, its new version is the one to replace next; refused,
+       * nothing is known of what is there */
+      run.calls = 0;
+      reply(i ? 412 : 201, i ? NULL : put2);
+      if (!i)
+         CHECK(v.known && !v.refused && !strcmp(v.etag, "\"v2\"")
+               && run.calls == 1 && run.success,
+               "after a write: wanted v2, got %d \"%s\"", v.known, v.etag);
+      else
+         CHECK(!v.known && v.refused && !*v.etag && run.calls == 1 && !run.success,
+               "case %u: refused, and told so once", i);
+      if (!i)
+         CHECK(!strcmp(v.md5, "d751713988987e9331980363e24189ce"),
+               "and the MD5 of what was sent, got \"%s\"", v.md5);
+      else
+         CHECK(!*v.md5, "case %u: nothing was stored", i);
+
+      /* Another failure is not a refusal */
+      v.refused = false;
+      webdav_update(paths[p], rfile, &v, on_done, &run);
+      reply(500, NULL);
+      CHECK(!v.refused && !v.known, "case %u: a server error refuses nothing", i);
+      /* nor is a written file with no version one to hold on to */
+      v.known = true;
+      strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+      webdav_update(paths[p], rfile, &v, on_done, &run);
+      reply(204, weak);
+      CHECK(!v.refused && !v.known && !*v.etag, "case %u: no strong ETag, no version", i);
+
+      filestream_close(rfile);
+      i = (i << 1) | p;
+   }
+
+   /* The copy kept of the file replaced is asked for nothing; the upload
+    * after it is */
+   start_fresh(&run, false);
+   config_get_ptr()->bools.cloud_sync_destructive = false;
+   webdav_state_get_ptr()->dav_verified           = true;
+   rfile = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   v.known   = true;
+   v.refused = false;
+   strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+   webdav_update("a.srm", rfile, &v, on_done, &run);
+   for (i = 0; i < 4 && stub_has_pending && strcmp(stub_pending.method, "PUT"); i++)
+   {
+      CHECK(!strstr(stub_pending.headers ? stub_pending.headers : "", "If-"),
+            "%s asks for no version", stub_pending.method);
+      reply(201, NULL);
+   }
+   CHECK(stub_has_pending && !strcmp(stub_pending.method, "PUT")
+         && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n"),
+         "the upload after the backup names the version");
+   reply(412, NULL);
+   CHECK(v.refused, "and is refused as any other");
+   filestream_close(rfile);
+   config_get_ptr()->bools.cloud_sync_destructive = true;
+   filestream_write_file(tmp, "SAVEDATA", 8);
+
+   /* A delete removes only the version named, and none is known after */
+   {
+      static const struct { int status; bool ok, refused, known; } d[] = {
+         { 204, true,  false, false },
+         { 404, true,  false, false },
+         { 412, false, true,  false },
+         { 500, false, false, true  }
+      };
+      for (i = 0; i < sizeof(d) / sizeof(d[0]); i++)
+      {
+         start_fresh(&run, true);
+         memset(&v, 0, sizeof(v));
+         v.known = true;
+         strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+         CHECK(webdav_delete("a.srm", &v, on_done, &run), "delete must start");
+         CHECK(!strcmp(stub_pending.method, "DELETE")
+               && strstr(stub_pending.headers, "Authorization: ") == stub_pending.headers
+               && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n"),
+               "delete names the version, got %s", stub_pending.headers);
+         if (!i)
+         {
+            /* asked again for its credentials, it names it again */
+            reply(401, challenge_headers);
+            CHECK(stub_has_pending && !strcmp(stub_pending.method, "DELETE")
+                  && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n"),
+                  "the delete sent again names the version too");
+         }
+         reply(d[i].status, NULL);
+         CHECK(run.calls == 1 && run.success == d[i].ok && v.refused == d[i].refused
+               && v.known == d[i].known, "delete answered %d: ok %d refused %d known %d",
+               d[i].status, run.success, v.refused, v.known);
+      }
+      /* Nothing to name: whatever is there goes */
+      for (i = 0; i < 3; i++)
+      {
+         start_fresh(&run, true);
+         memset(&v, 0, sizeof(v));
+         v.known = i == 1;
+         webdav_delete("a.srm", i == 2 ? NULL : &v, on_done, &run);
+         CHECK(!strstr(stub_pending.headers, "If-"), "delete %u asks for nothing", i);
+         reply(412, NULL);
+         CHECK(!v.refused, "and an answer it did not ask for refuses nothing");
+      }
+      /* Moved to the backups, the same: a 412 is the version or a name
+       * that is taken, and one more name tells */
+      for (i = 0; i < 2; i++)
+      {
+         unsigned moves = 0;
+         char     first[sizeof(stub_pending.dest)];
+         start_fresh(&run, false);
+         webdav_state_get_ptr()->dav_verified = true;
+         memset(&v, 0, sizeof(v));
+         v.known = true;
+         strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+         webdav_delete("a.srm", &v, on_done, &run);
+         while (stub_has_pending && strcmp(stub_pending.method, "MOVE"))
+            reply(201, NULL);
+         CHECK(stub_has_pending && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n"),
+               "the move names the version");
+         strlcpy(first, stub_pending.dest, sizeof(first));
+         reply(412, NULL);
+         CHECK(stub_has_pending && !strcmp(stub_pending.method, "MOVE")
+               && strcmp(first, stub_pending.dest)
+               && strstr(stub_pending.headers, "If-Match: \"v1\"\r\n"),
+               "another name is tried, for the same version");
+         reply(i ? 201 : 412, NULL);
+         while (stub_has_pending && moves++ < 12)
+            reply(412, NULL);
+         CHECK(!moves && run.calls == 1 && run.success == (i != 0)
+               && v.refused == !i && !v.known,
+               "move %u: ok %d refused %d after %u more", i, run.success, v.refused, moves);
+      }
+      config_get_ptr()->bools.cloud_sync_destructive = true;
+   }
+}
+
+/* What a list handed over, and how */
+static char     listed[512];
+static bool     listed_file;
+static void on_list(void *user_data, const char *path, bool success, RFILE *file)
+{
+   run_t  *run = (run_t*)user_data;
+   int64_t n   = file ? filestream_read(file, listed, sizeof(listed) - 1) : 0;
+   (void)path;
+   listed[n > 0 ? n : 0] = '\0';
+   listed_file           = file != NULL;
+   if (file)
+      filestream_close(file);
+   run->calls++;
+   run->success = success;
+}
+
+static void reply_body(int status, const char *body)
+{
+   http_transfer_data_t resp;
+   stub_request_t       req = stub_pending;
+   CHECK(stub_has_pending, "a request must be pending");
+   stub_has_pending = false;
+   memset(&resp, 0, sizeof(resp));
+   resp.status = status;
+   resp.data   = (char*)body;
+   resp.len    = body ? strlen(body) : 0;
+   req.cb(NULL, &resp, req.user_data, NULL);
+}
+
+/* The server's files are listed a collection at a time: the sync's own
+ * and every one under it but the backups, each file with its version */
+static void test_list(const char *tmp)
+{
+#define COLL "<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>"
+#define FILE_(e) "<D:propstat><D:prop><D:getetag>" e "</D:getetag><D:resourcetype/></D:prop></D:propstat>"
+   static const char root[] =
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n"
+      "<D:response><D:href>/dav/</D:href>" COLL "</D:response>\n"
+      "<D:response><D:href>/dav/manifest.server</D:href>" FILE_("\"m1\"") "</D:response>\n"
+      "<D:response><D:href>/dav/saves/</D:href>" COLL "</D:response>\n"
+      "<D:response><D:href>/dav/deleted/</D:href>" COLL "</D:response>\n"
+      "<D:response><D:href>http://127.0.0.1/dav/top%20file.cfg</D:href>" FILE_("&quot;t1&quot;") "</D:response>\n"
+      "<d:response xmlns:d=\"DAV:\"><d:href>\n /dav/states \n</d:href><d:propstat><d:prop><d:resourcetype>"
+      "<d:collection/></d:resourcetype></d:prop></d:propstat></d:response>\n"
+      "<D:response><D:href>/elsewhere/x.srm</D:href>" FILE_("\"x\"") "</D:response>\n"
+      "<D:response><D:href>/dav/tab%09bed.srm</D:href>" FILE_("\"x\"") "</D:response>\n"
+      "</D:multistatus>\n";
+   static const char saves[] =
+      "<multistatus xmlns=\"DAV:\"><response><href>/dav/saves/</href></response>"
+      "<response><href>/dav/</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
+      "<response><href>/dav/states/s.state</href><propstat><prop><getetag>\"s1\"</getetag></prop></propstat></response>"
+      "<response><href>/dav/saves/a%26b.srm</href><propstat><prop><getetag>W/\"weak\"</getetag></prop></propstat></response>"
+      "<response><href>/dav/saves/sub/</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
+      "</multistatus>";
+   static const char sub[] =
+      "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/dav/saves/sub/</D:href>" COLL "</D:response>"
+      "<D:response><D:href>/dav/saves/sub/c.srm</D:href>" FILE_("\"c1\"") "</D:response></D:multistatus>";
+   static const char *bad[] = { "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/dav/a.srm</D:hr",
+      "<html><body>Welcome</body></html>", "", NULL };
+   run_t    run;
+   unsigned i;
+
+   start_fresh(&run, true);
+   webdav_state_get_ptr()->dav_verified = true;
+   CHECK(webdav_list(tmp, on_list, &run), "the list must start");
+   CHECK(stub_has_pending && !strcmp(stub_pending.method, "PROPFIND")
+         && !strcmp(stub_pending.url, BASE)
+         && strstr(stub_pending.headers, "Authorization: ") == stub_pending.headers
+         && strstr(stub_pending.headers, "Depth: 1\r\n"),
+         "the sync's own collection is asked for its members, got %s %s",
+         stub_pending.url, stub_pending.headers);
+   /* asked again for its credentials, it asks the same */
+   reply(401, challenge_headers);
+   CHECK(stub_has_pending && !strcmp(stub_pending.url, BASE)
+         && strstr(stub_pending.headers, "Depth: 1\r\n"), "asked again with credentials");
+   reply_body(207, root);
+   CHECK(stub_has_pending && !strcmp(stub_pending.url, BASE "saves/"),
+         "then the first collection in it, got %s", stub_pending.url);
+   /* each collection can be asked for its credentials anew */
+   reply(401, challenge_headers);
+   CHECK(stub_has_pending && !strcmp(stub_pending.url, BASE "saves/"), "asked again there too");
+   reply_body(207, saves);
+   CHECK(stub_has_pending && !strcmp(stub_pending.url, BASE "states/"),
+         "then the next, got %s", stub_pending.url);
+   /* gone meanwhile: nothing in it */
+   reply_body(404, NULL);
+   CHECK(stub_has_pending && !strcmp(stub_pending.url, BASE "saves/sub/"),
+         "then the one found in the first, got %s", stub_pending.url);
+   reply_body(207, sub);
+   CHECK(!stub_has_pending && run.calls == 1 && run.success && listed_file,
+         "and no other: the backups and what lies elsewhere are not walked");
+   CHECK(!strcmp(listed, "top file.cfg\t\"t1\"\nsaves/a&b.srm\nsaves/sub/c.srm\t\"c1\"\n"),
+         "the files, each with its strong version: got \"%s\"", listed);
+
+   /* No collection, no files */
+   start_fresh(&run, true);
+   webdav_list(tmp, on_list, &run);
+   reply_body(404, NULL);
+   CHECK(run.calls == 1 && run.success && !listed_file, "nothing there is an empty list");
+   CHECK(access(tmp, F_OK) != 0, "and leaves no file");
+   start_fresh(&run, true);
+   webdav_list(tmp, on_list, &run);
+   reply_body(207, "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/dav/</D:href>" COLL "</D:response></D:multistatus>");
+   CHECK(run.calls == 1 && run.success && !listed_file, "an empty collection too");
+
+   /* A list that cannot be whole is none */
+   for (i = 0; i < 6; i++)
+   {
+      start_fresh(&run, true);
+      if (i == 5)
+         stub_fail_start = 1;
+      webdav_list(tmp, on_list, &run);
+      if (i < 3)
+         reply_body(207, bad[i]);
+      else if (i == 3)
+         reply_body(500, NULL);
+      else if (i == 4)
+      {
+         reply_body(207, root);
+         reply_body(403, NULL);
+      }
+      CHECK(!stub_has_pending && run.calls == 1 && !run.success && !listed_file,
+            "list %u: must fail, once", i);
+      CHECK(access(tmp, F_OK) != 0, "list %u: and leave no file", i);
+   }
+   filestream_write_file(tmp, "SAVEDATA", 8);
+#undef COLL
+#undef FILE_
+}
+
+/* Hands the tap of the download begun @plan: a letter is that byte, a '|'
+ * ends a run, and a '<' is the file starting over */
+static void feed(const char *plan)
+{
+   const char *run = plan;
+   for (;; plan++)
+   {
+      if (*plan && *plan != '|' && *plan != '<')
+         continue;
+      if (plan > run)
+         stub_tap(stub_tap_data, run, (size_t)(plan - run));
+      if (*plan == '<')
+         stub_tap(stub_tap_data, NULL, 0);
+      if (!*plan)
+         break;
+      run = plan + 1;
+   }
+}
+
+/* A file read comes with the MD5 of what was received: hashed as it came,
+ * so nobody reads the file back for it.  Only of a file that is handed
+ * over, and of nothing an earlier request or attempt received. */
+static void test_read_hashes(const char *tmp)
+{
+   static char framed[] = "Content-Length: 5\0ETag: \"v1\"\0";
+   static char bare[]   = "ETag: \"v1\"\0";
+   static const struct { const char *plan; int status; char *headers;
+      bool file; const char *want; } c[] = {
+      { "hel|lo",      200, framed, true,  "5d41402abc4b2a76b9719d911017c592" },
+      { "hello",       200, framed, true,  "5d41402abc4b2a76b9719d911017c592" },
+      { "junk<hello",  200, framed, true,  "5d41402abc4b2a76b9719d911017c592" },
+      { "junk<he|llo", 200, framed, true,  "5d41402abc4b2a76b9719d911017c592" },
+      { "",            200, framed, true,  "d41d8cd98f00b204e9800998ecf8427e" },
+      { "junk<",       200, framed, true,  "d41d8cd98f00b204e9800998ecf8427e" },
+      { "hello",       500, NULL,   true,  "" },
+      { "hello",       404, NULL,   true,  "" },
+      { "hello",       200, bare,   true,  "" },
+      { "hello",       200, framed, false, "" }
+   };
+   unsigned             i;
+   run_t                run;
+   cloud_sync_version_t v;
+
+   CHECK((cloud_sync_webdav.flags & CLOUD_SYNC_DRIVER_FLG_HASHES) != 0,
+         "the driver says it hashes what it reads");
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      start_fresh(&run, true);
+      remove(tmp);
+      if (c[i].file)
+         filestream_write_file(tmp, "hello", 5);
+      memset(&v, 0, sizeof(v));
+      stub_tap = NULL;
+      CHECK(webdav_read("saves/a.srm", tmp, &v, on_read, NULL) && stub_tap
+            && stub_tap_data == stub_pending.user_data,
+            "read %u: the download is tapped, for its own request", i);
+      if (!stub_tap)
+         continue;
+      feed(c[i].plan);
+      reply(c[i].status, c[i].headers);
+      CHECK(!strcmp(v.md5, c[i].want), "read %u (\"%s\", %d): MD5 \"%s\", wanted \"%s\"",
+            i, c[i].plan, c[i].status, v.md5, c[i].want);
+   }
+
+   /* Nobody to tell */
+   start_fresh(&run, true);
+   filestream_write_file(tmp, "hello", 5);
+   webdav_read("saves/a.srm", tmp, NULL, on_read, NULL);
+   feed("hello");
+   reply(200, framed);
+   filestream_write_file(tmp, "SAVEDATA", 8);
+}
+
 int main(void)
 {
    settings_t     *settings  = config_get_ptr();
@@ -323,6 +969,16 @@ int main(void)
    test_destructive(tmp);
    test_manifest(tmp);
    test_each_request_reauths(tmp);
+   test_delete_already_gone();
+   test_backup_name_taken(tmp);
+   test_version_condition(tmp);
+   test_list(tmp);
+   test_side_by_side(tmp, 0, false);
+   test_side_by_side(tmp, 0, true);
+   test_side_by_side(tmp, 1, false);
+   test_side_by_side(tmp, 5, false);
+   test_requests_that_cannot_start(tmp);
+   test_read_hashes(tmp);
 
    webdav_dirs_free(webdav_st);
    webdav_cleanup_digest();

@@ -34,6 +34,8 @@
 
 #include <defines/psp_defines.h>
 
+#include "../video_frame_held.h"
+
 #ifndef SCEGU_SCR_WIDTH
 #define SCEGU_SCR_WIDTH 480
 #endif
@@ -87,6 +89,7 @@ typedef struct psp1_menu_frame
    /* The GE writes this, so it owns its cache lines rather than
     * sharing them with fields the CPU touches every frame. */
    PspGeContext* context_storage;
+   unsigned tex_dims;
 
    bool active;
 } psp1_menu_frame_t;
@@ -119,6 +122,8 @@ typedef struct psp1_video
    bool keep_aspect;
    bool should_resize;
    bool hw_render;
+   /* The frame texture holds, for its redraws */
+   video_frame_held_t frame_held;
 } psp1_video_t;
 
 /* Both row and column count need to be a power of 2. The split decides
@@ -397,6 +402,9 @@ static void *psp_init(const video_info_t *video)
    memset(psp->menu.frame_coords, 0,
          PSP_FRAME_SLICE_COUNT * sizeof(psp1_sprite_t));
 
+   psp_set_screen_coords(psp->menu.frame_coords, 0, 0,
+         SCEGU_SCR_WIDTH, SCEGU_SCR_HEIGHT, 0);
+
    sceKernelDcacheWritebackInvalidateAll();
    psp->frame_coords        = TO_UNCACHED_PTR(psp->frame_coords);
    psp->menu.frame_coords   = TO_UNCACHED_PTR(psp->menu.frame_coords);
@@ -583,6 +591,12 @@ static bool psp_frame(void *data, const void *frame,
    else if (frame)
       psp->hw_render = false;
 
+   if (psp->hw_render)
+      psp->frame_held.held_src = NULL;
+   else if (video_frame_held_is(&psp->frame_held, frame, dims, pitch,
+            video_info))
+      frame = NULL; /* in VRAM still, as for a dupe */
+
    if (!psp->hw_render)
    {
       unsigned max_height;
@@ -671,6 +685,7 @@ static bool psp_frame(void *data, const void *frame,
                   0, width, height, pitch >> psp->bpp_log2,
                   (void*)((u32)frame & ~0xF), 0, 0, dest_stride,
                   psp->texture);
+         video_frame_held_set(&psp->frame_held, frame, dims, pitch, video_info);
       }
       sceGuTexImage(0, next_pow2(width), next_pow2(height), dest_stride,
             psp->texture);
@@ -767,10 +782,6 @@ static void psp_set_texture_frame(void *data, const void *frame, bool rgb32,
    if (!VIDEO_SCALE_H(dims))
       return;
 
-   psp_set_screen_coords(psp->menu.frame_coords, 0, 0,
-         SCEGU_SCR_WIDTH, SCEGU_SCR_HEIGHT, 0);
-   psp_set_tex_coords(psp->menu.frame_coords, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
-
    sceKernelDcacheWritebackRange(frame, src_stride * VIDEO_SCALE_H(dims) * 2);
 
    /* The menu pushes a texture between frames, so the GE may still be
@@ -783,6 +794,14 @@ static void psp_set_texture_frame(void *data, const void *frame, bool rgb32,
                dest_stride, psp->menu.frame, GU_PSM_4444))
          return;
       rows_at_a_time = true;
+   }
+
+   /* The GE is done with the previous list. Only a new source size
+    * needs stores to the uncached menu vertices. */
+   if (psp->menu.tex_dims != dims)
+   {
+      psp_set_tex_coords(psp->menu.frame_coords, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+      psp->menu.tex_dims = dims;
    }
 
    sceGuStart(GU_DIRECT, psp->main_dList);

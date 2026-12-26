@@ -59,6 +59,27 @@ bool image_texture_load_request_sink_probe(struct texture_image *out_img,
       bool (*should_abort)(void *ud), void *ud, int *png_probe,
       unsigned cap, const struct image_row_sink *sink)
 {
+   return image_texture_load_request_sink_batch(NULL, out_img, path, req,
+         should_abort, ud, png_probe, cap, sink);
+}
+
+void image_png_batch_release(struct image_png_batch *batch)
+{
+#ifdef HAVE_RPNG
+   rpng_pool_release(&batch->pool);
+#endif
+   data_transfer_free(batch->input);
+   batch->input = NULL;
+   free(batch->file_spare);
+   batch->file_spare = NULL;
+}
+
+bool image_texture_load_request_sink_batch(struct image_png_batch *batch,
+      struct texture_image *out_img,
+      const char *path, const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud, int *png_probe,
+      unsigned cap, const struct image_row_sink *sink)
+{
    enum image_type_enum type = image_texture_get_type(path);
 
    if (png_probe)
@@ -70,16 +91,33 @@ bool image_texture_load_request_sink_probe(struct texture_image *out_img,
    if (out_img && image_loader_window_supported(type)
          && data_transfer_reserve_supported())
    {
-      /* The first step requests 64 KiB. Read a trailing 4 KiB or less
-       * with it to avoid reserving a window for a nearly complete file.
-       * Keep cancellable loads lazy until the initial abort check. */
-      data_transfer_t *window = data_transfer_open_window_ex(path, 0,
-            should_abort ? 0 : (64 + 4) * 1024);
+      /* A blocking PNG thumbnail can use one resident read instead of
+       * reserving virtual memory and refilling in 64 KiB steps. The limit
+       * is a threshold, not an allocation size. Keep cancellable opens
+       * lazy and retain the usual 64 KiB plus short tail for other loads. */
+      bool thumbnail = !should_abort && type == IMAGE_TYPE_PNG && cap && sink;
+      bool reuse = batch && !should_abort && type == IMAGE_TYPE_PNG;
+      size_t first_read = thumbnail ? 1024 * 1024 : (64 + 4) * 1024;
+      data_transfer_t *window = data_transfer_open_window_batch(path, 0,
+            should_abort ? 0 : first_read, reuse ? &batch->input : NULL,
+            reuse ? &batch->file_spare : NULL);
       if (window)
       {
-         bool loaded = image_texture_load_window_sink_probe(window, out_img,
-               type, req, should_abort, ud, png_probe, cap, sink);
-         data_transfer_free(window);
+         bool loaded;
+         if ((thumbnail || reuse) && data_transfer_complete(window))
+         {
+            /* Borrow the whole resident span only for this decode. */
+            size_t len;
+            const uint8_t *bytes = data_transfer_window_base(window, &len);
+            loaded = image_texture_load_buffer_sink_pooled(batch ? &batch->pool : NULL,
+                  NULL, NULL, out_img,
+                  type, bytes, len, req, NULL, NULL, png_probe, cap, sink);
+         }
+         else
+            loaded = image_texture_load_window_sink_probe(window, out_img,
+                  type, req, should_abort, ud, png_probe, cap, sink);
+         if (!batch || window != batch->input)
+            data_transfer_free(window);
          if (loaded) return true;
          type = IMAGE_TYPE_NONE;
       }

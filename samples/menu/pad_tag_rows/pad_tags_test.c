@@ -331,11 +331,13 @@ static const char *row_path(int i)
 /* Row @i's value as the menu drivers draw it */
 static void row_value(int i, char *s, size_t len)
 {
-   menu_entry_t entry;
+   char entry_value_text[NAME_MAX_LENGTH];
+   struct menu_row_view entry;
    *s = '\0';
    if (i < 0)
       return;
    MENU_ENTRY_INITIALIZE(entry);
+   entry.value_buffer = entry_value_text;
    entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
    menu_entry_get(&entry, 0, (size_t)i, NULL, true);
    strlcpy(s, entry.value, len);
@@ -343,12 +345,13 @@ static void row_value(int i, char *s, size_t len)
 
 static void row_sublabel(int i, char *s, size_t len)
 {
-   menu_entry_t entry;
+   struct menu_row_view entry;
+   char sublabel_text[MENU_LABEL_MAX_LENGTH];
    *s = '\0';
    if (i < 0)
       return;
    MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+   entry.sublabel_buffer = sublabel_text;
    menu_entry_get(&entry, 0, (size_t)i, NULL, true);
    strlcpy(s, entry.sublabel, len);
 }

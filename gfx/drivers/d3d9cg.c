@@ -26,6 +26,7 @@
 #define CINTERFACE
 
 #include <formats/image.h>
+#include "../common/video_mvp.h"
 #include <streams/image_texture_file.h>
 #include <compat/strl.h>
 #include <compat/posix_string.h>
@@ -54,13 +55,16 @@
 #include <boolean.h>
 
 #include <defines/d3d_defines.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 #include "../common/d3d_common.h"
 
 #include "../common/d3d9_common.h"
+#include "../common/d3d9_hw.h"
 #include "../include/Cg/cg.h"
 #include "../include/Cg/cgD3D9.h"
 #include "../video_driver.h"
+#include "../gfx_instrument.h"
+#include "../video_frame_held.h"
 #include "../../configuration.h"
 #include "../../dynamic.h"
 #include "../../frontend/frontend_driver.h"
@@ -166,6 +170,10 @@ typedef struct d3d9_cg_renderchain
       LPDIRECT3DVERTEXBUFFER9 vertex_buf[TEXTURES];
       unsigned ptr;
       unsigned last_dims[TEXTURES];
+      /* The frame last uploaded, for a redraw to draw it from its slot
+       * again */
+      video_frame_held_t kept;
+      bool sampled; /* a pass reads the earlier frames */
    } prev;
    LPDIRECT3DDEVICE9 dev;
    D3DVIEWPORT9 *out_vp;
@@ -177,6 +185,13 @@ typedef struct d3d9_cg_renderchain
    unsigned lut_count;
    struct d3d9_bound_slots bound_tex;
    struct d3d9_bound_slots bound_vert;
+#ifdef D3D9_HW_RENDER
+   /* What the first pass reads for this draw instead of its own: the
+    * texture of a hardware core */
+   LPDIRECT3DTEXTURE9 hw_tex;
+   /* The first pass is sized for one */
+   bool hw_sized;
+#endif
 } d3d9_cg_renderchain_t;
 
 static INLINE bool d3d9_cg_renderchain_add_lut(d3d9_cg_renderchain_t *chain,
@@ -394,6 +409,7 @@ static bool d3d9_cg_renderchain_fit_frame(d3d9_cg_renderchain_t *chain,
       d3d9_sw_fb_release(chain->sw_fb, chain->prev.tex[i]);
       chain->prev.tex[i]       = tex;
       chain->prev.last_dims[i] = 0;
+      chain->prev.kept.held_src = NULL;
    }
    first->tex             = chain->prev.tex[chain->prev.ptr];
    first->last_dims       = 0;
@@ -621,7 +637,9 @@ static uintptr_t d3d9_cg_video_texture_load_wrap_d3d(void *data)
    struct d3d9_texture_info *info = (struct d3d9_texture_info*)data;
    if (!info)
       return 0;
+   d3d9_device_begin((d3d9_video_t*)info->userdata);
    d3d9_video_texture_load_d3d(info, &id);
+   d3d9_device_end((d3d9_video_t*)info->userdata);
    return id;
 }
 #endif
@@ -642,19 +660,30 @@ static uintptr_t d3d9_cg_load_texture(void *video_data, void *data,
             d3d9_cg_video_texture_load_wrap_d3d);
 #endif
 
+   d3d9_device_begin((d3d9_video_t*)video_data);
    d3d9_video_texture_load_d3d(&info, &id);
+   d3d9_device_end((d3d9_video_t*)video_data);
    return id;
 }
 
+static void d3d9_cg_unload_texture_internal(d3d9_video_t *d3d, uintptr_t id)
+{
+   d3d9_device_begin(d3d);
+   d3d9_tex_release((LPDIRECT3DTEXTURE9)id);
+   d3d9_device_end(d3d);
+}
+
 #ifdef HAVE_THREADS
+struct d3d9_cg_unload_cmd
+{
+   d3d9_video_t *d3d;
+   uintptr_t     id;
+};
+
 static uintptr_t d3d9_cg_video_texture_unload_wrap_d3d(void *data)
 {
-   uintptr_t id = (uintptr_t)data;
-   if (id)
-   {
-      LPDIRECT3DTEXTURE9 texid = (LPDIRECT3DTEXTURE9)id;
-      IDirect3DTexture9_Release(texid);
-   }
+   struct d3d9_cg_unload_cmd *cmd = (struct d3d9_cg_unload_cmd*)data;
+   d3d9_cg_unload_texture_internal(cmd->d3d, cmd->id);
    return 0;
 }
 #endif
@@ -692,6 +721,7 @@ static bool d3d9_cg_update_texture_internal(uintptr_t id,
 #ifdef HAVE_THREADS
 struct d3d9_cg_update_cmd
 {
+   d3d9_video_t               *d3d;
    const struct texture_image *ti;
    uintptr_t                   id;
 };
@@ -699,18 +729,23 @@ struct d3d9_cg_update_cmd
 static uintptr_t d3d9_cg_update_texture_wrap(void *data)
 {
    struct d3d9_cg_update_cmd *cmd = (struct d3d9_cg_update_cmd*)data;
-   return d3d9_cg_update_texture_internal(cmd->id, cmd->ti) ? cmd->id : 0;
+   bool updated;
+   d3d9_device_begin(cmd->d3d);
+   updated = d3d9_cg_update_texture_internal(cmd->id, cmd->ti);
+   d3d9_device_end(cmd->d3d);
+   return updated ? cmd->id : 0;
 }
 #endif
 
 static enum video_texture_update d3d9_cg_update_texture(void *video_data,
       uintptr_t id, const struct texture_image *ti, bool threaded)
 {
-   (void)video_data;
+   bool updated;
 #ifdef HAVE_THREADS
    if (threaded)
    {
       struct d3d9_cg_update_cmd cmd;
+      cmd.d3d = (d3d9_video_t*)video_data;
       cmd.ti = ti;
       cmd.id = id;
       return (video_thread_texture_handle(&cmd,
@@ -718,14 +753,16 @@ static enum video_texture_update d3d9_cg_update_texture(void *video_data,
             ? VIDEO_TEXTURE_UPDATE_DONE : VIDEO_TEXTURE_UPDATE_REFUSED;
    }
 #endif
-   return (d3d9_cg_update_texture_internal(id, ti))
+   d3d9_device_begin((d3d9_video_t*)video_data);
+   updated = d3d9_cg_update_texture_internal(id, ti);
+   d3d9_device_end((d3d9_video_t*)video_data);
+   return updated
       ? VIDEO_TEXTURE_UPDATE_DONE : VIDEO_TEXTURE_UPDATE_REFUSED;
 }
 
 static void d3d9_cg_unload_texture(void *data,
       bool threaded, uintptr_t id)
 {
-   LPDIRECT3DTEXTURE9 texid;
    if (!id)
       return;
 
@@ -740,14 +777,16 @@ static void d3d9_cg_unload_texture(void *data,
     * before the refcount hits zero. */
    if (threaded)
    {
-      video_thread_texture_handle((void*)id,
+      struct d3d9_cg_unload_cmd cmd;
+      cmd.d3d = (d3d9_video_t*)data;
+      cmd.id  = id;
+      video_thread_texture_handle(&cmd,
             d3d9_cg_video_texture_unload_wrap_d3d);
       return;
    }
 #endif
 
-   texid = (LPDIRECT3DTEXTURE9)id;
-   IDirect3DTexture9_Release(texid);
+   d3d9_cg_unload_texture_internal((d3d9_video_t*)data, id);
 }
 
 static void gfx_display_d3d9_cg_bind_texture(gfx_display_ctx_draw_t *draw,
@@ -1024,15 +1063,12 @@ static void gfx_display_d3d9_cg_draw(gfx_display_ctx_draw_t *draw,
        * uses mul(matrix, vector).  This is the transpose of the HLSL
        * driver's row-major topdown_ortho. */
       {
-         static const float topdown_ortho[16] = {
-             2.0f,  0.0f, 0.0f, -1.0f,
-             0.0f, -2.0f, 0.0f,  1.0f,
-             0.0f,  0.0f, 1.0f,  0.0f,
-             0.0f,  0.0f, 0.0f,  1.0f
-         };
+         float topdown_ortho[16];
          cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
          CGparameter cgp = cgGetNamedParameter(
                (CGprogram)_chain->stock_shader.vprg, "modelViewProj");
+         d3d9_ortho_pixels(topdown_ortho, video_dims,
+               -1.0f, true);
          if (cgp)
             cgD3D9SetUniformMatrix(cgp, (const D3DMATRIX*)topdown_ortho);
          /* Re-bind programs to commit the updated MVP to the GPU.
@@ -1121,13 +1157,10 @@ static void gfx_display_d3d9_cg_draw(gfx_display_ctx_draw_t *draw,
     * normalised space (see gfx_display_draw_texture_slice comment:
     * "vertex coords are specified bottom-up"). */
    {
-      static const float bottomup_ortho[16] = {
-          2.0f,  0.0f, 0.0f, -1.0f,
-          0.0f,  2.0f, 0.0f, -1.0f,
-          0.0f,  0.0f, 1.0f,  0.0f,
-          0.0f,  0.0f, 0.0f,  1.0f
-      };
+      float bottomup_ortho[16];
       cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
+      d3d9_ortho_pixels(bottomup_ortho, video_dims,
+            1.0f, true);
       {
          CGparameter cgp = cgGetNamedParameter(
                (CGprogram)_chain->stock_shader.vprg, "modelViewProj");
@@ -1371,6 +1404,7 @@ typedef struct
    /* Scratch buffer to avoid per-line malloc/free in font rendering */
    Vertex                       *scratch_verts;
    unsigned                      scratch_capacity; /* in Vertex count */
+   d3d9_video_t                 *d3d;
    bool xmb_plastic;
 } d3d9_cg_font_t;
 
@@ -1393,7 +1427,10 @@ static void *d3d9_cg_font_init(void *data,
       return NULL;
    }
 
+   font->d3d        = d3d;
    font->atlas      = font->font_driver->get_atlas(font->font_data);
+   /* The glyphs are drawn: what follows is the device's */
+   d3d9_device_begin(d3d);
    /* The atlas may grow, up to the largest texture the device takes;
     * the draw remakes the texture when the atlas's size has changed */
    {
@@ -1438,6 +1475,8 @@ static void *d3d9_cg_font_init(void *data,
       }
    }
 
+   d3d9_device_end(d3d);
+
    font->atlas->dirty = false;
    return font;
 }
@@ -1453,7 +1492,11 @@ static void d3d9_cg_font_free(void *data, bool is_threaded)
       font->font_driver->free(font->font_data);
 
    if (font->texture)
-      IDirect3DTexture9_Release(font->texture);
+   {
+      d3d9_device_begin(font->d3d);
+      d3d9_tex_release(font->texture);
+      d3d9_device_end(font->d3d);
+   }
 
    free(font->scratch_verts);
    free(font);
@@ -1665,15 +1708,12 @@ static void d3d9_cg_font_render_msg(
    /* Use top-down ortho: Y=0->top, Y=1->bottom, matching Ozone coords.
     * Transposed for the Cg stock shader's mul(matrix, vector) order. */
    {
-      static const float topdown_ortho[16] = {
-          2.0f,  0.0f, 0.0f, -1.0f,
-          0.0f, -2.0f, 0.0f,  1.0f,
-          0.0f,  0.0f, 1.0f,  0.0f,
-          0.0f,  0.0f, 0.0f,  1.0f
-      };
+      float topdown_ortho[16];
       cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
       CGparameter cgp = cgGetNamedParameter(
             (CGprogram)_chain->stock_shader.vprg, "modelViewProj");
+      d3d9_ortho_pixels(topdown_ortho, d3d->vp.full_dims,
+            -1.0f, true);
       if (cgp)
          cgD3D9SetUniformMatrix(cgp, (const D3DMATRIX*)topdown_ortho);
    }
@@ -1694,7 +1734,7 @@ static void d3d9_cg_font_render_msg(
       {
          respecified      = true;
          if (font->texture)
-            IDirect3DTexture9_Release(font->texture);
+            d3d9_tex_release(font->texture);
 
          font->tex_dims   = VIDEO_SCALE_PACK(font->atlas->width,
                font->atlas->height);
@@ -2445,6 +2485,7 @@ static void d3d9_cg_renderchain_bind_prev(d3d9_cg_renderchain_t *chain,
 
          IDirect3DDevice9_SetTexture(chain->dev, index, (IDirect3DBaseTexture9*)tex);
          d3d9_note_bound_slot(&chain->bound_tex, index);
+         chain->prev.sampled = true;
 
          IDirect3DDevice9_SetSamplerState(chain->dev, index, D3DSAMP_MINFILTER,
                prev_filter);
@@ -2617,7 +2658,7 @@ void d3d9_cg_renderchain_free(void *data)
    for (i = 0; i < (int)chain->chain.lut_count; i++)
    {
       if (chain->chain.luts[i].tex)
-         IDirect3DTexture9_Release(chain->chain.luts[i].tex);
+         d3d9_tex_release(chain->chain.luts[i].tex);
    }
 
    cgD3D9UnloadAllPrograms();
@@ -2656,11 +2697,9 @@ static bool d3d9_cg_renderchain_create_first_pass(
 {
    unsigned i;
    struct shader_pass pass;
-   math_matrix_4x4 ident;
+   static const math_matrix_4x4 ident = VIDEO_MVP_IDENTITY;
    unsigned fmt = (_fmt == RETRO_PIXEL_FORMAT_RGB565) ?
       D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
-
-   matrix_4x4_identity(ident);
 
    IDirect3DDevice9_SetTransform(dev, D3DTS_WORLD, (D3DMATRIX*)&ident);
    IDirect3DDevice9_SetTransform(dev, D3DTS_VIEW,  (D3DMATRIX*)&ident);
@@ -2829,7 +2868,7 @@ static bool d3d9_cg_renderchain_add_pass(void *data, const struct LinkInfo *info
       goto error;
 
    if (!SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(
-               _chain->dev, 4 * sizeof(struct Vertex),
+               _chain->dev, 4 * sizeof(struct D3D9CGVertex),
                D3DUSAGE_WRITEONLY, 0,
                D3DPOOL_DEFAULT,
                (LPDIRECT3DVERTEXBUFFER9*)&vertbuf, NULL)))
@@ -3158,11 +3197,31 @@ static void d3d9_cg_renderchain_render_pass(
    chain->bound_vert.count = 0;
 }
 
+/* What to upload of @frame: NULL for the cached frame redrawn, which
+ * its slot still holds and is drawn from again. Not where a pass reads
+ * the earlier frames, which a redraw moves on. */
+static const void *d3d9_cg_renderchain_keep_frame(d3d9_cg_renderchain_t *chain,
+      const void *frame, unsigned dims, unsigned pitch,
+      const video_frame_info_t *info)
+{
+   /* The driver's thread draws again what it holds: from this slot */
+   if (!frame)
+      return NULL;
+   if (     !chain->prev.sampled
+         && video_frame_held_is(&chain->prev.kept, frame, dims, pitch, info))
+   {
+      chain->prev.ptr     = (chain->prev.ptr - 1) & TEXTURESMASK;
+      return NULL;
+   }
+   video_frame_held_set(&chain->prev.kept, frame, dims, pitch, info);
+   return frame;
+}
+
 static void d3d9_cg_renderchain_render(
       d3d9_video_t *d3d,
       const void *frame_data,
       unsigned width, unsigned height,
-      unsigned pitch, unsigned rotation)
+      unsigned pitch, unsigned rotation, const video_frame_info_t *info)
 {
    LPDIRECT3DSURFACE9 back_buffer, target;
    unsigned i, current_width, current_height, out_width = 0, out_height = 0;
@@ -3170,6 +3229,14 @@ static void d3d9_cg_renderchain_render(
    struct shader_pass *first_pass = NULL;
    cg_renderchain_t *_chain       = (cg_renderchain_t*)d3d->renderchain_data;
    d3d9_cg_renderchain_t *chain      = (d3d9_cg_renderchain_t*)&_chain->chain;
+
+#ifdef D3D9_HW_RENDER
+   if (chain->hw_tex)
+      chain->prev.kept.held_src = NULL;
+   else
+#endif
+   frame_data = d3d9_cg_renderchain_keep_frame(chain, frame_data,
+         VIDEO_SCALE_PACK(width, height), pitch, info);
 
    /* Start render: copy prev frame state into pass 0 */
    chain->passes[0].tex         = chain->prev.tex[chain->prev.ptr];
@@ -3212,6 +3279,11 @@ static void d3d9_cg_renderchain_render(
          break;
    }
 
+#ifdef D3D9_HW_RENDER
+   if (chain->hw_tex)
+      first_pass->tex         = chain->hw_tex;
+   else
+#endif
    /* Blit frame data into the first pass texture, unless the core
     * wrote it there */
    {
@@ -3469,6 +3541,10 @@ static void d3d9_cg_deinitialize(d3d9_video_t *d3d)
    if (!d3d)
       return;
 
+   d3d9_reads_settle(d3d);
+   d3d9_read_surface_free(d3d);
+   d3d9_tex_unbind_all(d3d->dev);
+
 #ifdef D3D9_VIEWS
    /* The device objects over frame memory: made again on use */
    d3d9_frame_mem_device_lost(&d3d->sw_fb);
@@ -3481,6 +3557,15 @@ static void d3d9_cg_deinitialize(d3d9_video_t *d3d)
 #endif
 
    d3d9_cg_deinit_chain(d3d);
+
+#ifdef D3D9_HW_RENDER
+   if (d3d->hw.state)
+   {
+      IDirect3DStateBlock9_Release(d3d->hw.state);
+      d3d->hw.state = NULL;
+   }
+#endif
+
    d3d9_vertex_buffer_free(d3d->menu_display.buffer,
          d3d->menu_display.decl);
 
@@ -3503,7 +3588,7 @@ static void d3d9_cg_deinitialize(d3d9_video_t *d3d)
 
    if (d3d9_cg_white_texture)
    {
-      IDirect3DTexture9_Release(d3d9_cg_white_texture);
+      d3d9_tex_release(d3d9_cg_white_texture);
       d3d9_cg_white_texture = NULL;
    }
 }
@@ -3905,13 +3990,16 @@ static bool d3d9_cg_initialize(d3d9_video_t *d3d, const video_info_t *info)
       d3d9_make_d3dpp(d3d, info, &d3dpp);
       if (!d3d9_reset(d3d->dev, &d3dpp))
       {
-         d3d9_cg_deinitialize(d3d);
-         IDirect3D9_Release(d3d->d3d9);
-         d3d->d3d9 = NULL;
-
-         ret = d3d9_cg_init_base(d3d, info);
-         if (ret)
-            RARCH_LOG("[D3D9 Cg] Recovered from dead state.\n");
+         /* Not replaced here: the menu's, the fonts' and the overlays'
+          * textures are made on this device, hold it, and work on no
+          * other, and so is what a core has. The frontend builds the
+          * driver anew. */
+#ifdef D3D9_HW_RENDER
+         if (d3d->hw.enable && d3d->hw.shared)
+            d3d->hw.reinit_asked = true;
+#endif
+         video_driver_modify_disp_flags(VIDEO_FLAG_GPU_DEVICE_LOST, 0);
+         return false;
       }
 
 #ifdef HAVE_MENU
@@ -3989,43 +4077,59 @@ static bool d3d9_cg_initialize(d3d9_video_t *d3d, const video_info_t *info)
    /* Pre-computed D3D left-handed orthographic projection (0,1,0,1,0,1) */
    {
       static const math_matrix_4x4 k_ortho = {{
-         2, 0, 0, 0,   0, 2, 0, 0,   0, 0, 1, 0,   -1, -1, 0, 1
+         2, 0, 0,-1,   0, 2, 0,-1,   0, 0, 1, 0,    0,  0, 0, 1
       }};
-      d3d->mvp_transposed = k_ortho;
-      d3d->mvp            = k_ortho;
+      /* Store in cgD3D9SetUniformMatrix order. */
+      d3d->mvp = k_ortho;
    }
 
    if (d3d->translate_x)
    {
       float vp_x = -(d3d->translate_x/(float)d3d->out_vp.Width);
-      MAT_ELEM_4X4(d3d->mvp, 0, 3) = -1.0f + vp_x - 2.0f * 1 / (0 - 1);
+      MAT_ELEM_4X4(d3d->mvp, 3, 0) = -1.0f + vp_x - 2.0f * 1 / (0 - 1);
    }
 
    if (d3d->translate_y)
    {
       float vp_y = -(d3d->translate_y/(float)d3d->out_vp.Height);
-      MAT_ELEM_4X4(d3d->mvp, 1, 3) = 1.0f + vp_y + 2.0f * 1 / (0 - 1);
+      MAT_ELEM_4X4(d3d->mvp, 3, 1) = 1.0f + vp_y + 2.0f * 1 / (0 - 1);
    }
 
    IDirect3DDevice9_SetRenderState(d3d->dev, D3DRS_CULLMODE, D3DCULL_NONE);
    IDirect3DDevice9_SetRenderState(d3d->dev, D3DRS_SCISSORTESTENABLE, TRUE);
+
+#ifdef D3D9_HW_RENDER
+   if (d3d->hw.enable)
+      d3d9_hw_state_record(d3d);
+#endif
 
    return true;
 }
 
 static bool d3d9_cg_restore(d3d9_video_t *d3d)
 {
+   bool ret = true;
+#ifdef D3D9_HW_RENDER
+   enum d3d9_hw_restore how = d3d9_hw_restore_begin(d3d, "[D3D9 Cg]");
+   if (how != D3D9_HW_RESTORE_GO)
+      return how == D3D9_HW_RESTORE_KEEP;
+#endif
+
    d3d9_cg_deinitialize(d3d);
 
    if (!d3d9_cg_initialize(d3d, &d3d->video_info))
    {
       RARCH_ERR("[D3D9 Cg] Restore error.\n");
-      return false;
+      ret = false;
    }
+   else
+      d3d->needs_restore = false;
 
-   d3d->needs_restore = false;
+#ifdef D3D9_HW_RENDER
+   d3d9_hw_restore_end(d3d, ret);
+#endif
 
-   return true;
+   return ret;
 }
 
 static bool d3d9_cg_set_shader(void *data,
@@ -4203,6 +4307,28 @@ static bool d3d9_cg_init_internal(d3d9_video_t *d3d,
    return true;
 }
 
+#ifdef D3D9_HW_RENDER
+/* D3DCompile for a core that compiles its shaders: this driver's own are
+ * the Cg runtime's. NULL if there is none. */
+static retro_d3d9_compile_t d3d9_cg_find_compiler(void)
+{
+   static const char *const names[] = {
+      "d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll" };
+   unsigned i;
+   for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+   {
+      /* Left loaded: a core may hold it as long as it runs */
+      HMODULE dll = GetModuleHandleA(names[i]);
+      FARPROC fn;
+      if (!dll)
+         dll      = LoadLibraryA(names[i]);
+      if (dll && (fn = GetProcAddress(dll, "D3DCompile")))
+         return (retro_d3d9_compile_t)(void (*)(void))fn;
+   }
+   return NULL;
+}
+#endif
+
 static void *d3d9_cg_init(const video_info_t *info)
 {
    d3d9_video_t *d3d = (d3d9_video_t*)calloc(1, sizeof(*d3d));
@@ -4228,6 +4354,10 @@ static void *d3d9_cg_init(const video_info_t *info)
 #endif
    d3d->should_resize        = false;
    d3d->menu                 = NULL;
+#ifdef D3D9_HW_RENDER
+   d3d->hw.enable            = video_driver_get_hw_context()->context_type
+      == RETRO_HW_CONTEXT_D3D9;
+#endif
 
    if (!d3d9_cg_init_internal(d3d, info))
    {
@@ -4235,6 +4365,11 @@ static void *d3d9_cg_init(const video_info_t *info)
       free(d3d);
       return NULL;
    }
+
+#ifdef D3D9_HW_RENDER
+   if (d3d->hw.enable)
+      d3d9_hw_init(d3d, info, d3d9_cg_find_compiler(), "[D3D9 Cg]");
+#endif
 
    d3d->keep_aspect       = info->force_aspect;
 #ifdef D3D9_VIEWS
@@ -4254,7 +4389,7 @@ static void d3d9_cg_free_overlays(d3d9_video_t *d3d)
    {
       if (     (LPDIRECT3DTEXTURE9)d3d->overlays[i].tex
             && !d3d->overlays_borrowed)
-         IDirect3DTexture9_Release((LPDIRECT3DTEXTURE9)d3d->overlays[i].tex);
+         d3d9_tex_release((LPDIRECT3DTEXTURE9)d3d->overlays[i].tex);
       d3d9_vertex_buffer_free(d3d->overlays[i].vert_buf, NULL);
    }
    free(d3d->overlays);
@@ -4458,7 +4593,7 @@ static void d3d9_cg_free_overlay(overlay_t *overlay)
       return;
    if (overlay->tex)
    {
-      IDirect3DTexture9_Release((LPDIRECT3DTEXTURE9)overlay->tex);
+      d3d9_tex_release((LPDIRECT3DTEXTURE9)overlay->tex);
       overlay->tex = NULL;
    }
 }
@@ -4483,7 +4618,11 @@ static void d3d9_cg_free(void *data)
       free(d3d->menu);
    d3d->menu          = NULL;
 
+#ifdef D3D9_HW_RENDER
+   d3d9_hw_free(d3d);
+#endif
    d3d9_cg_deinitialize(d3d);
+   d3d9_record_free(d3d);
    d3d9_sw_fb_collect(&d3d->sw_fb);
 
    if (d3d->shader_path && *d3d->shader_path)
@@ -4505,8 +4644,15 @@ static void d3d9_cg_free(void *data)
 
    d3d9_deinitialize_symbols();
 
-   win32_monitor_from_window();
-   win32_destroy_window();
+#if defined(HAVE_WINDOW) && defined(HAVE_MONITOR)
+   /* Left up, where it can be, for the restart a hardware core's content
+    * brings: as d3d9_hlsl */
+   if (!win32_window_keep())
+#endif
+   {
+      win32_monitor_from_window();
+      win32_destroy_window();
+   }
 #ifdef HAVE_THREADS
    gfx_cpu_menu_memory_destroy(&d3d->menu_mem);
 #endif
@@ -4549,13 +4695,13 @@ static void d3d9_cg_overlay_render(
    /* Set the stock Cg program and the MVP via the Cg API.
     * Use the same bottom-up [0,1] ortho as the menu display draw. */
    {
-      static const float bottomup_ortho[16] = {
-          2.0f,  0.0f, 0.0f, -1.0f,
-          0.0f,  2.0f, 0.0f, -1.0f,
-          0.0f,  0.0f, 1.0f,  0.0f,
-          0.0f,  0.0f, 0.0f,  1.0f
-      };
+      float bottomup_ortho[16];
       cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
+      /* the viewport it is drawn on, set below */
+      d3d9_ortho_pixels(bottomup_ortho, overlay->fullscreen
+            ? VIDEO_SCALE_PACK(video_width, video_height)
+            : VIDEO_SCALE_PACK(d3d->out_vp.Width, d3d->out_vp.Height),
+            1.0f, true);
       {
          CGparameter cgp = cgGetNamedParameter(
                (CGprogram)_chain->stock_shader.vprg, "modelViewProj");
@@ -4662,7 +4808,7 @@ static void d3d9_cg_overlay_render(
          0, sizeof(Vertex));
 }
 
-static bool d3d9_cg_frame(void *data, const void *frame,
+static bool d3d9_cg_frame_body(void *data, const void *frame,
       unsigned dims,
       uint64_t frame_count, unsigned pitch,
       const char *msg, video_frame_info_t *video_info)
@@ -4689,6 +4835,11 @@ static bool d3d9_cg_frame(void *data, const void *frame,
    bool widgets_active                 = video_info->widgets_active;
 #endif
    bool views_per_eye                  = false;
+   bool redraw                         = false;
+   bool held                           = false;
+#ifdef D3D9_HW_RENDER
+   bool hw_frame                       = false;
+#endif
 #ifdef D3D9_VIEWS
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
@@ -4700,15 +4851,31 @@ static bool d3d9_cg_frame(void *data, const void *frame,
    bool views_ui                       = false;
 #endif
 
-   if (!frame
+   d3d->read_recording = video_info->gpu_recording;
+   if (!d3d->read_recording && d3d->read_surface)
+      d3d9_read_surface_free(d3d);
+   if (!d3d->read_recording && d3d->read_record)
+      d3d9_record_free(d3d);
+
 #ifdef D3D9_VIEWS
-         /* Without one, the views may be drawn again from their
-          * texture */
-         && !d3d9_cg_views_redraw(d3d, video_info, dims)
+   /* Without one, the views may be drawn again from their texture */
+   redraw = !frame && d3d9_cg_views_redraw(d3d, video_info, dims);
 #endif
-      )
+#ifdef D3D9_HW_RENDER
+   /* The last frame again (menu, pause, moved views) comes without one:
+    * a hardware core's is the texture it handed over, if a reset left
+    * it any */
+   if (     !frame && (video_info->frame_repeat || redraw)
+         && d3d->hw.enable)
+      frame = RETRO_HW_FRAME_BUFFER_VALID;
+#endif
+   if (!frame && !redraw && !video_info->frame_repeat)
       return true;
 
+#ifdef D3D9_HW_RENDER
+   hw_frame = (frame == RETRO_HW_FRAME_BUFFER_VALID);
+   if (!hw_frame)
+#endif
    /* A frame the core wrote into the lent texture stays where it is */
    {
       cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
@@ -4740,6 +4907,56 @@ static bool d3d9_cg_frame(void *data, const void *frame,
       }
    }
 
+   /* No frame, but the last one asked for again: from the slot that
+    * holds it, if a reset left it any */
+   if (!frame && !redraw)
+   {
+      cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
+      unsigned last = _chain ? _chain->chain.prev.last_dims[
+         (_chain->chain.prev.ptr - 1) & TEXTURESMASK] : 0;
+      if (!last)
+         return true;
+      frame_width  = VIDEO_SCALE_W(last);
+      frame_height = VIDEO_SCALE_H(last);
+      held         = true;
+   }
+
+#ifdef D3D9_HW_RENDER
+   /* The first pass sized for what it reads: the core's texture, or its
+    * own again */
+   {
+      cg_renderchain_t *_chain     = (cg_renderchain_t*)d3d->renderchain_data;
+      d3d9_cg_renderchain_t *chain = &_chain->chain;
+      struct shader_pass *first    = &chain->passes[0];
+      unsigned tex_dims            = 0;
+      D3DSURFACE_DESC desc;
+      if (hw_frame)
+         tex_dims = d3d->hw.tex_dims;
+      else if (chain->hw_sized && SUCCEEDED(
+               IDirect3DTexture9_GetLevelDesc(chain->prev.tex[0], 0, &desc)))
+         tex_dims = VIDEO_SCALE_PACK(desc.Width, desc.Height);
+      if (tex_dims && first->info.tex_dims != tex_dims)
+      {
+         for (i = 0; i < TEXTURES; i++)
+            chain->prev.last_dims[i] = 0;
+         first->info.tex_dims = tex_dims;
+      }
+      chain->hw_sized = hw_frame;
+      chain->hw_tex   = hw_frame ? d3d->hw.tex : NULL;
+      if (hw_frame)
+      {
+         frame_width  = MIN(frame_width,  VIDEO_SCALE_W(tex_dims));
+         frame_height = MIN(frame_height, VIDEO_SCALE_H(tex_dims));
+         if (     !d3d->hw.tex && !d3d->hw.warned
+               && !video_info->frame_repeat)
+         {
+            d3d->hw.warned = true;
+            RARCH_WARN("[D3D9 Cg] HW render: no texture set.\n");
+         }
+      }
+   }
+   if (!hw_frame)
+#endif
    /* A frame past the size the core declared */
    {
       cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
@@ -4754,23 +4971,39 @@ static bool d3d9_cg_frame(void *data, const void *frame,
 
 #ifdef D3D9_VIEWS
    d3d->views.frame_dims = VIDEO_SCALE_PACK(frame_width, frame_height);
-   views = d3d9_cg_views_setup(d3d, video_info, msg,
-         d3d->menu && d3d->menu->enabled, &views_blend, &views_direct,
-         &views_fallback, view_chains, view_rects, &view_picks);
+#ifdef D3D9_HW_RENDER
+   d3d->views.hw_frame   = hw_frame;
+   /* None handed over: nothing to draw them from, and FALLBACK keeps
+    * the last frame's answer */
+   if (!hw_frame || d3d->hw.tex)
+#endif
+   {
+      memset(&view_picks, 0, sizeof(view_picks));
+      views = d3d9_cg_views_setup(d3d, video_info, msg,
+            d3d->menu && d3d->menu->enabled, &views_blend, &views_direct,
+            &views_fallback, view_chains, view_rects, &view_picks);
+      if (!video_views_chains_behind(&d3d->views.chains,
+               &video_info->views))
+         retro_atomic_store_release_int(&d3d->views.fallback,
+               views_fallback ? 1 : 0);
+   }
    /* The viewport is the whole window while views draw. */
    if (views != d3d->views.active)
    {
       d3d->views.active  = views;
       d3d->should_resize = true;
    }
-   if (!video_views_chains_behind(&d3d->views.chains, &video_info->views))
-      retro_atomic_store_release_int(&d3d->views.fallback,
-            views_fallback ? 1 : 0);
    d3d9_cg_views_publish(d3d);
    /* Nothing to draw the frame whole from */
-   if (!frame && !views)
+   if (!frame && !views && !held)
       return true;
 #endif
+
+   if (held)
+   {
+      cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
+      _chain->chain.prev.ptr = (_chain->chain.prev.ptr - 1) & TEXTURESMASK;
+   }
 
    if (d3d->should_resize)
    {
@@ -4793,6 +5026,11 @@ static bool d3d9_cg_frame(void *data, const void *frame,
       d3d->should_resize = false;
    }
 
+#ifdef D3D9_HW_RENDER
+   if (d3d->hw.enable)
+      d3d9_hw_state_apply(d3d);
+#endif
+
    /* render_chain() only clears out viewport,
     * clear out everything. */
    screen_vp.X      = 0;
@@ -4811,10 +5049,8 @@ static bool d3d9_cg_frame(void *data, const void *frame,
             (CGprogram)_chain->stock_shader.vprg, "modelViewProj");
       if (cgp)
       {
-         math_matrix_4x4 transposed;
-         matrix_4x4_transpose(transposed, d3d->mvp);
-         cgD3D9SetUniformMatrix(cgp, (const D3DMATRIX*)&transposed);
-         CG_DEBUG_CHECK(_chain->cgCtx, "set_mvp_transpose SetUniformMatrix");
+         cgD3D9SetUniformMatrix(cgp, (const D3DMATRIX*)&d3d->mvp);
+         CG_DEBUG_CHECK(_chain->cgCtx, "set_mvp SetUniformMatrix");
       }
    }
 #ifdef D3D9_VIEWS
@@ -4829,9 +5065,16 @@ static bool d3d9_cg_frame(void *data, const void *frame,
       d.rects      = view_rects;
       d.pitch      = pitch;
       d.tex        = _chain->chain.prev.tex[_chain->chain.prev.ptr];
+      _chain->chain.prev.kept.held_src = NULL;
       d.tex_dims   = first->info.tex_dims;
       d.filter     = (DWORD)d3d_translate_filter(first->info.pass->filter);
       d.rotation   = d3d->dev_rotation;
+#ifdef D3D9_HW_RENDER
+      /* The core's texture, as the first pass was sized for it */
+      if (hw_frame)
+         d.tex     = _chain->chain.hw_tex;
+      else
+#endif
       if (frame)
       {
          unsigned src_pitch = pitch;
@@ -4850,14 +5093,34 @@ static bool d3d9_cg_frame(void *data, const void *frame,
       }
       d3d9_cg_views_render(d3d, &d, view_chains, &view_picks, views_blend,
             views_direct);
+#ifdef D3D9_HW_RENDER
+      /* views_render unbound it: the core draws into it next */
+      _chain->chain.hw_tex = NULL;
+#endif
       cgD3D9BindProgram((CGprogram)_chain->stock_shader.fprg);
       cgD3D9BindProgram((CGprogram)_chain->stock_shader.vprg);
    }
    else
 #endif
+#ifdef D3D9_HW_RENDER
+   if (hw_frame)
+   {
+      cg_renderchain_t *_chain = (cg_renderchain_t*)d3d->renderchain_data;
+      if (_chain->chain.hw_tex)
+      {
+         d3d9_cg_renderchain_render(
+               d3d, frame, frame_width, frame_height,
+               pitch, d3d->dev_rotation, video_info);
+         /* The core draws into it next */
+         IDirect3DDevice9_SetTexture(d3d->dev, 0, NULL);
+         _chain->chain.hw_tex = NULL;
+      }
+   }
+   else
+#endif
    d3d9_cg_renderchain_render(
             d3d, frame, frame_width, frame_height,
-            pitch, d3d->dev_rotation);
+            pitch, d3d->dev_rotation, video_info);
 
    if (black_frame_insertion && !d3d->menu->enabled)
    {
@@ -5017,11 +5280,18 @@ static bool d3d9_cg_frame(void *data, const void *frame,
 
    video_driver_update_title(NULL);
 
+   d3d9_read_dest_take(d3d);
    {
       HRESULT hr = d3d9_present(d3d);
       if (hr == D3DERR_DEVICELOST)
       {
          RARCH_WARN("[D3D9 Cg] Device lost detected on Present().\n");
+#ifdef D3D9_HW_RENDER
+         /* Under the wrapper, the main thread's rebuild resets it */
+         if (d3d->hw.shared && d3d9_hw_reset_costs(d3d))
+            d3d->hw.reinit_asked = true;
+         else
+#endif
          d3d->needs_restore = true;
          video_driver_modify_disp_flags(VIDEO_FLAG_GPU_DEVICE_LOST, 0);
          return false;
@@ -5029,6 +5299,26 @@ static bool d3d9_cg_frame(void *data, const void *frame,
    }
 
    return true;
+}
+
+static bool d3d9_cg_frame(void *data, const void *frame,
+      unsigned dims,
+      uint64_t frame_count, unsigned pitch,
+      const char *msg, video_frame_info_t *video_info)
+{
+#ifdef D3D9_HW_RENDER
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   if (d3d->hw.enable)
+   {
+      bool ret = !d3d9_hw_frame_begin(d3d)
+         || d3d9_cg_frame_body(data, frame, dims, frame_count, pitch,
+               msg, video_info);
+      d3d9_hw_leave(d3d);
+      return ret;
+   }
+#endif
+   return d3d9_cg_frame_body(data, frame, dims, frame_count, pitch,
+         msg, video_info);
 }
 
 static void d3d9_cg_set_aspect_ratio(void *data, unsigned aspect_ratio_idx)
@@ -5061,7 +5351,7 @@ void d3d9_cg_set_menu_texture_enable(void *data,
    d3d->menu->fullscreen         = full_screen;
 }
 
-static void d3d9_cg_set_menu_texture_frame(void *data,
+static void d3d9_cg_set_menu_texture_frame_internal(void *data,
       const void *frame, bool rgb32, unsigned dims,
       float alpha)
 {
@@ -5078,7 +5368,7 @@ static void d3d9_cg_set_menu_texture_frame(void *data,
             || (d3d->menu_tex_rgb32 != rgb32))
    {
       if (d3d->menu->tex)
-         IDirect3DTexture9_Release((LPDIRECT3DTEXTURE9)d3d->menu->tex);
+         d3d9_tex_release((LPDIRECT3DTEXTURE9)d3d->menu->tex);
 
       d3d->menu->tex = NULL;
       {
@@ -5151,6 +5441,15 @@ static void d3d9_cg_set_menu_texture_frame(void *data,
    }
 
    d3d9_tex_unlock((LPDIRECT3DTEXTURE9)d3d->menu->tex, 0, true);
+}
+
+static void d3d9_cg_set_menu_texture_frame(void *data,
+      const void *frame, bool rgb32, unsigned dims,
+      float alpha)
+{
+   d3d9_device_begin((d3d9_video_t*)data);
+   d3d9_cg_set_menu_texture_frame_internal(data, frame, rgb32, dims, alpha);
+   d3d9_device_end((d3d9_video_t*)data);
 }
 
 static void d3d9_cg_set_video_mode(void *data,
@@ -5272,6 +5571,25 @@ static void d3d9_cg_menu_mem_free(void *data, uintptr_t id)
 #endif
 #endif
 
+static bool d3d9_cg_read_viewport_internal(void *data, uint8_t *buffer,
+      bool is_idle, bool bgrx);
+
+/* On the wrapper's thread, of the frame it has just drawn */
+static bool d3d9_cg_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   bool ret;
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   if (!d3d || !d3d->read_recording)
+      return false;
+   *bottom_up = !bgrx;
+   /* Past the frame, so a hardware core may be on the device */
+   d3d9_device_begin(d3d);
+   ret = d3d9_cg_read_viewport_internal(d3d, buffer, true, bgrx);
+   d3d9_device_end(d3d);
+   return ret;
+}
+
 static const video_poke_interface_t d3d9_cg_poke_interface = {
    d3d9_cg_get_flags,
    d3d9_cg_load_texture,
@@ -5298,21 +5616,33 @@ static const video_poke_interface_t d3d9_cg_poke_interface = {
    NULL, /* grab_mouse_toggle */
    d3d9_cg_get_current_shader,
    d3d9_cg_get_current_software_framebuffer,
+#ifdef D3D9_HW_RENDER
+   d3d9_get_hw_render_interface,
+#else
    NULL, /* get_hw_render_interface */
+#endif
    NULL, /* set_hdr_menu_nits */
    NULL, /* set_hdr_paper_white_nits */
    NULL, /* set_hdr_expand_gamut */
    NULL, /* set_hdr_scanlines */
    NULL, /* set_hdr_subpixel_layout */
    d3d9_supports_texture_format,
-   d3d9_load_texture_compressed,
+   d3d9_device_load_texture_compressed,
    NULL, /* present_last */
    d3d9_cg_get_last_present_time,
+#ifdef D3D9_HW_RENDER
+   d3d9_hw_ring_install,
+   hw_fence_issued_new, /* one device, one command stream */
+   hw_fence_issued_free,
+   hw_fence_issued_signal,
+   hw_fence_issued_wait,
+#else
    NULL, /* hw_ring_install */
    NULL, /* hw_ring_fence_new */
    NULL, /* hw_ring_fence_free */
    NULL, /* hw_ring_fence_signal */
    NULL, /* hw_ring_fence_wait */
+#endif
    NULL, /* hw_ring_capture */
    NULL, /* hw_ring_present_slot */
    NULL, /* hw_ring_context_new */
@@ -5349,7 +5679,7 @@ static const video_poke_interface_t d3d9_cg_poke_interface = {
    NULL, /* get_device */
    NULL, /* import_texture */
    NULL, /* get_last_present_sync */
-   NULL, /* record_read */
+   d3d9_cg_record_read,
    NULL, /* import_movie_frame */
    NULL, /* get_menu_framebuffer */
 #ifdef HAVE_THREADS
@@ -5357,7 +5687,18 @@ static const video_poke_interface_t d3d9_cg_poke_interface = {
 #else
    NULL, /* menu_mem_alloc */
 #endif
-   0 /* menu_mem_pitch_align */
+   0, /* menu_mem_pitch_align */
+   false, /* texture_lend_per_write */
+   NULL, /* driver_pacing_set */
+   NULL, /* driver_pacing_wait */
+   NULL, /* driver_pacing_mark */
+   NULL, /* prepare_import_texture */
+   NULL, /* frame_mem_map */
+   NULL, /* present_immediate */
+   NULL, /* hw_context_destroyed */
+   NULL, /* get_last_present_frame */
+   d3d9_device_read_viewport_begin,
+   d3d9_load_menu_masks
 };
 
 static void d3d9_cg_get_poke_interface(void *data,
@@ -5463,7 +5804,8 @@ static INLINE bool d3d9_cg_device_get_render_target_data(
                dev, src, dst)));
 }
 
-bool d3d9_cg_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+static bool d3d9_cg_read_viewport_internal(void *data, uint8_t *buffer,
+      bool is_idle, bool bgrx)
 {
    D3DLOCKED_RECT rect;
    LPDIRECT3DSURFACE9 target = NULL;
@@ -5471,18 +5813,39 @@ bool d3d9_cg_read_viewport(void *data, uint8_t *buffer, bool is_idle)
    bool ret                  = true;
    d3d9_video_t *d3d         = (d3d9_video_t*)data;
    LPDIRECT3DDEVICE9 d3dr    = d3d->dev;
+   bool recording            = d3d->read_recording;
    unsigned width            = VIDEO_SCALE_W(d3d->vp.full_dims);
    unsigned height           = VIDEO_SCALE_H(d3d->vp.full_dims);
+   unsigned w                = d3d->out_vp.Width;
+   unsigned h                = d3d->out_vp.Height;
 
-   if (
-            !SUCCEEDED(IDirect3DDevice9_GetRenderTarget(d3dr, 0, (LPDIRECT3DSURFACE9*)&target))
-         || !SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(d3dr,
-            width, height,
-            D3DFMT_X8R8G8B8,
-            (D3DPOOL)D3DPOOL_SYSTEMMEM,
-            (LPDIRECT3DSURFACE9*)&dest, NULL))
-         || !d3d9_cg_device_get_render_target_data(d3dr, target, dest)
-         )
+   if (recording && d3dr && d3d9_record_read(d3d, buffer, bgrx, &ret))
+      return ret;
+
+   if (!d3dr || !(dest = d3d9_read_surface_take(d3d,
+               D3DFMT_X8R8G8B8)))
+      return false;
+
+   /* A screenshot: the frame drawn again, without the menu, and copied
+    * before Present. Not for a recorder, which reads every frame. */
+   d3d->read_dest = dest;
+   if (!is_idle && !recording)
+   {
+      video_driver_cached_frame();
+      if (w != d3d->out_vp.Width || h != d3d->out_vp.Height
+            || width != VIDEO_SCALE_W(d3d->vp.full_dims)
+            || height != VIDEO_SCALE_H(d3d->vp.full_dims))
+      {
+         ret = false;
+         goto end;
+      }
+   }
+   d3dr           = d3d->dev;
+
+   if (     d3d->read_dest
+         && (  !(d3dr && SUCCEEDED(IDirect3DDevice9_GetRenderTarget(
+                     d3dr, 0, (LPDIRECT3DSURFACE9*)&target)))
+            || !d3d9_cg_device_get_render_target_data(d3dr, target, dest)))
    {
       ret = false;
       goto end;
@@ -5494,38 +5857,41 @@ bool d3d9_cg_read_viewport(void *data, uint8_t *buffer, bool is_idle)
       goto end;
    }
 
-   {
-      unsigned x, y;
-      /* The viewport's rows bottom up, kept inside the surface */
-      unsigned vp_x           = MIN(d3d->out_vp.X, width);
-      unsigned vp_y           = MIN(d3d->out_vp.Y, height);
-      unsigned vp_width       = MIN(d3d->out_vp.Width,  width  - vp_x);
-      unsigned vp_height      = MIN(d3d->out_vp.Height, height - vp_y);
-      unsigned pitchpix       = rect.Pitch / 4;
-      const uint32_t *pixels  = (const uint32_t*)rect.pBits;
-
-      pixels                 += vp_x;
-      pixels                 += (size_t)(vp_y + vp_height - 1) * pitchpix;
-
-      for (y = 0; y < vp_height; y++, pixels -= pitchpix)
-      {
-         for (x = 0; x < vp_width; x++)
-         {
-            uint32_t px = pixels[x];
-            *buffer++ = (px >>  0) & 0xff;
-            *buffer++ = (px >>  8) & 0xff;
-            *buffer++ = (px >> 16) & 0xff;
-         }
-      }
-
-      IDirect3DSurface9_UnlockRect(dest);
-   }
+   ret = d3d_read_locked_pixels(buffer, rect.pBits, rect.Pitch,
+         width, height, d3d->out_vp.X, d3d->out_vp.Y, w, h, true, bgrx);
+   IDirect3DSurface9_UnlockRect(dest);
 
 end:
+   d3d->read_dest = NULL;
    if (target)
       IDirect3DSurface9_Release(target);
-   if (dest)
+   if (ret && recording)
+   {
+      d3d->read_surface = dest;
+      d3d->read_dims    = d3d->vp.full_dims;
+   }
+   else
       IDirect3DSurface9_Release(dest);
+   return ret;
+}
+
+bool d3d9_cg_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+{
+   bool ret;
+   d3d9_device_begin((d3d9_video_t*)data);
+   ret = d3d9_cg_read_viewport_internal(data, buffer, is_idle, false);
+   d3d9_device_end((d3d9_video_t*)data);
+   return ret;
+}
+
+static bool d3d9_cg_read_viewport_bgrx(void *data, uint8_t *buffer,
+      bool is_idle, bool *bottom_up)
+{
+   bool ret;
+   *bottom_up = false;
+   d3d9_device_begin((d3d9_video_t*)data);
+   ret = d3d9_cg_read_viewport_internal(data, buffer, is_idle, true);
+   d3d9_device_end((d3d9_video_t*)data);
    return ret;
 }
 
@@ -5551,7 +5917,9 @@ video_driver_t video_d3d9_cg = {
    d3d9_cg_frame,
    d3d9_cg_set_nonblock_state,
    d3d9_cg_alive,
-   NULL, /* focus */
+   /* As the other Windows drivers: the threaded wrapper takes a driver
+    * without it to have no focus */
+   win32_has_focus,
    win32_suspend_screensaver,
    d3d9_cg_has_windowed,
    d3d9_cg_set_shader,
@@ -5571,9 +5939,17 @@ video_driver_t video_d3d9_cg = {
 #ifdef HAVE_GFX_WIDGETS
    d3d9_cg_gfx_widgets_enabled,
 #endif
+#ifdef D3D9_HW_RENDER
+   d3d9_invalidate_hw_render_cache,
+#else
    NULL, /* invalidate_hw_render_cache */
+#endif
    NULL, /* read_viewport_hdr */
-   &d3d9_cg_font
+   &d3d9_cg_font,
+#ifdef HAVE_OPENXR
+   NULL, /* set_vr_content_info */
+#endif
+   d3d9_cg_read_viewport_bgrx,
 };
 
 gfx_display_ctx_driver_t gfx_display_ctx_d3d9_cg = {

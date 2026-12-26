@@ -385,6 +385,7 @@ struct rvorbis
    float *channel_store  [RVORBIS_MAX_CHANNELS];
    float *previous_window[RVORBIS_MAX_CHANNELS];
    int previous_length;
+   int packet_overhang;   /* frames the last packet gave past its granule */
 
    int16_t *finalY[RVORBIS_MAX_CHANNELS];
 
@@ -1352,7 +1353,7 @@ static int codebook_decode_scalar_raw(vorb *f, Codebook *c)
       len = c->codeword_lengths[x];
       if (f->valid_bits >= len)
       {
-         f->acc >>= len;
+         f->acc = (f->acc >> (len - 1)) >> 1;   /* len can be 32 */
          f->valid_bits -= len;
          return x;
       }
@@ -1367,11 +1368,12 @@ static int codebook_decode_scalar_raw(vorb *f, Codebook *c)
    {
       if (c->codeword_lengths[i] == NO_CODE)
          continue;
-      if (c->codewords[i] == (f->acc & ((1 << c->codeword_lengths[i])-1)))
+      if (c->codewords[i] == (f->acc & (0xFFFFFFFFu >> (32 - c->codeword_lengths[i]))))
       {
          if (f->valid_bits >= c->codeword_lengths[i])
          {
-            f->acc >>= c->codeword_lengths[i];
+            /* in two steps: a code can be all 32 bits */
+            f->acc = (f->acc >> (c->codeword_lengths[i] - 1)) >> 1;
             f->valid_bits -= c->codeword_lengths[i];
             return i;
          }
@@ -4794,6 +4796,11 @@ static int start_decoder_setup(vorb *f)
          c->minimum_value = float32_unpack(get_bits(f, 32));
          c->minimum_q = 0;
          c->delta_value = float32_unpack(get_bits(f, 32));
+         /* No encoder comes near this. Past it the sums over a book's
+          * dimensions, the residue's passes and the transform could
+          * leave float's range, and infinities that meet make NaNs. */
+         if (!(fabs(c->minimum_value) <= 1e15 && fabs(c->delta_value) <= 1e15))
+            return error(f, RVORBIS_invalid_setup);
          c->minimum_q = rvq_coef_q20(c->minimum_value);
          c->value_bits = get_bits(f, 4)+1;
          c->sequence_p = get_bits(f,1);
@@ -5919,13 +5926,54 @@ static int rvorbis_drain_float(rvorbis *f, int channels, float **pbuffer,
       k = frames;
    if (k <= 0)
       return 0;
-   for (j=0; j < k; ++j)
+   if (z == 2 && channels == 2)
    {
-      for (i=0; i < z; ++i)
-         *buffer++ = f->channel_buffers[i][f->channel_buffer_start+j];
-      for (   ; i < channels; ++i)
-         *buffer++ = 0;
+      /* Two channels into two, which is nearly every stream: the pair
+       * loop, four frames a step where there are vectors. */
+      const float *l = f->channel_buffers[0] + f->channel_buffer_start;
+      const float *r = f->channel_buffers[1] + f->channel_buffer_start;
+      j = 0;
+#if RVORBIS_HAVE_SSE
+      for (; j + 4 <= k; j += 4)
+      {
+         const __m128 a = _mm_loadu_ps(l + j);
+         const __m128 b = _mm_loadu_ps(r + j);
+         _mm_storeu_ps(buffer + j * 2,     _mm_unpacklo_ps(a, b));
+         _mm_storeu_ps(buffer + j * 2 + 4, _mm_unpackhi_ps(a, b));
+      }
+#elif RVORBIS_HAVE_NEON
+      for (; j + 4 <= k; j += 4)
+      {
+         float32x4x2_t o;
+         o.val[0] = vld1q_f32(l + j);
+         o.val[1] = vld1q_f32(r + j);
+         vst2q_f32(buffer + j * 2, o);
+      }
+#endif
+      for (; j < k; ++j)
+      {
+         buffer[j * 2]     = l[j];
+         buffer[j * 2 + 1] = r[j];
+      }
    }
+   else
+   {
+      /* A channel at a time, each from its own buffer in order */
+      for (i = 0; i < z; ++i)
+      {
+         const float *src = f->channel_buffers[i] + f->channel_buffer_start;
+         float       *dst = buffer + i;
+         for (j = 0; j < k; ++j, dst += channels)
+            *dst = src[j];
+      }
+      for (; i < channels; ++i)
+      {
+         float *dst = buffer + i;
+         for (j = 0; j < k; ++j, dst += channels)
+            *dst = 0;
+      }
+   }
+   buffer                  += (size_t)k * channels;
    f->channel_buffer_start += k;
    *pbuffer = buffer;
    return k;
@@ -6111,6 +6159,7 @@ void rvorbis_packet_reset(rvorbis *f)
    if (!f)
       return;
    f->previous_length          = 0;
+   f->packet_overhang          = 0;
    f->first_decode             = 1;
    f->current_loc              = 0;
    f->current_loc_valid        = 0;
@@ -6146,6 +6195,10 @@ int rvorbis_packet_decode(rvorbis *f, const void *packet, size_t len,
       return 0;
    }
    frames = vorbis_finish_frame(f, frames, left, right);
+   /* A granule counts up to the centre of the last block, but a long block
+    * ahead of a short one is complete up to where their overlap starts.
+    * That is right - n / 2, n being (right + previous_length / 2) * 4 / 3. */
+   f->packet_overhang      = (right - f->previous_length) / 3;
    f->channel_buffer_start = left;
    f->channel_buffer_end   = left + frames;
    return frames;
@@ -6343,6 +6396,12 @@ struct rvorbis_stream
 
    int            hdr_count;
    uint8_t        id[RVS_ID_LEN];
+   /* What the decoder was set up from, and the decoder of the file
+    * before where the stream was turned to another. */
+   uint32_t       setup_crc;
+   size_t         setup_len;
+   rvorbis       *spare;
+   uint8_t        spare_id[RVS_ID_LEN];
    int            have_id;
    int            opened;
 
@@ -6397,6 +6456,8 @@ void rvorbis_stream_free(rvorbis_stream_t *s)
       return;
    if (s->dec)
       rvorbis_close(s->dec);
+   if (s->spare)
+      rvorbis_close(s->spare);
    free(s->pkt);
    free(s);
 }
@@ -6498,6 +6559,35 @@ void rvorbis_stream_rewind(rvorbis_stream_t *s)
    s->pos       = 0;
    s->pos_known = 1;
    s->resyncing = 0;
+}
+
+void rvorbis_stream_reuse(rvorbis_stream_t *s)
+{
+   if (!s)
+      return;
+   if (s->opened)
+   {
+      if (s->spare)
+         rvorbis_close(s->spare);
+      s->spare = s->dec;
+      memcpy(s->spare_id, s->id, RVS_ID_LEN);
+   }
+   s->dec         = NULL;
+   s->opened      = 0;
+   rvorbis_stream_reset(s);
+   /* As rvorbis_stream_new() has it: the head of a file not seen yet. */
+   s->resyncing   = 0;
+   s->have_id     = 0;
+   s->have_serial = 0;
+   s->serial      = 0;
+   s->cur_serial  = 0;
+   s->channels    = 0;
+   s->error       = 0;
+   s->out16       = NULL;
+   s->outf        = NULL;
+   s->out_frames  = 0;
+   s->out_pos     = 0;
+   s->out_skip    = 0;
 }
 
 void rvorbis_stream_reset(rvorbis_stream_t *s)
@@ -6638,9 +6728,24 @@ static int rvs_packet(rvorbis_stream_t *s, const uint8_t *p, size_t n)
       if (rvs_is_setup(p, n))
       {
          int err = 0;
-         /* The setup is parsed by the open; nothing keeps it after. */
-         s->dec       = rvorbis_open_packets(s->id, RVS_ID_LEN,
-               p, (int)n, &err, NULL);
+         uint32_t crc = encoding_crc32(0, p, n);
+         if (s->spare && n == s->setup_len && crc == s->setup_crc
+               && !memcmp(s->id, s->spare_id, RVS_ID_LEN))
+         {
+            s->dec    = s->spare;
+            rvorbis_packet_reset(s->dec);
+         }
+         else
+         {
+            if (s->spare)
+               rvorbis_close(s->spare);
+            /* The setup is parsed by the open; nothing keeps it after. */
+            s->dec    = rvorbis_open_packets(s->id, RVS_ID_LEN,
+                  p, (int)n, &err, NULL);
+         }
+         s->spare     = NULL;
+         s->setup_crc = crc;
+         s->setup_len = n;
          if (!s->dec)
          {
             s->error = RVORBIS_STREAM_ERROR;
@@ -6763,12 +6868,14 @@ int rvorbis_stream_process(rvorbis_stream_t *s, size_t *read, size_t *wrote)
 
       /* A page's granule is the position reached once every packet that
        * completes on it has been decoded.  So the instant its frames are
-       * drained, that granule is where the stream now stands - which is
+       * drained, that granule is where the stream now stands, but for
+       * what the last of them gave ahead of it - which is
        * what makes an exact seek possible after a mid-stream resync,
        * where nothing else says where the output landed. */
       if (s->page_done && s->pending <= 0)
       {
-         s->pos       = s->link_base + s->granule;
+         s->pos       = s->link_base + s->granule
+            + (s->opened ? s->dec->packet_overhang : 0);
          s->pos_known = 1;
          s->page_done = 0;
       }

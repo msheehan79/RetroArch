@@ -81,6 +81,7 @@
 #include <compat/fopen_utf8.h>
 #include "../../menu/menu_rows.h"
 #include <file/file_path.h>
+#include <lists/dir_list.h>
 #include <streams/file_stream.h>
 /* Configure builds for desktop systems; a device firmware's bundle can
  * be older than the built-in one, so its makefiles leave this off. */
@@ -1302,19 +1303,19 @@ static void android_audio_append_output(struct audio_device_list *list,
       snprintf(entry, len + 1, "%d (%s)", (int)id, label);
 }
 
-static void android_audio_outputs_list(struct audio_device_list *list)
+static void android_audio_devices_list(struct audio_device_list *list, bool capture)
 {
    jobjectArray devices;
    jobject activity;
    jsize i, count;
    JNIEnv *env = jni_thread_getenv();
 
-   if (!env || !g_android || !g_android->activity || !g_android->getAudioOutputs
+   if (!env || !g_android || !g_android->activity || !(capture ? g_android->getAudioInputs : g_android->getAudioOutputs)
          || !g_android->getAudioOutputInfo || !g_android->getAudioOutputName)
       return;
 
    activity = g_android->activity->clazz;
-   CALL_OBJ_METHOD(env, devices, activity, g_android->getAudioOutputs);
+   CALL_OBJ_METHOD(env, devices, activity, (capture ? g_android->getAudioInputs : g_android->getAudioOutputs));
    if (!devices)
       return;
 
@@ -1375,8 +1376,31 @@ struct audio_device_list *frontend_android_audio_outputs_new(void)
 {
    struct audio_device_list *list = audio_device_list_new();
    if (list)
-      android_audio_outputs_list(list);
+      android_audio_devices_list(list, false);
    return list;
+}
+
+struct audio_device_list *frontend_android_audio_inputs_new(void)
+{
+   struct audio_device_list *list = audio_device_list_new();
+   if (list)
+      android_audio_devices_list(list, true);
+   return list;
+}
+
+bool frontend_android_microphone_permission(void)
+{
+   JNIEnv *env = jni_thread_getenv();
+   jboolean granted;
+   if (!env || !g_android || !g_android->activity || !g_android->ensureMicrophonePermission)
+      return false;
+   granted = (*env)->CallBooleanMethod(env, g_android->activity->clazz, g_android->ensureMicrophonePermission);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   return granted == JNI_TRUE;
 }
 
 bool frontend_android_audio_device_caps(int32_t id,
@@ -2917,7 +2941,17 @@ static void frontend_unix_set_screen_brightness(int value)
  * retroarch.cfg edits.  Only what would otherwise fall back to an empty
  * per-user directory is probed here; the per-user directory stays the
  * default for anything writable. */
-static bool unix_find_packaged_dir(char *s, size_t len, const char *name)
+static bool unix_packaged_file_found(void *ctx, const char *name, int type)
+{
+   (void)name;
+   (void)type;
+   *(bool*)ctx = true;
+   return false; /* one is enough */
+}
+
+/* With @ext, only a directory holding a file of that kind counts */
+static bool unix_find_packaged_dir(char *s, size_t len, const char *name,
+      const char *ext)
 {
    static const char *const prefixes[] = {
       "/usr/local/share/libretro",
@@ -2927,7 +2961,20 @@ static bool unix_find_packaged_dir(char *s, size_t len, const char *name)
    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
    {
       fill_pathname_join(s, prefixes[i], name, len);
-      if (path_is_directory(s))
+      if (ext)
+      {
+         bool found            = false;
+         dir_list_iter_t *iter = dir_list_iter_new_sink(s, ext,
+               false, false, false, unix_packaged_file_found, &found);
+         if (iter)
+         {
+            dir_list_iter_step(iter, NULL, NULL);
+            dir_list_iter_free(iter);
+         }
+         if (found)
+            return true;
+      }
+      else if (path_is_directory(s))
          return true;
    }
    *s = '\0';
@@ -3264,7 +3311,7 @@ static void frontend_unix_get_env(int *argc,
       strlcpy_lit(g_defaults.settings_menu, "ozone", sizeof(g_defaults.settings_menu));
    }
 #else
-   char base_path[PATH_MAX] = {0};
+   char base_path[PATH_MAX_LENGTH] = {0};
 #if defined(RARCH_UNIX_CWD_ENV)
    /* The entire path is zero initialized. */
    getcwd(base_path, sizeof(base_path));
@@ -3276,13 +3323,15 @@ static void frontend_unix_get_env(int *argc,
 
    if (xdg)
    {
-      size_t _len = strlcpy(base_path, xdg, sizeof(base_path));
-      strlcpy_lit(base_path + _len, "/retroarch", sizeof(base_path) - _len);
+      size_t _len = 0;
+      strlcpy_append(base_path, sizeof(base_path), &_len, xdg);
+      strlcpy_append(base_path, sizeof(base_path), &_len, "/retroarch");
    }
    else if (home)
    {
-      size_t _len = strlcpy(base_path, home, sizeof(base_path));
-      strlcpy_lit(base_path + _len, "/.config/retroarch", sizeof(base_path) - _len);
+      size_t _len = 0;
+      strlcpy_append(base_path, sizeof(base_path), &_len, home);
+      strlcpy_append(base_path, sizeof(base_path), &_len, "/.config/retroarch");
    }
    else
       strlcpy_lit(base_path, "retroarch", sizeof(base_path));
@@ -3312,7 +3361,7 @@ static void frontend_unix_get_env(int *argc,
       strlcpy(g_defaults.dirs[DEFAULT_DIR_CORE_INFO], libretro_directory,
             sizeof(g_defaults.dirs[DEFAULT_DIR_CORE_INFO]));
    else if (unix_find_packaged_dir(g_defaults.dirs[DEFAULT_DIR_CORE_INFO],
-            sizeof(g_defaults.dirs[DEFAULT_DIR_CORE_INFO]), "info"))
+            sizeof(g_defaults.dirs[DEFAULT_DIR_CORE_INFO]), "info", "info"))
       ;
    else
       fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CORE_INFO], base_path,
@@ -3324,7 +3373,7 @@ static void frontend_unix_get_env(int *argc,
             sizeof(g_defaults.dirs[DEFAULT_DIR_AUTOCONFIG]));
 #if !defined(DINGUX)
    else if (unix_find_packaged_dir(g_defaults.dirs[DEFAULT_DIR_AUTOCONFIG],
-            sizeof(g_defaults.dirs[DEFAULT_DIR_AUTOCONFIG]), "autoconfig"))
+            sizeof(g_defaults.dirs[DEFAULT_DIR_AUTOCONFIG]), "autoconfig", NULL))
       ;
 #endif
    else
@@ -3358,7 +3407,7 @@ static void frontend_unix_get_env(int *argc,
             "assets", sizeof(g_defaults.dirs[DEFAULT_DIR_ASSETS]));
 #if !defined(DINGUX)
    else if (unix_find_packaged_dir(g_defaults.dirs[DEFAULT_DIR_ASSETS],
-            sizeof(g_defaults.dirs[DEFAULT_DIR_ASSETS]), "assets"))
+            sizeof(g_defaults.dirs[DEFAULT_DIR_ASSETS]), "assets", NULL))
       ;
 #endif
    else
@@ -3454,7 +3503,7 @@ static void frontend_unix_get_env(int *argc,
 	       sizeof(g_defaults.dirs[DEFAULT_DIR_SHADER]));
 #if !defined(DINGUX)
    else if (unix_find_packaged_dir(g_defaults.dirs[DEFAULT_DIR_SHADER],
-            sizeof(g_defaults.dirs[DEFAULT_DIR_SHADER]), "shaders"))
+            sizeof(g_defaults.dirs[DEFAULT_DIR_SHADER]), "shaders", NULL))
       ;
 #endif
    else
@@ -3765,12 +3814,39 @@ static void frontend_unix_init(void *data)
          "writeClipboardText", "([B)V");
    GET_METHOD_ID(env, android_app->readClipboardImage, class,
          "readClipboardImage", "()[I");
+#ifdef HAVE_RQR
+   GET_METHOD_ID(env, android_app->readClipboardBitmap, class,
+         "readClipboardBitmap", "()Landroid/graphics/Bitmap;");
+   GET_METHOD_ID(env, android_app->copyQrBitmap, class,
+         "copyQrBitmap", "(Landroid/graphics/Bitmap;)[I");
+   GET_METHOD_ID(env, android_app->recycleQrBitmap, class,
+         "recycleQrBitmap", "(Landroid/graphics/Bitmap;)V");
+   GET_METHOD_ID(env, android_app->readClipboardPng, class,
+         "readClipboardPng", "()Ljava/nio/ByteBuffer;");
+   GET_METHOD_ID(env, android_app->writeQrString, class,
+         "writeQrString", "(Ljava/lang/String;)V");
+   GET_METHOD_ID(env, android_app->readQrString, class,
+         "readQrString", "()Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->acquireQrBuffer, class,
+         "acquireQrBuffer", "(I)Ljava/nio/ByteBuffer;");
+   GET_METHOD_ID(env, android_app->copyQrPng, class,
+         "copyQrPng", "(Ljava/nio/ByteBuffer;)Z");
+   if (android_app->activity->sdkVersion >= 24)
+   {
+      GET_METHOD_ID(env, android_app->startQrDrag, class,
+            "startQrDrag", "(Ljava/nio/ByteBuffer;Ljava/lang/String;)V");
+   }
+#endif
    GET_METHOD_ID(env, android_app->getLaunchPaths, class,
          "getLaunchPaths", "(Landroid/content/Intent;)[Ljava/lang/String;");
    GET_METHOD_ID(env, android_app->getControllerIme, class,
          "getControllerIme", "(Landroid/content/Intent;)Ljava/lang/String;");
    GET_METHOD_ID(env, android_app->getAudioDefaults, class,
          "getAudioDefaults", "(Landroid/content/Intent;II)J");
+   GET_METHOD_ID(env, android_app->getAudioInputs, class,
+         "getAudioInputs", "()[Ljava/lang/Object;");
+   GET_METHOD_ID(env, android_app->ensureMicrophonePermission, class,
+         "ensureMicrophonePermission", "()Z");
    GET_METHOD_ID(env, android_app->getAudioOutputs, class,
          "getAudioOutputs", "()[Ljava/lang/Object;");
    GET_METHOD_ID(env, android_app->getAudioOutputInfo, class,
@@ -4045,40 +4121,27 @@ static int frontend_unix_parse_drive_list(void *data, bool load_content)
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
 #else
-   char base_path[PATH_MAX] = {0};
-   char udisks_media_path[PATH_MAX] = {0};
+   /* The menu copies each path, so one buffer serves them all */
+   char path[PATH_MAX_LENGTH];
    const char *home         = getenv("HOME");
    const char *user         = getenv("USER");
-
-#if defined(DINGUX)
-   dingux_get_base_path(base_path, sizeof(base_path));
-#else
+#if !defined(DINGUX)
    const char *xdg          = getenv("XDG_CONFIG_HOME");
-
-   if (xdg)
-   {
-      size_t _len = strlcpy(base_path, xdg, sizeof(base_path));
-      strlcpy_lit(base_path + _len, "/retroarch", sizeof(base_path) - _len);
-   }
-   else if (home)
-   {
-      size_t _len = strlcpy(base_path, home, sizeof(base_path));
-      strlcpy_lit(base_path + _len, "/.config/retroarch", sizeof(base_path) - _len);
-   }
 #endif
 
-   {
-      size_t _len = strlcpy_lit(udisks_media_path, "/run/media", sizeof(udisks_media_path));
-      if (user)
-      {
-         _len += strlcpy_lit(udisks_media_path + _len, "/", sizeof(udisks_media_path) - _len);
-         strlcpy(udisks_media_path + _len, user, sizeof(udisks_media_path) - _len);
-      }
-   }
+   path[0] = '\0';
+#if defined(DINGUX)
+   dingux_get_base_path(path, sizeof(path));
+#else
+   if (xdg && *xdg)
+      fill_pathname_join(path, xdg, "retroarch", sizeof(path));
+   else if (home && *home)
+      fill_pathname_join(path, home, ".config/retroarch", sizeof(path));
+#endif
 
-   if (*base_path)
+   if (*path)
    {
-      menu_entries_append(list, base_path,
+      menu_entries_append(list, path,
             MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR_STR,
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
@@ -4090,9 +4153,13 @@ static int frontend_unix_parse_drive_list(void *data, bool load_content)
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
    }
-   if (path_is_directory(udisks_media_path))
+   if (user && *user)
+      fill_pathname_join(path, "/run/media", user, sizeof(path));
+   else
+      strlcpy_lit(path, "/run/media", sizeof(path));
+   if (path_is_directory(path))
    {
-      menu_entries_append(list, udisks_media_path,
+      menu_entries_append(list, path,
             MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR_STR,
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
@@ -4958,6 +5025,362 @@ char *frontend_clipboard_get_file(void)
 {
    struct android_app *app = g_android;
    return app ? android_clipboard_string(app, app->readClipboardFile, NULL, 0) : NULL;
+}
+
+#ifdef HAVE_CLIPBOARD_PNG_VISIT
+static bool android_visit_png(JNIEnv *env, jobject source, jmethodID read_png,
+      bool (*visit)(const void *, size_t))
+{
+   jobject buffer = (*env)->CallObjectMethod(env, source, read_png);
+   if ((*env)->ExceptionCheck(env))
+      (*env)->ExceptionClear(env);
+   else if (buffer)
+   {
+      jlong size = (*env)->GetDirectBufferCapacity(env, buffer);
+      const void *bytes = (*env)->GetDirectBufferAddress(env, buffer);
+      bool ok = bytes && size > 0 && size <= 65536 &&
+            visit(bytes, (size_t)size);
+      (*env)->DeleteLocalRef(env, buffer);
+      return ok;
+   }
+   return false;
+}
+
+#include <android/bitmap.h>
+#include <formats/rqr.h>
+
+/* A locked bitmap is valid only for the synchronous scan. Always unlock
+ * before recycling it or completing the menu loan. */
+static bool android_visit_bitmap(JNIEnv *env, jobject source, jmethodID read,
+      bool (*scan)(const rqr_image_t *), bool *result)
+{
+   struct android_app *app = g_android;
+   AndroidBitmapInfo info;
+   rqr_image_t image;
+   jobject bitmap;
+   void *pixels = NULL;
+   if (!app || !read || !app->recycleQrBitmap)
+      return false;
+   bitmap = (*env)->CallObjectMethod(env, source, read);
+   JNI_EXCEPTION(env);
+   if (!bitmap)
+      return false;
+   *result = false;
+   if (AndroidBitmap_getInfo(env, bitmap, &info) == 0 &&
+         info.width && info.height &&
+         (uint64_t)info.width * info.height <= CLIPBOARD_MAX_PIXELS &&
+         info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
+         info.stride >= info.width * 4 && info.height <= SIZE_MAX / info.stride &&
+         AndroidBitmap_lockPixels(env, bitmap, &pixels) == 0)
+   {
+      image.pixels = (const uint8_t*)pixels;
+      image.width  = info.width;
+      image.height = info.height;
+      image.pitch  = info.stride;
+      image.size   = image.pitch * image.height;
+      image.format = RQR_RGBA32;
+      *result = pixels && scan(&image);
+      AndroidBitmap_unlockPixels(env, bitmap);
+   }
+   else if (app->copyQrBitmap)
+   {
+      jintArray array;
+      JNI_EXCEPTION(env);
+      array = (jintArray)(*env)->CallObjectMethod(env, app->activity->clazz,
+            app->copyQrBitmap, bitmap);
+      JNI_EXCEPTION(env);
+      if (array)
+      {
+         jsize n = (*env)->GetArrayLength(env, array);
+         jint *p = n > 2 && (unsigned)(n-2) <= CLIPBOARD_MAX_PIXELS
+               ? (*env)->GetIntArrayElements(env, array, NULL) : NULL;
+         if (p)
+         {
+            if (p[0] > 0 && p[1] > 0 && (uint64_t)p[0]*p[1] == (uint64_t)(n-2))
+            {
+               image.pixels = (const uint8_t*)(p+2);
+               image.width  = p[0];
+               image.height = p[1];
+               image.pitch  = image.width * 4;
+               image.size   = image.pitch * image.height;
+               image.format = RQR_BGRA32;
+               *result = scan(&image);
+            }
+            (*env)->ReleaseIntArrayElements(env, array, p, JNI_ABORT);
+         }
+         (*env)->DeleteLocalRef(env, array);
+      }
+   }
+   JNI_EXCEPTION(env);
+   (*env)->CallVoidMethod(env, app->activity->clazz, app->recycleQrBitmap, bitmap);
+   JNI_EXCEPTION(env);
+   (*env)->DeleteLocalRef(env, bitmap);
+   return true;
+}
+
+bool frontend_clipboard_visit_qr(bool (*png)(const void *, size_t),
+      bool (*scan)(const rqr_image_t *), bool *result)
+{
+   struct android_app *app = g_android;
+   JNIEnv *env;
+   if (!app || !app->activity || !(env = jni_thread_getenv()))
+      return false;
+   if (app->readClipboardPng &&
+         android_visit_png(env, app->activity->clazz, app->readClipboardPng, png))
+   {
+      *result = true;
+      return true;
+   }
+   return android_visit_bitmap(env, app->activity->clazz,
+         app->readClipboardBitmap, scan, result);
+}
+#endif
+
+#if defined(HAVE_MENU) && defined(HAVE_RQR)
+#include "../../menu/menu_qr.h"
+#include <encodings/utf.h>
+
+/* Allow one terminator beyond the largest byte-mode payload. Only
+ * count first when the worst-case UTF-8 expansion would not fit. */
+#define ANDROID_QR_MAX_BYTES 2953
+static size_t android_qr_utf8(JNIEnv *env, jstring text,
+      uint8_t *dst, size_t capacity)
+{
+   jsize units = (*env)->GetStringLength(env, text);
+   const jchar *chars;
+   size_t len = 0;
+   if (units <= 0 || units > ANDROID_QR_MAX_BYTES || !capacity)
+      return 0;
+   chars = (*env)->GetStringChars(env, text, NULL);
+   if (!chars)
+   {
+      JNI_EXCEPTION(env);
+      return 0;
+   }
+   if (((size_t)units * 3 >= capacity &&
+         (!utf16_conv_utf8(NULL, &len, chars, units) || len >= capacity)) ||
+         !utf16_conv_utf8(dst, &len, chars, units) ||
+         len > ANDROID_QR_MAX_BYTES || memchr(dst, 0, len))
+      len = 0;
+   (*env)->ReleaseStringChars(env, text, chars);
+   dst[len] = 0;
+   return len;
+}
+
+size_t frontend_clipboard_read_utf8_into(uint8_t *dst, size_t capacity)
+{
+   struct android_app *app = g_android;
+   JNIEnv *env;
+   jstring text;
+   size_t len;
+   if (!app || !app->activity || !app->readQrString || !dst ||
+         !(env = jni_thread_getenv()))
+      return 0;
+   text = (jstring)(*env)->CallObjectMethod(env, app->activity->clazz,
+         app->readQrString);
+   JNI_EXCEPTION(env);
+   if (!text)
+      return 0;
+   len = android_qr_utf8(env, text, dst, capacity);
+   (*env)->DeleteLocalRef(env, text);
+   return len;
+}
+
+/* NewString snapshots the borrowed units before the session loan ends. */
+bool frontend_clipboard_copy_qr_text(const uint16_t *text, size_t units)
+{
+   struct android_app *app = g_android;
+   JNIEnv *env;
+   jstring value;
+   if (!units || !app || !app->activity || !app->writeQrString ||
+         !(env = jni_thread_getenv()))
+      return false;
+   value = (*env)->NewString(env, text, (jsize)units);
+   if (value)
+   {
+      (*env)->CallVoidMethod(env, app->activity->clazz, app->writeQrString, value);
+      (*env)->DeleteLocalRef(env, value);
+   }
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   return value != NULL;
+}
+
+/* Only the immutable payload crosses to the UI thread. The grid loan ends
+ * before posting the drag, even if Android dispatches it synchronously. */
+void *android_qr_payload(const menu_qr_export_t *view)
+{
+   JNIEnv *env = jni_thread_getenv();
+   unsigned size;
+   struct android_app *app = g_android;
+   jobject buffer;
+   uint8_t *dst;
+   if (!env)
+      return NULL;
+   if (view->text)
+      return view->units ? (*env)->NewString(env, view->wide, (jsize)view->units) : NULL;
+   size = menu_qr_png_write(NULL, 0, view->grid);
+   if (!size || !app || !app->acquireQrBuffer)
+      return NULL;
+   buffer = (*env)->CallObjectMethod(env, app->activity->clazz,
+         app->acquireQrBuffer, (jint)size);
+   if ((*env)->ExceptionCheck(env) || !buffer)
+      return NULL;
+   if ((*env)->GetDirectBufferCapacity(env, buffer) < (jlong)size)
+   {
+      (*env)->DeleteLocalRef(env, buffer);
+      return NULL;
+   }
+   dst = (uint8_t*)(*env)->GetDirectBufferAddress(env, buffer);
+   if (dst && !menu_qr_png_write(dst, size, view->grid))
+      dst = NULL;
+   if (!dst)
+      (*env)->DeleteLocalRef(env, buffer);
+   return dst ? buffer : NULL;
+}
+
+bool frontend_clipboard_copy_qr(const struct rqr_grid *grid)
+{
+   struct android_app *app = g_android;
+   menu_qr_export_t view = {0};
+   jobject buffer;
+   JNIEnv *env;
+   jboolean ok;
+   if (!app || !app->activity || !app->copyQrPng || !(env = jni_thread_getenv()))
+      return false;
+   view.grid = grid;
+   buffer = (jobject)android_qr_payload(&view);
+   if (!buffer)
+   {
+      JNI_EXCEPTION(env);
+      return false;
+   }
+   ok = (*env)->CallBooleanMethod(env, app->activity->clazz, app->copyQrPng, buffer);
+   (*env)->DeleteLocalRef(env, buffer);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   return ok != JNI_FALSE;
+}
+
+/* Keep the Java item (including its temporary URI grant) alive while
+ * pending. Provider reads only happen on the consuming menu thread. */
+struct android_qr_drop
+{
+   struct menu_file_drop drop;
+   retro_atomic_int_t busy;
+   jobject item;
+   jmethodID png, image, release;
+   size_t length;
+   uint8_t bytes[ANDROID_QR_MAX_BYTES + 1];
+};
+
+static void android_qr_release(struct menu_file_drop *drop)
+{
+   struct android_qr_drop *slot = (struct android_qr_drop*)drop;
+   JNIEnv *env;
+   if (drop->text)
+      memset(slot->bytes, 0, slot->length);
+   else if ((env = jni_thread_getenv()) != NULL)
+   {
+      (*env)->CallVoidMethod(env, slot->item, slot->release);
+      JNI_EXCEPTION(env);
+      (*env)->DeleteGlobalRef(env, slot->item);
+   }
+   slot->item = NULL;
+   retro_atomic_store_release_int(&slot->busy, 0);
+}
+
+static void android_qr_consume(const struct menu_file_drop *drop)
+{
+   const struct android_qr_drop *slot = (const struct android_qr_drop*)drop;
+   JNIEnv *env;
+   if (drop->text)
+   {
+      menu_qr_text((const char*)slot->bytes, slot->length);
+      return;
+   }
+   if ((env = jni_thread_getenv()) != NULL)
+   {
+      bool ok;
+      if (android_visit_png(env, slot->item, slot->png, menu_qr_try_png_drop))
+         return;
+      if (android_visit_bitmap(env, slot->item, slot->image, menu_qr_scan_drop, &ok))
+      {
+         menu_qr_finish_drop(ok);
+         return;
+      }
+   }
+   menu_qr_image(NULL, 0, 0);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_queueQrDrop(
+      JNIEnv *env, jobject activity, jstring text, jobject image)
+{
+   static struct android_qr_drop slots[3];
+   unsigned i;
+   (void)activity;
+   if (!menu_qr_active() || menu_driver_accepts_drop_text() ||
+         (!text == !image))
+      return JNI_FALSE;
+   for (i = 0; i < 3; i++)
+   {
+      struct android_qr_drop *slot = &slots[i];
+      if (!retro_atomic_cas_int(&slot->busy, 0, 1))
+         continue;
+      if (image)
+      {
+         jclass cls = (*env)->GetObjectClass(env, image);
+         if (!cls)
+            goto fail;
+         GET_METHOD_ID(env, slot->png, cls, "png", "()Ljava/nio/ByteBuffer;");
+         GET_METHOD_ID(env, slot->image, cls, "image", "()Landroid/graphics/Bitmap;");
+         GET_METHOD_ID(env, slot->release, cls, "release", "()V");
+         (*env)->DeleteLocalRef(env, cls);
+         if (!slot->png || !slot->image || !slot->release)
+            goto fail;
+         slot->item = (*env)->NewGlobalRef(env, image);
+         if (!slot->item)
+            goto fail;
+      }
+      else
+      {
+         slot->length = android_qr_utf8(env, text, slot->bytes, sizeof(slot->bytes));
+         if (!slot->length)
+            goto fail;
+      }
+      slot->drop.count = 1;
+      slot->drop.qr = true;
+      slot->drop.text = text != NULL;
+      slot->drop.consume_qr = android_qr_consume;
+      slot->drop.release = android_qr_release;
+      return menu_driver_drop_files(&slot->drop) ? JNI_TRUE : JNI_FALSE;
+fail:
+      JNI_EXCEPTION(env);
+      retro_atomic_store_release_int(&slot->busy, 0);
+      return JNI_FALSE;
+   }
+   return JNI_FALSE;
+}
+#endif
+
+JNIEXPORT jboolean JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_qrDropActive(
+      JNIEnv *env, jobject activity, jboolean require_session)
+{
+   (void)env;
+   (void)activity;
+#if defined(HAVE_MENU) && defined(HAVE_RQR)
+   return (!require_session || (menu_qr_active() && !menu_driver_accepts_drop_text()))
+         ? JNI_TRUE : JNI_FALSE;
+#else
+   (void)require_session;
+   return JNI_FALSE;
+#endif
 }
 
 bool frontend_clipboard_get_image(struct clipboard_image *image)

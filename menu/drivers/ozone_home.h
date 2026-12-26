@@ -1,0 +1,2145 @@
+/* Included by ozone.c. The launcher owns no playlist or navigation stack. */
+static const struct
+{
+   unsigned shape;
+   enum msg_hash_enums label;
+   unsigned color;
+} ozone_home_style[OZ_HOME_COUNT] = {
+   { OZONE_TAB_TEXTURE_MAIN_MENU, MENU_ENUM_LABEL_VALUE_HISTORY_TAB, 0x6886DB },
+   { OZONE_SHAPE_PLAY, MENU_ENUM_LABEL_VALUE_RESUME_CONTENT, 0x21AA91 },
+   { OZONE_SHAPE_FOLDER, MENU_ENUM_LABEL_VALUE_LOAD_CONTENT_LIST, 0x368DE8 },
+   { OZONE_TAB_TEXTURE_CONTENTLESS_CORES, MENU_ENUM_LABEL_VALUE_CORE_LIST, 0x765BDC },
+   { OZONE_TAB_TEXTURE_SCAN_CONTENT, MENU_ENUM_LABEL_VALUE_ADD_TAB, 0x28A98B },
+   { OZONE_SHAPE_PLAYLIST, MENU_ENUM_LABEL_VALUE_PLAYLISTS_TAB, 0xEE8C36 },
+   { OZONE_TAB_TEXTURE_FAVORITES, MENU_ENUM_LABEL_VALUE_FAVORITES_TAB, 0xE2A220 },
+   { OZONE_TAB_TEXTURE_HISTORY, MENU_ENUM_LABEL_VALUE_HISTORY_TAB, 0x348FAC },
+#ifdef HAVE_NETWORKING
+   { OZONE_TAB_TEXTURE_NETWORK, MENU_ENUM_LABEL_VALUE_NETPLAY_TAB, 0x9766E4 },
+#else
+   { 0, MSG_UNKNOWN, 0 },
+#endif
+   { OZONE_SHAPE_RELOAD, MENU_ENUM_LABEL_VALUE_ONLINE_UPDATER, 0x30AE79 },
+   { OZONE_TAB_TEXTURE_SETTINGS, MENU_ENUM_LABEL_VALUE_SETTINGS_TAB, 0x8693A6 },
+   { OZONE_SHAPE_SHUTDOWN, MENU_ENUM_LABEL_VALUE_QUIT_RETROARCH, 0xED5860 },
+   { OZONE_TAB_TEXTURE_MAIN_MENU, MENU_ENUM_LABEL_VALUE_MAIN_MENU, 0x5395BA },
+   { OZONE_SHAPE_HOME_CIRCLE, MSG_UNKNOWN, 0 },
+   { OZONE_SHAPE_HOUSE, MENU_ENUM_LABEL_VALUE_OZONE_LAYOUT_HOME, 0 },
+   { OZONE_SHAPE_GRID_BUTTON, MENU_ENUM_LABEL_VALUE_OZONE_SHOW_MORE, 0 },
+   { OZONE_SHAPE_PLAYLIST, MENU_ENUM_LABEL_VALUE_PLAYLISTS_TAB, 0x368DE8 },
+   { OZONE_SHAPE_CARD, MSG_UNKNOWN, 0 },
+   { OZONE_SHAPE_GRID_FILTER, MENU_ENUM_LABEL_VALUE_FILTER, 0 },
+   { OZONE_SHAPE_GRID_SORT, MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SORT, 0 }
+};
+
+/* The owning slot alone uploads and frees the mask. */
+static unsigned ozone_home_icon_slot(unsigned id)
+{
+   if (id == OZ_HOME_MENU)
+      return OZ_HOME_RECENT;
+   if (id == OZ_HOME_COLLECTION)
+      return OZ_HOME_LIBRARY;
+   return id;
+}
+
+/* Small, reusable pixel landscapes for titles with no local art.
+ * A white coverage map lets the renderer vary ink per game. */
+static void ozone_home_scenes(ozone_home_t *h, bool rgba, uint32_t *scratch,
+      menu_icon_batch_t *batch)
+{
+   struct texture_image image = {0};
+   unsigned scene;
+   if (!batch && !scratch)
+      return;
+   for (scene = 0; scene < ARRAY_SIZE(h->scenes); scene++)
+   {
+      int x, y;
+      uint32_t *pixels = menu_icon_batch_pixels(batch, scratch);
+      unsigned seed = 43 + 37 * scene;
+      for (y = 0; y < 128; y++)
+         for (x = 0; x < 128; x++)
+         {
+            int dx = x - (scene & 1 ? 83 : 45);
+            int dy = y - 41;
+            int ridge = 52 + abs((x + 11 * (int)scene) % 52 - 26) / 2;
+            int near_y = 63 + abs((x + 19 * (int)scene) % 64 - 32) / 3;
+            unsigned a = 0;
+            seed = seed * 1664525u + 1013904223u;
+            if (y < 82)
+            {
+               a = 10 + y;
+               if ((seed >> 24) < 3 && y < 48)
+                  a = 205;
+               if (dx * dx + dy * dy < 420 && (dy < 0 || dy % 5 < 3))
+                  a = 255;
+               if (scene & 2)
+                  ridge = 46 + (int)((37u * (x / 8 + scene)) % 21);
+               if (y >= ridge)
+                  a = scene & 2 && x % 4 == 1 && y % 5 < 2 ? 150 : 38;
+               if (y >= near_y)
+                  a = 12;
+               if (y > 73 && y % 3 && abs(dx) < 9 + (int)(seed >> 27))
+                  a = 125;
+            }
+            pixels[y * 128 + x] = (a << 24) | 0xffffffu;
+         }
+      image.width = image.height = 128;
+      image.pixels = pixels;
+      image.supports_rgba = rgba;
+      menu_icon_batch_submit(batch,
+            gfx_surface_still(&h->scenes[scene], TEXTURE_FILTER_NEAREST),
+            &image, menu_icon_limit(0));
+   }
+}
+
+
+static int ozone_home_tab(const ozone_handle_t *ozone, unsigned tab)
+{
+   unsigned i;
+   for (i = 0; i <= ozone->system_tab_end; i++)
+      if (ozone->tabs[i] == tab)
+         return (int)i;
+   return -1;
+}
+
+static int ozone_home_row(const menu_rows_t *rows, enum msg_hash_enums id)
+{
+   size_t i;
+   for (i = 0; rows && i < rows->size; i++)
+   {
+      const menu_file_list_cbs_t *cbs =
+            (const menu_file_list_cbs_t*)rows->list[i].actiondata;
+      if (cbs && cbs->enum_idx == id)
+         return (int)i;
+   }
+   return -1;
+}
+
+static void ozone_home_add(ozone_home_t *h, bool lower, enum ozone_home_id id,
+      int index, const char *label)
+{
+   ozone_home_item_t *item;
+   if (index < 0 || (lower ? h->shortcuts >= ARRAY_SIZE(h->dock)
+                           : h->count >= ARRAY_SIZE(h->tiles)))
+      return;
+   item = lower ? &h->dock[h->shortcuts++] : &h->tiles[h->count++];
+   item->id = id;
+   item->index = (unsigned)index;
+   item->seed = 0;
+   if (label)
+   {
+      const unsigned char *ch = (const unsigned char*)label;
+      while (*ch)
+         item->seed = 33 * item->seed + *ch++;
+   }
+   strlcpy(item->label, string_is_empty(label)
+         ? msg_hash_to_str(ozone_home_style[id].label) : label, sizeof(item->label));
+}
+
+static void ozone_home_clear_covers(ozone_home_t *h)
+{
+   unsigned i;
+   if (!h->covers)
+      return;
+   gfx_thumbnail_cancel_pending_requests();
+   for (i = 0; i < OZONE_HOME_PAGE; i++)
+      gfx_thumbnail_reset(&h->covers[i]);
+   free(h->covers);
+   h->covers = NULL;
+}
+
+/* One resumable reader, one metadata view, and an exclusive end offset
+ * per source (History first). No library scan runs on the carousel. */
+typedef struct ozone_home_catalog
+{
+   playlist_t *view, *source;
+   playlist_parse_t *reader;
+   playlist_dedup_t *seen;
+   unsigned *ends;
+   unsigned tab, tabs;
+   size_t next;
+   bool done;
+} ozone_home_catalog_t;
+
+static void ozone_home_catalog_stop(ozone_home_catalog_t *c)
+{
+   playlist_parse_abort(c->reader);
+   playlist_free(c->source);
+   playlist_dedup_free(c->seen);
+   c->reader = NULL;
+   c->source = NULL;
+   c->seen = NULL;
+   c->done = true;
+}
+
+static void ozone_home_clear_view(ozone_home_t *h)
+{
+   ozone_home_catalog_t *c = h->catalog;
+   ozone_home_clear_covers(h);
+   free(h->browser.order);
+   free(h->browser.choices);
+   memset(&h->browser, 0, sizeof(h->browser));
+   if (c)
+   {
+      ozone_home_catalog_stop(c);
+      playlist_free(c->view);
+      free(c->ends);
+      free(c);
+      h->catalog = NULL;
+   }
+}
+
+/* The parent owns the mixed catalog and its filter/sort indexes while
+ * the child reads just one playlist, including games also in History. */
+static void ozone_home_leave_collection(ozone_home_t *h)
+{
+   ozone_home_clear_view(h);
+   h->browser = h->parent;
+   h->catalog = h->parent_catalog;
+   memset(&h->parent, 0, sizeof(h->parent));
+   h->parent_catalog = NULL;
+   h->page_start = h->collection - 1;
+   h->collection = h->tile = 0;
+   h->active = false;
+}
+
+static void ozone_home_clear(ozone_home_t *h)
+{
+   h->dock_press_time = 0;
+   if (h->collection)
+      ozone_home_leave_collection(h);
+   ozone_home_clear_view(h);
+}
+
+static bool ozone_catalog_budget(void *data)
+{
+   return cpu_features_get_time_usec() < *(retro_time_t*)data;
+}
+
+static playlist_t *ozone_home_catalog_step(ozone_handle_t *ozone,
+      const settings_t *settings, playlist_t *history)
+{
+   ozone_home_t *h = &ozone->home;
+   ozone_home_catalog_t *c = h->catalog;
+   retro_time_t deadline;
+   if (!c)
+   {
+      if (!ozone->horizontal_list.size)
+         return history;
+      c = (ozone_home_catalog_t*)calloc(1, sizeof(*c));
+      if (!c)
+         return history;
+      h->catalog = c;
+      c->tab = h->collection;
+      c->tabs = h->collection ? h->collection : (unsigned)ozone->horizontal_list.size;
+      c->ends = (unsigned*)calloc(c->tabs + 1, sizeof(*c->ends));
+      c->view = playlist_view_new();
+      if (!h->collection)
+         c->seen = playlist_dedup_init();
+      if (!c->ends || !c->view || (!h->collection && !c->seen))
+      {
+         ozone_home_catalog_stop(c);
+         playlist_free(c->view);
+         c->view = NULL;
+      }
+   }
+   if (c->done)
+      return c->view ? c->view : history;
+   deadline = cpu_features_get_time_usec() + 1500;
+   do
+   {
+      const char *name = NULL;
+      playlist_t *source = history;
+      if (c->tab)
+      {
+         if (c->tab > ozone->horizontal_list.size)
+            goto finish;
+         name = ozone->horizontal_list.list[c->tab - 1].path;
+         if (!c->source && !string_is_empty(name)
+               && string_is_equal_noncase(path_get_extension(name), "lpl"))
+         {
+            if (!c->reader)
+            {
+               playlist_config_t cfg = {0};
+               cfg.capacity = COLLECTION_SIZE;
+               cfg.old_format = settings->bools.playlist_use_old_format;
+               cfg.compress = settings->bools.playlist_compression;
+               cfg.fuzzy_archive_match = settings->bools.playlist_fuzzy_archive_match;
+               playlist_config_set_base_content_directory(&cfg,
+                     settings->bools.playlist_portable_paths
+                     ? settings->paths.directory_menu_content : NULL);
+               fill_pathname_join(cfg.path, settings->paths.directory_playlist,
+                     name, sizeof(cfg.path));
+               c->reader = playlist_parse_begin(&cfg);
+            }
+            if (c->reader)
+            {
+               if (!playlist_parse_step(c->reader, ozone_catalog_budget, &deadline))
+                  return c->view;
+               c->source = playlist_parse_end(c->reader);
+               c->reader = NULL;
+            }
+         }
+         source = c->source;
+      }
+      while (c->next < playlist_size(source))
+      {
+         const struct playlist_entry *e = NULL;
+         bool duplicate;
+         playlist_get_index(source, c->next++, &e);
+         duplicate = !e || string_is_empty(e->path)
+               || (!h->collection && playlist_dedup_check_add(c->seen, c->view, e->path, true));
+         /* Preserve native History indexes, including duplicate paths. */
+         if (e && (!duplicate || !c->tab))
+         {
+            struct playlist_entry copy = *e;
+            if (string_is_empty(e->core_path) || string_is_equal(e->core_path, "DETECT"))
+            {
+               copy.core_path = (char*)playlist_get_default_core_path(source);
+               copy.core_name = (char*)playlist_get_default_core_name(source);
+            }
+            if (!playlist_view_append(c->view, &copy, name))
+               goto finish;
+         }
+         c->ends[c->tab] = (unsigned)playlist_size(c->view);
+         if (!(c->next % 32) && !ozone_catalog_budget(&deadline))
+            return c->view;
+      }
+      c->ends[c->tab] = (unsigned)playlist_size(c->view);
+      playlist_free(c->source);
+      c->source = NULL;
+      c->next = 0;
+      if (++c->tab > c->tabs)
+         goto finish;
+   } while (ozone_catalog_budget(&deadline));
+   return c->view;
+finish:
+   ozone_home_catalog_stop(c);
+   return c->view;
+}
+
+static bool ozone_home_root(const ozone_handle_t *ozone)
+{
+   return ozone->depth == 1 && !ozone->categories_selection_ptr
+         && !(ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR)
+         && !menu_entries_search_get_terms() && !menu_settings_search_active();
+}
+
+/* Only explicit Home controls may switch out of the classic list. */
+static bool ozone_home_link_visible(const ozone_handle_t *ozone)
+{
+   return !config_get_ptr()->uints.menu_ozone_main_menu_layout
+         && ozone->depth == 1 && !ozone->more_open
+         && ((ozone->home.classic && !ozone->categories_selection_ptr)
+            || (!ozone->show_sidebar && ozone->categories_selection_ptr)
+            || (ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR))
+         && !(ozone->flags2 & (OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS
+               | OZONE_FLAG2_WANT_FULLSCREEN_THUMBNAILS))
+         && !menu_entries_search_get_terms() && !menu_settings_search_active();
+}
+
+static bool ozone_home_start_available(const ozone_handle_t *ozone)
+{
+   return !ozone->categories_selection_ptr
+         && (ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR)
+         && ozone_home_link_visible(ozone);
+}
+
+static void ozone_home_return(ozone_handle_t *ozone)
+{
+   ozone->home.classic = false;
+   if (ozone->categories_selection_ptr)
+      ozone_sidebar_goto(ozone, 0);
+   ozone->flags &= ~OZONE_FLAG_CURSOR_IN_SIDEBAR;
+}
+
+static void ozone_home_build(ozone_handle_t *ozone, const menu_rows_t *rows,
+      const settings_t *settings)
+{
+   ozone_home_t *h = &ozone->home;
+   int load = ozone_home_row(rows, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+   int library = ozone_home_row(rows, MENU_ENUM_LABEL_PLAYLISTS_TAB);
+   int history = ozone_home_tab(ozone, OZONE_SYSTEM_TAB_HISTORY);
+   playlist_t *pl = history >= 0 && settings->bools.history_list_enable
+         ? g_defaults.content_history : NULL;
+   size_t i, n = pl ? MIN(playlist_size(pl), OZONE_HOME_RECENT) : 0;
+   const char *active = runloop_content_loaded() ? path_get(RARCH_PATH_CONTENT) : NULL;
+   h->count = h->shortcuts = 0;
+   h->press = -1;
+   h->pointer_pos = ozone->pointer.pos;
+   if (!string_is_empty(active) && settings->bools.quick_menu_show_resume_content)
+      ozone_home_add(h, false, OZ_HOME_RESUME,
+            ozone_home_row(rows, MENU_ENUM_LABEL_CONTENT_SETTINGS), path_basename(active));
+   for (i = 0; i < n; i++)
+   {
+      const struct playlist_entry *e = NULL;
+      playlist_get_index(pl, i, &e);
+      if (!e || string_is_empty(e->path))
+         continue;
+      if (h->count && h->tiles[0].id == OZ_HOME_RESUME && string_is_equal(active, e->path))
+         continue;
+      ozone_home_add(h, false, OZ_HOME_RECENT, (int)i,
+            string_is_empty(e->label) ? path_basename(e->path) : e->label);
+   }
+   if (!h->count)
+   {
+      ozone_home_add(h, false, OZ_HOME_LOAD, load, NULL);
+      ozone_home_add(h, false, OZ_HOME_CORE, ozone_home_row(rows, MENU_ENUM_LABEL_CORE_LIST), NULL);
+      ozone_home_add(h, false, OZ_HOME_IMPORT, ozone_home_tab(ozone, OZONE_SYSTEM_TAB_ADD), NULL);
+   }
+   else
+      ozone_home_add(h, true, OZ_HOME_LOAD, load, NULL);
+   if (n || ozone->horizontal_list.size)
+      ozone_home_add(h, false, OZ_HOME_GRID, 0, NULL);
+   else
+      ozone_home_add(h, false, OZ_HOME_LIBRARY, library, NULL);
+   if (!h->count)
+      ozone_home_add(h, false, OZ_HOME_MENU, 0, NULL);
+   if (n)
+      ozone_home_add(h, true, OZ_HOME_LIBRARY, library, NULL);
+   else
+      ozone_home_add(h, true, OZ_HOME_HISTORY, history, NULL);
+   ozone_home_add(h, true, OZ_HOME_FAVORITES, ozone_home_tab(ozone, OZONE_SYSTEM_TAB_FAVORITES), NULL);
+#ifdef HAVE_NETWORKING
+   ozone_home_add(h, true, OZ_HOME_NETPLAY, ozone_home_tab(ozone, OZONE_SYSTEM_TAB_NETPLAY), NULL);
+#endif
+   ozone_home_add(h, true, OZ_HOME_UPDATE, ozone_home_row(rows, MENU_ENUM_LABEL_ONLINE_UPDATER), NULL);
+   ozone_home_add(h, true, OZ_HOME_SETTINGS, ozone_home_tab(ozone, OZONE_SYSTEM_TAB_SETTINGS), NULL);
+   ozone_home_add(h, true, OZ_HOME_MENU, 0, NULL);
+   ozone_home_add(h, true, OZ_HOME_QUIT, ozone_home_row(rows, MENU_ENUM_LABEL_QUIT_RETROARCH), NULL);
+   h->tile = MIN(h->tile, h->count - 1);
+   h->button = MIN(h->button, h->shortcuts - 1);
+   h->last_time = 0;
+}
+
+static void ozone_home_move(ozone_home_t *h, int delta, bool wrap);
+#include "ozone_grid.h"
+
+/* Interpolate the cell pitch independently of the number of whole
+ * cells that fit. Keep the slider stationary throughout a drag. */
+static void ozone_home_grid_layout(ozone_handle_t *ozone, unsigned dims)
+{
+   static const unsigned wide[][2] = {{10,5}, {8,4}, {6,3}, {4,2}};
+   static const unsigned standard[][2] = {{9,6}, {7,4}, {5,3}, {4,2}};
+   static const unsigned portrait[][2] = {{5,10}, {4,8}, {3,6}, {2,4}};
+   ozone_home_t *h = &ozone->home;
+   ozone_grid_t *b = &h->browser;
+   int w = VIDEO_SCALE_W(dims), height = VIDEO_SCALE_H(dims);
+   int start = ozone->dimensions.header_height;
+   int body = height - start - ozone->dimensions.footer_height;
+   int gap = MAX(4, MIN(w, body) / 42);
+   const unsigned (*layout)[2] = w < height ? portrait :
+         w * 2 >= height * 3 ? wide : standard;
+   retro_time_t now = menu_driver_get_current_time();
+   float target = ozone_grid_target();
+   float blend = b->zoom_time && now >= b->zoom_time && !ozone->reduce_motion
+         ? 1.0f - expf(-(now - b->zoom_time) / 55000.0f) : 1.0f;
+   unsigned lo, hi, visible;
+   float t, cols, rows, pitch, left;
+
+   b->zoom_time = now;
+   b->zoom += (target - b->zoom) * blend;
+   if (fabsf(target - b->zoom) < 0.001f)
+      b->zoom = target;
+   lo = (unsigned)b->zoom;
+   hi = MIN(3u, lo + 1);
+   t = b->zoom - lo;
+   cols = layout[lo][0] * (1.0f - t) + layout[hi][0] * t;
+   rows = layout[lo][1] * (1.0f - t) + layout[hi][1] * t;
+
+   b->bottom = height - ozone->dimensions.footer_height;
+   b->tab_w = MAX(1, MIN(w * 2 / 5, start * 4));
+   b->tab_x = w / 2 - b->tab_w;
+   b->tab_y = MAX(start, MIN(height / 10, 44));
+   b->rail = MAX(1, MIN(w / 7, b->tab_y));
+   h->top = b->tab_y + MAX(36, MAX(2 * gap, start * 2 / 3));
+   pitch = MIN((w - b->rail - 4 * gap) / cols,
+         (b->bottom - h->top) / (rows + 0.2f));
+   h->columns = (unsigned)cols;
+   h->pitch = MAX(4, (int)roundf(pitch));
+   gap = MAX(3, h->pitch / 22);
+   h->size = h->pitch - gap;
+   /* Reserve both clipped edges. */
+   visible = MAX(1, (b->bottom - h->top + gap) / h->pitch);
+   h->page_size = h->columns * MIN(visible, OZONE_HOME_PAGE / h->columns - 2);
+   left = (w + b->rail - (int)h->columns * h->pitch + gap) * 0.5f;
+   b->grid_left += (left - b->grid_left) * blend;
+   h->left = (int)roundf(MAX((float)b->rail, MIN(b->grid_left, 2 * left - b->rail)));
+   b->zoom_pad = MAX(1, MIN((h->top - b->tab_y) / 2, w / 20));
+   b->zoom_w = MAX(1, MIN(w / 5, b->zoom_pad * 6));
+   b->zoom_x = (w - b->zoom_w) / 2;
+   b->zoom_y = (h->top + b->tab_y) / 2;
+   b->line = MAX(1, MIN(b->tab_y, body / 8));
+   b->menu_x = MIN(w / 4, (h->left + b->rail) / 2 + b->line / 5);
+   b->menu_w = MAX(1, MIN(w - b->menu_x - gap, b->line * 9));
+   b->menu_y = MAX(start, MIN(h->top, b->bottom - 7 * b->line));
+   h->diameter = h->size / 3;
+}
+
+/* Only the visible page owns tiles and thumbnails. Indexes into the
+ * mixed-source view stay absolute across page and orientation changes. */
+static void ozone_home_grid_page(ozone_handle_t *ozone, playlist_t *pl,
+      const menu_rows_t *rows)
+{
+   ozone_home_t *h = &ozone->home;
+   ozone_grid_t *b = &h->browser;
+   unsigned games = b->order ? b->matches : (unsigned)playlist_size(pl);
+   unsigned i, absolute = h->page_start + h->tile;
+   int library = ozone_home_row(rows, MENU_ENUM_LABEL_PLAYLISTS_TAB);
+   h->total = b->lists ? (unsigned)ozone->horizontal_list.size + (library >= 0) : games;
+   absolute = MIN(absolute, h->total ? h->total - 1 : 0);
+   h->page_start -= h->page_start % h->columns;
+   if (absolute < h->page_start)
+      h->page_start = absolute / h->columns * h->columns;
+   if (absolute >= h->page_start + h->page_size)
+      h->page_start = (absolute / h->columns + 1) * h->columns - h->page_size;
+   h->tile = absolute - h->page_start;
+   h->first = h->count = h->shortcuts = 0;
+   if (h->press != OZ_GRID_ZOOM)
+      h->press = -1;
+   h->lower = false;
+   for (i = h->page_start; i < h->total && h->count < h->page_size + 2 * h->columns; i++)
+   {
+      unsigned idx = i;
+      if (!b->lists)
+      {
+         const struct playlist_entry *e = NULL;
+         if (b->order)
+            idx = b->order[i].index;
+         playlist_get_index(pl, idx, &e);
+         ozone_home_add(h, false, OZ_HOME_RECENT, idx,
+               e && !string_is_empty(e->label) ? e->label :
+               e && !string_is_empty(e->path) ? path_basename(e->path) : NULL);
+      }
+      else if (idx < ozone->horizontal_list.size)
+      {
+         const char *name = ozone->horizontal_list.list[idx].alt;
+         if (string_is_empty(name))
+            name = ozone->horizontal_list.list[idx].path;
+         ozone_home_add(h, false, OZ_HOME_COLLECTION,
+               ozone->system_tab_end + 1 + idx, name);
+      }
+      else
+         ozone_home_add(h, false, OZ_HOME_LIBRARY, library, NULL);
+   }
+}
+
+static void ozone_home_layout(ozone_handle_t *ozone, unsigned dims)
+{
+   ozone_home_t *h = &ozone->home;
+   int w = VIDEO_SCALE_W(dims), height = VIDEO_SCALE_H(dims);
+   int start = ozone->dimensions.header_height;
+   int body = height - start - ozone->dimensions.footer_height;
+   int gap = MAX(4, MIN(w, body) / 42);
+   bool portrait = height > w;
+   unsigned capacity = portrait ? 2 : w > body * 5 / 2 ? 5 : 4;
+   retro_time_t now = menu_driver_get_current_time();
+   float blend = h->last_time && !ozone->reduce_motion
+         ? MIN(1.0f, (now - h->last_time) / 70000.0f) : 1.0f;
+   unsigned focus_index = h->lower ? OZONE_HOME_PAGE + h->button : h->tile;
+   if (h->focus_index != focus_index)
+   {
+      h->focus_index = focus_index;
+      h->focus = 0.0f;
+   }
+   h->focus += (1.0f - h->focus) * blend;
+   h->last_time = now;
+   if (h->grid)
+      return;
+   h->browser.zoom_time = 0;
+   h->columns = MIN(capacity, h->count);
+   h->size = MAX(1, MIN(body * 46 / 100, (w - gap * 4) / (int)h->columns - gap));
+   h->pitch = h->size + gap;
+   h->left = (w - (int)h->columns * h->pitch + gap) / 2;
+   h->top = start + body * (portrait ? 32 : 37) / 100 - h->size / 2;
+   h->dock_columns = portrait && h->shortcuts > 4
+         ? (h->shortcuts + 1) / 2 : h->shortcuts;
+   h->row_step = MAX(1, body / 5);
+   h->step = MAX(1, MIN(body / 6, (w - 2 * gap) / (int)h->dock_columns));
+   h->diameter = h->step * 7 / 10;
+   h->dock_x = (w - (int)h->dock_columns * h->step) / 2;
+   h->dock_y = start + body * (h->shortcuts > h->dock_columns ? 68 : 78) / 100
+         - h->diameter / 2;
+   h->first = MIN(h->first, MIN(h->tile, h->count - h->columns));
+   if (h->tile >= h->first + h->columns)
+      h->first = h->tile + 1 - h->columns;
+   h->scroll += (h->first - h->scroll) * blend;
+   if (fabsf(h->first - h->scroll) < 0.002f)
+      h->scroll = (float)h->first;
+}
+
+static int ozone_home_tile_x(const ozone_home_t *h, unsigned i)
+{
+   if (h->grid)
+      return h->left + (int)(i % h->columns) * h->pitch;
+   return h->left + (int)roundf(((float)i - h->scroll) * h->pitch);
+}
+
+static int ozone_home_button_x(const ozone_home_t *h, unsigned i)
+{
+   unsigned column = i % h->dock_columns;
+   unsigned count = MIN(h->dock_columns, h->shortcuts - i + column);
+   return h->dock_x + (int)(h->dock_columns - count) * h->step / 2
+         + (int)column * h->step;
+}
+
+static int ozone_home_button_y(const ozone_home_t *h, unsigned i)
+{
+   return h->dock_y + (int)(i / h->dock_columns) * h->row_step;
+}
+
+/* The same rectangles drive rendering, hover, press and release. */
+static int ozone_home_hit(const ozone_home_t *h, int x, int y)
+{
+   unsigned i;
+   if (h->grid)
+   {
+      int dx = x - h->left, dy = y - h->top;
+      int control = ozone_grid_hit(h, x, y);
+      if (control >= 0)
+         return control;
+      if (y < h->top || y >= h->browser.bottom)
+         return -1;
+      dy += h->browser.offset;
+      if (dx < 0 || dy < 0 || dx / h->pitch >= (int)h->columns
+            || dx % h->pitch >= h->size || dy % h->pitch >= h->size)
+         return -1;
+      i = (dy / h->pitch) * h->columns + dx / h->pitch;
+      return i < h->count ? (int)i : -1;
+   }
+   if (y >= h->top && y < h->top + h->size)
+      for (i = 0; i < h->count; i++)
+      {
+         int left = ozone_home_tile_x(h, i);
+         if (x >= left && x < left + h->size)
+            return (int)i;
+      }
+   for (i = 0; i < h->shortcuts; i++)
+   {
+      int left = ozone_home_button_x(h, i);
+      int top  = ozone_home_button_y(h, i);
+      if (x >= left && x < left + h->step && y >= top && y < top + h->step)
+         return (int)(h->count + i);
+   }
+   return -1;
+}
+
+static void ozone_home_focus(ozone_home_t *h, int hit)
+{
+   if (hit < 0)
+      return;
+   if (h->grid)
+   {
+      if (hit >= OZ_GRID_CHOICE)
+         h->browser.choice = hit - OZ_GRID_CHOICE;
+      else if (hit >= OZ_GRID_GAMES && hit != OZ_GRID_DISMISS)
+         h->browser.focus = hit;
+      if (hit >= OZ_GRID_GAMES)
+         return;
+      h->browser.focus = 0;
+      if ((unsigned)hit >= h->page_size)
+         return;
+   }
+   h->lower = (unsigned)hit >= h->count;
+   if (h->lower)
+      h->button = (unsigned)hit - h->count;
+   else
+      h->tile = (unsigned)hit;
+}
+
+enum
+{
+   OZ_GRID_FADE_START = 150000,
+   OZ_GRID_SWITCH = 210000,
+   OZ_GRID_READY = 300000,
+   OZ_SETTINGS_PRESS_LEAD = 100000,
+   OZ_SETTINGS_OUT = 100000,
+   OZ_SETTINGS_IN = 140000,
+   OZ_DOCK_PRESS = OZ_SETTINGS_PRESS_LEAD + OZ_SETTINGS_OUT
+};
+
+static void ozone_home_enter_grid(ozone_home_t *h)
+{
+   h->active = false;
+   ozone_home_clear(h);
+   h->grid = true;
+   h->saved_tile = h->tile;
+   h->page_start = h->tile = 0;
+}
+
+/* Track displacement from the press so small movements accumulate and
+ * the release event cannot scroll a second time after a live drag. */
+static void ozone_grid_drag(ozone_home_t *h, int x, int y, bool swipe)
+{
+   ozone_grid_t *b = &h->browser;
+   int dy = VIDEO_POS_Y(h->press_pos) - y;
+   int dx = VIDEO_POS_X(h->press_pos) - x;
+   retro_time_t now = menu_driver_get_current_time();
+   int motion = dy - b->drag_pixels;
+
+   if (!b->scrolling && !swipe &&
+         (abs(dy) <= MAX(4, h->pitch / 40) || abs(dy) <= abs(dx)))
+      return;
+
+   b->scrolling = true;
+   h->dragged = true;
+   if (motion)
+   {
+      float dt = MAX(1000, now - b->sample_time);
+      float speed = motion * 1000000.0f / dt;
+      b->velocity += (speed - b->velocity) * (1.0f - expf(-dt / 40000.0f));
+      b->sample_time = now;
+      b->destination += motion;
+      b->drag_pixels = dy;
+   }
+}
+
+/* Keep the fractional row separate from the page of visible entries. */
+static bool ozone_grid_scroll(ozone_home_t *h, bool reduce_motion)
+{
+   ozone_grid_t *b = &h->browser;
+   retro_time_t now = menu_driver_get_current_time();
+   float dt = MAX(0, now - b->scroll_time);
+   unsigned last = h->total > h->page_size
+         ? (h->total - h->page_size + h->columns - 1) / h->columns : 0;
+   float limit = (float)last * h->pitch;
+   unsigned start;
+   b->scroll_time = now;
+   b->destination += b->scroll_rows * h->pitch;
+   b->scroll_rows = 0;
+   b->destination = MIN(limit, MAX(0.0f, b->destination));
+   b->position += (b->destination - b->position) * (reduce_motion ? 1.0f :
+         1.0f - expf(-dt / (b->scrolling ? 12000.0f : 65000.0f)));
+   if (fabsf(b->destination - b->position) < 0.5f)
+      b->position = b->destination;
+   start = (unsigned)roundf(b->position) / h->pitch;
+   b->offset = (int)roundf(b->position) % h->pitch;
+   start *= h->columns;
+   if (start == h->page_start)
+      return false;
+   b->focus = OZ_GRID_TILES;
+   h->page_start = start;
+   h->tile = MIN(h->tile, h->total - start - 1);
+   return true;
+}
+
+static unsigned ozone_cover_slot(const ozone_home_t *h, unsigned i)
+{
+   return h->grid ? (h->page_start + i) % OZONE_HOME_PAGE : i;
+}
+
+/* History entries may lack a database and share a basename (EBOOT.BIN).
+ * Key Home overrides by the complete content path, independent of order. */
+static bool ozone_home_art_path(playlist_t *pl, size_t index, char *out)
+{
+   const struct playlist_entry *entry = NULL;
+   const char *root = config_get_ptr()->paths.directory_thumbnails;
+   const unsigned char *p;
+   uint64_t hash = UINT64_C(14695981039346656037);
+   char name[64];
+   playlist_get_index(pl, index, &entry);
+   if (!entry || string_is_empty(entry->path) || !*root)
+      return false;
+   for (p = (const unsigned char*)entry->path; *p; p++)
+      hash = (hash ^ *p) * UINT64_C(1099511628211);
+   snprintf(name, sizeof(name), "Home/%08x%08x.png",
+         (unsigned)(hash >> 32), (unsigned)hash);
+   return strlen(root) + strlen(name) + 2 <= PATH_MAX_LENGTH
+         && fill_pathname_join(out, root, name, PATH_MAX_LENGTH);
+}
+
+/* PS3 puts artwork beside USRDIR, PS4 in sce_sys beside the executable.
+ * PS3_DISC.SFB points to the disc root, one level above PS3_GAME. */
+static bool ozone_home_playstation_art(playlist_t *pl, size_t index,
+      bool icon, char *out)
+{
+   const char *name = icon ? "sce_sys/icon0.png" : "sce_sys/pic1.png";
+   const struct playlist_entry *entry = NULL;
+   const char *base;
+   bool disc;
+   size_t prefix;
+   playlist_get_index(pl, index, &entry);
+   if (!entry || string_is_empty(entry->path))
+      return false;
+   base = path_basename(entry->path);
+   disc = string_is_equal_case_insensitive(base, "PS3_DISC.SFB");
+   if ((!disc && !string_is_equal_case_insensitive(base, "EBOOT.BIN"))
+         || strstr(entry->path, "://") || path_contains_compressed_file(entry->path))
+      return false;
+   prefix = base - entry->path;
+   if (disc)
+      name = icon ? "PS3_GAME/ICON0.PNG" : "PS3_GAME/PIC1.PNG";
+   else if (prefix >= STRLEN_CONST("USRDIR/"))
+   {
+      size_t parent = prefix - STRLEN_CONST("USRDIR/");
+      if ((!parent || PATH_CHAR_IS_SLASH(entry->path[parent - 1]))
+            && string_starts_with_case_insensitive(entry->path + parent, "USRDIR"))
+      {
+         prefix = parent;
+         name = icon ? "ICON0.PNG" : "PIC1.PNG";
+      }
+   }
+   if (prefix + strlen(name) >= PATH_MAX_LENGTH)
+      return false;
+   memcpy(out, entry->path, prefix);
+   strlcpy(out + prefix, name, PATH_MAX_LENGTH - prefix);
+   return true;
+}
+
+static void ozone_home_update(ozone_handle_t *ozone, const menu_rows_t *rows,
+      const settings_t *settings, unsigned dims, bool pointer)
+{
+   ozone_home_t *h = &ozone->home;
+   playlist_t *pl = g_defaults.content_history;
+   unsigned i;
+   gfx_thumbnail_cover_batch_t batch;
+   struct image_png_batch png_batch;
+   bool initial = !h->active;
+   /* Entering the Main Menu tab from the sidebar opens its list.
+    * Keep that choice across tab changes until an explicit return Home. */
+   if (settings->uints.menu_ozone_main_menu_layout)
+   {
+      h->classic = false;
+      h->grid = false;
+   }
+   else if (ozone->depth == 1 && (ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR))
+      h->classic = true;
+   if (settings->uints.menu_ozone_main_menu_layout || !ozone_home_root(ozone)
+         || h->classic || !rows || !rows->size)
+   {
+      h->grid_open_time = 0;
+      h->active = false;
+      ozone_home_clear(h);
+      return;
+   }
+   if (h->grid_open_time)
+   {
+      retro_time_t elapsed = menu_driver_get_current_time() - h->grid_open_time;
+      if (!h->grid && (ozone->reduce_motion || elapsed >= OZ_GRID_SWITCH))
+      {
+         ozone_home_enter_grid(h);
+         initial = true;
+      }
+      if (ozone->reduce_motion || elapsed >= OZ_GRID_READY)
+         h->grid_open_time = 0;
+      else
+         pointer = false;
+   }
+   if (!settings->bools.history_list_enable || ozone_home_tab(ozone, OZONE_SYSTEM_TAB_HISTORY) < 0)
+      pl = NULL;
+   if (h->grid)
+   {
+      ozone_grid_t *b = &h->browser;
+      ozone_home_catalog_t *c = h->catalog;
+      if (h->press == OZ_GRID_ZOOM && (ozone->pointer.flags & MENU_INP_PTR_FLG_PRESSED)
+            && ((ozone->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+               || (VIDEO_POS_X(h->press_pos) >= b->zoom_x
+                  && VIDEO_POS_X(h->press_pos) <= b->zoom_x + b->zoom_w)))
+         ozone_grid_zoom_at(b, VIDEO_POS_X(ozone->pointer.pos), true);
+      if (h->collection)
+         pl = NULL;
+      if (c && (c->done || (!initial && h->press >= 0)))
+      {
+         if (c->view)
+            pl = c->view;
+      }
+      else
+      {
+         size_t before = c ? playlist_size(c->view) : 0;
+         pl = ozone_home_catalog_step(ozone, settings, pl);
+         if (h->catalog && h->catalog->view && !b->lists && before != playlist_size(pl))
+         {
+            if (h->count < h->page_size + 2 * h->columns)
+               initial = true;
+            else
+               h->total = (unsigned)playlist_size(pl);
+         }
+      }
+      if (b->dirty)
+      {
+         ozone_grid_rebuild(h, pl);
+         initial = true;
+      }
+      if (b->reading && h->press < 0 && !b->lists
+            && ozone_grid_runtime_step(h, pl, settings))
+         initial = true;
+      {
+         unsigned columns = h->columns, size = h->page_size;
+         unsigned first = h->page_start;
+         int pitch = h->pitch;
+         ozone_home_grid_layout(ozone, dims);
+         if (pitch != h->pitch)
+         {
+            b->position = b->destination = (float)(first / h->columns) * h->pitch;
+            b->offset = 0;
+         }
+         if (b->tracking && (ozone->pointer.flags & MENU_INP_PTR_FLG_PRESSED))
+            ozone_grid_drag(h, VIDEO_POS_X(ozone->pointer.pos),
+                  VIDEO_POS_Y(ozone->pointer.pos), false);
+         if (!initial && columns == h->columns && size == h->page_size
+               && ozone_grid_scroll(h, ozone->reduce_motion))
+         {
+            /* Keep pending requests at stable addresses for overlapping rows. */
+            unsigned old_count = h->count;
+            if (h->covers)
+               for (i = 0; i < old_count; i++)
+               {
+                  unsigned slot = (first + i) % OZONE_HOME_PAGE;
+                  if (first + i >= h->page_start &&
+                        first + i < h->page_start + h->page_size + 2 * h->columns)
+                     continue;
+                  gfx_thumbnail_reset(&h->covers[slot]);
+                  h->attempts[slot] = 0;
+               }
+            ozone_home_grid_page(ozone, pl, rows);
+         }
+         if (initial || (h->count && h->tile >= h->count)
+               || columns != h->columns || size != h->page_size)
+         {
+            ozone_home_grid_page(ozone, pl, rows);
+            b->position = b->destination = (float)(h->page_start / h->columns) * h->pitch;
+            b->offset = 0;
+            b->scroll_time = menu_driver_get_current_time();
+            if (initial || first != h->page_start)
+               ozone_home_clear_covers(h);
+            initial = true;
+         }
+      }
+   }
+   if (initial && !h->grid)
+      ozone_home_build(ozone, rows, settings);
+   h->active = true;
+   ozone_home_layout(ozone, dims);
+   if (h->press >= 0 && (ozone->pointer.flags & MENU_INP_PTR_FLG_DRAGGED))
+      h->dragged = true;
+   if (pointer && !h->dock_press_time && ozone->pointer.type == MENU_POINTER_MOUSE
+         && h->pointer_pos != ozone->pointer.pos && h->press < 0
+         && !(h->grid && h->browser.tracking))
+      ozone_home_focus(h, ozone_home_hit(h, VIDEO_POS_X(ozone->pointer.pos),
+            VIDEO_POS_Y(ozone->pointer.pos)));
+   h->pointer_pos = ozone->pointer.pos;
+   h->subtitle[0] = 0;
+   if (!pl || !playlist_size(pl))
+      return;
+   if (!ozone->cover_path)
+      ozone->cover_path = gfx_thumbnail_path_init();
+   if (!ozone->cover_path)
+      return;
+   if (!h->covers)
+   {
+      h->covers = (gfx_thumbnail_t*)calloc(OZONE_HOME_PAGE, sizeof(*h->covers));
+      if (!h->covers)
+         return;
+      for (i = 0; i < OZONE_HOME_PAGE; i++)
+         gfx_thumbnail_init_blank(&h->covers[i]);
+      memset(h->attempts, 0, sizeof(h->attempts));
+      gfx_thumbnail_set_system(ozone->cover_path, "history", pl);
+   }
+   gfx_thumbnail_cover_batch_init(&batch, ozone->cover_path, pl,
+         menu_driver_get_current_time(), initial);
+   batch.network_on_demand = false;
+   if (!h->grid && batch.load_now)
+   {
+      memset(&png_batch, 0, sizeof(png_batch));
+      batch.png_batch = &png_batch;
+   }
+   for (i = h->first; i < (h->grid ? h->count : h->first + h->columns); i++)
+   {
+      ozone_home_item_t *item = &h->tiles[i];
+      if (item->id != OZ_HOME_RECENT || item->index >= playlist_size(pl))
+         continue;
+      {
+         static const enum playlist_thumbnail_mode types[] = {
+            PLAYLIST_THUMBNAIL_MODE_BOXARTS, PLAYLIST_THUMBNAIL_MODE_TITLE_SCREENS,
+            PLAYLIST_THUMBNAIL_MODE_SCREENSHOTS
+         };
+         unsigned slot = ozone_cover_slot(h, i);
+         unsigned char *attempt = &h->attempts[slot];
+         gfx_thumbnail_t *cover = &h->covers[slot];
+         enum { HOME_OVERRIDE, HOME_ICON, HOME_PICTURE, HOME_PLAYLIST };
+         /* Advance only on a miss, including asynchronous decode failures.
+          * Keep the final miss cached until this slot is recycled. */
+         while (cover->status == GFX_THUMBNAIL_STATUS_UNKNOWN
+               || cover->status == GFX_THUMBNAIL_STATUS_MISSING)
+         {
+            char art[PATH_MAX_LENGTH];
+            if (cover->status == GFX_THUMBNAIL_STATUS_MISSING)
+            {
+               if (*attempt + 1u >= HOME_PLAYLIST + ARRAY_SIZE(types))
+                  break;
+               gfx_thumbnail_reset(cover);
+               (*attempt)++;
+            }
+            if (*attempt >= HOME_PLAYLIST)
+               break;
+            if (*attempt == HOME_OVERRIDE)
+            {
+               if (!ozone_home_art_path(pl, item->index, art))
+               {
+                  *attempt = HOME_ICON;
+                  continue;
+               }
+            }
+            else if (!ozone_home_playstation_art(pl, item->index,
+                     *attempt == HOME_ICON, art))
+            {
+               *attempt = HOME_PLAYLIST;
+               break;
+            }
+            /* Present carousel artwork on the first frame along with the
+             * cards. Keep the larger grid and its prefetch rows asynchronous. */
+            if (!h->grid)
+               gfx_thumbnail_request_cover_file(&batch, art, cover);
+            else
+               gfx_thumbnail_request_file(art, cover, batch.upscale_threshold);
+            if (cover->status != GFX_THUMBNAIL_STATUS_MISSING)
+               break;
+         }
+         ozone->cover_path->playlist_right_mode = types[
+               *attempt >= HOME_PLAYLIST ? *attempt - HOME_PLAYLIST : 0];
+         gfx_thumbnail_process_cover(&batch, item->index, cover, true);
+      }
+      if (i == h->tile)
+      {
+         const struct playlist_entry *e = NULL;
+         playlist_get_index(pl, item->index, &e);
+         if (e && !string_is_empty(e->db_name))
+         {
+            strlcpy(h->subtitle, e->db_name, sizeof(h->subtitle));
+            path_remove_extension(h->subtitle);
+         }
+         else if (e && !string_is_empty(e->core_name))
+            strlcpy(h->subtitle, e->core_name, sizeof(h->subtitle));
+      }
+   }
+   if (batch.png_batch)
+      image_png_batch_release(batch.png_batch);
+}
+
+static void ozone_home_move(ozone_home_t *h, int delta, bool wrap)
+{
+   unsigned *index = h->lower ? &h->button : &h->tile;
+   int count = (int)(h->lower ? h->shortcuts : h->count);
+   int pos = (int)*index + delta;
+   if (h->grid)
+   {
+      int target = pos + (int)h->page_start;
+      if (h->browser.popup)
+      {
+         ozone_grid_choice_move(&h->browser, delta);
+         return;
+      }
+      if (!h->total)
+         return;
+      h->browser.focus = 0;
+      if (wrap)
+         target = (target % (int)h->total + (int)h->total) % (int)h->total;
+      target = MAX(0, MIN(target, (int)h->total - 1));
+      if (target < (int)h->page_start || target >= (int)(h->page_start + h->page_size))
+      {
+         unsigned start = (unsigned)target / h->columns * h->columns;
+         if ((unsigned)target >= h->page_start + h->page_size)
+            start = start + h->columns - h->page_size;
+         h->press = -1;
+         h->active = false;
+         h->page_start = start;
+         h->tile = (unsigned)target - start;
+      }
+      else
+         h->tile = target - h->page_start;
+      return;
+   }
+   if (wrap)
+      pos = (pos % count + count) % count;
+   *index = (unsigned)MAX(0, MIN(pos, count - 1));
+}
+
+static void ozone_home_cancel_pending(ozone_home_t *h)
+{
+   free(h->pending_path);
+   h->pending_path = NULL;
+}
+
+static int ozone_home_dispatch(ozone_handle_t *ozone, enum ozone_home_id id,
+      size_t index, char *game_path, bool options)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_rows_t *rows = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   struct menu_row_view entry;
+   size_t row = index;
+   if (id == OZ_HOME_RECENT)
+   {
+      /* Native lists may be sorted or filtered after parsing. */
+      for (row = 0; row < rows->size; row++)
+      {
+         const struct playlist_entry *e = NULL;
+         if (rows->list[row].type != FILE_TYPE_RPL_ENTRY)
+            continue;
+         if (game_path)
+         {
+            playlist_get_index(playlist_get_cached(), rows->list[row].entry_idx, &e);
+            if (e && string_is_equal(e->path, game_path))
+               break;
+         }
+         else if (rows->list[row].entry_idx == index)
+            break;
+      }
+      free(game_path);
+   }
+   if (row >= rows->size)
+      return 0;
+   menu->selection_ptr = row;
+   ozone_selection_changed(ozone, false);
+   MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = menu->iterate_path;
+   entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
+   menu_entry_get(&entry, 0, row, NULL, false);
+   menu_entry_keep_label(&entry, menu->iterate_label);
+   {
+      int ret = generic_menu_entry_action(ozone, &entry, row, MENU_ACTION_OK);
+      /* Use the playlist's Run action, including its core selection
+       * and content checks. Never assume that the first row is Run. */
+      if (!ret && id == OZ_HOME_RECENT && !options && menu->userdata == ozone
+            && menu->entries.list && ozone->depth == 2)
+      {
+         int run;
+         rows = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+         run = ozone_home_row(rows, MENU_ENUM_LABEL_RUN);
+         if (run >= 0)
+         {
+            menu->selection_ptr = (size_t)run;
+            MENU_ENTRY_INITIALIZE(entry);
+            entry.path_buffer = menu->iterate_path;
+            entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
+            menu_entry_get(&entry, 0, run, NULL, false);
+            menu_entry_keep_label(&entry, menu->iterate_label);
+            return generic_menu_entry_action(ozone, &entry, run, MENU_ACTION_OK);
+         }
+      }
+      return ret;
+   }
+}
+
+/* Keep the real Settings list on the stack. Its rows are replaced
+ * when opening a category, so retain only the translated captions. */
+static int ozone_settings_open(ozone_handle_t *ozone, unsigned category)
+{
+   ozone_settings_panes_t *p = &ozone->home.panes;
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_rows_t *rows = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   struct menu_row_view entry;
+   unsigned i;
+   int ret;
+   p->count = 0;
+   if (ozone->depth != 2 || !rows || !rows->size
+         || rows->size > ARRAY_SIZE(p->labels))
+      return 0;
+   for (i = 0; i < rows->size; i++)
+   {
+      char title[MENU_LABEL_MAX_LENGTH], fallback[NAME_MAX_LENGTH];
+      const char *name = ozone_cover_title(&entry, rows, i, title, fallback);
+      if (string_is_empty(name))
+         return 0;
+      utf8cpy(p->labels[i], sizeof(p->labels[i]), name, sizeof(p->labels[i]));
+   }
+   p->label_width = 0;
+   p->count = (unsigned)rows->size;
+   p->category = MIN(category, p->count - 1);
+   p->focus = true;
+   menu->selection_ptr = p->category;
+   MENU_ENTRY_INITIALIZE(entry);
+   entry.path_buffer = menu->iterate_path;
+   entry.flags |= MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_LABEL_ENABLED;
+   menu_entry_get(&entry, 0, p->category, NULL, false);
+   menu_entry_keep_label(&entry, menu->iterate_label);
+   menu->settings_category_preview = true;
+   ret = generic_menu_entry_action(ozone, &entry, p->category, MENU_ACTION_OK);
+   menu->settings_category_preview = false;
+   if (ret || ozone->depth != 3)
+      p->count = 0;
+   return ret;
+}
+
+static int ozone_settings_select(ozone_handle_t *ozone,
+      struct menu_row_view *entry, size_t i, unsigned category)
+{
+   int ret;
+   ozone->home.panes.reveal = true;
+   if (category == ozone->home.panes.category)
+   {
+      ozone->home.panes.focus = true;
+      return 0;
+   }
+   /* Refresh the parent even if the category has no selectable rows. */
+   menu_entries_pop_stack(&menu_state_get_ptr()->selection_ptr, 0, true);
+   ret = generic_menu_entry_action(ozone, entry, i, MENU_ACTION_NOOP);
+   return ret ? ret : ozone_settings_open(ozone, category);
+}
+
+static int ozone_home_open_settings(ozone_handle_t *ozone)
+{
+   ozone_home_t *h = &ozone->home;
+   struct menu_row_view current;
+   int ret;
+   filebrowser_clear_type();
+   ret = generic_action_ok_displaylist_push(NULL, NULL,
+         MENU_ENUM_LABEL_SETTINGS_STR, MENU_SETTING_ACTION,
+         menu_state_get_ptr()->selection_ptr, 0, ACTION_OK_DL_PUSH_DEFAULT);
+   h->panes.scroll = 0;
+   /* Resolve the deferred Settings push before reading its rows. */
+   MENU_ENTRY_INITIALIZE(current);
+   if (!ret)
+      ret = generic_menu_entry_action(ozone, &current,
+            menu_state_get_ptr()->selection_ptr, MENU_ACTION_NOOP);
+   return ret ? ret : ozone_settings_open(ozone, 0);
+}
+
+static int ozone_home_close_settings(ozone_handle_t *ozone,
+      struct menu_row_view *entry, size_t i)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_entries_pop_stack(&menu->selection_ptr, 0, false);
+   menu_entries_pop_stack(&menu->selection_ptr, 0, true);
+   return generic_menu_entry_action(ozone, entry, i, MENU_ACTION_NOOP);
+}
+
+static void ozone_home_fade_out(ozone_home_t *h)
+{
+   h->settings_fade_time = menu_driver_get_current_time();
+   h->settings_fading_out = true;
+}
+
+static int ozone_home_activate_now(ozone_handle_t *ozone, bool options)
+{
+   ozone_home_t *h = &ozone->home;
+   const ozone_home_item_t *item;
+   enum ozone_home_id id;
+   size_t row;
+   int tab;
+   unsigned source = 0;
+   char *game_path = NULL;
+   if (!ozone_home_root(ozone) || !h->active)
+      return 0;
+   if (h->grid && h->tile >= h->count)
+      return 0;
+   item = h->lower ? &h->dock[h->button] : &h->tiles[h->tile];
+   id = item->id;
+   row = item->index;
+   if (id == OZ_HOME_COLLECTION)
+   {
+      if (!h->browser.lists || row <= ozone->system_tab_end
+            || row > ozone->system_tab_end + ozone->horizontal_list.size)
+         return 0;
+      h->collection = (unsigned)row - ozone->system_tab_end;
+      h->parent = h->browser;
+      h->parent_catalog = h->catalog;
+      h->catalog = NULL;
+      memset(&h->browser, 0, sizeof(h->browser));
+      h->page_start = h->tile = 0;
+      h->active = false;
+      return 0;
+   }
+   if (id == OZ_HOME_RECENT && h->grid && h->catalog && h->catalog->view)
+   {
+      ozone_home_catalog_t *c = h->catalog;
+      while (source <= c->tabs && row >= c->ends[source])
+         source++;
+      if (source)
+      {
+         const struct playlist_entry *e = NULL;
+         playlist_get_index(c->view, row, &e);
+         if (source > ozone->horizontal_list.size || !e || string_is_empty(e->path)
+               || !(game_path = strdup(e->path)))
+            return 0;
+      }
+   }
+   if (id == OZ_HOME_GRID)
+   {
+      if (ozone->reduce_motion)
+         ozone_home_enter_grid(h);
+      else
+         h->grid_open_time = menu_driver_get_current_time();
+      return 0;
+   }
+   h->active = false;
+   ozone_home_clear(h);
+   if (h->grid)
+   {
+      h->grid = false;
+      h->tile = h->saved_tile;
+   }
+   switch (id)
+   {
+      case OZ_HOME_MENU:
+         h->classic = true;
+         ozone->flags |= OZONE_FLAG_NEED_COMPUTE;
+         return 0;
+      case OZ_HOME_RESUME:
+         if (!options)
+         {
+            if (runloop_content_loaded())
+               command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+            return 0;
+         }
+         break;
+      case OZ_HOME_SETTINGS:
+         return ozone_home_open_settings(ozone);
+      case OZ_HOME_FAVORITES:
+      case OZ_HOME_HISTORY:
+      case OZ_HOME_NETPLAY:
+      case OZ_HOME_IMPORT:
+         if (row <= ozone->system_tab_end)
+         {
+            ozone_sidebar_goto(ozone, row);
+            ozone->categories_active_idx_old = ozone->categories_selection_ptr;
+         }
+         return 0;
+      case OZ_HOME_RECENT:
+         tab = source ? (int)(ozone->system_tab_end + source)
+               : ozone_home_tab(ozone, OZONE_SYSTEM_TAB_HISTORY);
+         if (tab < 0)
+         {
+            free(game_path);
+            return 0;
+         }
+         ozone_sidebar_goto(ozone, (unsigned)tab);
+         ozone->categories_active_idx_old = ozone->categories_selection_ptr;
+         if (game_path && playlist_init_cached_pending())
+         {
+            h->pending_path = game_path;
+            h->pending_tab = (unsigned)tab;
+            h->pending_options = options;
+            return 0;
+         }
+         break;
+      default:
+         break;
+   }
+   return ozone_home_dispatch(ozone, id, row, game_path, options);
+}
+
+static int ozone_home_activate(ozone_handle_t *ozone, bool options)
+{
+   ozone_home_t *h = &ozone->home;
+   if (!h->lower || h->grid || ozone->reduce_motion || options)
+      return ozone_home_activate_now(ozone, options);
+   if (!h->active || h->button >= h->shortcuts || !ozone_home_root(ozone))
+      return 0;
+
+   h->pressed_shortcut = h->dock[h->button].id;
+   h->dock_press_time = menu_driver_get_current_time();
+   if (h->pressed_shortcut == OZ_HOME_SETTINGS)
+   {
+      /* Overlap the end of the pulse with the outgoing Settings fade. */
+      h->settings_fading_out = true;
+      h->settings_fade_time = h->dock_press_time + OZ_SETTINGS_PRESS_LEAD;
+   }
+   return 0;
+}
+
+static int ozone_home_input(ozone_handle_t *ozone, enum menu_action action,
+      const settings_t *settings)
+{
+   ozone_home_t *h = &ozone->home;
+   bool wrap = settings->bools.menu_navigation_wraparound_enable;
+   if (h->grid_open_time)
+   {
+      if (action != MENU_ACTION_CANCEL)
+         return 0;
+      h->grid_open_time = 0;
+      if (!h->grid)
+         return 0;
+   }
+   if (h->grid)
+   {
+      if (action != MENU_ACTION_NOOP && h->columns && !h->browser.tracking)
+      {
+         h->browser.destination = (float)(h->page_start / h->columns) * h->pitch;
+         h->browser.scroll_rows = 0;
+      }
+      if (ozone_grid_input(ozone, action))
+         return 0;
+      if (action == MENU_ACTION_CANCEL)
+      {
+         if (h->collection)
+         {
+            ozone_grid_tab(h, true);
+            return 0;
+         }
+         ozone_home_clear(h);
+         h->active = h->grid = false;
+         h->tile = h->saved_tile;
+         return 0;
+      }
+      if (action == MENU_ACTION_UP || action == MENU_ACTION_DOWN)
+      {
+         unsigned pos = h->page_start + h->tile;
+         if (action == MENU_ACTION_DOWN && pos / h->columns == (h->total - 1) / h->columns)
+            return 0;
+         ozone_home_move(h, action == MENU_ACTION_UP
+               ? -(int)h->columns : (int)h->columns, false);
+         return 0;
+      }
+   }
+   switch (action)
+   {
+      case MENU_ACTION_LEFT:
+      case MENU_ACTION_RIGHT:
+         ozone_home_move(h, action == MENU_ACTION_LEFT ? -1 : 1, wrap);
+         break;
+      case MENU_ACTION_SCROLL_UP:
+      case MENU_ACTION_SCROLL_DOWN:
+         ozone_home_move(h, (action == MENU_ACTION_SCROLL_UP ? -1 : 1) * (int)h->columns, false);
+         break;
+      case MENU_ACTION_DOWN:
+         if (!h->lower)
+            h->button %= h->dock_columns;
+         else if (h->button < h->dock_columns && h->shortcuts > h->dock_columns)
+            h->button = MIN(h->button + h->dock_columns, h->shortcuts - 1);
+         h->lower = true;
+         break;
+      case MENU_ACTION_UP:
+         if (h->lower && h->button >= h->dock_columns)
+            h->button -= h->dock_columns;
+         else
+            h->lower = false;
+         break;
+      case MENU_ACTION_OK:
+         return ozone_home_activate(ozone, false);
+      case MENU_ACTION_SCAN:
+      case MENU_ACTION_INFO:
+      case MENU_ACTION_START:
+         if (!h->lower && (h->tiles[h->tile].id == OZ_HOME_RECENT
+                  || h->tiles[h->tile].id == OZ_HOME_RESUME))
+            return ozone_home_activate(ozone, true);
+         break;
+      case MENU_ACTION_CANCEL:
+         if (h->lower)
+            h->lower = false;
+         else if (runloop_content_loaded())
+            command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+         break;
+      default:
+         break;
+   }
+   return 0;
+}
+
+static int ozone_home_release(ozone_handle_t *ozone, unsigned x, unsigned y,
+      enum menu_input_pointer_gesture gesture)
+{
+   ozone_home_t *h = &ozone->home;
+   int press = h->press;
+   int dx = (int)x - VIDEO_POS_X(h->press_pos);
+   int dy = (int)y - VIDEO_POS_Y(h->press_pos);
+   int slop = MAX(6, h->diameter / 6);
+   h->press = -1;
+   if (h->grid_open_time)
+   {
+      h->browser.tracking = false;
+      return 0;
+   }
+   if (h->grid && h->browser.tracking)
+   {
+      ozone_grid_t *b = &h->browser;
+      bool swipe = gesture == MENU_INPUT_GESTURE_SWIPE_UP
+            || gesture == MENU_INPUT_GESTURE_SWIPE_DOWN;
+      b->tracking = false;
+      /* A short, slow drag may not meet the input driver's flick threshold. */
+      ozone_grid_drag(h, x, y, swipe ||
+            (abs(dy) > abs(dx) && abs(dy) > MAX(slop, h->pitch / 5)));
+      if (b->scrolling || h->dragged)
+      {
+         float glide = menu_driver_get_current_time() - b->sample_time < 70000
+               && !ozone->reduce_motion ? b->velocity * 0.16f / h->pitch : 0.0f;
+         b->destination = roundf(b->destination / h->pitch +
+               MAX(-4.0f, MIN(4.0f, glide))) * h->pitch;
+         b->scrolling = false;
+         return 0;
+      }
+   }
+   if (h->grid && press == OZ_GRID_ZOOM)
+   {
+      int origin = VIDEO_POS_X(h->press_pos) - h->browser.zoom_x;
+      ozone_grid_zoom_at(&h->browser, (int)x, h->dragged || abs(dx) > slop
+            || (origin >= 0 && origin <= h->browser.zoom_w));
+      return 0;
+   }
+   if (h->grid && (gesture == MENU_INPUT_GESTURE_SWIPE_UP
+            || gesture == MENU_INPUT_GESTURE_SWIPE_DOWN))
+   {
+      int delta = gesture == MENU_INPUT_GESTURE_SWIPE_UP ? 1 : -1;
+      ozone_home_move(h, delta * (h->browser.popup ? 1 : (int)h->columns), false);
+      return 0;
+   }
+   if (gesture == MENU_INPUT_GESTURE_SWIPE_UP || gesture == MENU_INPUT_GESTURE_SWIPE_DOWN)
+      return ozone_home_input(ozone, gesture == MENU_INPUT_GESTURE_SWIPE_UP
+            ? MENU_ACTION_DOWN : MENU_ACTION_UP, config_get_ptr());
+   else if (gesture == MENU_INPUT_GESTURE_SWIPE_LEFT || gesture == MENU_INPUT_GESTURE_SWIPE_RIGHT
+         || (press >= 0 && abs(dx) > h->pitch / 4 && abs(dx) > abs(dy)))
+   {
+      if (press >= 0 && !h->grid)
+         h->lower = (unsigned)press >= h->count;
+      ozone_home_move(h, (dx < 0 ? 1 : -1) * (h->grid ? (int)h->page_size : 1), false);
+   }
+   else if (!h->dragged && press >= 0 && abs(dx) <= slop && abs(dy) <= slop
+         && press == ozone_home_hit(h, x, y))
+   {
+      if (h->grid && press >= OZ_GRID_GAMES)
+      {
+         ozone_grid_control(ozone, press);
+         return 0;
+      }
+      if (h->grid && (unsigned)press >= h->page_size)
+      {
+         ozone_home_move(h, press - (int)h->tile, false);
+         return 0;
+      }
+      ozone_home_focus(h, press);
+      if (gesture == MENU_INPUT_GESTURE_TAP || gesture == MENU_INPUT_GESTURE_SHORT_PRESS)
+         return ozone_home_activate(ozone, false);
+      if (gesture == MENU_INPUT_GESTURE_LONG_PRESS && !h->lower)
+         return ozone_home_input(ozone, MENU_ACTION_INFO, config_get_ptr());
+   }
+   return 0;
+}
+
+static void ozone_home_text_aligned(ozone_handle_t *ozone, unsigned dims,
+      const char *label, int x, int center, int width, uint32_t color, bool large, bool left)
+{
+   gfx_animation_ctx_ticker_smooth_t ticker = {0};
+   unsigned offset = 0;
+   const char *text = label;
+   char clipped[NAME_MAX_LENGTH];
+   if (width <= 0 || string_is_empty(label))
+      return;
+   ticker.font = large ? ozone->fonts.entries_label.font : ozone->fonts.footer.font;
+   ticker.font_scale = 1.0f;
+   ticker.x_offset = &offset;
+   ticker.field_width = width;
+   ticker.src_str = label;
+   ticker.dst_str = clipped;
+   ticker.dst_str_len = sizeof(clipped);
+   gfx_animation_ticker_smooth_view(&ticker, &text);
+   gfx_display_draw_text(ticker.font, text, x,
+         center + (large ? ozone->fonts.entries_label.line_centre_offset
+                         : ozone->fonts.footer.line_centre_offset),
+         dims, color, left ? TEXT_ALIGN_LEFT : TEXT_ALIGN_CENTER, 1.0f, false, 1.0f, false);
+}
+
+static void ozone_home_text(ozone_handle_t *ozone, unsigned dims,
+      const char *label, int x, int center, int width, uint32_t color, bool large)
+{
+   ozone_home_text_aligned(ozone, dims, label, x, center, width, color, large, false);
+}
+
+static void ozone_home_glyph(ozone_handle_t *ozone, gfx_display_t *disp,
+      void *userdata, unsigned dims, math_matrix_4x4 *matrix,
+      enum ozone_home_id id, int x, int y, int size, float *tint)
+{
+   if (size > 0 && disp->dispctx && disp->dispctx->draw)
+      ozone_draw_icon(disp, userdata, dims, size, size,
+            GFX_SURFACE_HANDLE(ozone->home.icons[ozone_home_icon_slot(id)]),
+            x - size / 2, y - size / 2,
+            0.0f, 1.0f, tint, matrix);
+}
+
+static const char *ozone_grid_filter_text(const ozone_grid_t *b, unsigned i,
+      char *buf, size_t len)
+{
+   const ozone_grid_choice_t *c;
+   if (!i)
+      return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_ALL);
+   c = &b->choices[i];
+   if (c->kind < OZ_FILTER_SYSTEM)
+      return c->name;
+   snprintf(buf, len, "%s  /  %s", msg_hash_to_str(c->kind == OZ_FILTER_SYSTEM
+         ? MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SYSTEM : MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_CORE),
+         c->name);
+   if (c->kind == OZ_FILTER_SYSTEM && string_is_equal_noncase(path_get_extension(buf), "lpl"))
+      path_remove_extension(buf);
+   return buf;
+}
+
+/* An opaque colour's four vertices; a colour known only at run time
+ * cannot initialise an array in C89. */
+static void ozone_home_tint(float *tint, uint32_t rgb)
+{
+   unsigned j;
+   for (j = 0; j < 16; j += 4)
+   {
+      tint[j]     = HEX_R(rgb);
+      tint[j + 1] = HEX_G(rgb);
+      tint[j + 2] = HEX_B(rgb);
+      tint[j + 3] = 1.0f;
+   }
+}
+
+/* Reuse the procedural card mask for panels and focus outlines. */
+static void ozone_grid_panel(ozone_handle_t *ozone, gfx_display_t *disp,
+      void *userdata, unsigned dims, math_matrix_4x4 *matrix,
+      int x, int y, int width, int height, float *color)
+{
+   if (width > 0 && height > 0)
+      ozone_draw_icon(disp, userdata, dims, width, height,
+            GFX_SURFACE_HANDLE(ozone->home.icons[OZ_HOME_CARD]),
+            x, y, 0, 1, color, matrix);
+}
+
+static void ozone_grid_bar(ozone_handle_t *ozone, gfx_display_t *disp,
+      void *userdata, unsigned dims, math_matrix_4x4 *matrix,
+      float *ink, float *accent, float *surface)
+{
+   ozone_home_t *h = &ozone->home;
+   ozone_grid_t *b = &h->browser;
+   int w = VIDEO_SCALE_W(dims);
+   int pad = MAX(2, b->tab_y / 16);
+   uint32_t normal = ozone->theme->text_rgba;
+   uint32_t selected = ozone->theme->text_selected_rgba;
+   unsigned i;
+   char buf[NAME_MAX_LENGTH];
+   float ring[16], panel[16], rule[16];
+   memcpy(panel, ozone->theme->selection, sizeof(panel));
+   gfx_display_set_alpha(panel, 1.0f);
+   memcpy(rule, ink, sizeof(rule));
+   gfx_display_set_alpha(rule, 0.25f);
+   if (b->popup || b->focus == OZ_GRID_FILTER || b->focus == OZ_GRID_SORT)
+   {
+      float phase = ozone->reduce_motion ? 0.0f :
+            (menu_driver_get_current_time() % 3200000) * (6.2831853f / 3200000.0f);
+      for (i = 0; i < 4; i++)
+      {
+         float t = 0.5f + 0.5f * sinf(phase + i * 1.5707963f);
+         ring[4*i]     = 0.04f + 0.68f * t;
+         ring[4*i + 1] = 0.85f - 0.29f * t;
+         ring[4*i + 2] = 1.0f;
+         ring[4*i + 3] = 1.0f;
+      }
+   }
+   gfx_display_draw_quad(disp, userdata, dims, pad * 5, b->tab_y - 1,
+         VIDEO_SCALE_PACK(MAX(1, w - pad * 10), 1), dims, rule, NULL);
+   for (i = 0; i < 2; i++)
+   {
+      int x = b->tab_x + (int)i * b->tab_w;
+      bool focused = b->focus == OZ_GRID_GAMES + i;
+      bool current = i == (unsigned)(b->lists || h->collection);
+      if (focused)
+         gfx_display_draw_quad(disp, userdata, dims, x, pad,
+               VIDEO_SCALE_PACK(b->tab_w, b->tab_y - pad * 2), dims, ozone->theme->selection, NULL);
+      if (current || focused)
+         gfx_display_draw_quad(disp, userdata, dims, x + pad, b->tab_y - pad,
+               VIDEO_SCALE_PACK(b->tab_w - pad * 2, MAX(1, pad * 2 / 3)), dims, focused ? ink : accent, NULL);
+      ozone_home_text(ozone, dims, msg_hash_to_str(i
+               ? MENU_ENUM_LABEL_VALUE_PLAYLISTS_TAB : MENU_ENUM_LABEL_VALUE_OZONE_ALL_GAMES),
+            x + b->tab_w / 2, b->tab_y / 2, b->tab_w - pad * 4,
+            current || focused ? selected : normal, true);
+   }
+   if (b->tab_x > b->tab_y / 2)
+   {
+      int side = b->tab_y / 2;
+      for (i = 0; i < 2; i++)
+      {
+         int cx = i ? w - b->tab_x / 2 : b->tab_x / 2;
+         int cy = b->tab_y / 2;
+         gfx_display_draw_quad(disp, userdata, dims, cx - side / 2, cy - side / 2,
+               VIDEO_SCALE_PACK(side, side), dims, surface, NULL);
+         ozone_home_text(ozone, dims, i ? "R" : "L", cx, cy, side, normal, false);
+      }
+   }
+   {
+      int x = b->zoom_x, y = b->zoom_y, len = b->zoom_w;
+      int r = MAX(3, b->zoom_pad / 2);
+      int mark = MAX(1, r / 4);
+      int knob = x + (int)roundf(len * (h->press == OZ_GRID_ZOOM
+               ? ozone_grid_target() : b->zoom) / 3.0f);
+      float *color = b->focus == OZ_GRID_ZOOM ? accent : ink;
+      gfx_display_draw_quad(disp, userdata, dims, x, y - mark / 2,
+            VIDEO_SCALE_PACK(len, mark), dims, color, NULL);
+      for (i = 0; i < 2; i++)
+      {
+         int cx = i ? x + len + b->zoom_pad : x - b->zoom_pad;
+         gfx_display_draw_quad(disp, userdata, dims, cx - r / 2, y - mark / 2,
+               VIDEO_SCALE_PACK(r + 1, mark), dims, color, NULL);
+         if (i)
+            gfx_display_draw_quad(disp, userdata, dims, cx - mark / 2, y - r / 2,
+                  VIDEO_SCALE_PACK(mark, r + 1), dims, color, NULL);
+      }
+      gfx_display_blend_begin(disp->dispctx, userdata);
+      ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+            knob, y, 2 * r, color);
+      ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+            knob, y, 2 * r - 2 * mark, ozone->theme->selection);
+      gfx_display_blend_end(disp->dispctx, userdata);
+   }
+   if (b->lists)
+      return;
+   gfx_display_blend_begin(disp->dispctx, userdata);
+   for (i = 0; i < 2; i++)
+   {
+      int cy = h->top + b->rail / 2 + (int)i * b->rail;
+      bool focused = b->focus == OZ_GRID_FILTER + i;
+      bool active = i ? b->sort != 0 : b->filter != 0;
+      if (focused && !b->popup)
+      {
+         const char *label = msg_hash_to_str(i
+               ? MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SORT : MENU_ENUM_LABEL_VALUE_FILTER);
+         int x = (h->left + b->rail) / 2 + pad * 3;
+         int width = font_driver_get_message_width(ozone->fonts.entries_label.font,
+               label, strlen(label), 1.0f) + pad * 10;
+         int j;
+         width = MIN(width, w - x - pad);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               h->left / 2, cy, b->rail, ring);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               h->left / 2, cy, b->rail - 2 * pad, panel);
+         for (j = 0; j < pad * 2; j++)
+            gfx_display_draw_quad(disp, userdata, dims, x - j - 1, cy - 2 * pad + j,
+                  VIDEO_SCALE_PACK(1, 4 * pad - 2 * j), dims, panel, NULL);
+         ozone_grid_panel(ozone, disp, userdata, dims, matrix, x, cy - b->line / 3,
+               width, 2 * b->line / 3, panel);
+         ozone_home_text(ozone, dims, label, x + width / 2, cy, width - 2 * pad, selected, true);
+      }
+      ozone_home_glyph(ozone, disp, userdata, dims, matrix, i ? OZ_HOME_SORT : OZ_HOME_FILTER,
+            h->left / 2, cy, b->rail / 2, active || b->popup == OZ_GRID_FILTER + i ? accent : ink);
+   }
+   gfx_display_blend_end(disp->dispctx, userdata);
+   {
+      int cy = (b->tab_y + h->top) / 2;
+      int span = MAX(1, b->zoom_x - 2 * b->zoom_pad - pad * 2);
+      bool busy = b->reading || (h->catalog && !h->catalog->done);
+      const char *filter = ozone_grid_filter_text(b, b->filter, buf, sizeof(buf));
+      if (h->collection && h->collection <= ozone->horizontal_list.size && !b->filter)
+      {
+         const char *name = ozone->horizontal_list.list[h->collection - 1].alt;
+         if (string_is_empty(name))
+            name = ozone->horizontal_list.list[h->collection - 1].path;
+         if (!string_is_empty(name))
+            filter = name;
+      }
+      ozone_home_text(ozone, dims, filter,
+            span / 2 + pad, cy, span - pad, b->focus == OZ_GRID_FILTER ? selected : normal, false);
+      ozone_home_text(ozone, dims, busy ? "..." : msg_hash_to_str(h->collection && !b->sort
+                  ? MENU_ENUM_LABEL_VALUE_PLAYLIST_MANAGER_SORT_MODE_DEFAULT
+                  : ozone_grid_sorts[b->sort]),
+            w - span / 2 - pad, cy, span - pad, b->focus == OZ_GRID_SORT ? selected : normal, false);
+   }
+   if (b->popup)
+   {
+      unsigned first = ozone_grid_first(b);
+      unsigned n = ozone_grid_options(b);
+      bool sort = b->popup == OZ_GRID_SORT;
+      int inset = b->line / 4;
+      int height = (int)MIN(6u, n) * b->line + 2 * inset;
+      int cx = b->menu_x + b->menu_w - b->line * 3 / 4;
+      int radius = MAX(3, b->line / 5);
+      gfx_display_blend_begin(disp->dispctx, userdata);
+      ozone_grid_panel(ozone, disp, userdata, dims, matrix, b->menu_x - 1,
+            b->menu_y - 1, b->menu_w + 2, height + 2, rule);
+      ozone_grid_panel(ozone, disp, userdata, dims, matrix, b->menu_x,
+            b->menu_y, b->menu_w, height, panel);
+      for (i = first; i < n && i < first + 6; i++)
+      {
+         int y = b->menu_y + inset + (int)(i - first) * b->line;
+         bool checked = i == (sort ? b->sort : b->filter);
+         bool focus = b->choice == i;
+         const char *label = sort ? msg_hash_to_str(h->collection && !i
+               ? MENU_ENUM_LABEL_VALUE_PLAYLIST_MANAGER_SORT_MODE_DEFAULT : ozone_grid_sorts[i])
+               : ozone_grid_filter_text(b, i, buf, sizeof(buf));
+         if (focus)
+         {
+            int x = b->menu_x + inset;
+            int width = MAX(1, b->menu_w - 2 * inset);
+            /* Keep the row outline square even on wide popup menus. */
+            gfx_display_blend_end(disp->dispctx, userdata);
+            gfx_display_draw_quad(disp, userdata, dims, x, y,
+                  VIDEO_SCALE_PACK(width, b->line), dims, ring, NULL);
+            if (width > 2 * pad && b->line > 2 * pad)
+               gfx_display_draw_quad(disp, userdata, dims, x + pad, y + pad,
+                     VIDEO_SCALE_PACK(width - 2 * pad, b->line - 2 * pad),
+                     dims, panel, NULL);
+            gfx_display_blend_begin(disp->dispctx, userdata);
+         }
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               cx, y + b->line / 2, 2 * radius, checked ? accent : ink);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               cx, y + b->line / 2, checked ? radius * 2 / 3 :
+               2 * radius - MAX(2, pad), panel);
+         ozone_home_text_aligned(ozone, dims, label, b->menu_x + b->line / 2,
+               y + b->line / 2, b->menu_w - 2 * b->line,
+               focus || checked ? selected : normal, true, true);
+      }
+      gfx_display_blend_end(disp->dispctx, userdata);
+   }
+}
+
+static int ozone_settings_pane_width(ozone_handle_t *ozone, unsigned dims)
+{
+   ozone_settings_panes_t *p = &ozone->home.panes;
+   int limit = VIDEO_SCALE_W(dims) / 2;
+   int content;
+   if (!p->label_width && ozone->fonts.entries_label.font)
+   {
+      unsigned i;
+      for (i = 0; i < p->count; i++)
+      {
+         int width = font_driver_get_message_width(ozone->fonts.entries_label.font,
+               p->labels[i], strlen(p->labels[i]), 1.0f);
+         p->label_width = MAX(p->label_width, width);
+      }
+   }
+   /* The label field excludes six gaps and a one-sixth outer margin.
+    * Leave at least half the screen for controls on narrow displays. */
+   content = p->label_width + 6 * ozone->dimensions.entry_icon_padding;
+   return MIN(limit, content + content / 5);
+}
+
+static void ozone_draw_settings_categories(ozone_handle_t *ozone,
+      gfx_display_t *disp, void *userdata, unsigned dims, math_matrix_4x4 *matrix)
+{
+   ozone_settings_panes_t *p = &ozone->home.panes;
+   int gap = ozone->dimensions.entry_icon_padding;
+   int height = VIDEO_SCALE_H(dims) - ozone->dimensions.header_height
+         - ozone->dimensions.footer_height;
+   int line = MAX(1, ozone->dimensions.spacer_1px);
+   int margin = p->width / 6;
+   bool clip = disp->dispctx && disp->dispctx->scissor_begin && disp->dispctx->scissor_end;
+   int viewport = MAX(1, height - 2 * (int)ozone->dimensions.entry_padding_vertical);
+   int limit, offset;
+   unsigned i;
+   if (height <= 0 || p->width <= margin + 6 * gap)
+      return;
+   p->top = ozone->dimensions.header_height + ozone->dimensions.entry_padding_vertical;
+   p->row = MAX(1, ozone->dimensions.entry_height + 2 * gap);
+   p->visible = MIN(p->count, (unsigned)MAX(1, viewport / p->row));
+   limit = MAX(0, (int)p->count * p->row - viewport);
+   /* Only navigation follows the selection. A swipe can move the
+    * active category out of view without changing the controls. */
+   if (p->reveal)
+   {
+      int y = (int)p->category * p->row;
+      p->scroll = MAX(y + p->row - viewport, MIN(p->scroll, y));
+      p->reveal = false;
+   }
+   p->scroll = MAX(0.0f, MIN(p->scroll, limit));
+   offset = (int)roundf(p->scroll);
+   if (clip)
+      gfx_display_scissor_begin(disp, userdata, dims, 0,
+            ozone->dimensions.header_height, VIDEO_SCALE_PACK(p->width, height));
+   gfx_display_draw_quad(disp, userdata, dims, p->width - line,
+         ozone->dimensions.header_height, VIDEO_SCALE_PACK(line, height),
+         dims, ozone->theme->entries_border, NULL);
+   for (i = 0; i < p->count; i++)
+   {
+      int y = p->top + (int)i * p->row - offset;
+      bool current = i == p->category;
+      if (y + p->row <= ozone->dimensions.header_height
+            || y >= ozone->dimensions.header_height + height)
+         continue;
+      if (!clip && (y < ozone->dimensions.header_height
+            || y + p->row - gap > ozone->dimensions.header_height + height))
+         continue;
+      if (current)
+      {
+         if (p->focus)
+            ozone_draw_cursor(ozone, disp, userdata, dims, margin,
+                  p->width - margin - 3 * gap, p->row - gap, y, 1.0f, matrix);
+         gfx_display_draw_quad(disp, userdata, dims, margin + gap, y + gap / 2,
+               VIDEO_SCALE_PACK(3 * line, p->row - 2 * gap), dims,
+               ozone->theme_dynamic.cursor_border, NULL);
+      }
+      ozone_home_text_aligned(ozone, dims, p->labels[i],
+            margin + 2 * gap, y + (p->row - gap) / 2, p->width - margin - 6 * gap,
+            current ? ozone->theme->text_selected_rgba : ozone->theme->text_rgba,
+            true, true);
+   }
+   font_flush(dims, &ozone->fonts.entries_label);
+   if (clip)
+      disp->dispctx->scissor_end(userdata, dims);
+}
+
+static void ozone_draw_home(ozone_handle_t *ozone, gfx_display_t *disp,
+      void *userdata, unsigned dims, math_matrix_4x4 *matrix)
+{
+   ozone_home_t *h = &ozone->home;
+   unsigned i;
+   int w = VIDEO_SCALE_W(dims);
+   int size = h->size;
+   int gap = h->pitch - size;
+   int pad = MAX(2, (int)roundf(gap * (0.18f + h->focus * 0.16f)));
+   bool clip = h->grid && disp->dispctx && disp->dispctx->scissor_begin
+         && disp->dispctx->scissor_end;
+   float ink[16], accent[16], surface[16];
+   memcpy(ink, ozone->theme->text, sizeof(ink));
+   memcpy(accent, ozone->theme_dynamic.cursor_border, sizeof(accent));
+   gfx_display_set_alpha(ink, 1.0f);
+   gfx_display_set_alpha(accent, 1.0f);
+   memcpy(surface, ink, sizeof(surface));
+   if (ozone->theme == &ozone_theme_light)
+      memcpy(surface, ozone->theme->selection, sizeof(surface));
+   else
+      gfx_display_set_alpha(surface, 0.08f);
+
+   if (h->grid)
+   {
+      if (!h->count)
+      {
+         ozone_grid_bar(ozone, disp, userdata, dims, matrix, ink, accent, surface);
+         if (h->browser.popup)
+            return;
+         ozone_home_text(ozone, dims, h->catalog && !h->catalog->done ? "..."
+                  : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_ENTRIES_TO_DISPLAY),
+               w / 2, VIDEO_SCALE_H(dims) / 2, w - gap * 4, ozone->theme->text_rgba, true);
+         return;
+      }
+      if (clip)
+      {
+         /* Compact tile captions share the footer font. Draw the actual
+          * footer before clipping either font to the grid. */
+         font_flush(dims, &ozone->fonts.footer);
+         gfx_display_scissor_begin(disp, userdata, dims, 0, h->top - pad,
+               VIDEO_SCALE_PACK(w, MAX(1, h->browser.bottom - h->top)));
+      }
+   }
+   else if (!h->lower && h->tiles[h->tile].id != OZ_HOME_GRID)
+      ozone_home_text(ozone, dims, h->tiles[h->tile].label, w / 2,
+            (ozone->dimensions.header_height + h->top) / 2, w - 4 * gap,
+            ozone->theme->text_selected_rgba, true);
+
+   for (i = 0; i < h->count; i++)
+   {
+      const ozone_home_item_t *item = &h->tiles[i];
+      int x = ozone_home_tile_x(h, i);
+      int y = h->top + (h->grid ? (int)(i / h->columns) * h->pitch - h->browser.offset : 0);
+      bool focused = !h->lower && !h->browser.focus && h->tile == i;
+      static const unsigned palette[] = {
+         0xFF9864, 0x65BDF6, 0xAE94FF, 0x57DBBC, 0xFF7096, 0xFFD269
+      };
+      uint32_t rgb = item->id == OZ_HOME_RECENT ? palette[item->seed % ARRAY_SIZE(palette)]
+            : ozone_home_style[item->id].color;
+      float tint[16];
+      if (h->grid && (y >= h->browser.bottom || y + size < h->top))
+         continue;
+      ozone_home_tint(tint, rgb);
+      if (item->id == OZ_HOME_RECENT && ozone->theme == &ozone_theme_light)
+      {
+         unsigned j;
+         for (j = 0; j < 16; j += 4)
+         {
+            tint[j] *= 0.74f;
+            tint[j + 1] *= 0.74f;
+            tint[j + 2] *= 0.74f;
+         }
+      }
+      if (x + size < 0 || x >= w || (h->grid && !clip && (y < h->top || y + size > h->browser.bottom)))
+         continue;
+      gfx_display_blend_begin(disp->dispctx, userdata);
+      if (item->id == OZ_HOME_GRID)
+      {
+         int d = size * 3 / 5;
+         int cx = x + size / 2, cy = y + size / 2;
+         if (focused)
+            ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+                  cx, cy, d + 2 * pad, accent);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               cx, cy, d, focused ? ozone->theme->selection : surface);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_GRID,
+               cx, cy, d / 2, ink);
+         if (h->grid_open_time)
+         {
+            retro_time_t elapsed = menu_driver_get_current_time() - h->grid_open_time;
+            int j;
+            /* Match the four cutouts in OZONE_SHAPE_GRID_BUTTON. */
+            for (j = 0; j < 4; j++)
+            {
+               float t = (elapsed - j * 35000) / 65000.0f;
+               int offset = (d * 3 + 16) / 32;
+               int side;
+               if (t <= 0.0f)
+                  break;
+               t = MIN(t, 1.0f);
+               side = (int)ceilf(d * 0.14f * t * (2.0f - t));
+               ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CARD,
+                     cx + (j & 1 ? offset : -offset),
+                     cy + (j & 2 ? offset : -offset), side, ink);
+            }
+         }
+         gfx_display_blend_end(disp->dispctx, userdata);
+         if (focused)
+            ozone_home_text(ozone, dims, item->label, cx, y + (size - d) / 4,
+                  size - gap, ozone->theme->text_selected_rgba, true);
+         continue;
+      }
+      if (focused)
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CARD,
+               x + size / 2, y + size / 2, size + 2 * pad, accent);
+      ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CARD,
+            x + size / 2, y + size / 2, size, ozone->theme->selection);
+      gfx_display_blend_end(disp->dispctx, userdata);
+      if (item->id == OZ_HOME_RECENT && h->covers
+            && h->covers[ozone_cover_slot(h, i)].status == GFX_THUMBNAIL_STATUS_AVAILABLE)
+         gfx_thumbnail_draw(userdata, dims, &h->covers[ozone_cover_slot(h, i)],
+               x, y, VIDEO_SCALE_PACK(size, size), GFX_THUMBNAIL_ALIGN_CENTRE,
+               1.0f, 1.0f, NULL);
+      else
+      {
+         int center = x + size / 2;
+         int middle = y + size * 2 / 5;
+         uintptr_t icon = 0;
+         if (item->id == OZ_HOME_COLLECTION && item->index > ozone->system_tab_end)
+         {
+            size_t idx = item->index - ozone->system_tab_end - 1;
+            if (idx < ozone->horizontal_list.size)
+            {
+               ozone_node_t *node = (ozone_node_t*)ozone->horizontal_list.list[idx].userdata;
+               if (node && node->icon && node->icon != ozone->playlist_default_icon)
+                  icon = GFX_SURFACE_HANDLE(node->icon);
+            }
+         }
+         gfx_display_set_alpha(tint, focused ? 0.21f : 0.11f);
+         gfx_display_blend_begin(disp->dispctx, userdata);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CARD,
+               center, y + size / 2, size, tint);
+         gfx_display_set_alpha(tint, 1.0f);
+         if (item->id == OZ_HOME_RECENT)
+         {
+            unsigned scene = (item->seed >> 5) % ARRAY_SIZE(h->scenes);
+            ozone_draw_icon(disp, userdata, dims, size, size,
+                  GFX_SURFACE_HANDLE(h->scenes[scene]), x, y, 0, 1, tint, matrix);
+         }
+         else if (icon)
+            ozone_draw_icon(disp, userdata, dims, size / 2, size / 2,
+                  icon, center - size / 4, middle - size / 4, 0, 1, tint, matrix);
+         else
+            ozone_home_glyph(ozone, disp, userdata, dims, matrix, item->id,
+                  center, middle, size / 2, tint);
+         gfx_display_blend_end(disp->dispctx, userdata);
+         if (!h->grid || clip || (y >= h->top && y + size <= h->browser.bottom))
+            ozone_home_text(ozone, dims, item->id == OZ_HOME_RESUME
+                  ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RESUME_CONTENT) : item->label,
+                  center, y + size * 4 / 5, size - gap, h->grid && focused
+                  ? ozone->theme->text_selected_rgba : ozone->theme->text_rgba,
+                  !h->grid || size > h->browser.line * 2);
+      }
+   }
+   if (h->grid)
+   {
+      if (clip)
+      {
+         font_flush(dims, &ozone->fonts.entries_label);
+         font_flush(dims, &ozone->fonts.footer);
+         disp->dispctx->scissor_end(userdata, dims);
+      }
+      else if (h->browser.popup || h->browser.focus == OZ_GRID_FILTER
+            || h->browser.focus == OZ_GRID_SORT)
+      {
+         font_flush(dims, &ozone->fonts.entries_label);
+         font_flush(dims, &ozone->fonts.footer);
+      }
+      ozone_grid_bar(ozone, disp, userdata, dims, matrix, ink, accent, surface);
+      if (!h->browser.focus && !h->browser.popup && !h->browser.scrolling
+            && h->browser.position == h->browser.destination)
+      {
+         const char *label = h->tiles[h->tile].label;
+         int line = MAX(1, h->browser.line * 3 / 4);
+         int cx = ozone_home_tile_x(h, h->tile) + size / 2;
+         int y = h->top + (int)(h->tile / h->columns) * h->pitch - h->browser.offset + size + pad;
+         int text_width = font_driver_get_message_width(ozone->fonts.entries_label.font,
+               label, strlen(label), 1.0f);
+         int radius = MAX(1, line / 4);
+         int tail = MAX(1, line / 6);
+         int icon = line / 2;
+         int inset = line / 2;
+         int extra = 2 * inset + icon + radius;
+         int width = MIN(w - 2 * gap, text_width + extra);
+         int x, j;
+         bool above = y + tail + line >= h->browser.bottom;
+         float bubble[16], tint[16];
+         if (width <= extra)
+            return;
+         x = MAX(gap, MIN(w - gap - width, cx - width / 2));
+         cx = MAX(x + radius + tail, MIN(x + width - radius - tail, cx));
+         y += above ? -size - 2 * pad - line - tail : tail;
+         memcpy(bubble, ozone->theme->selection, sizeof(bubble));
+         gfx_display_set_alpha(bubble, 1.0f);
+         for (j = 0; j < 4; j++)
+            ozone_text_color_hp(ozone->theme->text_selected_rgba, 1.0f, tint + 4 * j);
+
+         /* Keep the corners circular even for very long titles. */
+         font_flush(dims, &ozone->fonts.entries_label);
+         gfx_display_blend_begin(disp->dispctx, userdata);
+         for (j = 0; j < 4; j++)
+            ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+                  x + ((j & 1) ? width - radius : radius),
+                  y + ((j & 2) ? line - radius : radius), 2 * radius, bubble);
+         gfx_display_blend_end(disp->dispctx, userdata);
+         gfx_display_draw_quad(disp, userdata, dims, x + radius, y,
+               VIDEO_SCALE_PACK(width - 2 * radius, line), dims, bubble, NULL);
+         gfx_display_draw_quad(disp, userdata, dims, x, y + radius,
+               VIDEO_SCALE_PACK(width, line - 2 * radius), dims, bubble, NULL);
+         for (j = 0; j < tail; j++)
+            gfx_display_draw_quad(disp, userdata, dims, cx - j,
+                  above ? y + line + tail - 1 - j : y - tail + j,
+                  VIDEO_SCALE_PACK(2 * j + 1, 1), dims, bubble, NULL);
+         gfx_display_blend_begin(disp->dispctx, userdata);
+         ozone_draw_icon(disp, userdata, dims, icon, icon,
+               GFX_SURFACE_HANDLE(ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_INPUT_SETTINGS]),
+               x + inset, y + (line - icon) / 2, 0, 1, tint, matrix);
+         gfx_display_blend_end(disp->dispctx, userdata);
+         ozone_home_text(ozone, dims, label, x + inset + icon + radius + (width - extra) / 2,
+               y + line / 2, width - extra,
+               ozone->theme->text_selected_rgba, true);
+      }
+      return;
+   }
+   if (!h->lower)
+      ozone_home_text(ozone, dims, h->subtitle, w / 2, h->top + size + gap * 2,
+            w - 4 * gap, ozone->theme->text_sublabel_rgba, false);
+
+   gfx_display_blend_begin(disp->dispctx, userdata);
+   for (i = 0; i < h->shortcuts; i++)
+   {
+      enum ozone_home_id id = h->dock[i].id;
+      int cx = ozone_home_button_x(h, i) + h->step / 2;
+      int cy = ozone_home_button_y(h, i) + h->diameter / 2;
+      bool focused = h->lower && h->button == i;
+      int glyph = h->diameter * 3 / 4;
+      uint32_t rgb = ozone_home_style[id].color;
+      float tint[16];
+      ozone_home_tint(tint, rgb);
+      if (focused && h->dock_press_time && id == h->pressed_shortcut
+            && !ozone->reduce_motion)
+      {
+         /* Compress the icon, then spring back inside a widening pulse.
+          * Keep the focus ring and neighbouring buttons stationary. */
+         float pulse[16];
+         float t = (float)(menu_driver_get_current_time() - h->dock_press_time)
+               / OZ_DOCK_PRESS;
+         float press;
+         int ring = h->diameter + pad * 2;
+         t = MAX(0.0f, MIN(1.0f, t));
+         press = t < 0.25f ? 4.0f * t : (1.0f - t) / 0.75f;
+         press = press * press * (3.0f - 2.0f * press);
+         glyph = (int)roundf(glyph * (1.0f - 0.30f * press));
+         memcpy(pulse, ozone->theme == &ozone_theme_light ? accent : ink, sizeof(pulse));
+         gfx_display_set_alpha(pulse, 0.38f * press);
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               cx, cy, (int)roundf(ring * (1.0f + 0.38f * t * (2.0f - t))), pulse);
+      }
+      if (focused)
+         ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+               cx, cy, h->diameter + pad * 2, accent);
+      ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+            cx, cy, h->diameter, focused ? ozone->theme->selection : surface);
+      ozone_home_glyph(ozone, disp, userdata, dims, matrix, id,
+            cx, cy, glyph, id == OZ_HOME_MENU ? ink : tint);
+   }
+   gfx_display_blend_end(disp->dispctx, userdata);
+   if (h->lower)
+   {
+      int cx = ozone_home_button_x(h, h->button) + h->step / 2;
+      int width = MIN(w - 2 * gap, h->step * 2);
+      ozone_home_text(ozone, dims, h->dock[h->button].label,
+            MAX(width / 2, MIN(cx, w - width / 2)),
+            ozone_home_button_y(h, h->button) + h->diameter + gap * 2,
+            width, ozone->theme->text_selected_rgba, true);
+   }
+}

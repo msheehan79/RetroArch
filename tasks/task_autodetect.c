@@ -67,6 +67,26 @@ typedef struct
 
 typedef struct
 {
+   int64_t total;
+   int64_t newest;
+   int64_t self;
+   int count;
+} autoconfig_fingerprint_t;
+
+typedef struct
+{
+   autoconfig_fingerprint_t fingerprint;
+   struct RDIR *dir;
+   config_file_t *config;
+   /* Borrowed from config until the ranking pass completes. */
+   struct config_entry_list *entry;
+   int file_count;
+   int best_file;
+   unsigned best_affinity;
+} autoconfig_index_lookup_t;
+
+typedef struct
+{
    autoconfig_port_event_t event;
    const char *scan_dirs[2]; /* Base directory, then driver fallback. */
    config_file_t *autoconfig_file;
@@ -83,9 +103,7 @@ typedef struct
     * the walk completes; index_build_count numbers its entries. */
    config_file_t *index_build;
    unsigned       index_build_count;
-   /* Affinity high-water mark when the current directory's walk
-    * began, to tell whether THIS directory produced a match. */
-   unsigned       scan_dir_start_affinity;
+   autoconfig_index_lookup_t lookup;
    unsigned       scan_max_affinity;
    unsigned       scan_dir_idx;
    uint32_t       name_hash;
@@ -146,10 +164,14 @@ static bool autoconfig_handle_is_current(
 /* Utility functions */
 /*********************/
 
-static void free_autoconfig_handle(autoconfig_handle_t *autoconfig_handle)
+static void input_autoconfigure_free(retro_task_t *task)
 {
-   if (!autoconfig_handle)
-      return;
+   autoconfig_handle_t *autoconfig_handle = (autoconfig_handle_t*)task->state;
+
+   if (autoconfig_handle->lookup.dir)
+      retro_closedir(autoconfig_handle->lookup.dir);
+   if (autoconfig_handle->lookup.config)
+      config_file_free(autoconfig_handle->lookup.config);
 
    if (autoconfig_handle->index_build)
    {
@@ -175,16 +197,6 @@ static void free_autoconfig_handle(autoconfig_handle_t *autoconfig_handle)
       config_file_free(autoconfig_handle->autoconfig_file);
       autoconfig_handle->autoconfig_file = NULL;
    }
-
-   free(autoconfig_handle);
-   autoconfig_handle = NULL;
-}
-
-static void input_autoconfigure_free(retro_task_t *task)
-{
-   autoconfig_handle_t *autoconfig_handle = NULL;
-   if (task && (autoconfig_handle = (autoconfig_handle_t*)task->state))
-      free_autoconfig_handle(autoconfig_handle);
 }
 
 /******************************/
@@ -262,9 +274,27 @@ static void input_autoconfigure_index_collect(
       uint16_t config_vid, uint16_t config_pid,
       const char *config_device, const char *config_phys, int i);
 
+/* A literal _altN must occur in the source for that slot to have a key.
+ * Values and comments can only enable extra probes. Directives may pull
+ * in another file; keep the full lookup there and on large inputs. */
+static unsigned input_autoconfigure_profile_slots(const char *buf, int64_t len)
+{
+   unsigned slots = 1;
+   if (len > 4096 || strchr(buf, '#'))
+      return 0x3ff;
+   while ((buf = strstr(buf, "_alt")) != NULL)
+   {
+      buf += 4;
+      if (*buf >= '1' && *buf <= '9')
+         slots |= 1u << (*buf - '0');
+   }
+   return slots;
+}
+
 static unsigned input_autoconfigure_get_config_file_affinity(
       autoconfig_handle_t *autoconfig_handle,
-      config_file_t *config, const char *match_name, bool collect)
+      config_file_t *config, const char *match_name, bool collect,
+      unsigned slots)
 {
 #define AUTOCONFIG_PROFILE_KEYS(suffix) { "input_vendor_id" suffix, \
       "input_product_id" suffix, "input_device" suffix, "input_phys" suffix }
@@ -290,7 +320,7 @@ static unsigned input_autoconfigure_get_config_file_affinity(
    unsigned i;
    unsigned max_affinity = 0;
 
-   for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+   for (i = 0; slots; i++, slots >>= 1)
    {
       struct config_entry_list *entry = NULL;
       uint16_t config_vid = 0;
@@ -300,6 +330,8 @@ static unsigned input_autoconfigure_get_config_file_affinity(
       const char *config_device = "";
       const char *config_phys   = "";
 
+      if (!(slots & 1))
+         continue;
       if (config_get_int(config, keys[i].vid, &tmp_int))
          config_vid = (uint16_t)tmp_int;
       if (config_get_int(config, keys[i].pid, &tmp_int))
@@ -445,70 +477,31 @@ static void input_autoconfigure_set_config_file(
  * (see above); bumping the version discards them on sight. */
 #define AUTOCONFIG_INDEX_VERSION 2
 
-/* Fingerprint the *.cfg entries in a directory: the same two getdents
- * syscalls the count took, plus one fstatat per entry (free on
- * Windows, where the find data already carries both fields).  No
- * per-file opens.  Must apply the same filter as the scan walk so the
- * result is comparable.
- *
- * Returns the entry count, or -1 if the directory cannot be walked or
- * any entry's metadata is unavailable - the caller treats -1 as "no
- * usable fingerprint" and neither writes nor trusts an index. */
-static int input_autoconfigure_index_dir_fingerprint(const char *dir,
-      int64_t *total_size, int64_t *newest_mtime, int64_t *index_mtime)
+/* Both reader and writer use the same filter. An unavailable profile
+ * stat makes the whole fingerprint unusable. */
+static bool input_autoconfigure_fingerprint_entry(struct RDIR *dir,
+      autoconfig_fingerprint_t *fp)
 {
-   struct RDIR *rdir;
-   int     count  = 0;
-   int64_t sum    = 0;
-   int64_t newest = 0;
-   int64_t self   = 0;
-
-   if (!(rdir = retro_opendir(dir)))
-      return -1;
-
-   while (retro_readdir(rdir))
+   const char *name = retro_dirent_get_name(dir);
+   int64_t size = 0;
+   int64_t mtime = 0;
+   if (!name || !*name)
+      return true;
+   if (string_is_equal(name, AUTOCONFIG_INDEX_NAME))
    {
-      int64_t size           = 0;
-      int64_t mtime          = 0;
-      const char *entry_name = retro_dirent_get_name(rdir);
-
-      if (!entry_name || !*entry_name)
-         continue;
-
-      /* The index lives in the directory it describes, so its own
-       * mtime comes out of this same walk at no extra cost. */
-      if (string_is_equal(entry_name, AUTOCONFIG_INDEX_NAME))
-      {
-         if (retro_dirent_stat(rdir, NULL, &mtime))
-            self = mtime;
-         continue;
-      }
-
-      if (!string_is_equal_noncase(
-               path_get_extension(entry_name), "cfg"))
-         continue;
-
-      if (!retro_dirent_stat(rdir, &size, &mtime))
-      {
-         retro_closedir(rdir);
-         return -1;
-      }
-
-      count++;
-      sum += size;
-      if (mtime > newest)
-         newest = mtime;
+      if (retro_dirent_stat(dir, NULL, &mtime))
+         fp->self = mtime;
+      return true;
    }
-
-   retro_closedir(rdir);
-
-   if (total_size)
-      *total_size = sum;
-   if (newest_mtime)
-      *newest_mtime = newest;
-   if (index_mtime)
-      *index_mtime = self;
-   return count;
+   if (!string_is_equal_noncase(path_get_extension(name), "cfg"))
+      return true;
+   if (!retro_dirent_stat(dir, &size, &mtime))
+      return false;
+   fp->count++;
+   fp->total += size;
+   if (mtime > fp->newest)
+      fp->newest = mtime;
+   return true;
 }
 
 static bool input_autoconfigure_index_begin(
@@ -589,35 +582,37 @@ static void input_autoconfigure_index_collect(
 /* Write the accumulated index beside the profiles.  Failure (read
  * only directory, out of space) is ignored: the index is an
  * optimisation, and without one every connect scans as before. */
-static void input_autoconfigure_index_write(
+static bool input_autoconfigure_index_write(
       autoconfig_handle_t *autoconfig_handle, const char *dir,
       char *index_path, size_t path_size)
 {
    char index_val[32];
    config_file_t *index_build = autoconfig_handle->index_build;
-   int64_t total_size         = 0;
-   int64_t newest_mtime       = 0;
-   int     dir_count;
+   /* Lookup is over before collection starts. Reuse its cursor and
+    * accumulator, both owned by the task until completion or cleanup. */
+   autoconfig_index_lookup_t *lookup = &autoconfig_handle->lookup;
+   autoconfig_fingerprint_t *fp = &lookup->fingerprint;
+   unsigned budget = 256;
 
    if (!index_build)
-      return;
-
-   /* Fingerprint the directory as it stands now, after the walk that
-    * produced these tuples.  Taking it here rather than per file
-    * during the walk keeps the two sides symmetric: the reader
-    * recomputes it the same way, from the same filter, in one pass.
-    * A directory whose metadata cannot be read gets no index at all -
-    * an index that cannot be checked for staleness is worse than
-    * none, because the check is the only thing standing between a
-    * stale entry and a mis-selected profile. */
-   if ((dir_count = input_autoconfigure_index_dir_fingerprint(
-         dir, &total_size, &newest_mtime, NULL)) < 0)
+      return true;
+   if (!lookup->dir)
    {
-      config_file_free(index_build);
-      autoconfig_handle->index_build       = NULL;
-      autoconfig_handle->index_build_count = 0;
-      return;
+      memset(fp, 0, sizeof(*fp));
+      if (!(lookup->dir = retro_opendir(dir)))
+         goto done;
    }
+   while (budget && retro_readdir(lookup->dir))
+   {
+      budget--;
+      if (!input_autoconfigure_fingerprint_entry(lookup->dir, fp))
+         goto done;
+   }
+   if (!budget)
+      return false;
+   /* The reader would reject a partial index or a changed count. */
+   if (fp->count != (int)autoconfig_handle->index_build_count)
+      goto done;
 
    snprintf(index_val, sizeof(index_val), "%d",
          AUTOCONFIG_INDEX_VERSION);
@@ -625,13 +620,13 @@ static void input_autoconfigure_index_write(
    snprintf(index_val, sizeof(index_val), "%u",
          autoconfig_handle->index_build_count);
    config_set_string(index_build, "__file_count", index_val);
-   snprintf(index_val, sizeof(index_val), "%d", dir_count);
+   snprintf(index_val, sizeof(index_val), "%d", fp->count);
    config_set_string(index_build, "__dir_count", index_val);
    snprintf(index_val, sizeof(index_val), "%lld",
-         (long long)total_size);
+         (long long)fp->total);
    config_set_string(index_build, "__total_size", index_val);
    snprintf(index_val, sizeof(index_val), "%lld",
-         (long long)newest_mtime);
+         (long long)fp->newest);
    config_set_string(index_build, "__newest_mtime", index_val);
 
    fill_pathname_join_special(index_path, dir,
@@ -644,172 +639,152 @@ static void input_autoconfigure_index_write(
       RARCH_WARN("[Autoconf] Failed to write controller profile index to \"%s\".\n",
             index_path);
 
+done:
+   if (lookup->dir)
+   {
+      retro_closedir(lookup->dir);
+      lookup->dir = NULL;
+   }
    config_file_free(index_build);
    autoconfig_handle->index_build       = NULL;
    autoconfig_handle->index_build_count = 0;
+   return true;
 }
 
 /* Try to resolve the connect from the directory's index.  On a
  * verified hit, returns the winning profile's parsed config with
  * *affinity set to its (re-verified) affinity.  Returns NULL on any
- * miss or doubt, and the caller performs the full scan. */
+ * yield or miss; lookup.config stays live only across a yield. */
 static config_file_t *input_autoconfigure_index_try(
       autoconfig_handle_t *autoconfig_handle, const char *dir,
       unsigned *affinity, char *path, size_t path_size)
 {
-   config_file_t *index_conf = NULL;
-   config_file_t *winner     = NULL;
+   autoconfig_index_lookup_t *lookup = &autoconfig_handle->lookup;
+   autoconfig_fingerprint_t *fp = &lookup->fingerprint;
+   config_file_t *index_conf = lookup->config;
+   config_file_t *winner = NULL;
    struct config_entry_list *fp_entry;
-   int64_t total_size        = 0;
-   int64_t newest_mtime      = 0;
-   int file_count            = 0;
-   int dir_count             = 0;
-   int version               = 0;
-   int best_file             = -1;
+   struct config_entry_list *entry;
    size_t name_len;
-   unsigned best_affinity    = 0;
-   unsigned fi;
+   /* Charge a metadata read as eight in-memory entries. A large
+    * directory yields after 256 stats, while cheap tuple ranking can
+    * use the rest of the slice without adding a tick per 256 keys. */
+   unsigned budget = 2048;
 
-   fill_pathname_join_special(path, dir,
-         AUTOCONFIG_INDEX_NAME, path_size);
-   if (!(index_conf = config_file_new(path)))
-      return NULL;
-
-   /* Header */
-   if (     !config_get_int(index_conf, "__version", &version)
-         || (version != AUTOCONFIG_INDEX_VERSION)
-         || !config_get_int(index_conf, "__file_count", &file_count)
-         || (file_count <= 0)
-         || !config_get_int(index_conf, "__dir_count", &dir_count))
+   if (!index_conf)
    {
-      config_file_free(index_conf);
-      return NULL;
+      int version = 0;
+      int dir_count = 0;
+      memset(lookup, 0, sizeof(*lookup));
+      lookup->best_file = -1;
+      fill_pathname_join_special(path, dir, AUTOCONFIG_INDEX_NAME, path_size);
+      if (!(index_conf = config_file_new(path)))
+         return NULL;
+      if (!config_get_int(index_conf, "__version", &version)
+            || version != AUTOCONFIG_INDEX_VERSION
+            || !config_get_int(index_conf, "__file_count", &lookup->file_count)
+            || lookup->file_count <= 0
+            || !config_get_int(index_conf, "__dir_count", &dir_count)
+            || dir_count != lookup->file_count
+            || !(lookup->dir = retro_opendir(dir)))
+         goto miss;
+      lookup->config = index_conf;
    }
 
-   /* Freshness: the directory must fingerprint exactly as it did when
-    * the index was written.  The count catches additions and removals,
-    * the total size and the newest modification time catch in-place
-    * edits - including an edit to a profile the index ranks low, which
-    * nothing downstream can catch, because only the winner is ever
-    * re-scored against its real contents. */
+   if (lookup->dir)
    {
-      int64_t cur_total  = 0;
-      int64_t cur_newest = 0;
-      int64_t self_mtime = 0;
-      int     cur_count  = input_autoconfigure_index_dir_fingerprint(
-            dir, &cur_total, &cur_newest, &self_mtime);
-
-      if (     (cur_count < 0)
-            || (cur_count != dir_count)
-            || (file_count != dir_count))
+      while (budget && retro_readdir(lookup->dir))
       {
-         config_file_free(index_conf);
-         return NULL;
+         budget -= 8;
+         if (!input_autoconfigure_fingerprint_entry(lookup->dir, fp))
+            goto miss;
       }
+      if (!budget)
+         return NULL;
+      retro_closedir(lookup->dir);
+      lookup->dir = NULL;
 
-      /* Modification times are whole seconds, so a size-preserving
-       * edit made in the same second the index was written would
-       * fingerprint identically.  The index is written after the
-       * profiles it describes were read, so in a fresh directory
-       * every profile is strictly older than it; requiring that
-       * closes the sub-second window at the cost of one rescan for a
-       * directory whose profiles happen to share the index's second,
-       * which the rescan itself then resolves by rewriting the index
-       * with a later timestamp. */
-      if ((self_mtime <= 0) || (cur_newest >= self_mtime))
-      {
-         config_file_free(index_conf);
-         return NULL;
-      }
-
-      if (     !(fp_entry = config_get_entry(index_conf,
-                  "__total_size"))
-            || !fp_entry->value
-            || ((total_size = (int64_t)strtoll(fp_entry->value,
-                     NULL, 10)) != cur_total))
-      {
-         config_file_free(index_conf);
-         return NULL;
-      }
-
-      if (     !(fp_entry = config_get_entry(index_conf,
-                  "__newest_mtime"))
-            || !fp_entry->value
-            || ((newest_mtime = (int64_t)strtoll(fp_entry->value,
-                     NULL, 10)) != cur_newest))
-      {
-         config_file_free(index_conf);
-         return NULL;
-      }
+      /* A size-preserving edit in the index's second is ambiguous. */
+      if (fp->count != lookup->file_count || fp->self <= 0
+            || fp->newest >= fp->self
+            || !(fp_entry = config_get_entry(index_conf, "__total_size"))
+            || !fp_entry->value || strtoll(fp_entry->value, NULL, 10) != fp->total
+            || !(fp_entry = config_get_entry(index_conf, "__newest_mtime"))
+            || !fp_entry->value || strtoll(fp_entry->value, NULL, 10) != fp->newest)
+         goto miss;
+      lookup->entry = index_conf->entries;
    }
 
-   /* Rank every recorded tuple with the real affinity function */
+   /* Walk the recorded identities directly. Many profiles have only
+    * a primary identity, and alternate slots need not be contiguous. */
    name_len = strlen(autoconfig_handle->device_info.name);
-   for (fi = 0; fi < (unsigned)file_count; fi++)
+   while (budget && (entry = lookup->entry))
    {
-      int i;
-      char index_key[32];
-      int key_len = snprintf(index_key, sizeof(index_key), "i%u_0", fi);
+      const char *key = entry->key;
+      const char *p;
+      const char *tab;
+      const char *config_phys;
+      char *end;
+      char *endp;
+      unsigned long fi;
+      unsigned config_vid, config_pid, a;
+      size_t device_len;
 
-      if (key_len <= 0 || (size_t)key_len >= sizeof(index_key))
+      lookup->entry = entry->next;
+      budget--;
+
+      /* Accept exactly the writer's i<file>_<slot> spelling. */
+      if (!key || key[0] != 'i' || key[1] < '0' || key[1] > '9'
+            || (key[1] == '0' && key[2] != '_') || !entry->value)
+         continue;
+      fi = strtoul(key + 1, &end, 10);
+      if (fi >= (unsigned)lookup->file_count || end[0] != '_'
+            || end[1] < '0' || end[1] > '9' || end[2])
+         continue;
+
+      /* vid \t pid \t device \t phys */
+      p          = entry->value;
+      config_vid = (unsigned)strtoul(p, &endp, 10);
+      if (*endp != '\t')
+         continue;
+      p          = endp + 1;
+      config_pid = (unsigned)strtoul(p, &endp, 10);
+      if (*endp != '\t')
+         continue;
+      p          = endp + 1;
+      if (!(tab = strchr(p, '\t')))
+         continue;
+      device_len = (size_t)(tab - p);
+      /* Preserve the old name limit while borrowing the index field. */
+      if (device_len >= NAME_MAX_LENGTH)
+         device_len = NAME_MAX_LENGTH - 1;
+      config_phys = tab + 1;
+
+      a = input_autoconfigure_tuple_affinity(autoconfig_handle,
+            (uint16_t)config_vid, (uint16_t)config_pid,
+            name_len && device_len == name_len &&
+            !memcmp(p, autoconfig_handle->device_info.name, name_len),
+            config_phys, end[1] - '0');
+      /* The old numbered walk preferred the lowest file on a tie.
+       * For duplicate keys, only the config reader's winner counts. */
+      if (a && (a > lookup->best_affinity ||
+               (a == lookup->best_affinity && (int)fi < lookup->best_file))
+            && config_get_entry_len(index_conf, key, (size_t)(end - key) + 2) == entry)
       {
-         config_file_free(index_conf);
-         return NULL;
-      }
-
-      /* Only the last digit changes across a profile's ten slots. */
-      for (i = 0; i < 10; i++)
-      {
-         struct config_entry_list *entry;
-         const char *p;
-         const char *tab;
-         char *endp;
-         unsigned config_vid, config_pid, a;
-         const char *config_phys;
-         size_t device_len;
-
-         index_key[key_len - 1] = (char)('0' + i);
-         if (     !(entry = config_get_entry_len(index_conf, index_key,
-                        (size_t)key_len))
-               || !entry->value)
-            continue;
-
-         /* vid \t pid \t device \t phys */
-         p          = entry->value;
-         config_vid = (unsigned)strtoul(p, &endp, 10);
-         if (*endp != '\t')
-            continue;
-         p          = endp + 1;
-         config_pid = (unsigned)strtoul(p, &endp, 10);
-         if (*endp != '\t')
-            continue;
-         p          = endp + 1;
-         if (!(tab = strchr(p, '\t')))
-            continue;
-         device_len = (size_t)(tab - p);
-         /* Preserve the old name limit while borrowing the index field. */
-         if (device_len >= NAME_MAX_LENGTH)
-            device_len = NAME_MAX_LENGTH - 1;
-         config_phys = tab + 1;
-
-         a = input_autoconfigure_tuple_affinity(autoconfig_handle,
-               (uint16_t)config_vid, (uint16_t)config_pid,
-               name_len && device_len == name_len &&
-               !memcmp(p, autoconfig_handle->device_info.name, name_len),
-               config_phys, i);
-         if (a > best_affinity)
-         {
-            best_affinity = a;
-            best_file     = (int)fi;
-         }
+         lookup->best_affinity = a;
+         lookup->best_file     = (int)fi;
       }
    }
+
+   if (lookup->entry)
+      return NULL;
+   lookup->config = NULL;
 
    /* The same bar a scan match needs; below it, scan in full (this
     * is also what finds a profile hand-edited to newly match).
     * The header was valid and current, so flag it: if the scan
     * agrees nothing matches, the index needs no rewrite. */
-   if ((best_affinity < 20) || (best_file < 0))
+   if ((lookup->best_affinity < 20) || (lookup->best_file < 0))
    {
       autoconfig_handle->index_fresh_no_candidate = 1;
       config_file_free(index_conf);
@@ -824,8 +799,9 @@ static config_file_t *input_autoconfigure_index_try(
       int64_t f_len     = 0;
       char *f_buf       = NULL;
       unsigned real_affinity;
+      unsigned slots;
 
-      snprintf(index_key, sizeof(index_key), "f%d", best_file);
+      snprintf(index_key, sizeof(index_key), "f%d", lookup->best_file);
       if (     !(entry = config_get_entry(index_conf, index_key))
             || !entry->value
             || !*entry->value)
@@ -856,14 +832,15 @@ static config_file_t *input_autoconfigure_index_try(
          return NULL;
       }
 
+      slots = input_autoconfigure_profile_slots(f_buf, f_len);
       if (!(winner = config_file_new_take_string(f_buf, (size_t)f_len,
             path)))
          return NULL;
 
       real_affinity = input_autoconfigure_get_config_file_affinity(
             autoconfig_handle, winner,
-            autoconfig_handle->device_info.name, false);
-      if (real_affinity < best_affinity)
+            autoconfig_handle->device_info.name, false, slots);
+      if (real_affinity < lookup->best_affinity)
       {
          /* The index lied (in-place edit): scan in full instead */
          config_file_free(winner);
@@ -873,6 +850,13 @@ static config_file_t *input_autoconfigure_index_try(
       *affinity = real_affinity;
       return winner;
    }
+miss:
+   if (lookup->dir)
+      retro_closedir(lookup->dir);
+   lookup->dir = NULL;
+   lookup->config = NULL;
+   config_file_free(index_conf);
+   return NULL;
 }
 
 /* How many directory entries one tick will look at.
@@ -905,9 +889,10 @@ static bool input_autoconfigure_scan_config_files_external(
       config_file_t *config = NULL;
       unsigned    affinity  = 0;
 
-      if (!autoconfig_handle->scan_rdir)
+      if (!autoconfig_handle->scan_rdir && !autoconfig_handle->index_build)
       {
-         if (!dir || !*dir || !path_is_directory(dir))
+         if (!dir || !*dir || (!autoconfig_handle->lookup.config
+                  && !path_is_directory(dir)))
          {
             autoconfig_handle->scan_dir_idx++;
             continue;
@@ -921,8 +906,6 @@ static bool input_autoconfigure_scan_config_files_external(
          budget--;
          autoconfig_handle->index_fresh_no_candidate = 0;
          autoconfig_handle->index_build_abandoned    = 0;
-         autoconfig_handle->scan_dir_start_affinity  =
-               autoconfig_handle->scan_max_affinity;
          if ((config = input_autoconfigure_index_try(
                autoconfig_handle, dir, &affinity, config_file_path,
                sizeof(config_file_path))))
@@ -937,6 +920,8 @@ static bool input_autoconfigure_scan_config_files_external(
             break;
          }
 
+         if (autoconfig_handle->lookup.config)
+            return false; /* Resume the open index on the next tick. */
          if (!(autoconfig_handle->scan_rdir = retro_opendir(dir)))
          {
             autoconfig_handle->scan_dir_idx++;
@@ -944,32 +929,16 @@ static bool input_autoconfigure_scan_config_files_external(
          }
       }
 
-      if (!retro_readdir(autoconfig_handle->scan_rdir))
+      if (!autoconfig_handle->scan_rdir || !retro_readdir(autoconfig_handle->scan_rdir))
       {
-         retro_closedir(autoconfig_handle->scan_rdir);
-         autoconfig_handle->scan_rdir = NULL;
-         /* The walk read and parsed every profile: write the
-          * rebuilt index beside them (silently a no-op on a read
-          * only directory) - unless a fresh index already said,
-          * correctly, that nothing here matches this device, in
-          * which case the rebuilt one is identical and the write
-          * is skipped.  A scan that *contradicts* a fresh index
-          * (a profile was hand-edited in place to match) does
-          * write, healing the staleness the header cannot see. */
-         if (     !autoconfig_handle->index_fresh_no_candidate
-               || (     (autoconfig_handle->scan_max_affinity >=
-                          20)
-                     && (autoconfig_handle->scan_max_affinity >
-                          autoconfig_handle->scan_dir_start_affinity)))
-            input_autoconfigure_index_write(autoconfig_handle,
-                  dir,
-                  config_file_path, sizeof(config_file_path));
-         else if (autoconfig_handle->index_build)
+         if (autoconfig_handle->scan_rdir)
          {
-            config_file_free(autoconfig_handle->index_build);
-            autoconfig_handle->index_build       = NULL;
-            autoconfig_handle->index_build_count = 0;
+            retro_closedir(autoconfig_handle->scan_rdir);
+            autoconfig_handle->scan_rdir = NULL;
          }
+         if (!input_autoconfigure_index_write(autoconfig_handle, dir,
+                  config_file_path, sizeof(config_file_path)))
+            return false;
          autoconfig_handle->scan_dir_idx++;
          /* A directory that produced a match ends the search; the
           * later directory is only a fallback. */
@@ -1000,6 +969,7 @@ static bool input_autoconfigure_scan_config_files_external(
        * false-negative encodings. */
       {
          bool     collect;
+         unsigned slots;
          int64_t  buf_len = 0;
          char    *buf     = NULL;
 
@@ -1007,15 +977,17 @@ static bool input_autoconfigure_scan_config_files_external(
                   (void**)&buf, &buf_len) || !buf)
             continue;
 
+         slots = input_autoconfigure_profile_slots(buf, buf_len);
          if (!(config = config_file_new_take_string(buf, (size_t)buf_len,
                config_file_path)))
             continue;
 
-         collect = input_autoconfigure_index_begin(autoconfig_handle,
+         collect = !autoconfig_handle->index_fresh_no_candidate
+               && input_autoconfigure_index_begin(autoconfig_handle,
                entry_name, buf_len);
          affinity = input_autoconfigure_get_config_file_affinity(
                autoconfig_handle, config, autoconfig_handle->device_info.name,
-               collect);
+               collect, slots);
       }
 
       if (affinity > autoconfig_handle->scan_max_affinity)
@@ -1045,6 +1017,18 @@ static bool input_autoconfigure_scan_config_files_external(
             }
             autoconfig_handle->scan_dir_idx = num_dirs;
             break;
+         }
+         if (autoconfig_handle->index_fresh_no_candidate && affinity >= 20)
+         {
+            /* Restart collection at the first contradiction. Retain the
+             * winner on ties and finish the original walk if reopen fails. */
+            struct RDIR *restart = retro_opendir(dir);
+            if (restart)
+            {
+               retro_closedir(autoconfig_handle->scan_rdir);
+               autoconfig_handle->scan_rdir = restart;
+               autoconfig_handle->index_fresh_no_candidate = 0;
+            }
          }
       }
       else
@@ -1080,105 +1064,32 @@ static bool input_autoconfigure_scan_config_files_external(
    return true;
 }
 
-/* A built-in profile's identity, read in place from its const text.
- * DECL_AUTOCONF_DEVICE and DECL_AUTOCONF_PID put it on the leading
- * lines and built-ins carry no alternatives or physical location
- * (samples/input/builtin_autoconf holds both), so this ranks with
- * input_autoconfigure_tuple_affinity like the parsed profile would.
- * Any other leading line ranks as a candidate, left to the parse. */
-static unsigned input_autoconfigure_builtin_affinity(
-      autoconfig_handle_t *autoconfig_handle, const char *conf,
-      const char *name)
-{
-   static const char dev_key[] = "input_device = \"";
-   static const char pid_key[] = "input_product_id = ";
-   static const char vid_key[] = "\ninput_vendor_id = ";
-   char *end        = NULL;
-   long pid, vid;
-
-   if (!strncmp(conf, dev_key, sizeof(dev_key) - 1))
-   {
-      size_t _len;
-      const char *s = conf + sizeof(dev_key) - 1;
-      const char *q = strchr(s, '"');
-      if (!q)
-         return 1;
-      _len = (size_t)(q - s);
-      if (_len && !strncmp(name, s, _len) && name[_len] == '\0')
-         return input_autoconfigure_tuple_affinity(
-               autoconfig_handle, 0, 0, true, NULL, 0);
-      return 0;
-   }
-
-   if (strncmp(conf, pid_key, sizeof(pid_key) - 1))
-      return 1;
-   pid = strtol(conf + sizeof(pid_key) - 1, &end, 0);
-   if (strncmp(end, vid_key, sizeof(vid_key) - 1))
-      return 1;
-   vid = strtol(end + sizeof(vid_key) - 1, &end, 0);
-   if (*end != '\n')
-      return 1;
-   return input_autoconfigure_tuple_affinity(autoconfig_handle,
-         (uint16_t)vid, (uint16_t)pid, false, NULL, 0);
-}
-
 static bool input_autoconfigure_scan_config_files_internal(
       autoconfig_handle_t *autoconfig_handle, const char *match_name)
 {
-   size_t i;
+   const struct input_builtin_autoconf *profile;
 
-   /* Loop through internal autoconfig files
-    * > input_builtin_autoconfs is a static const,
-    *   and may be read safely in any thread  */
-   for (i = 0; input_builtin_autoconfs[i]; i++)
+   /* Built-ins have one identity and no alternatives or physical location.
+    * The definition supplies both the lookup fields and the config text. */
+   for (profile = input_builtin_autoconfs; profile->text; profile++)
    {
-      const char *profile   = input_builtin_autoconfs[i];
-      size_t profile_len;
-      char *autoconfig_str;
-      config_file_t *config = NULL;
-      unsigned affinity     = 0;
-
-      if (!*profile)
+      config_file_t *config;
+      char *buf;
+      if (!input_autoconfigure_tuple_affinity(autoconfig_handle,
+               profile->vid, profile->pid,
+               profile->name && string_is_equal(profile->name, match_name),
+               NULL, 0))
          continue;
 
-      /* Only a candidate is copied and parsed */
-      if (     autoconfig_handle
-            && !input_autoconfigure_builtin_affinity(
-               autoconfig_handle, profile, match_name))
+      /* The parser mutates and adopts this copy. */
+      if (!(buf = (char*)malloc(profile->size)))
          continue;
-
-      /* The builtin is const and the parse mutates, so the copy is
-       * handed over: the conf adopts it and entries borrow from it. */
-      profile_len = strlen(profile);
-      if (!(autoconfig_str = (char*)malloc(profile_len + 1)))
+      memcpy(buf, profile->text, profile->size);
+      if (!(config = config_file_new_take_string(buf, profile->size - 1, NULL)))
          continue;
-      memcpy(autoconfig_str, profile, profile_len + 1);
-      config = config_file_new_take_string(autoconfig_str, profile_len, NULL);
-
-      /* Check for a match */
-      if (autoconfig_handle && config)
-         affinity = input_autoconfigure_get_config_file_affinity(
-               autoconfig_handle, config, match_name, false);
-
-      /* > In the case of internal autoconfigs, any kind
-       *   of match is considered to be a success */
-      if (affinity > 0)
-      {
-         if (autoconfig_handle && config)
-            input_autoconfigure_set_config_file(
-                  autoconfig_handle, config,
-                  affinity % 10);
-         return true;
-      }
-
-      /* No match - clean up */
-      if (config)
-      {
-         config_file_free(config);
-         config = NULL;
-      }
+      input_autoconfigure_set_config_file(autoconfig_handle, config, 0);
+      return true;
    }
-
    return false;
 }
 
@@ -1787,12 +1698,6 @@ static bool input_autoconfigure_connect_main(const char *name, uint32_t name_has
 static bool input_autoconfigure_disconnect_main(unsigned port,
       const char *name);
 
-static void input_autoconfigure_state_free(retro_task_t *task)
-{
-   free(task->state);
-   task->state = NULL;
-}
-
 static void input_autoconfigure_handoff_handler(retro_task_t *task)
 {
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
@@ -1863,8 +1768,9 @@ static bool input_autoconfigure_handoff(bool is_connect, uint32_t name_hash,
        || !autoconfig_handoff_measure(driver,
                sizeof(((input_device_info_t*)0)->joypad_driver), &driver_len, &total))
       return false;
-   if (!(handoff = (autoconfig_handoff_t*)malloc(total)))
+   if (!(task = task_init_with_state(total)))
       return false;
+   handoff = (autoconfig_handoff_t*)task->state;
 
    /* Driver strings can expire before the callback. Keep them in the tail. */
    next = (char*)(handoff + 1);
@@ -1882,15 +1788,8 @@ static bool input_autoconfigure_handoff(bool is_connect, uint32_t name_hash,
    strlcpy(handoff->tag, tag ? tag : "", sizeof(handoff->tag));
    handoff->is_connect = is_connect ? 1 : 0;
 
-   if (!(task = task_init()))
-   {
-      free(handoff);
-      return false;
-   }
    task->handler  = input_autoconfigure_handoff_handler;
    task->callback = cb_input_autoconfigure_handoff;
-   task->cleanup  = input_autoconfigure_state_free;
-   task->state    = handoff;
    task_set_flags(task, RETRO_TASK_FLG_MAIN_THREAD, true);
    task_queue_push(task);
    return true;
@@ -2118,9 +2017,11 @@ static bool input_autoconfigure_connect_main(
       }
    }
 
-   if (!(autoconfig_handle = (autoconfig_handle_t*)
-            calloc(1, sizeof(*autoconfig_handle) + base_size + driver_size)))
+   if (!(task = task_init_with_state(sizeof(*autoconfig_handle)
+               + base_size + driver_size)))
       return false;
+   autoconfig_handle = (autoconfig_handle_t*)task->state;
+   memset(autoconfig_handle, 0, sizeof(*autoconfig_handle));
 
    autoconfig_handle->event.port                         = port;
    autoconfig_handle->name_hash                    = name_hash;
@@ -2207,14 +2108,7 @@ static bool input_autoconfigure_connect_main(
    }
 
    /* Configure task */
-   if (!(task = task_init()))
-   {
-      free_autoconfig_handle(autoconfig_handle);
-      return false;
-   }
-
    task->handler  = input_autoconfigure_connect_handler;
-   task->state    = autoconfig_handle;
    task->title    = NULL;
    task->callback = cb_input_autoconfigure_connect;
    task->cleanup  = input_autoconfigure_free;
@@ -2406,10 +2300,9 @@ static bool input_autoconfigure_disconnect_main(unsigned port,
    if (name_len >= sizeof(((input_device_info_t*)0)->name))
       name_len = sizeof(((input_device_info_t*)0)->name) - 1;
 
-   disconnect = (autoconfig_disconnect_t*)malloc(sizeof(*disconnect) + name_len + 1);
-   if (!disconnect)
+   if (!(task = task_init_with_state(sizeof(*disconnect) + name_len + 1)))
       return false;
-
+   disconnect = (autoconfig_disconnect_t*)task->state;
    disconnect->event.port = port;
    disconnect->notify = notification_show_autoconfig;
    saved_name = (char*)(disconnect + 1);
@@ -2417,17 +2310,9 @@ static bool input_autoconfigure_disconnect_main(unsigned port,
    saved_name[name_len] = '\0';
 
    /* Configure task */
-   if (!(task = task_init()))
-   {
-      free(disconnect);
-      return false;
-   }
-
    task->handler  = input_autoconfigure_disconnect_handler;
-   task->state    = disconnect;
    task->title    = NULL;
    task->callback = cb_input_autoconfigure_disconnect;
-   task->cleanup  = input_autoconfigure_state_free;
 
    disconnect->event.seq = (unsigned)retro_atomic_fetch_add_int(
          &autoconfig_port_seq[port], 1) + 1;

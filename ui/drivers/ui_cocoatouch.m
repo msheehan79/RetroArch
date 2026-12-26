@@ -1249,7 +1249,7 @@ bool cocoa_audio_session_begin_record(unsigned preferred_rate,
          ? [(NSString *)apple_rt_get_id(application, sel_registerName("alternateIconName")) UTF8String]
          : NULL;
 
-      appicon_setting->default_value.string = first;
+      appicon_setting->data.string = first;
       if (options)
          memcpy(options, first, names.length);
       for (name = first; name < end; name += strlen(name) + 1)
@@ -1400,6 +1400,11 @@ bool cocoa_audio_session_begin_record(unsigned preferred_rate,
        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
    if (error)
        RARCH_ERR("[Lifecycle] AVAudioSession setCategory error: %s\n", [[error localizedDescription] UTF8String]);
+   /* The audio driver opens before the application is active, when the
+    * session may refuse to come up; active here, its unit can start. */
+   error = nil;
+   if (![[AVAudioSession sharedInstance] setActive:YES error:&error])
+       RARCH_ERR("[Lifecycle] AVAudioSession setActive:YES: %s\n", [[error localizedDescription] UTF8String]);
 
    /* Restart Bonjour services that were stopped when backgrounding */
 #if !TARGET_OS_SIMULATOR

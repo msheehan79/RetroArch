@@ -2113,7 +2113,7 @@ static bool ealsa_choose_format(int fd, unsigned channels, unsigned rate, int *f
 /* ---- open and setup -------------------------------------------- */
 
 static bool ealsa_set_params(ealsa_t *ea, int format, unsigned channels,
-      unsigned rate, unsigned latency_ms)
+      unsigned rate, unsigned latency_ms, bool capture)
 {
    struct ealsa_hw_params hw;
    struct ealsa_sw_params sw;
@@ -2219,7 +2219,7 @@ static bool ealsa_set_params(ealsa_t *ea, int format, unsigned channels,
    sw.boundary          = ea->buffer_frames;
    while (sw.boundary <= (ULONG_MAX >> 2))
       sw.boundary *= 2;
-   sw.stop_threshold    = sw.boundary;
+   sw.stop_threshold    = capture ? ea->buffer_frames : sw.boundary;
    if (ealsa_ioctl(ea->fd, EALSA_IOCTL_SW_PARAMS, &sw) < 0)
       return false;
    return ealsa_ioctl(ea->fd, EALSA_IOCTL_PREPARE, NULL) == 0;
@@ -2345,6 +2345,27 @@ static bool ealsa_parse_index(const char **cursor, unsigned *index)
    return true;
 }
 
+static bool ealsa_parse_device(const char *devicestr, unsigned *card, unsigned *device)
+{
+   /* "<card>,<device>", either part optional. */
+   if (devicestr && strcmp(devicestr, "default") != 0)
+   {
+      const char *p = devicestr;
+      if (!ealsa_parse_index(&p, card))
+         return false;
+      if (*p == ',')
+      {
+         p++;
+         if (!ealsa_parse_index(&p, device))
+            return false;
+      }
+      if (*p)
+         return false;
+   }
+
+   return true;
+}
+
 static void *tinyalsa_init(const char *devicestr, unsigned rate,
       unsigned latency,  unsigned *new_rate)
 {
@@ -2358,21 +2379,8 @@ static void *tinyalsa_init(const char *devicestr, unsigned rate,
       return NULL;
    ea->fd = -1;
 
-   /* "<card>,<device>", either part optional. */
-   if (devicestr && strcmp(devicestr, "default") != 0)
-   {
-      const char *p = devicestr;
-      if (!ealsa_parse_index(&p, &card))
-         goto invalid_device;
-      if (*p == ',')
-      {
-         p++;
-         if (!ealsa_parse_index(&p, &device))
-            goto invalid_device;
-      }
-      if (*p)
-         goto invalid_device;
-   }
+   if (!ealsa_parse_device(devicestr, &card, &device))
+      goto invalid_device;
 
    snprintf(path, sizeof(path), "/dev/snd/pcmC%uD%up", card, device);
    /* Blocking writes wait in the bounded poll loop after EAGAIN. */
@@ -2431,7 +2439,7 @@ static void *tinyalsa_init(const char *devicestr, unsigned rate,
 
    if (!latency)
       latency = 64;
-   if (!ealsa_set_params(ea, format, ch, rate, latency))
+   if (!ealsa_set_params(ea, format, ch, rate, latency, false))
    {
       RARCH_ERR("[TINYALSA] The device refused the parameters.\n");
       goto error;
@@ -2461,7 +2469,7 @@ static void *tinyalsa_init(const char *devicestr, unsigned rate,
          ealsa_ioctl(ea->fd, EALSA_IOCTL_DROP, NULL);
          ch = 2;
          if (!ealsa_choose_format(ea->fd, ch, rate, &format)
-               || !ealsa_set_params(ea, format, ch, rate, latency))
+               || !ealsa_set_params(ea, format, ch, rate, latency, false))
          {
             RARCH_ERR("[TINYALSA] The device refused the parameters.\n");
             goto error;
@@ -2744,7 +2752,7 @@ static int ealsa_compare_devices(const void *a, const void *b)
 {
    const char *left = ((const struct audio_device_entry*)a)->name;
    const char *right = ((const struct audio_device_entry*)b)->name;
-   unsigned lc, rc, ld, rd;
+   unsigned lc = 0, rc = 0, ld = 0, rd = 0;
    ealsa_parse_index(&left, &lc);
    ealsa_parse_index(&right, &rc);
    if (lc != rc)
@@ -2760,12 +2768,11 @@ static int ealsa_compare_devices(const void *a, const void *b)
 #define EALSA_DEVICE_DIR "/dev/snd"
 #endif
 
-static void *tinyalsa_device_list_new(void *data)
+static struct audio_device_list *ealsa_devices(const char *suffix)
 {
    struct audio_device_list *list = audio_device_list_new();
    struct dirent *entry;
    DIR *dir;
-   (void)data;
    if (!list)
       return NULL;
    if (!(dir = opendir(EALSA_DEVICE_DIR)))
@@ -2779,7 +2786,7 @@ static void *tinyalsa_device_list_new(void *data)
          continue;
       p += 4;
       if (*p < '0' || *p > '9' || !ealsa_parse_index(&p, &card) || *p++ != 'D'
-            || *p < '0' || *p > '9' || !ealsa_parse_index(&p, &device) || strcmp(p, "p"))
+            || *p < '0' || *p > '9' || !ealsa_parse_index(&p, &device) || strcmp(p, suffix))
          continue;
       snprintf(label, sizeof(label), "%u,%u", card, device);
       if (!audio_device_list_append(list, label, 0))
@@ -2793,6 +2800,11 @@ static void *tinyalsa_device_list_new(void *data)
    if (list->size > 1)
       qsort(list->entries, list->size, sizeof(*list->entries), ealsa_compare_devices);
    return list;
+}
+
+static void *tinyalsa_device_list_new(void *data)
+{
+   return ealsa_devices("p");
 }
 
 static void tinyalsa_device_list_free(void *data, void *array_list_data)
@@ -2829,5 +2841,183 @@ audio_driver_t audio_tinyalsa = {
    tinyalsa_underruns,
    tinyalsa_layout
 };
+
+#ifdef HAVE_MICROPHONE
+#include "../microphone_driver.h"
+
+#define EALSA_IOCTL_READI_FRAMES _IOR('A', 0x51, struct ealsa_xferi)
+
+/* Control owns PREPARE, START and DROP. The reader only transfers
+ * samples and reports an error for the take that encountered it.
+ * The descriptor stays open until the capture worker has joined. */
+enum ealsa_capture_state
+{
+   EALSA_MIC_STOPPED,
+   EALSA_MIC_RUNNING,
+   EALSA_MIC_XRUN,
+   EALSA_MIC_LOST
+};
+
+typedef struct
+{
+   ealsa_t pcm;
+   retro_atomic_int_t take; /* upper bits generation, low two state */
+} ealsa_mic_t;
+
+static void *ealsa_mic_init(void) { return &microphone_tinyalsa; }
+static void ealsa_mic_free(void *driver_context) {}
+
+static void ealsa_mic_close(void *driver_context, void *handle)
+{
+   ealsa_mic_t *mic = (ealsa_mic_t*)handle;
+   if (!mic)
+      return;
+   tinyalsa_free(mic);
+}
+
+static void *ealsa_mic_open(void *context, const char *device, unsigned rate,
+      unsigned latency, unsigned *new_rate)
+{
+   char path[64];
+   unsigned card = 0, index = 0;
+   int format;
+   ealsa_mic_t *mic;
+   if (!context || !rate || !new_rate || !ealsa_parse_device(device, &card, &index))
+      return NULL;
+   mic = (ealsa_mic_t*)calloc(1, sizeof(*mic));
+   if (!mic)
+      return NULL;
+   snprintf(path, sizeof(path), "/dev/snd/pcmC%uD%uc", card, index);
+   mic->pcm.fd = ealsa_open_dev(path, O_RDONLY | O_NONBLOCK);
+   if (mic->pcm.fd < 0)
+      goto error;
+   retro_atomic_int_init(&mic->take, EALSA_MIC_STOPPED);
+   if (!ealsa_choose_format(mic->pcm.fd, 1, rate, &format))
+   {
+      rate = 48000;
+      if (!ealsa_choose_format(mic->pcm.fd, 1, rate, &format))
+      {
+         rate = 44100;
+         if (!ealsa_choose_format(mic->pcm.fd, 1, rate, &format))
+            goto error;
+      }
+   }
+   if (!ealsa_set_params(&mic->pcm, format, 1, rate, latency ? latency : 64, true))
+      goto error;
+   *new_rate = rate;
+   return mic;
+error:
+   ealsa_mic_close(context, mic);
+   return NULL;
+}
+
+static bool ealsa_mic_start(void *context, void *handle)
+{
+   ealsa_mic_t *mic = (ealsa_mic_t*)handle;
+   int take, next;
+   if (!mic)
+      return false;
+   take = retro_atomic_load_acquire_int(&mic->take);
+   if ((take & 3) == EALSA_MIC_RUNNING)
+      return true;
+   if (ealsa_ioctl(mic->pcm.fd, EALSA_IOCTL_PREPARE, NULL) < 0 ||
+         ealsa_ioctl(mic->pcm.fd, EALSA_IOCTL_START, NULL) < 0)
+      return false;
+   next = (int)(((unsigned)take + 4) & (unsigned)(INT_MAX - 3));
+   retro_atomic_store_release_int(&mic->take, next | EALSA_MIC_RUNNING);
+   return true;
+}
+
+static bool ealsa_mic_stop(void *context, void *handle)
+{
+   ealsa_mic_t *mic = (ealsa_mic_t*)handle;
+   int take;
+   if (!mic)
+      return false;
+   take = retro_atomic_load_acquire_int(&mic->take);
+   if ((take & 3) == EALSA_MIC_STOPPED)
+      return true;
+   if ((take & 3) != EALSA_MIC_LOST &&
+         ealsa_ioctl(mic->pcm.fd, EALSA_IOCTL_DROP, NULL) < 0)
+      return false;
+   retro_atomic_store_release_int(&mic->take, take & ~3);
+   return true;
+}
+
+static bool ealsa_mic_alive(const void *context, const void *handle)
+{
+   const ealsa_mic_t *mic = (const ealsa_mic_t*)handle;
+   int state;
+   if (!mic)
+      return false;
+   state = retro_atomic_load_acquire_int(&mic->take) & 3;
+   if (state == EALSA_MIC_XRUN)
+      return ealsa_mic_start(NULL, (void*)handle);
+   return state == EALSA_MIC_RUNNING;
+}
+
+static int ealsa_mic_read(void *context, void *handle, void *dst, size_t len)
+{
+   ealsa_mic_t *mic = (ealsa_mic_t*)handle;
+   struct ealsa_xferi x;
+   struct pollfd pfd;
+   int take, rc, err;
+   if (!mic || !dst)
+      return -1;
+   take = retro_atomic_load_acquire_int(&mic->take);
+   if ((take & 3) != EALSA_MIC_RUNNING)
+      return 0;
+   x.frames = MIN(MIN(len, (size_t)INT_MAX) / mic->pcm.frame_bytes,
+         mic->pcm.buffer_frames);
+   if (!x.frames)
+      return 0;
+   pfd.fd = mic->pcm.fd;
+   pfd.events = POLLIN;
+   pfd.revents = 0;
+   rc = ealsa_poll(&pfd, 1, mic->pcm.ready_timeout_ms);
+   if (rc <= 0 || retro_atomic_load_acquire_int(&mic->take) != take)
+      return 0;
+   x.buf = dst;
+   x.result = 0;
+   if (pfd.revents & (POLLHUP | POLLNVAL))
+      err = ENODEV;
+   else
+   {
+      rc = ealsa_ioctl(mic->pcm.fd, EALSA_IOCTL_READI_FRAMES, &x);
+      err = rc < 0 ? errno : (x.result < 0 ? (int)-x.result : 0);
+   }
+   if (err == EPIPE || err == ESTRPIPE || err == ENODEV)
+      retro_atomic_cas_int(&mic->take, take, (take & ~3) |
+            (err == ENODEV ? EALSA_MIC_LOST : EALSA_MIC_XRUN));
+   if (retro_atomic_load_acquire_int(&mic->take) != take)
+      return 0;
+   if (err)
+      return err == EAGAIN || err == EINTR ? 0 : -1;
+   return (ealsa_uframes_t)x.result <= x.frames ?
+         (int)(x.result * mic->pcm.frame_bytes) : -1;
+}
+
+static bool ealsa_mic_float(const void *context, const void *handle)
+{
+   const ealsa_mic_t *mic = (const ealsa_mic_t*)handle;
+   return mic && mic->pcm.has_float;
+}
+
+static struct audio_device_list *ealsa_mic_devices(const void *context)
+{
+   return ealsa_devices("c");
+}
+
+static void ealsa_mic_devices_free(const void *context, struct audio_device_list *list)
+{
+   audio_device_list_free(list);
+}
+
+microphone_driver_t microphone_tinyalsa = {
+   ealsa_mic_init, ealsa_mic_free, ealsa_mic_read, "tinyalsa",
+   ealsa_mic_devices, ealsa_mic_devices_free, ealsa_mic_open, ealsa_mic_close,
+   ealsa_mic_alive, ealsa_mic_start, ealsa_mic_stop, ealsa_mic_float, NULL, NULL, NULL, true
+};
+#endif
 
 #endif /* HAVE_TINYALSA */

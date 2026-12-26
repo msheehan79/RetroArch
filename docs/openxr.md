@@ -12,11 +12,44 @@ drivers, and on the Meta Quest with `vulkan` and `gl`.
 
 ## Building and enabling
 
-- Linux: `./configure --enable-openxr`. OpenXR is off by default. It
-  needs Vulkan or OpenGL, and threads. The Khronos loader is built
-  in-tree, so nothing has to be installed to build.
+- Linux and Windows (MSYS2, mingw-w64): `./configure` builds it by
+  default; `--disable-openxr` leaves it out. It needs Vulkan (or, on
+  Linux, OpenGL), threads and dynamic loading. The loader
+  (`deps/openxr`, C89, with the Khronos headers) is built in-tree, so
+  nothing has to be installed to build. Windows has the Vulkan driver's
+  headset output only.
+- Windows (Visual Studio): the Win32 and x64 configurations of the
+  `pkg/msvc` projects that have Vulkan (2010 and later) build it in.
 - Quest: the `quest` gradle flavour.
 
+### The loader
+
+`deps/openxr/src/openxr_loader.c` finds the active runtime, chains the
+API layers and creates the one instance; every other function the
+frontend calls is the runtime's own, handed back by
+`xrGetInstanceProcAddr`. It logs through the frontend's log.
+
+- The runtime is the manifest `XR_RUNTIME_JSON` names. Without it, on
+  Linux `openxr/1/active_runtime.json` (or `active_runtime.<abi>.json`)
+  under `XDG_CONFIG_HOME`, then `XDG_CONFIG_DIRS`, then `/etc`; on
+  Windows the `ActiveRuntime` value of
+  `HKLM\SOFTWARE\Khronos\OpenXR\1`; on Android what the runtime broker
+  names, or else the device's `etc/openxr/1`.
+- Implicit API layers are loaded from `openxr/1/api_layers/implicit.d`
+  under the configuration and data directories (on Windows, the
+  `ApiLayers\Implicit` registry key), unless the variable their
+  manifest names disables them.
+- Explicit API layers are loaded when `XR_ENABLE_API_LAYERS` names
+  them, from `api_layers/explicit.d` in the same places or from the
+  directories in `XR_API_LAYER_PATH`.
+- A set-user-ID process on Linux and an elevated one on Windows read
+  none of these variables.
+
+`samples/openxr/loader_threads` runs it against a stand-in runtime and
+stand-in layers.
+
+Building it in turns nothing on: Headset Output is off until it is
+turned on in the settings, and until then the loader is never called.
 At run time an OpenXR runtime has to be active (SteamVR or Monado on
 Linux). Then turn on **Settings > Video > Headset > Headset
 Output (OpenXR)**. Under it come Edit Screens, Snap to Screens, Snap to

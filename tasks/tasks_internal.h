@@ -110,6 +110,13 @@ typedef struct
    char *headers;
    size_t len;
    int status;
+   /* There was a connection, and it was lost before the answer was whole:
+    * what was asked for may have been done. Not set for a server that
+    * could not be connected to. */
+   bool lost;
+   /* It took all of the time there is to wait, in which nothing came from
+    * the server for this request or another */
+   bool silent;
 } http_transfer_data_t;
 
 void *task_push_http_transfer(const char *url, bool mute, const char *type,
@@ -126,6 +133,10 @@ void *task_push_http_transfer_with_user_agent(const char *url, bool mute, const 
 
 void *task_push_http_transfer_with_headers(const char *url, bool mute, const char *type,
    const char *headers, retro_task_callback_t cb, void *user_data);
+
+/* Takes ownership of body even if the request cannot be queued. */
+void *task_push_http_post_transfer_owned(const char *url, char *body,
+      size_t len, bool mute, retro_task_callback_t cb, void *user_data);
 
 void *task_push_http_post_transfer(const char *url, const char *post_data, bool mute, const char *type,
       retro_task_callback_t cb, void *userdata);
@@ -164,6 +175,7 @@ void *task_push_webdav_put_stream(const char *url, net_http_source_t source,
       const char *headers, retro_task_callback_t cb, void *user_data);
 void *task_push_webdav_delete(const char *url, bool mute, const char *headers,
       retro_task_callback_t cb, void *userdata);
+/* Neither replaces what is at @dest: the answer is then 412 */
 void *task_push_webdav_move(const char *url, const char *dest, bool mute, const char *headers,
       retro_task_callback_t cb, void *userdata);
 void *task_push_webdav_copy(const char *url, const char *dest, bool mute, const char *headers,
@@ -321,7 +333,10 @@ enum task_image_load_flags
    TASK_IMAGE_LOAD_HDR  = (1 << 1),
    /* Keep each string valid until its completion callback.
     * For sets the array may go away as soon as the push returns. */
-   TASK_IMAGE_LOAD_BORROW_PATHS = (1 << 2)
+   TASK_IMAGE_LOAD_BORROW_PATHS = (1 << 2),
+   /* The callback borrows the descriptor and its contents
+    * until return. Clear any fields moved out before returning. */
+   TASK_IMAGE_LOAD_BORROW_IMAGES = (1 << 3)
 };
 
 /* task_push_image_load with its options as TASK_IMAGE_LOAD_* bits. */
@@ -360,7 +375,7 @@ int task_image_png_probe(retro_task_t *task);
  * task_push_image_load_ex does each. On the main thread @cb is then
  * called once per file, in order, with the image (NULL when the file
  * could not be decoded or the set was cancelled; the caller's to free
- * otherwise), the PNG verdict task_image_png_probe would give, and
+ * otherwise unless TASK_IMAGE_LOAD_BORROW_IMAGES is set), the PNG verdict task_image_png_probe would give, and
  * that file's @item_uds entry. @tag is the caller's, for
  * task_image_set_tag. Video files take task_push_image_load_ex: a set
  * has no decoder stream to hand over. The set decodes in one go on the
@@ -522,6 +537,9 @@ bool patch_content(
 
 bool task_check_decompress(const char *source_file);
 
+/* On success the callback borrows a decompress_task_data_t and its
+ * source_file until callback return. Do not retain or free either.
+ * On failure or cancellation task_data is NULL. */
 void *task_push_decompress(
       const char *source_file,
       const char *target_dir,
@@ -597,12 +615,18 @@ struct screenshot_result
 /* @cb, when it returns true, is told once the screenshot is written:
  * task_data is a struct screenshot_result, and error is set if it could
  * not be. Without @use_thread that is before this returns, with no task
- * and no image. */
+ * and no image. Set @want_image only for callbacks that need the PNG. */
+#ifdef HAVE_SCREENSHOTS
+/* Main thread, before the video driver is freed: sees the screenshots
+ * through whose frames are made of the driver's device */
+void task_screenshot_let_go_of_driver(void);
+#endif
+
 bool take_screenshot_notify(
       const char *screenshot_dir,
       const char *path, bool silence,
       bool has_valid_framebuffer, bool fullpath, bool use_thread,
-      retro_task_callback_t cb, void *user_data);
+      bool want_image, retro_task_callback_t cb, void *user_data);
 
 /* The frame on screen, scaled to fit @max_width by @max_height and never
  * up, as a PNG for @cb alone: struct screenshot_result's png_base64,
@@ -721,7 +745,14 @@ void menu_dbinfo_cancel_task(void);
 bool task_push_dbinfo_load(const char *path, const char *query);
 #endif
 
-extern const char* const input_builtin_autoconfs[];
+struct input_builtin_autoconf
+{
+   const char *text;
+   const char *name;
+   size_t size; /* includes the terminator */
+   uint16_t vid, pid;
+};
+extern const struct input_builtin_autoconf input_builtin_autoconfs[];
 
 /* cloud sync tasks */
 void task_push_cloud_sync_update_driver(void);

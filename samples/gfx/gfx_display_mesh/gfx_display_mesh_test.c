@@ -38,6 +38,8 @@
 #include <features/features_cpu.h>
 
 #include "gfx/gfx_display.h"
+#include "../matrix_reference.h"
+#include "gfx/common/video_mvp.h"
 #include "gfx/common/menu_ribbon.h"
 #include "gfx/common/menu_bloom.h"
 #include "gfx/video_driver.h"
@@ -132,6 +134,9 @@ static const float *rec_effect_vertex;
 static unsigned     rec_effect_vertices;
 static float        rec_effect_time;
 static unsigned rec_dust_draws;
+static unsigned rec_dust_soft_lights;
+static unsigned rec_dust_airborne;
+static unsigned rec_dust_undersampled;
 static const float *rec_dust_source;
 static float rec_dust_x;
 static unsigned rec_distinct_dust;
@@ -150,6 +155,29 @@ static void rec_pipeline(gfx_display_ctx_draw_t *d, gfx_display_t *p,
    if (ec && ec->vertices == GFX_DISPLAY_RIBBON_STAR_VERTICES)
    {
       const float *light = gfx_display_ribbon_data(p);
+      unsigned i;
+      for (i = 0; light && i < MENU_RIBBON_PARTICLES; i++)
+      {
+         const menu_ribbon_particle_t *particle = &p->ribbon->particles[i];
+         float z = particle->z0 + particle->vz * particle->age;
+         float x = particle->x0 + particle->vx * particle->age
+               + sinf(particle->age * (0.24f + 0.18f * particle->depth)
+                     + particle->phase) * 0.018f * (0.4f + particle->depth);
+         float sheet = menu_ribbon_height(x, z, light[0]) / (1.0f + 0.10f * z);
+         float radius = light[(1 + i) * 4 + 2];
+         /* With a centre at a pixel corner, the nearest sample is
+          * sqrt(0.5) pixels away. Keep at least a quarter of the bright
+          * core's peak there, independently of its lifetime fade. */
+         float sample = MAX(0.0f, 1.0f - 0.5f / (radius * radius));
+         if (powf(sample, 10.0f) < 0.25f)
+            rec_dust_undersampled++;
+         if (light[(1 + i) * 4 + 2] > 3.3f * MAX(0.5f, MIN(2.0f,
+                     (float)VIDEO_SCALE_H(gfx_display_output_dims(p, vd)) / 1080.0f)))
+            rec_dust_soft_lights++;
+         if (particle->depth >= 0.12f && particle->depth < 0.35f
+               && fabsf(light[(1 + i) * 4 + 1] - sheet) > 0.05f)
+            rec_dust_airborne++;
+      }
       rec_dust_draws++;
       rec_dust_source = ec->vertex;
       if (light && fabsf(light[0] - rec_sheet_phase) > 0.0001f)
@@ -823,6 +851,41 @@ static void *record_default_mvp(void *data)
    return data;
 }
 
+static void test_unit_projection(void)
+{
+   static const float mesh[16] = {
+      1, 2, 3, 0, -4, 5, 6, 1, 7, -8, 9, -2, 10, 11, -12, 0.5f
+   };
+   static const float turns[4][2] = {{1,0}, {0,1}, {-1,0}, {0,-1}};
+   unsigned flip, i;
+   for (i = 0; i < 4; i++)
+   {
+      float c, s;
+      video_mvp_quarter_turn(i, &c, &s);
+      CHECK(c == turns[i][0] && s == turns[i][1], "quarter turn");
+      video_mvp_quarter_turn(0u - i, &c, &s);
+      CHECK(c == turns[i][0] && s == -turns[i][1], "clockwise turn");
+   }
+   for (flip = 0; flip < 2; flip++)
+   {
+      float projection[16], expected[16], actual[16];
+      float transform[16] = {
+         0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0.25f, -0.5f, 0, 1
+      };
+      video_mvp_unit(projection, flip);
+      test_matrix_product(expected, projection, mesh);
+      video_mvp_unit_mesh(actual, mesh, flip);
+      for (i = 0; i < 16; i++)
+         CHECK(TEST_NEAR(actual[i], expected[i]), "homogeneous mesh projection");
+
+      transform[10] = (float)flip;
+      test_matrix_product(expected, transform, projection);
+      video_mvp_affine(actual, projection, 0, -1, 1, 0, 0.25f, -0.5f, flip);
+      for (i = 0; i < 16; i++)
+         CHECK(TEST_NEAR(actual[i], expected[i]), "rotated viewport projection");
+   }
+}
+
 static void test_rotate_z(gfx_display_t *display)
 {
    static const float angles[][2] = {
@@ -851,7 +914,7 @@ static void test_rotate_z(gfx_display_t *display)
       MAT_ELEM_4X4(rot, 1, 1) = c;
       MAT_ELEM_4X4(rot, 2, 2) = 1;
       MAT_ELEM_4X4(rot, 3, 3) = 1;
-      matrix_4x4_multiply(expected, rot, base);
+      test_matrix_product(expected.data, rot.data, base.data);
       memset(&result, 0, sizeof(result));
       gfx_display_rotate_z(display, &result, c, s, &base);
       for (j = 0; j < 16; j++)
@@ -945,6 +1008,7 @@ int main(void)
    p_disp->dispctx                = &rec_ctx;
 
    test_osk_hits();
+   test_unit_projection();
    test_rotate_z(p_disp);
    test_slices(p_disp);
    mesh_streams(p_disp);
@@ -1257,6 +1321,7 @@ int main(void)
             md.bloom = true;
             md.time = test_time;
             rec_dust_draws = rec_distinct_dust = 0;
+            rec_dust_soft_lights = rec_dust_airborne = 0;
             rec_dust_phase_matches = true;
             gfx_display_mesh_draw(p_disp, NULL, vd, stars, &md);
             CHECK(rec_bloom_vertices == 4,
@@ -1265,10 +1330,27 @@ int main(void)
                   && rec_dust_draws == 7 && rec_distinct_dust == 7,
                   "seven distinct fine-light cohorts follow the main ribbon");
             CHECK(rec_dust_phase_matches, "every fine-light draw shares the sheet phase");
+            CHECK(rec_dust_soft_lights > 0, "fine dust retains soft foreground lights");
+            CHECK(rec_dust_airborne > 0, "fine dust has depth beyond the fold band");
             CHECK(rec_dust_source == stars->positions + 8,
                   "fine lights borrow the existing strip without copying geometry");
             CHECK(gfx_display_ribbon_data(p_disp)[49 * 4 + 2] == md.color[3],
                   "fine-light draws restore the main ribbon uniforms");
+            {
+               static const unsigned heights[] = {480, 720, 1080, 2160};
+               unsigned output;
+               for (output = 0; output < sizeof(heights) / sizeof(heights[0]); output++)
+               {
+                  unsigned height = heights[output];
+                  rec_dust_undersampled = 0;
+                  gfx_display_set_output_dims(p_disp,
+                        VIDEO_SCALE_PACK(height * 16 / 9, height));
+                  gfx_display_mesh_draw(p_disp, NULL, vd, stars, &md);
+                  CHECK(rec_dust_undersampled == 0,
+                        "fine lights retain a sampled core between pixels at every output scale");
+               }
+               gfx_display_set_output_dims(p_disp, 0);
+            }
             rec_ctx.bloom_composite = rec_bloom_composite;
             gfx_display_mesh_draw(p_disp, NULL, vd, stars, &md);
             gfx_display_bloom_prepass(NULL, test_time);

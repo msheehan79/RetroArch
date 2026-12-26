@@ -51,15 +51,16 @@ static INLINE char *audio_device_list_append_alloc(struct audio_device_list *lis
    if (list->size == list->capacity)
    {
       struct audio_device_entry *entries;
+      bool inline_entries = list->entries == list->first;
       if (list->capacity > (size_t)-1 / sizeof(*entries) / 2)
          return NULL;
-      entries = (struct audio_device_entry*)malloc(
+      entries = (struct audio_device_entry*)realloc(
+            inline_entries ? NULL : list->entries,
             list->capacity * 2 * sizeof(*entries));
       if (!entries)
          return NULL;
-      memcpy(entries, list->entries, list->size * sizeof(*entries));
-      if (list->entries != list->first)
-         free(list->entries);
+      if (inline_entries)
+         memcpy(entries, list->first, list->size * sizeof(*entries));
       list->entries = entries;
       list->capacity *= 2;
    }
@@ -124,6 +125,21 @@ static INLINE struct audio_device_list *audio_device_list_snapshot(
    struct audio_device_list *copy;
    if (!source || !(copy = audio_device_list_new()))
       return NULL;
+   /* The registry is stable for the duration of a snapshot. Reserve its
+    * known entry count before copying names into the independent list. */
+   if (source->size > copy->capacity)
+   {
+      struct audio_device_entry *entries = NULL;
+      if (source->size <= (size_t)-1 / sizeof(*entries))
+         entries = (struct audio_device_entry*)malloc(source->size * sizeof(*entries));
+      if (!entries)
+      {
+         audio_device_list_free(copy);
+         return NULL;
+      }
+      copy->entries = entries;
+      copy->capacity = source->size;
+   }
    for (i = 0; i < source->size; i++)
       if (!audio_device_list_append(copy, source->entries[i].name,
                source->entries[i].value))

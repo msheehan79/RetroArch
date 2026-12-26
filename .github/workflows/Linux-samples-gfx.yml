@@ -84,6 +84,15 @@ jobs:
             xvfb-run -a python3 samples/gfx/pyrowave_session/lan_menu_oracle.py --retroarch "$PWD/retroarch" --core "$PWD/samples/gfx/pyrowave_session/frontend_core.so" --shader-directory "$RUNNER_TEMP/pyrowave-shaders" --embedded-shaders --output "$RUNNER_TEMP/pyrowave-lan-menu-full-$backend" --backend "$backend" --threaded --frontend-only --pixels --transition --resize --media "$RUNNER_TEMP/pyrowave-media.mp4"
             xvfb-run -a python3 samples/gfx/pyrowave_session/frontend_oracle.py --retroarch "$PWD/retroarch" --core "$PWD/samples/gfx/pyrowave_session/frontend_core.so" --codec "$PWD/samples/gfx/pyrowave_session/frontend_codec.so" --shader-directory "$RUNNER_TEMP/pyrowave-shaders" --embedded-shaders --output "$RUNNER_TEMP/pyrowave-full-audio-$backend" --backend "$backend" --threaded --full-output --audio-driver alsa --audio-device null
           done
+      - name: Console sessions of a core that draws with the GPU
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          make -C samples/runloop/session_hw
+          for icd in /usr/share/vulkan/icd.d/lvp*.json; do
+            if [ -f "$icd" ]; then export VK_ICD_FILENAMES="$icd"; break; fi
+          done
+          xvfb-run -a -s '-screen 0 1024x768x24' python3 samples/runloop/session_hw/session_hw_test.py --retroarch ./retroarch --core samples/runloop/session_hw/session_hw_core.so --output "$RUNNER_TEMP/session-hw" --validation
       - name: Preserve PyroWave LAN menu diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
@@ -431,6 +440,8 @@ jobs:
           ./rh265_lossless_test_volatile
       - name: Retained Metal lease ownership and completion
         run: python3 samples/gfx/metal_frame/run.py --mock
+      - name: Metal pass builder on rslc's binaries, and its way back to source
+        run: python3 samples/gfx/metal_air/metal_air.py
 
   video-thread-state:
     name: The video thread reads its snapshot
@@ -915,6 +926,19 @@ jobs:
         with:
           path: ~/.apt-cache
           key: ${{ steps.apt.outputs.key }}
+
+      - name: Build and run slang_air_test (ASan + UBSan)
+        shell: bash
+        working-directory: samples/gfx/metal_air
+        run: |
+          set -eu
+          # The real slang_process(): a pass for the Metal driver as the
+          # .metallib rslc makes, bound as its source is, or as source
+          # when a stage has no such form.
+          make clean SANITIZER=address,undefined && make -j$(nproc) all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+             timeout 300 make check SANITIZER=address,undefined
+          make clean
 
       - name: Build and run slang_hlsl_backend_test (ASan + UBSan)
         shell: bash
@@ -1490,6 +1514,30 @@ jobs:
              timeout 120 make check SANITIZER=address,undefined
           make clean
 
+      - name: deko3d driver on a model of the device, Switch and Switch 2 (ASan + UBSan)
+        shell: bash
+        run: |
+          set -eu
+          sh tools/shader_gen_inputs_check.sh
+          sh tools/makefile_header_deps_check.sh
+          make -C samples/gfx/deko3d clean
+          ASAN_OPTIONS=detect_leaks=1 \
+             UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             make -C samples/gfx/deko3d check SANITIZER=address,undefined
+          make -C samples/gfx/deko3d clean all CC=x86_64-w64-mingw32-gcc
+          make -C samples/gfx/deko3d clean
+
+      - name: switch driver on a model of the GPU, Switch and Switch 2 (ASan + UBSan)
+        shell: bash
+        run: |
+          set -eu
+          make -C samples/gfx/switch_nx_2d clean
+          ASAN_OPTIONS=detect_leaks=1 \
+             UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             make -C samples/gfx/switch_nx_2d check SANITIZER=address,undefined
+          make -C samples/gfx/switch_nx_2d clean all CC=x86_64-w64-mingw32-gcc
+          make -C samples/gfx/switch_nx_2d clean
+
       - name: XMB menu effects through gl2's Cg backend (Mesa GLX on Xvfb, ASan + UBSan)
         shell: bash
         working-directory: samples/gfx/menu_effects
@@ -1575,6 +1623,10 @@ jobs:
           CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' python3 samples/gfx/threaded_video/lend_refresh.py
           CFLAGS='-fsanitize=thread -fno-omit-frame-pointer' python3 samples/gfx/threaded_video/lend_refresh.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/threaded_video/lend_refresh.py
+
+      - name: Pending D3D resize
+        shell: bash
+        run: python3 samples/gfx/threaded_video/d3d_resize_pending.py
 
       - name: Renewable frame memory (ASan/UBSan, TSan, D3D11)
         shell: bash
@@ -2534,6 +2586,8 @@ jobs:
           CC=gcc CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/threaded_video/gl_context_move.py
           CC=clang CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/threaded_video/gl_context_move.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/threaded_video/gl_context_move.py
+          CC=gcc CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/threaded_video/glx_context_keep.py
+          CC=gcc CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/threaded_video/egl_context_keep.py
           CC=gcc CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/threaded_video/wgl_context_keep.py
           CC=clang CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/threaded_video/wgl_context_keep.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/threaded_video/wgl_context_keep.py
@@ -2695,6 +2749,14 @@ jobs:
           . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
           CFLAGS="-O1 -g -std=c89 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/run.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/run.py
+          CFLAGS="-O1 -g -std=c89 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/views_last_pass.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/views_last_pass.py
+          CFLAGS="-O1 -g -std=c89 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/frame_upload_d3d10.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/frame_upload_d3d10.py
+          CFLAGS="-O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/kept_frame_d3d9.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/kept_frame_d3d9.py
+          CFLAGS="-O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/sw_lend_d3d8.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/sw_lend_d3d8.py
             CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/upload.py
             CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/upload.py
             python3 samples/gfx/d3d_failure_paths/gpu.py
@@ -3203,6 +3265,19 @@ jobs:
              timeout 60 ./exynos_g2d_test
           make clean
           echo "[pass] exynos_g2d_test"
+
+      - name: Build and run gxm_frame_upload_test (ASan + UBSan)
+        shell: bash
+        working-directory: samples/gfx/gxm_frame_upload
+        run: |
+          set -eu
+          # gfx/drivers/gxm_gfx.c's upload of the core's frame, and a
+          # part of the texture it was lent copied out before that goes
+          make clean && make -j$(nproc) all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             timeout 60 ./gxm_frame_upload_test
+          make clean
+          echo "[pass] gxm_frame_upload_test"
 
       - name: Build and run egl_gbm_frames_test (ASan + UBSan)
         shell: bash
@@ -3881,6 +3956,7 @@ jobs:
           make -C samples/tasks/translation_reply clean
           python3 samples/gfx/vulkan_capture_guard/run.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all python3 samples/gfx/vulkan_capture_guard/run.py
+          python3 samples/gfx/video_frame_failure/reinit.py
           python3 samples/gfx/video_frame_failure/translation.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all python3 samples/gfx/video_frame_failure/translation.py
           SANITIZER=address,undefined python3 samples/gfx/video_frame_failure/screenshot.py
@@ -3947,6 +4023,9 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 timeout 120 make check SANITIZER=thread
           echo "[pass] hw_ring_fence_test (TSan)"
           make clean
+
+      - name: HDR read-back rows against ST 2084
+        run: make -C samples/gfx/hdr_readback check
 
       - name: Build and run hw_ring_queue_test (ASan + UBSan, TSan)
         working-directory: samples/gfx/hw_ring_queue

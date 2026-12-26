@@ -3,29 +3,23 @@
 @interface NativeContext : NSObject
 {
 @public
-   id<MTLDevice> _device;
-   id<MTLCommandBuffer> _buffer;
-   void *_frameSDRPipeline;
+   id<MTLDevice> device;
+   id<MTLCommandBuffer> blit;
+   void *frame_sdr_pipeline;
 }
-@property(readonly) id<MTLDevice> device;
-@property(readonly) id<MTLCommandBuffer> blitCommandBuffer;
-@property(readonly) void *frameSDRPipeline;
-@property(readonly) BOOL movieHDRSupported;
-- (bool)planarAvailable;
 @end
 @implementation NativeContext
-- (id<MTLDevice>)device { return _device; }
-- (id<MTLCommandBuffer>)blitCommandBuffer { return _buffer; }
-- (void *)frameSDRPipeline { return _frameSDRPipeline; }
-- (BOOL)movieHDRSupported { return YES; }
-- (bool)planarAvailable { return true; }
-- (void)dealloc { if (_frameSDRPipeline) CFRelease(_frameSDRPipeline); }
+- (void)dealloc { if (frame_sdr_pipeline) CFRelease(frame_sdr_pipeline); }
 @end
+typedef NativeContext metal_context_t;
+static id<MTLCommandBuffer> metal_context_blit_command_buffer(metal_context_t *context) { return context->blit; }
+static BOOL metal_context_movie_hdr_supported(metal_context_t *context) { return context != nil; }
+static bool metal_context_planar_available(metal_context_t *context) { return context != nil; }
 
 /* SHIPPING_FRAME_VIEW */
 
 static NativeContext *hevc_movie_context;
-static FrameView *hevc_movie_view;
+static metal_main_view_t *hevc_movie_view;
 static struct frame_shader hevc_movie_history = { 2 };
 
 static id<MTLTexture> hevc_movie_import(id<MTLDevice> device,
@@ -34,23 +28,23 @@ static id<MTLTexture> hevc_movie_import(id<MTLDevice> device,
    if (!hevc_movie_context)
    {
       hevc_movie_context = [NativeContext new];
-      hevc_movie_context->_device = device;
-      hevc_movie_context->_frameSDRPipeline = metal_frame_sdr_pipeline_create((__bridge void*)device);
-      assert(hevc_movie_context->_frameSDRPipeline);
-      hevc_movie_view = [FrameView new];
-      hevc_movie_view->_context = hevc_movie_context;
-      hevc_movie_view->_shader = &hevc_movie_history;
+      hevc_movie_context->device = device;
+      hevc_movie_context->frame_sdr_pipeline = movie_pipeline_new((__bridge void*)device);
+      assert(hevc_movie_context->frame_sdr_pipeline);
+      hevc_movie_view = metal_main_view_new();
+      hevc_movie_view->context = hevc_movie_context;
+      hevc_movie_view->shader = &hevc_movie_history;
       hevc_movie_view->init_history = YES;
    }
-   assert(hevc_movie_context.device == device);
-   hevc_movie_context->_buffer = buffer;
+   assert(hevc_movie_context->device == device);
+   hevc_movie_context->blit = buffer;
    unsigned previous = hevc_movie_view->history_updates;
-   assert([hevc_movie_view importMovieFrame:frame] == VIDEO_TEXTURE_UPDATE_DONE);
-   assert(hevc_movie_view->_movieFrame && !hevc_movie_view->_srcDirty);
+   assert(metal_main_view_import_movie_frame(hevc_movie_view, frame) == VIDEO_TEXTURE_UPDATE_DONE);
+   assert(hevc_movie_view->movie_frame);
    assert(hevc_movie_view->history_updates == previous + 1);
-   id<MTLTexture> front = hevc_movie_view->_engine.frame.texture[0].view;
+   id<MTLTexture> front = hevc_movie_view->engine.frame.texture[0].view;
    bool hdr = frame->color.transfer == 16 || frame->color.transfer == 18;
-   assert(hevc_movie_view->_movieHDR == hdr);
+   assert(hevc_movie_view->movie_hdr == hdr);
    assert(front && front.pixelFormat == (hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm));
    return front;
 }
@@ -58,12 +52,13 @@ static id<MTLTexture> hevc_movie_import(id<MTLDevice> device,
 void videotoolbox_hevc_test_movie_reset(void)
 {
    assert(hevc_movie_context && hevc_movie_view);
-   assert([hevc_movie_view importMovieFrame:NULL] == VIDEO_TEXTURE_UPDATE_DONE);
-   assert(!hevc_movie_view->_movieFrame);
-   [hevc_movie_view _ensureFront];
-   assert(hevc_movie_view->_engine.frame.texture[0].view.pixelFormat == MTLPixelFormatBGRA8Unorm);
-   hevc_movie_context->_buffer = nil;
-   hevc_movie_view = nil;
+   assert(metal_main_view_import_movie_frame(hevc_movie_view, NULL) == VIDEO_TEXTURE_UPDATE_DONE);
+   assert(!hevc_movie_view->movie_frame);
+   metal_main_view_ensure_front(hevc_movie_view);
+   assert(hevc_movie_view->engine.frame.texture[0].view.pixelFormat == MTLPixelFormatBGRA8Unorm);
+   hevc_movie_context->blit = nil;
+   metal_main_view_free(hevc_movie_view);
+   hevc_movie_view = NULL;
    hevc_movie_context = nil;
    puts("VideoToolbox movie: decoded stream history and same-size CPU transition passed");
 }

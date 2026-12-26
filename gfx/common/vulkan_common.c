@@ -1197,6 +1197,8 @@ static const char *vulkan_device_extensions[]  = {
 };
 
 static const char *vulkan_optional_device_extensions[] = {
+   /* First so devices supplied by cores and Vulkan 1.0 can skip it. */
+   "VK_EXT_external_memory_host",
    "VK_KHR_sampler_mirror_clamp_to_edge",
    "VK_EXT_full_screen_exclusive",
    "VK_KHR_portability_subset",
@@ -1738,8 +1740,8 @@ static VkDevice vulkan_context_create_device_wrapper(
    if (!(vulkan_find_device_extensions(gpu,
          device_extensions, &info.enabledExtensionCount,
          vulkan_device_extensions, ARRAY_SIZE(vulkan_device_extensions),
-         vulkan_optional_device_extensions,
-         vulkan_optional_device_count(vk, false))))
+         vulkan_optional_device_extensions + 1,
+         vulkan_optional_device_count(vk, false) - 1)))
    {
       RARCH_ERR("[Vulkan] Could not find required device extensions.\n");
       free((void*)device_extensions);
@@ -2014,10 +2016,19 @@ static VkResult vulkan_context_create_own_device(gfx_ctx_vulkan_data_t *vk,
 #endif
 }
 
+/* With create_device2, which goes before it, a core need not have a
+ * create_device at all */
+static bool vulkan_context_core_makes_device(
+      const struct retro_hw_render_context_negotiation_interface_vulkan *iface)
+{
+   return iface->create_device
+      || (iface->interface_version >= 2 && iface->create_device2);
+}
+
 static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 {
    uint32_t queue_count;
-   unsigned i;
+   unsigned i, skip_host = 1;
    const char *enabled_device_extensions[ARRAY_SIZE(vulkan_device_extensions)
       + ARRAY_SIZE(vulkan_optional_device_extensions)
       + ARRAY_SIZE(vulkan_video_device_extensions)
@@ -2108,7 +2119,8 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 
 #ifdef __SWITCH2__
    /* Keep the NWindow surface, but negotiate a new core's device. */
-   if (cached_device_vk && iface && iface->create_device
+   if (cached_device_vk && iface
+         && vulkan_context_core_makes_device(iface)
          && !video_st->hw_render.cache_context)
    {
       vk->context.device = cached_device_vk;
@@ -2135,7 +2147,8 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 
    vk->low_latency.core_device = false;
    vk->low_latency.noted       = false;
-   if (!cached_device_vk && iface && iface->create_device)
+   if (     !cached_device_vk && iface
+         && vulkan_context_core_makes_device(iface))
    {
       struct retro_vulkan_context context = { 0 };
 
@@ -2364,11 +2377,16 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
          return false;
       }
 
+#if defined(HAVE_THREADS) && defined(VK_EXT_external_memory_host)
+      if (vk->context.instance_api_version >= VK_API_VERSION_1_1
+            && vk->context.gpu_properties.apiVersion >= VK_API_VERSION_1_1)
+         skip_host = 0;
+#endif
       if (!(vulkan_find_device_extensions(vk->context.gpu,
               enabled_device_extensions, &enabled_device_extension_count,
               vulkan_device_extensions, ARRAY_SIZE(vulkan_device_extensions),
-              vulkan_optional_device_extensions,
-         vulkan_optional_device_count(vk, true))))
+              vulkan_optional_device_extensions + skip_host,
+              vulkan_optional_device_count(vk, true) - skip_host)))
       {
           RARCH_ERR("[Vulkan] Could not find required device extensions.\n");
           return false;
@@ -2676,12 +2694,17 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
       vk->fse_release = vkGetDeviceProcAddr(vk->context.device,
                "vkReleaseFullScreenExclusiveModeEXT");
    }
+#endif
    vk->display_timing_query = NULL;
    vk->present_id           = 0;
+   vk->display_timed_at     = 0;
+   vk->display_timed_frame  = 0;
+   vk->presented_frame      = 0;
+   vk->present_first        = 0;
+   vk->display_timing_asked = 0;
    if (vk->display_timing_supported)
       vk->display_timing_query = vkGetDeviceProcAddr(vk->context.device,
                "vkGetPastPresentationTimingGOOGLE");
-#endif
 
    vulkan_low_latency_device_init(vk);
 
@@ -5962,7 +5985,6 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
          vk->context.flags &= ~VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN;
          vk->context.current_swapchain_index = 0;
          vulkan_create_wait_fences(vk);
-         vk->flags &= ~VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN;
 #ifdef VULKAN_HDR_SWAPCHAIN
          video_driver_set_hdr_output_mode(
                vk->context.swapchain_colour_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
@@ -5993,8 +6015,12 @@ dxgi_unavailable:
    info.imageArrayLayers       = 1;
    info.imageUsage             =  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                                | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                                | VK_IMAGE_USAGE_SAMPLED_BIT;
+                                | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   /* Sampled by the GPU recorder alone, which does without */
+   if (!(surface_properties.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT))
+      vk->context.flags       |= VK_CTX_FLAG_SWAPCHAIN_UNSAMPLED;
+   if (!(vk->context.flags & VK_CTX_FLAG_SWAPCHAIN_UNSAMPLED))
+      info.imageUsage         |= VK_IMAGE_USAGE_SAMPLED_BIT;
    info.imageSharingMode       = VK_SHARING_MODE_EXCLUSIVE;
    info.queueFamilyIndexCount  = 0;
    info.pQueueFamilyIndices    = NULL;
@@ -6060,6 +6086,21 @@ dxgi_unavailable:
                &info, NULL, &vk->swapchain);
       }
 #endif
+
+      /* A surface can list a usage it then makes no image for: v3dv on
+       * VK_KHR_display has no sampled image the display plane takes. */
+      if (     res != VK_SUCCESS
+            && (info.imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT))
+      {
+         RARCH_WARN("[Vulkan] Swapchain creation failed (err = %d); "
+               "retrying without sampled images.\n", (int)res);
+         info.imageUsage  &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+         vk->swapchain     = VK_NULL_HANDLE;
+         res               = vkCreateSwapchainKHR(vk->context.device,
+               &info, NULL, &vk->swapchain);
+         if (res == VK_SUCCESS)
+            vk->context.flags |= VK_CTX_FLAG_SWAPCHAIN_UNSAMPLED;
+      }
 
       if (res != VK_SUCCESS)
       {
@@ -6217,8 +6258,9 @@ dxgi_unavailable:
       }
    }
 
-   /* This flag needs to be cleared otherwise elsewhere it can be perceived as if there's a new swapchain created everytime its being called */
-   vk->flags &= ~VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN;
+   /* CREATED_NEW_SWAPCHAIN stays set: the context's set_resize acquires
+    * the first image by it, and without one the next frame is drawn for
+    * nobody. The next call here settles it anew. */
 
 #ifdef VULKAN_HDR_SWAPCHAIN
    {
@@ -7146,28 +7188,49 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
 #endif
 }
 
-/* When the most recent present the driver has timed reached the display,
- * in microseconds on the platform's monotonic clock - the clock
- * cpu_features_get_time_usec() reads on the platforms that have this
- * extension. 0 without the extension or before the first timed present. */
-retro_time_t vulkan_last_present_time(gfx_ctx_vulkan_data_t *vk)
+/* When the first present of the most recent frame the device has timed
+ * reached the display, in microseconds on the platform's monotonic
+ * clock - the clock cpu_features_get_time_usec() reads on the platforms
+ * that have this extension - and through @frame, which may be NULL,
+ * which frame that was by the video driver's count. The device hands
+ * each report over once: between reports the last one stands. 0 without
+ * the extension or before the first timed present. */
+retro_time_t vulkan_last_present_time(gfx_ctx_vulkan_data_t *vk,
+      uint32_t *frame)
 {
    PFN_vkGetPastPresentationTimingGOOGLE query;
    VkPastPresentationTimingGOOGLE timings[8];
    uint32_t count = 8;
    uint32_t i;
-   uint64_t latest = 0;
 
-   if (!vk || !vk->display_timing_supported || !vk->display_timing_query
-         || vk->swapchain == VK_NULL_HANDLE)
+   if (frame)
+      *frame = 0;
+   if (!vk || !vk->display_timing_supported || !vk->display_timing_query)
       return 0;
+   vk->display_timing_asked = VULKAN_PRESENT_FRAMES;
    query = (PFN_vkGetPastPresentationTimingGOOGLE)vk->display_timing_query;
-   if (query(vk->context.device, vk->swapchain, &count, timings) < 0)
-      return 0;
+   if (     vk->swapchain == VK_NULL_HANDLE
+         || query(vk->context.device, vk->swapchain, &count, timings) < 0)
+      count = 0;
    for (i = 0; i < count; i++)
-      if (timings[i].actualPresentTime > latest)
-         latest = timings[i].actualPresentTime;
-   return (retro_time_t)(latest / 1000);
+   {
+      uint32_t id    = timings[i].presentID;
+      uint32_t shown = vk->present_frames[id & (VULKAN_PRESENT_FRAMES - 1)];
+      /* Still on file, and its frame's first present */
+      if (     vk->present_id - id < VULKAN_PRESENT_FRAMES
+            && (vk->present_first
+               & ((uint32_t)1 << (id & (VULKAN_PRESENT_FRAMES - 1))))
+            && (     !vk->display_timed_at
+                  || (int32_t)(shown - vk->display_timed_frame) > 0))
+      {
+         vk->display_timed_frame = shown;
+         vk->display_timed_at    =
+            (retro_time_t)(timings[i].actualPresentTime / 1000);
+      }
+   }
+   if (frame)
+      *frame = vk->display_timed_frame;
+   return vk->display_timed_at;
 }
 
 /* Whether the device was made with VK_NV_low_latency2 and what it
@@ -7981,17 +8044,27 @@ void vulkan_present(gfx_ctx_vulkan_data_t *vk, unsigned index)
    present.pImageIndices           = &index;
    present.pResults                = &result;
 
-   /* An ID per present, so the timing query below can name it. */
-   if (vk->display_timing_supported && vk->display_timing_query)
+   /* An ID per present while the reports are read, so the timing query
+    * can name it. */
+   if (vk->display_timing_asked)
    {
+      uint32_t slot              = ++vk->present_id
+         & (VULKAN_PRESENT_FRAMES - 1);
+      vk->display_timing_asked--;
       times.sType                = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
       times.pNext                = NULL;
       times.swapchainCount       = 1;
       times.pTimes               = &ptime;
-      ptime.presentID            = ++vk->present_id;
+      ptime.presentID            = vk->present_id;
+      vk->present_frames[slot]   = vk->present_frame;
+      if (vk->present_frame != vk->presented_frame)
+         vk->present_first      |=  ((uint32_t)1 << slot);
+      else
+         vk->present_first      &= ~((uint32_t)1 << slot);
       ptime.desiredPresentTime   = 0;
       present.pNext              = &times;
    }
+   vk->presented_frame           = vk->present_frame;
 
    /* queue_lock is for the queue call and is dropped the moment it
     * returns. It used to be kept to the end of this function, across

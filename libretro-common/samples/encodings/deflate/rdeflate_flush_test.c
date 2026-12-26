@@ -111,6 +111,7 @@ static int pump(void *z, uint8_t *out, size_t cap, size_t *len, size_t step,
 static void check_reset(const uint8_t *src, uint8_t *out, uint8_t *ref)
 {
    static const int bits[] = {15, -12, 31, -15};
+   static const size_t spans[] = {1, 2, 3, 4, 5, 6, 7, 8, 997};
    static const size_t sizes[] = {0, 9, 32767, 65544, 131072, 33};
    void *reuse = rdeflate_new(6, 15);
    unsigned i;
@@ -139,7 +140,9 @@ static void check_reset(const uint8_t *src, uint8_t *out, uint8_t *ref)
       rdeflate_set_in(fresh, src + i, n);
       rdeflate_finish(reuse);
       rdeflate_finish(fresh);
-      CHECK(pump(reuse, out, TOTAL, &a, 997, &end_a));
+      /* Cross the word writer's six-byte threshold in both directions.
+       * Compare every suspended stream against uninterrupted output. */
+      CHECK(pump(reuse, out, TOTAL, &a, spans[i % 9], &end_a));
       CHECK(pump(fresh, ref, TOTAL, &b, TOTAL, &end_b));
       CHECK(end_a && end_b && a == b && !memcmp(out, ref, a));
       rdeflate_free(fresh);
@@ -147,10 +150,55 @@ static void check_reset(const uint8_t *src, uint8_t *out, uint8_t *ref)
    rdeflate_free(reuse);
 }
 
+/* Compare buffered and direct stored blocks. Reuse the first input
+ * immediately after consumption, including its partially filled block. */
+static void check_stored(const uint8_t *src, uint8_t *out, uint8_t *ref)
+{
+   static const size_t steps[] = {1, 16396, 16397, 32784, TOTAL};
+   const size_t first = 32769, second = 16382;
+   uint8_t *input = (uint8_t*)malloc(first);
+   void *z = rdeflate_new(0, 31);
+   size_t i, expected = 0;
+   CHECK(input && z);
+   if (input && z)
+   {
+      for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
+      {
+         int ended = 0;
+         size_t len = 0;
+         rdeflate_reset(z, 0, 31);
+         memcpy(input, src, first);
+         rdeflate_set_in(z, input, first);
+         CHECK(pump(z, out, TOTAL, &len, steps[i], &ended));
+         CHECK(!ended);
+         memset(input, 0, first);
+         rdeflate_set_in(z, src + first, second);
+         rdeflate_finish(z);
+         CHECK(pump(z, out, TOTAL, &len, steps[i], &ended));
+         CHECK(ended);
+         if (!i)
+         {
+            CHECK(decode(out, len, ref, TOTAL, 1) == first + second);
+            CHECK(!memcmp(ref, src, first + second));
+            expected = len;
+            memcpy(ref, out, len);
+         }
+         else
+            CHECK(expected == len && !memcmp(ref, out, len));
+      }
+   }
+   free(input);
+   rdeflate_free(z);
+}
+
 int main(void)
 {
    static const int    levels[] = { 0, 1, 3, 6, 9 };
-   static const size_t steps[]  = { 1 << 20, 5 };
+   /* Exercise window slides with full and 512-byte match history,
+    * including a header or payload suspended by a short output span. */
+   static const struct { size_t step; int bits; } cases[] = {
+      { 1 << 20, 31 }, { 5, 31 }, { 5, 25 }
+   };
    uint8_t *src  = (uint8_t*)malloc(TOTAL);
    uint8_t *out  = (uint8_t*)malloc(TOTAL * 2);
    uint8_t *back = (uint8_t*)malloc(TOTAL);
@@ -160,12 +208,13 @@ int main(void)
       return 1;
    gen(src, TOTAL);
    check_reset(src, out, back);
+   check_stored(src, out, back);
 
    for (li = 0; li < sizeof(levels) / sizeof(levels[0]); li++)
    {
-      for (si = 0; si < sizeof(steps) / sizeof(steps[0]); si++)
+      for (si = 0; si < sizeof(cases) / sizeof(cases[0]); si++)
       {
-         void  *z    = rdeflate_new(levels[li], 31);
+         void  *z    = rdeflate_new(levels[li], cases[si].bits);
          size_t len  = 0, given = 0;
          int    ended = 0, p;
 
@@ -180,7 +229,7 @@ int main(void)
             rdeflate_set_in(z, src + given, n);
             given += n;
             rdeflate_flush(z);
-            CHECK(pump(z, out, TOTAL * 2, &len, steps[si], &ended));
+            CHECK(pump(z, out, TOTAL * 2, &len, cases[si].step, &ended));
             CHECK(!ended);
             CHECK(len >= 4 && !memcmp(out + len - 4, "\x00\x00\xff\xff", 4));
 
@@ -191,7 +240,7 @@ int main(void)
 
          rdeflate_set_in(z, NULL, 0);
          rdeflate_finish(z);
-         CHECK(pump(z, out, TOTAL * 2, &len, steps[si], &ended));
+         CHECK(pump(z, out, TOTAL * 2, &len, cases[si].step, &ended));
          CHECK(ended);
          CHECK(decode(out, len, back, TOTAL, 1) == TOTAL);
          CHECK(!memcmp(back, src, TOTAL));

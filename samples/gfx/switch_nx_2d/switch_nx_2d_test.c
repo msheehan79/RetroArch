@@ -16,7 +16,8 @@
  * deko3d's definitions: its state checked at every draw, the menu
  * shaders' arithmetic run over the strip - turned textures, strips,
  * vertex shading, blending, the scissor, the wait between engines and
- * the frames' descriptor slices - and the macro engine its setup's
+ * the frames' descriptor slices; meshes, and the visualizer's grid with
+ * its spectrum, constants and scratch memory - and the macro engine its setup's
  * firmware register writes run through.
  *
  * Built three times: for the Switch (libnx's channel, nvmap and window
@@ -64,7 +65,7 @@ Result nvInitialize(void) { return 0; }
 void   nvExit(void) { }
 Result nvGpuInit(void) { return 0; }
 void   nvGpuExit(void) { }
-static nvioctl_gpu_characteristics chars = { 0x20000 };
+static nvioctl_gpu_characteristics chars = { 0x20000, 1, 2, 128 };
 const nvioctl_gpu_characteristics *nvGpuGetCharacteristics(void) { return &chars; }
 Result nvFenceInit(void) { return 0; }
 void   nvFenceExit(void) { }
@@ -474,6 +475,10 @@ static void sample3d(double u, double v, double *out)
 }
 
 typedef struct { double x, y, u, v, c[4]; } vtx3d_t;
+/* The draw is a mesh's: its colour by the tint after the matrix */
+static bool mesh3d;
+/* Triangles not run: frames whose pixels no lane reads */
+static bool unshaded3d;
 
 static void vertex3d(unsigned i, vtx3d_t *o)
 {
@@ -485,28 +490,44 @@ static void vertex3d(unsigned i, vtx3d_t *o)
    for (a = 0; a < 3; a++)
    {
       uint32_t s = reg3d[0x458 + a];
-      unsigned n = ((s >> 21) & 63) == 0x04 ? 2 : 4;
+      unsigned size = (s >> 21) & 63;
+      unsigned n    = size == 0x04 || size == 0x0F ? 2 : size == 0x02 ? 3 : 4;
+      unsigned unit = size == 0x0F ? 2 : size == 0x0A ? 1 : 4;
       uint64_t at = base + (uint64_t)i * (reg3d[0x700] & 0xFFF)
                   + ((s >> 7) & 0x3FFF);
-      const float *f = (const float*)xlat(at);
+      const uint8_t *f = xlat(at);
 #ifdef __SWITCH2__
-      if (at + n * 4 > base + raddr(0x180))
+      if (at + n * unit > base + raddr(0x180))
 #else
-      if (at + n * 4 - 1 > raddr(0x7C0))
+      if (at + n * unit - 1 > raddr(0x7C0))
 #endif
          bad_state("vertex beyond its limit");
       for (k = 0; k < 4; k++)
-         in[a][k] = k < n ? f[k] : (k == 3 ? 1.0 : 0.0);
+      {
+         float v = k == 3 ? 1.0f : 0.0f;
+         uint16_t half;
+         if (k < n && unit == 4)
+            memcpy(&v, f + k * 4, 4);
+         else if (k < n && unit == 2)
+         {
+            memcpy(&half, f + k * 2, 2);
+            v = half / 65535.0f;
+         }
+         else if (k < n)
+            v = f[k] / 255.0f;
+         in[a][k] = v;
+      }
    }
-   /* mvp * vec4(pos, 0, 1), the matrix column-major */
+   /* mvp * vec4(pos, 1), the matrix column-major */
    for (r = 0; r < 4; r++)
-      p[r] = m[r] * in[0][0] + m[4 + r] * in[0][1] + m[12 + r];
+      p[r] = m[r] * in[0][0] + m[4 + r] * in[0][1] + m[8 + r] * in[0][2]
+           + m[12 + r];
    o->x = rf(0x280) * (p[0] / p[3]) + rf(0x283);
    o->y = rf(0x281) * (p[1] / p[3]) + rf(0x284);
    o->u = in[1][0];
    o->v = in[1][1];
    for (k = 0; k < 4; k++)
-      o->c[k] = in[2][k];
+      o->c[k] = in[2][k] * (mesh3d ? m[16 + k] : 1.0f);
 }
 
 static double edge3d(const vtx3d_t *a, const vtx3d_t *b, double px, double py)
@@ -573,7 +594,7 @@ static void triangle3d(const vtx3d_t *v0, const vtx3d_t *v1,
          d = (uint32_t*)bl_addr(dst, pitch, (unsigned)x * 4, (unsigned)y);
          for (ch = 0; ch < 4; ch++)
          {
-            double v = s[ch];
+            double v = s[ch] * (reg3d[0x782] == 5 && ch < 3 ? s[3] : 1.0);
             if (reg3d[0x4D8])
                v += ((*d >> (ch * 8)) & 255) / 255.0 * (1.0 - s[3]);
             v = v < 0 ? 0 : v > 1 ? 1 : v;
@@ -693,6 +714,57 @@ static void effect3d(void)
 
 #endif
 
+#ifdef NXG_3D_MESH
+/* A visualizer's draw: what its vertex program reads */
+static struct
+{
+   uint64_t va, limit, scratch, scratch_size;
+   uint32_t count, prim, handle, window;
+   float    ubo[28];
+   bool     ok;
+} musrec;
+static unsigned musrecs;
+
+/* The state a mesh draw takes: its vertices' layout and its blend */
+static bool check_mesh(const uint8_t *fs)
+{
+   static const uint32_t attribs[3] = {
+      (0u << 7) | (0x02u << 21) | (7u << 27),  /* three floats at 0 */
+      (12u << 7) | (0x0Fu << 21) | (2u << 27), /* two unorm16 at 12 */
+      (16u << 7) | (0x0Au << 21) | (2u << 27)  /* four unorm8 at 16 */
+   };
+   static const uint32_t blend[6] = { 1, 5, 6, 1, 2, 6 };
+   if (     memcmp(&reg3d[0x458], attribs, sizeof(attribs))
+         || memcmp(&reg3d[0x781], blend, sizeof(blend))
+         || reg3d[0x700] != ((1u << 12) | sizeof(gfx_display_mesh_vertex_t))
+         || (reg3d[0x586] != 4 && reg3d[0x586] != 5)
+         || reg3d[0x35D] || reg3d[0x380] != 1 || !cbs[0][2].valid
+         || cbs[0][2].size < 112 || cbs[0][1].valid || cbs[4][1].valid
+         || reg3d[0x0D8] != nxg_le32(prog_hdr(fs) + 44))
+   {
+      bad_state("a mesh's state");
+      return false;
+   }
+   return true;
+}
+
+static void music3d(void)
+{
+   memset(&musrec, 0, sizeof(musrec));
+   musrecs++;
+   musrec.ok      = check_mesh(deko3d_music_fsh_dksh);
+   musrec.va      = raddr(0x701);
+   musrec.limit   = raddr(0x7C0);
+   musrec.count   = reg3d[0x35E];
+   musrec.prim    = reg3d[0x586];
+   musrec.window  = reg3d[0x1DF];
+   musrec.scratch = raddr(0x1E4);
+   musrec.scratch_size = raddr(0x1E6);
+   memcpy(&musrec.handle, xlat(cbs[0][0].addr + 0x010), 4);
+   memcpy(musrec.ubo, xlat(cbs[0][2].addr), sizeof(musrec.ubo));
+}
+#endif
+
 static void draw3d(void)
 {
    unsigned n = reg3d[0x35E], i;
@@ -701,6 +773,37 @@ static void draw3d(void)
    if (pending2d)
       hazards++;
    pending3d = true;
+#ifdef NXG_3D_MESH
+   mesh3d = false;
+   if (     program_is(1, deko3d_music_vsh_dksh)
+         && program_is(5, deko3d_music_fsh_dksh))
+   {
+      music3d();
+      return;
+   }
+   if (     program_is(1, deko3d_mesh_vsh_dksh)
+         && program_is(5, deko3d_menu_fsh_dksh))
+   {
+      if (!check_mesh(deko3d_menu_fsh_dksh))
+         return;
+      if (unshaded3d)
+         return;
+      mesh3d = true;
+      if (reg3d[0x586] == 4)
+      {
+         for (i = 0; i + 3 <= n; i += 3)
+         {
+            vertex3d(i, &a);
+            vertex3d(i + 1, &b);
+            vertex3d(i + 2, &c);
+            triangle3d(&a, &b, &c);
+         }
+         mesh3d = false;
+         return;
+      }
+   }
+   else
+#endif
 #ifdef NXG_3D_FX
    /* An effect's programs: its state recorded, not shaded */
 #ifdef __SWITCH2__
@@ -716,11 +819,13 @@ static void draw3d(void)
    }
 #endif
    if (reg3d[0x586] != NXG_3D_PRIM_STRIP || reg3d[0x35D] != 0 || n < 3
-         || !check_state())
+         || (!mesh3d && !check_state()))
    {
       bad_words++;
       return;
    }
+   if (unshaded3d)
+      return;
    vertex3d(0, &a);
    vertex3d(1, &b);
    for (i = 2; i < n; i++)
@@ -1098,6 +1203,14 @@ static int next_slot, queued_slot = -1;
 static NvMultiFence queued_fence;
 static NvGraphicBuffer buf_cfg;
 static unsigned queued_count;
+/* The handheld panel */
+#ifdef __SWITCH2__
+#define PANEL_W 1920
+#define PANEL_H 1080
+#else
+#define PANEL_W 1280
+#define PANEL_H 720
+#endif
 static AppletOperationMode op_mode = AppletOperationMode_Handheld;
 
 NWindow *nwindowGetDefault(void) { return (NWindow*)&win_w; }
@@ -1402,9 +1515,13 @@ void   framebufferClose(Framebuffer *fb) { (void)fb; }
 /* --- the frontend ------------------------------------------------------ */
 
 uint64_t cpu_features_get(void) { return 0; }
-bool video_context_driver_set(const gfx_ctx_driver_t *d) { (void)d; return true; }
+static const gfx_ctx_driver_t *ctx_driver;
+bool video_context_driver_set(const gfx_ctx_driver_t *d) { ctx_driver = d; return true; }
+bool switch_ctx_get_metrics(void *data, enum display_metric_types type,
+      float *value) { (void)data; (void)type; *value = 100.0f; return true; }
 static unsigned retired_frames;
 void video_driver_cached_frame_retire(void) { retired_frames++; }
+bool video_driver_thread_wrapper_active(void) { return false; }
 void video_driver_update_viewport(struct video_viewport *vp,
       bool force_full, bool keep_aspect, bool y_down)
 {
@@ -1413,6 +1530,9 @@ void video_driver_update_viewport(struct video_viewport *vp,
    vp->dims = vp->full_dims;
 }
 void video_driver_set_viewport_core(void) { }
+/* What the menu lays itself out in */
+static unsigned menu_dims;
+void video_driver_set_output_dims(unsigned dims) { menu_dims = dims; }
 void input_driver_video_window(enum input_window_kind window, void *d)
 {
    (void)window; (void)d;
@@ -1528,7 +1648,7 @@ static uint32_t at(switch_video_t *sw, unsigned x, unsigned y)
          NXG_FB_PITCH, x * 4, y) & 0x00ffffffu;
 }
 
-static bool near(uint32_t a, uint32_t b, unsigned tol)
+static bool close_to(uint32_t a, uint32_t b, unsigned tol)
 {
    unsigned ch;
    for (ch = 0; ch < 24; ch += 8)
@@ -1551,15 +1671,22 @@ static void frame(switch_video_t *sw, const void *data, unsigned w,
 
 static void lane_window(void)
 {
-   switch_video_t *sw = driver_new(256, 224, true);
+   switch_video_t *sw;
+   menu_dims = 0;
+   sw        = driver_new(256, 224, true);
    CHECK(sw && sw->gpu, "no GPU path");
+   CHECK(menu_dims == VIDEO_SCALE_PACK(PANEL_W, PANEL_H),
+         "the menu is given %ux%u to draw in", VIDEO_SCALE_W(menu_dims),
+         VIDEO_SCALE_H(menu_dims));
+   CHECK(ctx_driver && ctx_driver->get_metrics == switch_ctx_get_metrics,
+         "the display's metrics are not the platform's");
 #ifdef __SWITCH2__
    CHECK(images_live == NXG_BUFFERS && image_mem_live == NXG_BUFFERS
          && layer_held == 1, "%u images, %u image memories, layer %u",
          images_live, image_mem_live, layer_held);
    frame(sw, core_frame, 256, 224, 1024);
-   CHECK(last_opts.crop_right_inclusive == 1279
-         && last_opts.crop_bottom_inclusive == 719
+   CHECK(last_opts.crop_right_inclusive == PANEL_W - 1
+         && last_opts.crop_bottom_inclusive == PANEL_H - 1
          && last_opts.interval_numerator == 1, "handheld present crop %ux%u",
          last_opts.crop_right_inclusive + 1, last_opts.crop_bottom_inclusive + 1);
    driver_free(sw);
@@ -1576,7 +1703,7 @@ static void lane_window(void)
          && buf_cfg.planes[0].width == NXG_FB_W
          && win_w == NXG_FB_W && win_h == NXG_FB_H,
          "the window's buffers are not libnx's layout");
-   CHECK(crop_w == 1280 && crop_h == 720, "handheld crop %ux%u", crop_w, crop_h);
+   CHECK(crop_w == PANEL_W && crop_h == PANEL_H, "handheld crop %ux%u", crop_w, crop_h);
    driver_free(sw);
    CHECK(!configured, "buffers not released");
 #endif
@@ -1588,7 +1715,7 @@ static void lane_frame(bool rgb32)
 {
    unsigned x, y, bad = 0, bad_border = 0;
    switch_video_t *sw = driver_new(256, 224, rgb32);
-   unsigned x0 = (1280 - 256) / 2, y0 = (720 - 224) / 2;
+   unsigned x0 = (PANEL_W - 256) / 2, y0 = (PANEL_H - 224) / 2;
    for (y = 0; y < 224; y++)
       for (x = 0; x < 256; x++)
       {
@@ -1605,25 +1732,34 @@ static void lane_frame(bool rgb32)
       {
          unsigned r = x & 0xf8, g = y & 0xfc, b = (x + y) & 0xf8;
          uint32_t want = r | (g << 8) | (b << 16);
-         if (!near(at(sw, x0 + x, y0 + y), want, rgb32 ? 0 : 7))
+         if (!close_to(at(sw, x0 + x, y0 + y), want, rgb32 ? 0 : 7))
             bad++;
       }
-   for (y = 0; y < 720; y += 7)
-      for (x = 0; x < 1280; x += 5)
+   for (y = 0; y < PANEL_H; y += 7)
+      for (x = 0; x < PANEL_W; x += 5)
          if ((x < x0 || x >= x0 + 256 || y < y0 || y >= y0 + 224)
                && at(sw, x, y) != 0)
             bad_border++;
    CHECK(!bad, "%s: %u frame pixels wrong", rgb32 ? "XRGB8888" : "RGB565", bad);
    CHECK(!bad_border, "%s: %u border pixels not black",
          rgb32 ? "XRGB8888" : "RGB565", bad_border);
-   /* A dupe draws it again, from the slot it was copied into */
+   /* So does the cached frame redrawn, which is not copied again */
    memset(core_frame, 0, sizeof(core_frame));
+   vfi.frame_repeat = true;
+   frame(sw, core_frame, 256, 224, 256 * (rgb32 ? 4 : 2));
+   vfi.frame_repeat = false;
+   CHECK(close_to(at(sw, x0 + 100, y0 + 50), (100 & 0xf8) | ((50 & 0xfc) << 8)
+            | (((150) & 0xf8) << 16), rgb32 ? 0 : 7),
+         "a redraw copied the frame again");
+   /* A dupe draws it again, from the slot it was copied into */
    frame(sw, NULL, 0, 0, 0);
-   CHECK(near(at(sw, x0 + 100, y0 + 50), (100 & 0xf8) | ((50 & 0xfc) << 8)
+   CHECK(close_to(at(sw, x0 + 100, y0 + 50), (100 & 0xf8) | ((50 & 0xfc) << 8)
             | (((150) & 0xf8) << 16), rgb32 ? 0 : 7),
          "a dupe did not draw the last frame");
+   frame(sw, core_frame, 256, 224, 256 * (rgb32 ? 4 : 2));
+   CHECK(!at(sw, x0 + 100, y0 + 50), "a new frame was not copied");
    driver_free(sw);
-   printf("[pass] the core's frame, copied once (%s) and duped\n",
+   printf("[pass] the core's frame, copied once (%s), redrawn and duped\n",
          rgb32 ? "XRGB8888" : "RGB565");
 }
 
@@ -1652,8 +1788,8 @@ static void lane_in_place(void)
          && g->last_owner->mem.cpu == (uint8_t*)fb.data
          && g->last_iova == g->last_owner->mem.iova,
          "the lent framebuffer was copied");
-   CHECK(at(sw, 640, 360) == 0x302010u, "lent frame drawn as %06x",
-         at(sw, 640, 360));
+   CHECK(at(sw, PANEL_W / 2, PANEL_H / 2) == 0x302010u, "lent frame drawn as %06x",
+         at(sw, PANEL_W / 2, PANEL_H / 2));
 
    /* The wrapper's frame memory: the same */
    mem = (uint8_t*)poke->frame_mem_alloc(sw, 320 * 4 * 240, &id, &cached, &align);
@@ -1665,8 +1801,8 @@ static void lane_in_place(void)
             ((uint32_t*)mem)[y * 320 + x] = 0x00405060u;
       frame(sw, mem, 320, 240, 320 * 4);
       CHECK(g->last_owner == &g->frame_mem[id - 1], "frame memory was copied");
-      CHECK(at(sw, 640, 360) == 0x605040u, "frame memory drawn as %06x",
-            at(sw, 640, 360));
+      CHECK(at(sw, PANEL_W / 2, PANEL_H / 2) == 0x605040u, "frame memory drawn as %06x",
+            at(sw, PANEL_W / 2, PANEL_H / 2));
       frame(sw, NULL, 0, 0, 0);
       frame(sw, NULL, 0, 0, 0);
       frame(sw, NULL, 0, 0, 0);
@@ -1705,35 +1841,35 @@ static void draws_quads(switch_video_t *sw)
    d.coords       = &c;
    d.scale_factor = 1.0f;
 
-   /* a red fill at (100, 100) 50x40, top-down: bottom-up y = 720-140 */
+   /* a red fill at (100, 100) 50x40, top-down: bottom-up y = PANEL_H - 140 */
    c.color = red;
-   d.pos   = VIDEO_POS_PACK(100, 720 - 140);
+   d.pos   = VIDEO_POS_PACK(100, PANEL_H - 140);
    d.dims  = VIDEO_SCALE_PACK(50, 40);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* a gradient at (300, 100) 64x64 */
    c.color = grad;
-   d.pos   = VIDEO_POS_PACK(300, 720 - 164);
+   d.pos   = VIDEO_POS_PACK(300, PANEL_H - 164);
    d.dims  = VIDEO_SCALE_PACK(64, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* the texture at (500, 100), 2x, at half alpha, blended */
    gfx_display_ctx_switch.blend_begin(sw);
    c.color   = half;
    d.texture = tex;
-   d.pos     = VIDEO_POS_PACK(500, 720 - 108);
+   d.pos     = VIDEO_POS_PACK(500, PANEL_H - 108);
    d.dims    = VIDEO_SCALE_PACK(8, 8);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* the scissor cuts a fill to its right half */
-   gfx_display_ctx_switch.scissor_begin(sw, VIDEO_SCALE_PACK(1280, 720),
+   gfx_display_ctx_switch.scissor_begin(sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H),
          720, 100, VIDEO_SCALE_PACK(20, 40));
    c.color   = red;
    d.texture = 0;
-   d.pos     = VIDEO_POS_PACK(700, 720 - 140);
+   d.pos     = VIDEO_POS_PACK(700, PANEL_H - 140);
    d.dims    = VIDEO_SCALE_PACK(40, 40);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
-   gfx_display_ctx_switch.scissor_end(sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
+   gfx_display_ctx_switch.scissor_end(sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
    gfx_display_ctx_switch.blend_end(sw);
 }
 
@@ -1743,7 +1879,7 @@ static void lane_menu(void)
    uint32_t px[4 * 4];
    unsigned i;
    uint32_t top, bot, mid, t, want;
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    memset(core_frame, 0, sizeof(core_frame));
    /* a 4x4 texture, opaque green in ARGB */
    for (i = 0; i < 16; i++)
@@ -1768,12 +1904,12 @@ static void lane_menu(void)
    top = at(sw, 330, 100);
    bot = at(sw, 330, 163);
    mid = at(sw, 330, 132);
-   CHECK(near(top, 0xffffff, 6) && near(bot, 0x000000, 6)
-         && near(mid, 0x808080, 6),
+   CHECK(close_to(top, 0xffffff, 6) && close_to(bot, 0x000000, 6)
+         && close_to(mid, 0x808080, 6),
          "gradient %06x / %06x / %06x", top, mid, bot);
    /* green at half alpha over black */
    want = SW_MUL255(255u, 128u, t) << 8;
-   CHECK(near(at(sw, 500, 100), want, 1) && near(at(sw, 507, 107), want, 1),
+   CHECK(close_to(at(sw, 500, 100), want, 1) && close_to(at(sw, 507, 107), want, 1),
          "texture drawn as %06x", at(sw, 500, 100));
    CHECK(at(sw, 508, 100) == 0, "texture beyond its quad");
    CHECK(at(sw, 719, 120) == 0 && at(sw, 720, 120) == 0x0000ff
@@ -1786,11 +1922,11 @@ static void lane_menu(void)
 
 static void lane_text(void)
 {
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    uint32_t t, half;
    memset(&next_rp, 0, sizeof(next_rp));
-   next_rp.x          = 100.0f / 1280.0f;
-   next_rp.y          = 1.0f - 200.0f / 720.0f;
+   next_rp.x          = 100.0f / (float)PANEL_W;
+   next_rp.y          = 1.0f - 200.0f / (float)PANEL_H;
    next_rp.scale      = 1.0f;
    next_rp.color[0]   = 1.0f;
    next_rp.color[1]   = 1.0f;
@@ -1806,7 +1942,7 @@ static void lane_text(void)
     * The shadow 2 px right and down: black, then the text over it */
    half = SW_MUL255(255u, 128u, t);
    CHECK(at(sw, 100, 196) == 0x00ffff, "full coverage: %06x", at(sw, 100, 196));
-   CHECK(near(at(sw, 103, 196), half | (half << 8), 1),
+   CHECK(close_to(at(sw, 103, 196), half | (half << 8), 1),
          "half coverage: %06x", at(sw, 103, 196));
    CHECK(at(sw, 105, 199) == 0x00ffff, "second glyph: %06x", at(sw, 105, 199));
    CHECK(at(sw, 101, 201) == 0 && at(sw, 100, 195) == 0,
@@ -1822,7 +1958,7 @@ static void lane_overlay(void)
    uint32_t px[16];
    unsigned i;
    uint32_t t;
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    video_switch.overlay_interface(sw, &ov);
    for (i = 0; i < 16; i++)
       px[i] = 0xffff0000u; /* opaque red, ARGB */
@@ -1836,9 +1972,10 @@ static void lane_overlay(void)
    ov->full_screen(sw, true);
    ov->enable(sw, true);
    frame(sw, NULL, 0, 0, 0);
-   CHECK(near(at(sw, 640, 360), SW_MUL255(255u, 128u, t), 1),
-         "overlay drawn as %06x", at(sw, 640, 360));
-   CHECK(at(sw, 319, 360) == 0 && at(sw, 960, 360) == 0,
+   CHECK(close_to(at(sw, PANEL_W / 2, PANEL_H / 2), SW_MUL255(255u, 128u, t), 1),
+         "overlay drawn as %06x", at(sw, PANEL_W / 2, PANEL_H / 2));
+   CHECK(at(sw, PANEL_W / 4 - 1, PANEL_H / 2) == 0
+         && at(sw, PANEL_W * 3 / 4, PANEL_H / 2) == 0,
          "overlay outside its rectangle");
    ov->load(sw, NULL, 0);
    driver_free(sw);
@@ -1860,13 +1997,13 @@ static void lane_rgui(void)
    poke->set_texture_frame(sw, menu, false, VIDEO_SCALE_PACK(320, 240), 1.0f);
    poke->set_texture_enable(sw, true, false);
    frame(sw, core_frame, 320, 240, 320 * 4);
-   /* 3x: 960x720 centred */
-   x0 = (1280 - 960) / 2;
-   y0 = 0;
+   /* The largest whole multiple the panel takes, centred */
+   x0 = (PANEL_W - 320 * (PANEL_H / 240)) / 2;
+   y0 = (PANEL_H - 240 * (PANEL_H / 240)) / 2;
    CHECK(at(sw, x0 + 10, y0 + 10) == 0xffffff, "RGUI's opaque half: %06x",
          at(sw, x0 + 10, y0 + 10));
-   CHECK(at(sw, 640 + 100, 360) == 0xff0000, "the frame behind RGUI: %06x",
-         at(sw, 640 + 100, 360));
+   CHECK(at(sw, PANEL_W / 2 + 100, PANEL_H / 2) == 0xff0000, "the frame behind RGUI: %06x",
+         at(sw, PANEL_W / 2 + 100, PANEL_H / 2));
    poke->set_texture_enable(sw, false, false);
    driver_free(sw);
    printf("[pass] RGUI over the frame, integer-scaled, its alpha kept\n");
@@ -1905,6 +2042,9 @@ static void lane_dock_and_fences(void)
    CHECK(queued_fence.fences[0].value == v0 + 2, "fence went %u -> %u",
          v0, queued_fence.fences[0].value);
 #endif
+   CHECK(menu_dims == VIDEO_SCALE_PACK(1920, 1080),
+         "docked, the menu still draws in %ux%u", VIDEO_SCALE_W(menu_dims),
+         VIDEO_SCALE_H(menu_dims));
    /* The blue frame lane_rgui left, centred at 1080p */
    CHECK(at(sw, (1920 - 256) / 2, (1080 - 224) / 2) == 0xff0000
          && at(sw, (1920 - 256) / 2 - 1, (1080 - 224) / 2) == 0
@@ -2011,9 +2151,9 @@ static void draws_3d(switch_video_t *sw)
    /* the 2x2 texture turned a quarter, at (200, 200) 64x64 */
    d.texture   = tex4;
    d.matrix_data = &m;
-   d.pos       = VIDEO_POS_PACK(200, 720 - 264);
+   d.pos       = VIDEO_POS_PACK(200, PANEL_H - 264);
    d.dims      = VIDEO_SCALE_PACK(64, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* a strip of two quads, at (400, 200) 100x50: red, then green */
    d.texture     = 0;
@@ -2022,9 +2162,9 @@ static void draws_3d(switch_video_t *sw)
    c.vertex      = sv;
    c.tex_coord   = st;
    c.color       = sc;
-   d.pos         = VIDEO_POS_PACK(400, 720 - 250);
+   d.pos         = VIDEO_POS_PACK(400, PANEL_H - 250);
    d.dims        = VIDEO_SCALE_PACK(100, 50);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* a white texture shaded red at the top, blue at the bottom */
    c.vertices  = 4;
@@ -2032,36 +2172,36 @@ static void draws_3d(switch_video_t *sw)
    c.tex_coord = NULL;
    c.color     = shade;
    d.texture   = white_tex;
-   d.pos       = VIDEO_POS_PACK(600, 720 - 164);
+   d.pos       = VIDEO_POS_PACK(600, PANEL_H - 164);
    d.dims      = VIDEO_SCALE_PACK(64, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* blue by the 2D engine, half white turned over it by the 3D engine,
     * then red by the 2D engine over its right half */
    d.texture = 0;
    c.color   = blue;
-   d.pos     = VIDEO_POS_PACK(800, 720 - 264);
+   d.pos     = VIDEO_POS_PACK(800, PANEL_H - 264);
    d.dims    = VIDEO_SCALE_PACK(64, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
    gfx_display_ctx_switch.blend_begin(sw);
    c.color       = half_white;
    d.matrix_data = &m;
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
    gfx_display_ctx_switch.blend_end(sw);
    c.color       = red;
    d.matrix_data = NULL;
-   d.pos         = VIDEO_POS_PACK(832, 720 - 264);
+   d.pos         = VIDEO_POS_PACK(832, PANEL_H - 264);
    d.dims        = VIDEO_SCALE_PACK(32, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 
    /* the scissor cuts a turned fill to its left half */
-   gfx_display_ctx_switch.scissor_begin(sw, VIDEO_SCALE_PACK(1280, 720),
+   gfx_display_ctx_switch.scissor_begin(sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H),
          1000, 200, VIDEO_SCALE_PACK(32, 64));
    d.matrix_data = &m;
-   d.pos         = VIDEO_POS_PACK(1000, 720 - 264);
+   d.pos         = VIDEO_POS_PACK(1000, PANEL_H - 264);
    d.dims        = VIDEO_SCALE_PACK(64, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
-   gfx_display_ctx_switch.scissor_end(sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
+   gfx_display_ctx_switch.scissor_end(sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 }
 
 static uintptr_t load_px(switch_video_t *sw, const uint32_t *px,
@@ -2094,7 +2234,7 @@ static void lane_3d(void)
    };
    unsigned fw0 = fw_count, i;
 #endif
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    nxg_t *g           = (nxg_t*)sw->gpu;
    CHECK(g && g->has3d, "no 3D engine");
    CHECK(!gfx_display_ctx_switch.handles_transform
@@ -2154,19 +2294,19 @@ static void lane_3d(void)
    top = at(sw, 630, 100);
    bot = at(sw, 630, 163);
    mid = at(sw, 630, 132);
-   CHECK(near(top, 0x0000ff, 6) && near(bot, 0xff0000, 6)
-         && near(mid, 0x7f007f, 6),
+   CHECK(close_to(top, 0x0000ff, 6) && close_to(bot, 0xff0000, 6)
+         && close_to(mid, 0x7f007f, 6),
          "shading %06x / %06x / %06x", top, mid, bot);
 
    /* half white over blue, premultiplied; then red on the right */
    t = SW_MUL255(255u, 128u, t);
-   CHECK(near(at(sw, 810, 230), t | (t << 8) | (0xffu << 16), 2),
+   CHECK(close_to(at(sw, 810, 230), t | (t << 8) | (0xffu << 16), 2),
          "blended %06x", at(sw, 810, 230));
    CHECK(at(sw, 840, 230) == 0x0000ff, "the 2D engine's draw after: %06x",
          at(sw, 840, 230));
 
    /* the scissor */
-   CHECK(near(at(sw, 1031, 230), 0x0000ff, 0) && at(sw, 1032, 230) == 0,
+   CHECK(close_to(at(sw, 1031, 230), 0x0000ff, 0) && at(sw, 1032, 230) == 0,
          "scissor on the 3D engine: %06x | %06x", at(sw, 1031, 230),
          at(sw, 1032, 230));
 
@@ -2200,11 +2340,11 @@ static void draws_many(switch_video_t *sw)
    for (i = 0; i < NXG_3D_TICS + 8; i++)
    {
       d.texture = many[i];
-      d.pos     = VIDEO_POS_PACK((i % 256) * 5, 720 - 8 - (i / 256) * 5);
-      gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+      d.pos     = VIDEO_POS_PACK((i % 256) * 5, PANEL_H - 8 - (i / 256) * 5);
+      gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
    }
    /* the same texture again: its descriptor again */
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 }
 
 static void draws_one(switch_video_t *sw)
@@ -2222,7 +2362,7 @@ static void draws_one(switch_video_t *sw)
    d.texture      = many[0];
    d.pos          = VIDEO_POS_PACK(10, 10);
    d.dims         = VIDEO_SCALE_PACK(4, 4);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 }
 
 static void lane_3d_pool(void)
@@ -2230,7 +2370,7 @@ static void lane_3d_pool(void)
    uint32_t px = 0xff808080u;
    unsigned i, d0, b0;
    int slices[NXG_FRAMES + 1];
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    nxg_t *g           = (nxg_t*)sw->gpu;
    for (i = 0; i < NXG_3D_TICS + 8; i++)
       many[i] = load_px(sw, &px, 1, 1);
@@ -2381,33 +2521,33 @@ static void draws_fx(switch_video_t *sw)
    memcpy(m.data, quarter, sizeof(quarter));
    d.texture      = tex4;
    d.matrix_data  = &m;
-   d.pos          = VIDEO_POS_PACK(300, 720 - 364);
+   d.pos          = VIDEO_POS_PACK(300, PANEL_H - 364);
    d.dims         = VIDEO_SCALE_PACK(64, 64);
    c.color        = NULL;
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
    c.color        = fx_color;
    d.texture      = 0;
    d.matrix_data  = NULL;
    d.pos          = VIDEO_POS_PACK(0, 0);
-   d.dims         = VIDEO_SCALE_PACK(1280, 720);
+   d.dims         = VIDEO_SCALE_PACK(PANEL_W, PANEL_H);
    for (e = 0; e < 6; e++)
    {
       fx_disp.effect_mesh     = e < 2 ? &fx_ribbon : &fx_quad;
       fx_disp.effect_vertices = e < 2 ? 10 : 4;
       d.effect                = fxh[e];
       gfx_display_ctx_switch.draw_pipeline(&d, &fx_disp, sw,
-            VIDEO_SCALE_PACK(1280, 720));
+            VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
       /* and the draw after it, which an effect leaves to the pipeline */
-      gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+      gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
    }
    /* a menu draw after the effects: its own state again */
    c.color       = NULL;
    d.effect      = NULL;
    d.texture     = tex4;
    d.matrix_data = &m;
-   d.pos         = VIDEO_POS_PACK(200, 720 - 264);
+   d.pos         = VIDEO_POS_PACK(200, PANEL_H - 264);
    d.dims        = VIDEO_SCALE_PACK(64, 64);
-   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(1280, 720));
+   gfx_display_ctx_switch.draw(&d, sw, VIDEO_SCALE_PACK(PANEL_W, PANEL_H));
 }
 
 static void lane_3d_effects(void)
@@ -2424,7 +2564,7 @@ static void lane_3d_effects(void)
    unsigned e, i, r0, d0, inv0;
    uint64_t ribbon_va;
    uint32_t used;
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    nxg_t *g           = (nxg_t*)sw->gpu;
 
    fx_describe();
@@ -2492,8 +2632,8 @@ static void lane_3d_effects(void)
             "effect %u: %u vertices", e, r->count);
       CHECK(r->ubo_v && r->ubo_v == r->ubo_f && r->ubo_size_v >= 0x400
             && r->ubo_size_f >= 0x400, "effect %u: uniforms not bound", e);
-      CHECK(r->xf[0] == 640.0f && r->xf[1] == -360.0f && r->xf[3] == 640.0f
-            && r->xf[4] == 360.0f, "effect %u: viewport", e);
+      CHECK(r->xf[0] == PANEL_W * 0.5f && r->xf[1] == PANEL_H * -0.5f
+            && r->xf[3] == PANEL_W * 0.5f && r->xf[4] == PANEL_H * 0.5f, "effect %u: viewport", e);
       CHECK(r->shader_invalidates > inv0, "effect %u: code not invalidated",
             e);
       if (e == 0)
@@ -2504,7 +2644,7 @@ static void lane_3d_effects(void)
                "ribbon simple uniforms %f %f %f", r->ubo[0], r->ubo[1],
                r->ubo[2]);
       else
-         CHECK(r->ubo[16] == 1280.0f && r->ubo[17] == 720.0f
+         CHECK(r->ubo[16] == PANEL_W && r->ubo[17] == PANEL_H
                && r->ubo[18] == 1.5f
                && r->ubo[19] == (e >= 4 ? -1.0f : 1.0f),
                "effect %u uniforms %f %f %f %f", e, r->ubo[16], r->ubo[17],
@@ -2540,11 +2680,230 @@ static void lane_3d_effects(void)
    printf("[pass] effects: programs, blends, uniforms and the meshes, the menu after them\n");
 }
 #endif
+#ifdef NXG_3D_MESH
+/* --- meshes and the visualizer ----------------------------------------- */
+
+static gfx_display_mesh_t kept, grid;
+static gfx_display_mesh_vertex_t kept_v[6], grid_v[300];
+static uintptr_t spec_tex, clear_tex;
+static float music_p[8] = { 7, 0, 0.5f, 1, 0.5625f, 1, 1, 0 };
+static bool drawn[5];
+#define STREAM_N 150000
+
+/* Two triangles over x0..x1, y0..y1 of the display's 0..1 */
+static void mesh_box(gfx_display_mesh_vertex_t *v, float x0, float y0,
+      float x1, float y1, uint32_t rgba)
+{
+   static const uint8_t cx[6] = { 0, 1, 0, 1, 1, 0 };
+   static const uint8_t cy[6] = { 0, 0, 1, 0, 1, 1 };
+   unsigned i;
+   for (i = 0; i < 6; i++)
+   {
+      memset(&v[i], 0, sizeof(v[i]));
+      v[i].x = cx[i] ? x1 : x0;
+      v[i].y = cy[i] ? y1 : y0;
+      v[i].u = cx[i] ? 65535 : 0;
+      v[i].v = cy[i] ? 0 : 65535;
+      memcpy(v[i].rgba, &rgba, 4);
+   }
+}
+
+/* Small boxes, the last one where the lane looks */
+static unsigned stream_boxes(void *user, gfx_display_mesh_vertex_t *out)
+{
+   unsigned i;
+   (void)user;
+   for (i = 0; i < STREAM_N; i += 6)
+      mesh_box(out + i, 0.0f, 0.0f, 0.001f, 0.001f, 0xffffffffu);
+   mesh_box(out + STREAM_N - 6, 0.5f, 0.5f, 0.6f, 0.6f, 0xff00ff00u);
+   return STREAM_N;
+}
+
+static void draws_meshes(switch_video_t *sw)
+{
+   static const float tint[4] = { 1.0f, 1.0f, 1.0f, 0.5f };
+   static const float full[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+   static float strip[8000 * 2], tc[8000 * 2], col[8000 * 4];
+   static const float unit[16] = {
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+   };
+   gfx_display_mesh_stream_t st;
+   gfx_display_mesh_t streamed;
+   gfx_display_ctx_draw_t d;
+   struct video_coords c;
+   math_matrix_4x4 m;
+   unsigned i;
+   unsigned dims = VIDEO_SCALE_PACK(PANEL_W, PANEL_H);
+   memset(&st, 0, sizeof(st));
+   memset(&streamed, 0, sizeof(streamed));
+   st.vertex_count       = STREAM_N;
+   st.write              = stream_boxes;
+   streamed.vertices     = (gfx_display_mesh_vertex_t*)&st;
+   streamed.vertex_count = STREAM_N;
+   gfx_display_ctx_switch.blend_begin(sw);
+   drawn[0] = gfx_display_ctx_switch.mesh_draw(sw, dims, &kept, unit, 0, tint);
+   drawn[1] = gfx_display_ctx_switch.mesh_draw(sw, dims, &streamed, unit,
+         white_tex, full);
+   drawn[2] = gfx_display_ctx_switch.mesh_draw(sw, dims, &grid, unit,
+         spec_tex, tint);
+   /* a texture not opaque is left to the strips */
+   drawn[3] = gfx_display_ctx_switch.mesh_draw(sw, dims, &kept, unit,
+         clear_tex, full);
+   /* a visualizer's mesh without its spectrum */
+   drawn[4] = gfx_display_ctx_switch.mesh_draw(sw, dims, &grid, unit,
+         white_tex, full);
+   gfx_display_ctx_switch.blend_end(sw);
+
+   /* the menu's own draws after: its state, and past the arena */
+   memset(&c, 0, sizeof(c));
+   memset(&d, 0, sizeof(d));
+   for (i = 0; i < 8000; i++)
+   {
+      strip[2 * i]     = (float)(i / 2) / 3999.0f;
+      strip[2 * i + 1] = (float)(i & 1);
+      col[4 * i]       = 1.0f;
+      col[4 * i + 3]   = 1.0f;
+   }
+   memcpy(m.data, quarter, sizeof(quarter));
+   d.coords       = &c;
+   d.scale_factor = 1.0f;
+   c.vertices     = 8000;
+   c.vertex       = strip;
+   c.tex_coord    = tc;
+   c.color        = col;
+   d.dims         = VIDEO_SCALE_PACK(4, 4);
+   for (i = 0; i < 24; i++)
+   {
+      d.pos = VIDEO_POS_PACK(10 * i, PANEL_H - 700);
+      gfx_display_ctx_switch.draw(&d, sw, dims);
+   }
+   memset(&c, 0, sizeof(c));
+   c.vertices    = 4;
+   d.texture     = tex4;
+   d.matrix_data = &m;
+   d.pos         = VIDEO_POS_PACK(200, PANEL_H - 264);
+   d.dims        = VIDEO_SCALE_PACK(64, 64);
+   gfx_display_ctx_switch.draw(&d, sw, dims);
+}
+
+static void lane_3d_meshes(void)
+{
+   static const uint32_t px4[4] = {
+      0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffffffu
+   };
+   static uint32_t zero[484 * 256], row[484];
+   static const uint32_t clear_px = 0x80ffffffu, white_px = 0xffffffffu;
+   unsigned i, d0, m0, live, want;
+   uint64_t va;
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
+   nxg_t *g           = (nxg_t*)sw->gpu;
+   const sw_surf_t *spec;
+#define UPLOAD(r) gfx_display_ctx_switch.music_upload_row(sw, spec_tex, r, row)
+
+   CHECK(g->has_mesh, "no mesh programs");
+   /* deko3d's sizing: every warp of both SMs its share */
+   CHECK(g->scratch3d.size >= 0x1400 * 128 * 2 && g->warp_scratch >= 0x1400,
+         "scratch %u, %u a warp", g->scratch3d.size, g->warp_scratch);
+   mesh_box(kept_v, 0.1f, 0.5f, 0.2f, 0.6f, 0xff0000ffu);
+   kept.vertices     = kept_v;
+   kept.vertex_count = 6;
+   kept.id           = 5;
+   grid.vertices     = grid_v;
+   grid.vertex_count = 300;
+   grid.id           = 6;
+   grid.music        = music_p;
+   tex4      = load_px(sw, px4, 2, 2);
+   white_tex = load_px(sw, &white_px, 1, 1);
+   clear_tex = load_px(sw, &clear_px, 1, 1);
+   spec_tex  = load_px(sw, zero, 484, 256);
+   spec      = (const sw_surf_t*)spec_tex;
+   for (i = 0; i < 484; i++)
+      row[i] = 0x10203040u + i;
+   CHECK(UPLOAD(200) == VIDEO_TEXTURE_UPDATE_DONE
+         && !memcmp(spec->pixels + 200 * spec->pitch, row, sizeof(row)),
+         "a row before any draw");
+   CHECK(gfx_display_ctx_switch.music_upload_row(sw, white_tex, 0, row)
+         == VIDEO_TEXTURE_UPDATE_REFUSED, "a row to another texture");
+
+   d0 = draws3d;
+   m0 = musrecs;
+   vfi.menu_st_flags = MENU_ST_FLAG_ALIVE;
+   menu_draws        = draws_meshes;
+   frame(sw, NULL, 0, 0, 0);
+   CHECK(drawn[0] && drawn[1] && drawn[2] && !drawn[3] && !drawn[4],
+         "meshes taken: %d %d %d %d %d", drawn[0], drawn[1], drawn[2],
+         drawn[3], drawn[4]);
+   CHECK(draws3d - d0 == 3 + 24 + 1, "%u draws, not 28: some dropped",
+         draws3d - d0);
+   CHECK(!bad3d && !hazards, "state %u, hazards %u", bad3d, hazards);
+   /* red at half over black, straight colours; the stream's last box */
+   CHECK(close_to(at(sw, PANEL_W * 15 / 100, PANEL_H * 45 / 100), 0x000080, 1),
+         "the kept mesh: %06x", at(sw, PANEL_W * 15 / 100, PANEL_H * 45 / 100));
+   CHECK(at(sw, PANEL_W * 55 / 100, PANEL_H * 45 / 100) == 0x00ff00,
+         "the stream's end: %06x", at(sw, PANEL_W * 55 / 100, PANEL_H * 45 / 100));
+   CHECK(at(sw, 231, 698) == 0x0000ff, "the last strip: %06x",
+         at(sw, 231, 698));
+   CHECK(at(sw, 202, 202) == 0x00ff00 && at(sw, 261, 261) == 0xff0000,
+         "the menu after them: %06x", at(sw, 202, 202));
+
+   /* the visualizer: its grid, its constants, its spectrum by the
+    * vertex stage's handle, memory to work in */
+   CHECK(musrecs - m0 == 1 && musrec.ok && musrec.count == 300
+         && musrec.prim == 4
+         && musrec.limit == musrec.va + sizeof(grid_v) - 1
+         && !memcmp(xlat(musrec.va), grid_v, sizeof(grid_v)),
+         "the visualizer's grid");
+   CHECK(!memcmp(&musrec.ubo[20], music_p, sizeof(music_p))
+         && musrec.ubo[19] == 0.5f && musrec.ubo[0] == 2.0f
+         && musrec.ubo[12] == -1.0f, "the visualizer's constants");
+   want = (uint32_t)spec->mem.iova;
+   CHECK(((const uint32_t*)xlat(raddr(0x55D)
+               + (musrec.handle & 0xFFFFF) * 32))[1] == want,
+         "the vertex stage's texture is not the spectrum");
+   CHECK(musrec.scratch == g->scratch3d.iova && !(musrec.scratch & 0xFFF)
+         && musrec.scratch_size == g->scratch3d.size
+         && musrec.window == 0x01000000, "the scratch memory");
+
+   /* rows: none a frame in flight reads */
+   ((sw_surf_t*)spec_tex)->use_serial = ~(uint64_t)0;
+   CHECK(UPLOAD(7) == VIDEO_TEXTURE_UPDATE_DROPPED
+         && UPLOAD(8) == VIDEO_TEXTURE_UPDATE_DROPPED
+         && UPLOAD(200) == VIDEO_TEXTURE_UPDATE_DROPPED
+         && UPLOAD(9) == VIDEO_TEXTURE_UPDATE_DONE
+         && UPLOAD(39) == VIDEO_TEXTURE_UPDATE_DONE,
+         "rows a frame in flight reads");
+   ((sw_surf_t*)spec_tex)->use_serial = 0;
+
+   /* played on: the grid where it was, nothing allocated */
+   va         = musrec.va;
+   unshaded3d = true;
+   for (i = 0; i < 4 * NXG_FRAMES; i++)
+      frame(sw, NULL, 0, 0, 0);
+   live = maps_live;
+   for (i = 0; i < 2 * NXG_FRAMES; i++)
+      frame(sw, NULL, 0, 0, 0);
+   CHECK(musrec.va == va && maps_live == live,
+         "%u maps, then %u; the grid made again: %d", live, maps_live,
+         musrec.va != va);
+   CHECK(!bad3d && !hazards, "state %u, hazards %u", bad3d, hazards);
+   unshaded3d        = false;
+   menu_draws        = NULL;
+   vfi.menu_st_flags = 0;
+   poke->unload_texture(sw, false, tex4);
+   poke->unload_texture(sw, false, white_tex);
+   poke->unload_texture(sw, false, clear_tex);
+   poke->unload_texture(sw, false, spec_tex);
+   driver_free(sw);
+   CHECK(maps_live == 0, "%u maps left", maps_live);
+   printf("[pass] meshes: kept, streamed, the visualizer's, none dropped\n");
+#undef UPLOAD
+}
+#endif
 #else
 /* The Switch 2 keeps the 2D engine's terms */
 static void lane_3d(void)
 {
-   switch_video_t *sw = driver_new(1280, 720, true);
+   switch_video_t *sw = driver_new(PANEL_W, PANEL_H, true);
    CHECK(gfx_display_ctx_switch.handles_transform
          && !gfx_display_ctx_switch.handles_vertex_strip,
          "the menus hand over matrices with no 3D engine");
@@ -2583,6 +2942,9 @@ int main(void)
 #endif
 #ifdef NXG_3D_FX
    lane_3d_effects();
+#endif
+#ifdef NXG_3D_MESH
+   lane_3d_meshes();
 #endif
    CHECK(!bad_words, "%u words or blits the engine model rejected", bad_words);
 #if defined(__SWITCH2__) && defined(NXG_3D)

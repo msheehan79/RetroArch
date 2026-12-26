@@ -30,11 +30,14 @@
 #include <string.h>
 #include <unistd.h>
 #include <file/file_path.h>
+#include <streams/file_stream.h>
+#include <streams/image_texture_file.h>
 
 #include <boolean.h>
 
 #include "../../../runloop.h"
 #include "../../../retroarch.h"
+#include "../../../ui/ui_companion_driver.h"
 #include "../../../configuration.h"
 #include "../../../command.h"
 #include "../../../driver.h"
@@ -3130,6 +3133,12 @@ static void lane_headset_calls(void)
 /* ------------------------------------------------------------------ */
 
 #ifdef HAVE_OPENXR
+static uintptr_t hslane_set_host(void *host)
+{
+   video_driver_set_xr_host((const video_xr_host_t*)host);
+   return 0;
+}
+
 static float hslane_target(void)
 {
    float hz = 0.0f;
@@ -3170,7 +3179,9 @@ static void lane_headset_target_rate(void)
    expect_wrapper(true, "target rate lane");
    if (!(thr = (thread_video_t*)video_st->data))
       return;
-   video_driver_set_xr_host(&host);
+   /* As a driver does: the thread samples for the core's next frame
+    * after its ring is idle */
+   video_thread_run_blocking(hslane_set_host, &host);
    CHECK(video_driver_xr_headset() & VIDEO_XR_HEADSET_PRESENTING,
          "target rate lane: the host is not presenting");
    video_thread_wait_idle();
@@ -4092,7 +4103,7 @@ static bool avr_audio(void *data, const struct record_audio_data *audio)
 }
 
 static const record_driver_t avr_driver = {
-   avr_init, avr_free, avr_video, avr_audio, avr_finalize, "av-info-test", NULL
+   avr_init, avr_free, avr_video, avr_audio, avr_finalize, "av-info-test", NULL, NULL
 };
 
 static void lane_av_info_recording(void)
@@ -7554,6 +7565,101 @@ static double pacing_rate_measure(thread_video_t *thr, float display_hz,
    return took > 0 ? (double)frames * 1000000.0 / (double)took : 0.0;
 }
 
+/* Frame time sampled from the display, from a driver whose reports of
+ * its presents come late and several at a time, as a device's own
+ * presentation timing does: every third frame brings none and the next
+ * one two frames' worth. Such a driver says which frame a report is
+ * of, and each sample is the display's time for one frame whatever the
+ * number of frames between two reports. */
+static retro_time_t dftlane_at;
+static uint32_t dftlane_frame;
+
+static retro_time_t dftlane_last_present(void *data)
+{
+   (void)data;
+   return dftlane_at;
+}
+
+static uint32_t dftlane_last_frame(void *data)
+{
+   (void)data;
+   return dftlane_frame;
+}
+
+static void lane_display_frame_time(void)
+{
+   static video_poke_interface_t poke;
+   unsigned had                         = failures;
+   settings_t *settings                 = config_get_ptr();
+   video_driver_state_t *video_st       = video_state_get_ptr();
+   const video_poke_interface_t *saved  = NULL;
+   bool saved_sample                    =
+      settings->bools.video_frame_time_sample_from_display;
+   bool saved_gated                     =
+      settings->bools.video_frame_time_sample_gated;
+   const retro_time_t period            = 16667;
+   unsigned n, sampled = 0, exact = 0;
+   retro_time_t worst                   = 0;
+
+   set_threaded_via_setting(false);
+   run_frames(3);
+   expect_wrapper(false, "display frame time lane");
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   CHECK(!menu_is_up(), "display frame time lane: menu still up");
+   run_frames(8);
+
+   video_st = video_state_get_ptr();
+   saved    = video_st->poke;
+   if (saved)
+      poke  = *saved;
+   else
+      memset(&poke, 0, sizeof(poke));
+   poke.get_last_present_time  = dftlane_last_present;
+   poke.get_last_present_frame = dftlane_last_frame;
+   dftlane_at                  = 0;
+   dftlane_frame               = 0;
+   video_st->poke              = &poke;
+   settings->bools.video_frame_time_sample_from_display = true;
+   settings->bools.video_frame_time_sample_gated        = false;
+
+   for (n = 1; n <= 90; n++)
+   {
+      /* The report of the frame two back, but none on every third */
+      if (n > 2 && n % 3)
+      {
+         dftlane_frame = n - 2;
+         dftlane_at    = 1000000 + (retro_time_t)dftlane_frame * period;
+      }
+      run_frames(1);
+      if (video_st->frame_time_from_display)
+      {
+         retro_time_t sample = video_st->frame_time_samples[
+            (video_st->frame_time_count - 1)
+               & (MEASURE_FRAME_TIME_SAMPLES_COUNT - 1)];
+         sampled++;
+         if (sample == period)
+            exact++;
+         else
+            worst = sample;
+      }
+   }
+
+   video_st->poke = saved;
+   settings->bools.video_frame_time_sample_from_display = saved_sample;
+   settings->bools.video_frame_time_sample_gated        = saved_gated;
+   run_frames(2);
+
+   CHECK(sampled >= 50 && exact == sampled,
+         "display frame time lane: %u of %u samples from the display were "
+         "one frame's %ld us (one was %ld)", exact, sampled,
+         (long)period, (long)worst);
+   fprintf(stderr, "   display frame time: %u samples from reports up to two "
+         "frames apart, %u of them %ld us\n", sampled, exact, (long)period);
+   if (failures == had)
+      fprintf(stderr, "[pass] display frame time lane\n");
+}
+
 static void lane_pacing_rate(void)
 {
    static const struct
@@ -7760,6 +7866,28 @@ static bool prlane_presentable_cb(void *data)
 {
    (void)data;
    return retro_atomic_load_acquire_int(&prlane_presentable) != 0;
+}
+
+/* Before driver init, model switching from a destroyed swapchain to
+ * a driver such as D3D12 that supplies no context driver of its own. */
+static void lane_presentable_teardown(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   gfx_ctx_driver_t saved = video_st->current_video_context;
+   unsigned had = failures;
+
+   retro_atomic_store_release_int(&prlane_presentable, 0);
+   video_st->current_video_context.presentable = prlane_presentable_cb;
+   CHECK(!video_context_driver_presentable_direct(),
+         "presentable teardown: active context ignored");
+   video_context_driver_destroy(&video_st->current_video_context);
+   CHECK(video_context_driver_presentable_direct(),
+         "presentable teardown: inherited a dead swapchain");
+   CHECK(video_st->current_video_context.get_metrics != NULL,
+         "presentable teardown: lost metrics fallback");
+   video_st->current_video_context = saved;
+   if (failures == had)
+      fprintf(stderr, "[pass] presentable teardown lane\n");
 }
 
 static void lane_presentable_refresh(void)
@@ -8962,6 +9090,24 @@ static void vkept_map(unsigned w)
    video_driver_set_views(&views);
 }
 
+/* Another place, swap or emphasis, @change 0 to 2, in @map */
+static void vkept_rearrange(video_views_map_t *map, unsigned change)
+{
+   switch (change)
+   {
+      case 0:  map->place    ^= 0x33; break;
+      case 1:  map->swap     ^= 0x12; break;
+      default: map->emphasis ^= 0x2;  break;
+   }
+}
+
+static bool vkept_arranged_same(const video_views_map_t *a,
+      const video_views_map_t *b)
+{
+   return a->place == b->place && a->swap == b->swap
+      && a->emphasis == b->emphasis;
+}
+
 #define VKEPT_SENTINEL 0x5a5a5a5au
 
 /* One frame of (2 * w) x 32; whether the kept layout was laid out
@@ -8982,13 +9128,16 @@ static bool vkept_frame(const char *what, uint32_t *pixels, unsigned w)
 
 static void lane_views_layout_kept(void)
 {
+   static const char *const changes[] = {
+      "Large Screen Ratio", "Screen Gap", "Small Screen Position",
+      "Small Screen Size", "place", "swap", "emphasis" };
    static uint32_t pixels[128 * 32];
    settings_t *settings           = config_get_ptr();
    video_driver_state_t *video_st = video_state_get_ptr();
    uint32_t (*get_flags)(void*)   = video_st->current_video_context.get_flags;
    unsigned layout                = settings->uints.video_screen_layout;
    unsigned out_dims              = video_driver_get_output_dims();
-   unsigned gen;
+   unsigned gen, i;
    uint32_t row0, row1;
    unsigned had = failures;
 
@@ -9024,7 +9173,45 @@ static void lane_views_layout_kept(void)
    CHECK(video_st->views_core_gen == gen,
          "views kept lane: a setting snapshotted the map again");
 
+   /* Each on a frame drawn and on a paused one. The other value goes
+    * into the last frame's copy, so the frame differs from it whatever
+    * the settings are. */
+   for (i = 0; i < 2 * ARRAY_SIZE(changes); i++)
+   {
+      video_views_layout_params_t *key = &video_st->views_layout_key;
+      unsigned change                  = i % ARRAY_SIZE(changes);
+      bool paused                      = i >= ARRAY_SIZE(changes);
+      uint32_t *frame                  = paused ? NULL : pixels;
+      gen = video_st->views_core_gen;
+      switch (change)
+      {
+         case 0:  key->ratio          += 1.0f; break;
+         case 1:  key->gap            += 8;    break;
+         case 2:  key->small_position += 1;    break;
+         case 3:  key->small_size     += 50;   break;
+         default:
+            vkept_rearrange(&video_st->views_frame, change - 4);
+            vkept_rearrange(&video_st->views_published.core, change - 4);
+            break;
+      }
+      CHECK(vkept_frame(changes[change], frame, 32),
+            "views kept lane: another %s kept the old layout (paused %d)",
+            changes[change], (int)paused);
+      CHECK((video_st->views_core_gen != gen) == (change >= 4),
+            "views kept lane: another %s moved the map's generation by %u",
+            changes[change], video_st->views_core_gen - gen);
+      CHECK(video_st->views_published.core_gen == video_st->views_core_gen
+            && vkept_arranged_same(&video_st->views_published.core,
+               &video_st->views_core),
+            "views kept lane: a redraw was left the old %s (paused %d)",
+            changes[change], (int)paused);
+      CHECK(!vkept_frame(changes[change], frame, 32),
+            "views kept lane: the same %s was laid out again (paused %d)",
+            changes[change], (int)paused);
+   }
+
    /* A new map */
+   gen = video_st->views_core_gen;
    vkept_map(16);
    CHECK(vkept_frame("new map", pixels, 16),
          "views kept lane: a new map kept the old layout");
@@ -9111,6 +9298,7 @@ static void lane_window_layout_lent(void)
    struct retro_video_view v[2];
    unsigned dims = VIDEO_SCALE_PACK(640, 480);
    unsigned had  = failures;
+   unsigned i;
    bool laid, copied;
 
    memset(v, 0, sizeof(v));
@@ -9147,6 +9335,23 @@ static void lane_window_layout_lent(void)
    CHECK(laid && !copied,
          "window lent lane: Screen Layout's change (laid %d, copied %d)",
          (int)laid, (int)copied);
+   for (i = 0; i < 4; i++)
+   {
+      switch (i)
+      {
+         case 0:  wlent_settings.ratio          = 3.0f; break;
+         case 1:  wlent_settings.gap            = 8;    break;
+         case 2:  wlent_settings.small_position = VIDEO_SMALL_POSITION_LEFT; break;
+         default: wlent_settings.small_size     = 50;   break;
+      }
+      wlent_rounds(&f, 3, dims, &laid, &copied);
+      CHECK(laid && !copied,
+            "window lent lane: layout setting %u's change (laid %d, copied %d)",
+            i, (int)laid, (int)copied);
+      wlent_rounds(&f, 3, dims, &laid, &copied);
+      CHECK(!laid && !copied,
+            "window lent lane: layout setting %u unchanged was laid out again", i);
+   }
 
    /* A new core map: laid out and copied */
    f.core.views[1].width = 16;
@@ -9325,6 +9530,78 @@ static void test_window_redraw_restriction(void)
    settings->bools.video_windows_enable    = saved_windows;
    if (failures == had)
       fprintf(stderr, "[pass] window redraw restriction (both caches follow eligibility and restore)\n");
+}
+
+/* Another arrangement of the same screens reaches the windows' copy of
+ * the map, a redraw's, and each window's layout, on a frame drawn and
+ * on a paused one. */
+static void test_window_rearranged(void)
+{
+   static const char *const changes[] = { "place", "swap", "emphasis" };
+   static uint32_t pixels[64 * 32];
+   static video_frame_info_t info;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   uint32_t (*get_flags)(void*)   = video_st->current_video_context.get_flags;
+   const video_views_redraw_t *rd = &video_st->views_published;
+   bool saved_windows             = settings->bools.video_windows_enable;
+   unsigned dims                  = VIDEO_SCALE_PACK(640, 480);
+   unsigned had                   = failures;
+   unsigned i;
+   bool laid, copied;
+
+   settings->bools.video_windows_enable      = true;
+   video_st->current_video_context.get_flags = wlent_redraw_flags;
+   vkept_map(32);
+   for (i = 0; i < 2 + 2 * ARRAY_SIZE(changes); i++)
+   {
+      /* Two rounds first fill the copies: the main thread holds one of a
+       * window's three slots, and its next frame hands it back */
+      bool fill        = i < 2;
+      unsigned change  = fill ? 0 : (i - 2) % ARRAY_SIZE(changes);
+      const char *what = fill ? "map" : changes[change];
+      bool paused      = i >= 2 + ARRAY_SIZE(changes);
+      if (!fill)
+      {
+         vkept_rearrange(&video_st->views_frame, change);
+         vkept_rearrange(&video_st->views_published.core, change);
+         vkept_rearrange(&video_st->windows.core, change);
+         vkept_rearrange(&video_st->windows_redraw.core, change);
+      }
+      video_driver_frame(paused ? NULL : pixels, 64, 32,
+            64 * sizeof(uint32_t));
+      CHECK(video_st->views_presented
+            && video_st->windows.core_gen == video_st->views_core_gen
+            && vkept_arranged_same(&video_st->windows.core,
+               &video_st->views_core),
+            "window rearranged: the windows kept the old %s (paused %d)",
+            what, (int)paused);
+      wlent_settings = rd->settings;
+      wlent_rounds(&video_st->windows, 2, dims, &laid, &copied);
+      CHECK(fill || (laid && copied),
+            "window rearranged: another %s (paused %d, laid %d, copied %d)",
+            what, (int)paused, (int)laid, (int)copied);
+      wlent_rounds(&video_st->windows, 2, dims, &laid, &copied);
+      CHECK(!laid && !copied,
+            "window rearranged: the same %s was laid out again", what);
+
+      memset(&info, 0, sizeof(info));
+      info.dims = dims;
+      video_driver_redraw_views(&info, rd->core_dims, rd);
+      CHECK(info.windows && info.windows->core_gen == video_st->views_core_gen
+            && vkept_arranged_same(&info.windows->core, &video_st->views_core),
+            "window rearranged: a redraw kept the old %s (paused %d)",
+            what, (int)paused);
+   }
+
+   video_driver_publish_window_layout(1, 0, 0, NULL, NULL, 0, 0);
+   settings->bools.video_windows_enable      = saved_windows;
+   video_st->current_video_context.get_flags = get_flags;
+   vkept_map(0);
+   video_driver_clear_views();
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] window rearranged (each window and a redraw follow the screens' places)\n");
 }
 #endif
 
@@ -9769,13 +10046,14 @@ static void lane_paused_repeat_mode(int mode, const char *name)
    unsigned (*last)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_pushed") : NULL;
    unsigned (*written)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_written") : NULL;
    unsigned (*lent)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_lent") : NULL;
+   unsigned (*oversize)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_oversize") : NULL;
    thread_video_t *thr;
    unsigned n, out_w, out_h, crop_x, crop_y, i;
    uint64_t zc;
 
-   CHECK(use_fb && last && written && lent,
+   CHECK(use_fb && last && written && lent && oversize,
          "harness core lacks the framebuffer exports");
-   if (!use_fb || !last || !written || !lent)
+   if (!use_fb || !last || !written || !lent || !oversize)
       return;
 
    set_threaded_via_setting(true);
@@ -9794,8 +10072,10 @@ static void lane_paused_repeat_mode(int mode, const char *name)
    use_fb(mode);
    run_frames(8);
    /* The cached frame has to be a loan's: the core's oversize frame,
-    * and one whose loan was declined, are pushed from its own buffer. */
-   for (i = 0; mode && !lent() && i < 64; i++)
+    * and one whose loan was declined, are pushed from its own buffer.
+    * Nor may it be the oversize one from its own: how many frames ran
+    * before this lane hangs on the machine, and that is no 240 rows. */
+   for (i = 0; (oversize() || (mode && !lent())) && i < 64; i++)
       run_frames(1);
    CHECK(!mode || lent(), "%s: no frame pushed from a loan", name);
    video_thread_wait_idle();
@@ -10454,10 +10734,10 @@ static uint8_t *frame_mem_lane_read(unsigned *dims)
 /* Lane: a paused redraw is drawn from the texture that holds it        */
 /*   Without the wrapper, each paused pass hands the driver the cached  */
 /*   frame again, out of the core's own buffer. The texture the frame   */
-/*   went to still holds it: Vulkan, glcore and D3D draw redraws from   */
+/*   went to still holds it: Vulkan, GL and D3D draw redraws from       */
 /*   there, no copy, no upload, and they look as the frame did while    */
-/*   it ran. Vulkan's and glcore's other textures hold earlier frames,  */
-/*   so drawn from the wrong one they would not.                        */
+/*   it ran. The other textures of a driver with a ring of them hold    */
+/*   earlier frames, so drawn from the wrong one they would not.        */
 /* ------------------------------------------------------------------ */
 
 static void lane_paused_kept_frame(void)
@@ -10469,12 +10749,22 @@ static void lane_paused_kept_frame(void)
    unsigned (*last)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_pushed") : NULL;
    unsigned ref_dims = 0, got_dims = 0, i;
    uint8_t *ref, *got;
+   settings_t *settings = config_get_ptr();
+   const char *driver   = getenv("HARNESS_VIDEO_DRIVER");
+   bool widgets         = settings->bools.menu_enable_widgets;
+   bool gdi             = driver && !strcmp(driver, "gdi");
 
    CHECK(freeze && use_fb && last, "kept frame lane: harness core lacks its exports");
    if (!freeze || !use_fb || !last)
       return;
 
+   /* GDI draws the paused widget over the frame on the CPU, the whole
+    * window with it: its frame is kept with nothing over it */
+   if (gdi)
+      settings->bools.menu_enable_widgets = false;
    set_threaded_via_setting(false);
+   if (gdi)
+      command_event(CMD_EVENT_REINIT, NULL);
    if (menu_is_up())
       command_event(CMD_EVENT_MENU_TOGGLE, NULL);
    use_fb(0);
@@ -10529,12 +10819,195 @@ static void lane_paused_kept_frame(void)
    free(got);
 
    freeze(0);
+   if (gdi)
+   {
+      settings->bools.menu_enable_widgets = widgets;
+      command_event(CMD_EVENT_REINIT, NULL);
+   }
    run_frames(2);
    if (!menu_is_up())
       command_event(CMD_EVENT_MENU_TOGGLE, NULL);
 
    if (failures == had)
       fprintf(stderr, "[pass] kept frame lane\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Lane: a frame is kept under the wrapper, and only the right one      */
+/*   The wrapper fills its buffers again, so a driver goes by the id    */
+/*   that comes with the pixels. Paused redraws keep the frame, and a   */
+/*   frame shown before never shows for a later one in its buffer.      */
+/* ------------------------------------------------------------------ */
+
+#define KEPT_IDS 5
+
+static void lane_threaded_kept_frame(void)
+{
+   unsigned had = failures;
+   dylib_t lib = runloop_state_get_ptr()->lib_handle;
+   void (*freeze)(unsigned) = lib ? (void (*)(unsigned))dylib_proc(lib, "harness_core_freeze") : NULL;
+   unsigned (*last)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_pushed") : NULL;
+   settings_t *settings = config_get_ptr();
+   const char *driver   = getenv("HARNESS_VIDEO_DRIVER");
+   bool widgets         = settings->bools.menu_enable_widgets;
+   uint8_t *shot[KEPT_IDS];
+   unsigned dims[KEPT_IDS];
+   unsigned i, k, n;
+
+   memset(shot, 0, sizeof(shot));
+   memset(dims, 0, sizeof(dims));
+   if (!freeze || !last)
+      return;
+   /* As in the lane above, GDI's widgets take the whole window */
+   if (driver && !strcmp(driver, "gdi"))
+      settings->bools.menu_enable_widgets = false;
+   set_threaded_via_setting(true);
+   if (settings->bools.menu_enable_widgets != widgets)
+      command_event(CMD_EVENT_REINIT, NULL);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(8);
+   expect_wrapper(true, "threaded kept frame lane");
+
+   /* There and back: each frame shown twice, after different ones */
+   for (i = 0; i < 2 * KEPT_IDS; i++)
+   {
+      unsigned got_dims = 0;
+      uint8_t *got;
+      n = i < KEPT_IDS ? i : 2 * KEPT_IDS - 1 - i;
+      freeze(70001 + n * 1111);
+      for (k = 0; k < 4 && last() != 70001 + n * 1111; k++)
+         run_frames(1);
+      command_event(CMD_EVENT_PAUSE, NULL);
+      run_frames(4);
+#ifdef HAVE_GFX_INSTRUMENT
+      gfx_instrument_reset();
+#endif
+      run_frames(20);
+#ifdef HAVE_GFX_INSTRUMENT
+      {
+         int kept = gfx_instrument_get(GFX_INSTR_FRAME_KEPT);
+         CHECK(kept >= 15, "threaded kept frame lane: frame %u, only %d of 20"
+               " redraws kept it", n, kept);
+      }
+#endif
+      got = frame_mem_lane_read(&got_dims);
+      CHECK(got != NULL, "threaded kept frame lane: no read");
+      if (got && !shot[n])
+      {
+         shot[n] = got;
+         dims[n] = got_dims;
+         CHECK(!n || !shot[n - 1] || memcmp(shot[n], shot[n - 1],
+                  VIDEO_SCALE_AREA(got_dims) * 3),
+               "threaded kept frame lane: frame %u shows the one before", n);
+      }
+      else if (got)
+      {
+         size_t len = (size_t)VIDEO_SCALE_W(got_dims)
+            * (VIDEO_SCALE_H(got_dims) * 3 / 4) * 3;
+         CHECK(got_dims == dims[n] && !memcmp(got, shot[n], len),
+               "threaded kept frame lane: frame %u shows another", n);
+         free(got);
+      }
+      command_event(CMD_EVENT_UNPAUSE, NULL);
+      run_frames(1 + (i & 1));
+   }
+   for (i = 0; i < KEPT_IDS; i++)
+      free(shot[i]);
+   freeze(0);
+   settings->bools.menu_enable_widgets = widgets;
+   set_threaded_via_setting(false);
+   if (driver && !strcmp(driver, "gdi"))
+      command_event(CMD_EVENT_REINIT, NULL);
+   run_frames(2);
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   if (failures == had)
+      fprintf(stderr, "[pass] threaded kept frame lane\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Lane: an idle software menu over a paused game costs nothing         */
+/*   XShm and XVideo blend RGUI into the window's image on the CPU. The */
+/*   image shown holds both while neither changes; a menu frame         */
+/*   published again is drawn again, to the same picture.               */
+/* ------------------------------------------------------------------ */
+
+/* What the window shows, the cached frame left as it is */
+static uint8_t *idle_menu_read(unsigned *dims)
+{
+   struct video_viewport vp;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   uint8_t *buf;
+   memset(&vp, 0, sizeof(vp));
+   video_driver_get_viewport_info(&vp);
+   *dims = vp.dims;
+   if (!vp.dims || !(buf = (uint8_t*)malloc(VIDEO_SCALE_AREA(vp.dims) * 3)))
+      return NULL;
+   if (video_st->current_video->read_viewport(video_st->data, buf, false))
+      return buf;
+   free(buf);
+   return NULL;
+}
+
+static void lane_idle_menu_kept(void)
+{
+   unsigned had          = failures;
+   unsigned dims[3]      = { 0, 0, 0 };
+   uint8_t *shot[3]      = { NULL, NULL, NULL };
+   gfx_display_t *p_disp = disp_get_ptr();
+   unsigned i;
+
+   set_threaded_via_setting(false);
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(20);
+#ifdef HAVE_GFX_INSTRUMENT
+   gfx_instrument_reset();
+#endif
+   run_frames(30);
+#ifdef HAVE_GFX_INSTRUMENT
+   {
+      int kept = gfx_instrument_get(GFX_INSTR_FRAME_KEPT);
+      CHECK(kept >= 25, "idle menu lane: only %d of 30 redraws kept the image",
+            kept);
+      fprintf(stderr, "[baseline] idle menu lane: %d kept\n", kept);
+   }
+#endif
+   shot[0] = idle_menu_read(&dims[0]);
+   /* Published again: drawn again into both images */
+   for (i = 0; i < 2; i++)
+   {
+      p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
+      run_frames(1);
+   }
+   shot[1] = idle_menu_read(&dims[1]);
+   /* Under the wrapper, composed in the driver's own menu memory */
+   set_threaded_via_setting(true);
+   run_frames(20);
+   expect_wrapper(true, "idle menu lane");
+#ifdef HAVE_GFX_INSTRUMENT
+   gfx_instrument_reset();
+   run_frames(30);
+   {
+      int kept = gfx_instrument_get(GFX_INSTR_FRAME_KEPT);
+      CHECK(kept >= 20, "idle menu lane: only %d of 30 redraws kept the image"
+            " under the wrapper", kept);
+      fprintf(stderr, "[baseline] idle menu lane: %d kept, threaded\n", kept);
+   }
+#endif
+   shot[2] = idle_menu_read(&dims[2]);
+   for (i = 1; i < 3; i++)
+      CHECK(shot[0] && shot[i] && dims[0] == dims[i]
+            && !memcmp(shot[0], shot[i], VIDEO_SCALE_AREA(dims[0]) * 3),
+            "idle menu lane: %s is not the picture kept",
+            i == 1 ? "the menu drawn again" : "the menu under the wrapper");
+   for (i = 0; i < 3; i++)
+      free(shot[i]);
+   set_threaded_via_setting(false);
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] idle menu lane\n");
 }
 
 static const char *const frame_mem_lane_names[3] = {
@@ -11010,8 +11483,9 @@ static void lane_zero_copy_ring_full(void)
       {
          run_frames(10);
          extra += 10;
+         /* Read the worker's draw count only after the batch drains. */
+         video_thread_wait_idle();
       }
-      video_thread_wait_idle();
    }
    use_fb(0);
 
@@ -12284,6 +12758,18 @@ static void lane_gl_lend_fence_refused(void)
 }
 #endif
 
+/* Whether the driver up makes textures at all: XShm and XVideo do not. Under
+ * the wrapper, the wrapper's own poke has the call whether or not the
+ * driver beneath it does. */
+static bool driver_makes_textures(void)
+{
+   video_driver_state_t *video_st     = video_state_get_ptr();
+   const video_poke_interface_t *poke = video_st->poke;
+   if (video_driver_thread_wrapper_active())
+      poke = ((thread_video_t*)video_st->data)->poke;
+   return poke && poke->load_texture;
+}
+
 static void lane_surface_lend(void)
 {
    unsigned had = failures;
@@ -12298,6 +12784,11 @@ static void lane_surface_lend(void)
    if (!real_driver())
    {
       fprintf(stderr, "[skip] surface lend lane (no real driver)\n");
+      return;
+   }
+   if (!driver_makes_textures())
+   {
+      fprintf(stderr, "[skip] surface lend lane (driver makes no textures)\n");
       return;
    }
 
@@ -16199,7 +16690,7 @@ static bool reclane_push_audio(void *data,
 }
 
 static const record_driver_t reclane_driver = {
-   NULL, NULL, reclane_push_video, reclane_push_audio, NULL, "reclane", NULL
+   NULL, NULL, reclane_push_video, reclane_push_audio, NULL, "reclane", NULL, NULL
 };
 
 static void record_format_once(bool threaded)
@@ -16209,6 +16700,7 @@ static void record_format_once(bool threaded)
    recording_state_t    *rec_st   = recording_state_get_ptr();
    const char *mode               = threaded ? "threaded" : "unthreaded";
    recording_state_t saved;
+   size_t saved_size = video_st->record_gpu_size;
    uint8_t *saved_buf;
    uint8_t *buf;
    size_t   area;
@@ -16241,6 +16733,7 @@ static void record_format_once(bool threaded)
    rec_st->gpu_dims          = vp.dims;
    rec_st->gpu_bgrx          = true;
    rec_st->enable            = true;
+   video_st->record_gpu_size   = area * 4;
    video_st->record_gpu_buffer = buf;
    rec_st->data              = (void*)&reclane_driver;
 
@@ -16252,6 +16745,7 @@ static void record_format_once(bool threaded)
    if (threaded)
       video_thread_wait_idle();
    *rec_st                   = saved;
+   video_st->record_gpu_size   = saved_size;
    video_st->record_gpu_buffer = saved_buf;
 
    CHECK(reclane_pushes > 0, "record format lane (%s): no frame recorded",
@@ -16268,6 +16762,266 @@ static void record_format_once(bool threaded)
                "recording's own buffer", mode);
    }
    free(buf);
+}
+
+/* A recording of a viewport that is another size by now, wider or taller
+ * than it: it goes on, the picture whole and black around it. */
+static unsigned reclane_fit_dims, reclane_fit_pushes, reclane_fit_bad;
+static bool     reclane_fit_sides;
+
+static bool reclane_fit_push_video(void *data,
+      const struct record_video_data *v)
+{
+   unsigned x, y;
+   unsigned w    = VIDEO_SCALE_W(reclane_fit_dims);
+   unsigned h    = VIDEO_SCALE_H(reclane_fit_dims);
+   bool sides    = reclane_fit_sides;
+   unsigned lit  = 0;
+   unsigned bars = 0;
+   (void)data;
+   if (v->is_dupe || !v->data)
+      return true;
+   reclane_fit_pushes++;
+   if (v->dims != reclane_fit_dims || (unsigned)abs(v->pitch) != w * 4)
+   {
+      reclane_fit_bad++;
+      return true;
+   }
+   /* Twice too wide or too high: a quarter of it black at either end */
+   for (y = 0; y < h; y++)
+   {
+      const uint8_t *row = (const uint8_t*)v->data + (ptrdiff_t)y * v->pitch;
+      for (x = 0; x < w; x++, row += 4)
+      {
+         unsigned at  = sides ? x : y;
+         unsigned end = sides ? w : h;
+         if (at + 2 < end / 4 || at > end - end / 4 + 1)
+            bars += (row[0] | row[1] | row[2]) != 0;
+         else
+            lit  += (row[0] | row[1] | row[2]) != 0;
+      }
+   }
+   if (bars || !lit)
+      reclane_fit_bad++;
+   return true;
+}
+
+static const record_driver_t reclane_fit_driver = {
+   NULL, NULL, reclane_fit_push_video, reclane_push_audio, NULL, "reclanefit",
+   NULL, NULL
+};
+
+static void record_fit_once(bool threaded, bool sides)
+{
+   struct video_viewport vp;
+   recording_state_t saved;
+   unsigned i;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   recording_state_t *rec_st      = recording_state_get_ptr();
+   size_t saved_size              = video_st->record_gpu_size;
+   uint8_t *saved_buf             = video_st->record_gpu_buffer;
+   const char *mode               = threaded ? "threaded" : "unthreaded";
+   int turn;
+
+   set_threaded_via_setting(threaded);
+   run_frames(4);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   memset(&vp, 0, sizeof(vp));
+   video_driver_get_viewport_info(&vp);
+   turn                        = sides ? 2 : 1;
+   reclane_fit_dims            = VIDEO_SCALE_PACK(
+         VIDEO_SCALE_W(vp.dims) / 2 * turn,
+         VIDEO_SCALE_H(vp.dims) / 2 * (3 - turn));
+   reclane_fit_pushes          = reclane_fit_bad = 0;
+   reclane_fit_sides           = sides;
+   saved                       = *rec_st;
+   rec_st->driver              = &reclane_fit_driver;
+   rec_st->gpu_dims            = reclane_fit_dims;
+   rec_st->gpu_bgrx            = true;
+   rec_st->enable              = true;
+   video_st->record_gpu_size   = VIDEO_SCALE_AREA(reclane_fit_dims) * 4;
+   video_st->record_gpu_buffer = NULL;
+   run_frames(1);
+   rec_st->data                = (void*)&reclane_fit_driver;
+   for (i = 0; i < 32 && rec_st->data; i++)
+   {
+      run_frames(1);
+      /* Exercise the scaler on completed presents even on software GPUs. */
+      if (threaded)
+         video_thread_wait_idle();
+   }
+   CHECK(i == 32 && rec_st->data, "record fit lane (%s): the recording was ended", mode);
+   if (threaded)
+      video_thread_record_stop(video_st->data);
+   free(video_st->record_gpu_buffer);
+   *rec_st                     = saved;
+   video_st->record_gpu_size   = saved_size;
+   video_st->record_gpu_buffer = saved_buf;
+   run_frames(2);
+   CHECK(reclane_fit_pushes > 16 && !reclane_fit_bad,
+         "record fit lane (%s, black %s): %u frames, %u of them wrong", mode,
+         sides ? "at the sides" : "above and below", reclane_fit_pushes,
+         reclane_fit_bad);
+}
+
+static void lane_record_fit(void)
+{
+   unsigned had = failures;
+   record_fit_once(false, false);
+   record_fit_once(false, true);
+   record_fit_once(true, false);
+   record_fit_once(true, true);
+   if (failures == had)
+      fprintf(stderr, "[pass] record fit lane\n");
+}
+
+/* A recorder that reads the wrapper's frames where they lie: one it
+ * holds stays as it was, whatever is drawn after it, also once the
+ * wrapper is gone, and one held for each it can be lent has the rest come
+ * by copy. */
+#define LENDREC_HELD 8
+static struct
+{
+   struct record_video_lease lease;
+   const uint8_t *data;
+   uint32_t sum;
+   int pitch;
+} lendrec_held[LENDREC_HELD];
+static unsigned lendrec_count, lendrec_copied, lendrec_rows;
+
+static uint32_t lendrec_sum(const uint8_t *data, int pitch)
+{
+   unsigned x, y;
+   uint32_t sum = 5381;
+   for (y = 0; y < lendrec_rows; y++, data += pitch)
+      for (x = 0; x < (unsigned)abs(pitch); x++)
+         sum = sum * 33 + data[x];
+   return sum;
+}
+
+static bool lendrec_push_video(void *data, const struct record_video_data *v)
+{
+   (void)data;
+   if (!v->is_dupe && v->data)
+      lendrec_copied++;
+   return true;
+}
+
+static bool lendrec_push_video_lend(void *data,
+      const struct record_video_data *v,
+      const struct record_video_lease *lease)
+{
+   (void)data;
+   if (lendrec_count == LENDREC_HELD)
+      return false;
+   lendrec_held[lendrec_count].lease = *lease;
+   lendrec_held[lendrec_count].data  = (const uint8_t*)v->data;
+   lendrec_held[lendrec_count].pitch = v->pitch;
+   lendrec_held[lendrec_count].sum   = lendrec_sum(
+         (const uint8_t*)v->data, v->pitch);
+   lendrec_count++;
+   return true;
+}
+
+static const record_driver_t lendrec_driver = {
+   NULL, NULL, lendrec_push_video, reclane_push_audio, NULL, "lendrec",
+   NULL, NULL, lendrec_push_video_lend
+};
+
+static void lendrec_give_back(const char *when)
+{
+   unsigned i;
+   for (i = 0; i < lendrec_count; i++)
+   {
+      CHECK(lendrec_sum(lendrec_held[i].data, lendrec_held[i].pitch)
+            == lendrec_held[i].sum,
+            "record lend lane: lent frame %u was written over (%s)", i, when);
+      lendrec_held[i].lease.done(lendrec_held[i].lease.owner,
+            lendrec_held[i].lease.slot);
+   }
+   lendrec_count = 0;
+}
+
+static void lane_record_lend(void)
+{
+   struct video_viewport vp;
+   unsigned i, most               = 0;
+   unsigned had                   = failures;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   recording_state_t *rec_st      = recording_state_get_ptr();
+   dylib_t lib                    = runloop_state_get_ptr()->lib_handle;
+   void (*stamp)(unsigned)        = lib
+      ? (void (*)(unsigned))dylib_proc(lib, "harness_core_stamp") : NULL;
+   recording_state_t saved;
+   size_t saved_size;
+
+   set_threaded_via_setting(true);
+   run_frames(4);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   if (!video_thread_record_has_reader(video_st->data))
+   {
+      fprintf(stderr, "[skip] record lend lane: no recording reader\n");
+      return;
+   }
+   /* Each frame another picture */
+   if (stamp)
+      stamp(1);
+   run_frames(3);
+   memset(&vp, 0, sizeof(vp));
+   video_driver_get_viewport_info(&vp);
+   saved                     = *rec_st;
+   saved_size                = video_st->record_gpu_size;
+   lendrec_rows              = VIDEO_SCALE_H(vp.dims);
+   lendrec_count             = lendrec_copied = 0;
+   rec_st->driver            = &lendrec_driver;
+   rec_st->gpu_dims          = vp.dims;
+   rec_st->gpu_bgrx          = true;
+   rec_st->enable            = true;
+   video_st->record_gpu_size = VIDEO_SCALE_AREA(vp.dims) * 4;
+   rec_st->data              = (void*)&lendrec_driver;
+
+#ifdef HAVE_GFX_INSTRUMENT
+   gfx_instrument_reset();
+#endif
+   for (i = 0; i < 90 && !lendrec_copied; i++)
+   {
+      run_frames(1);
+      video_thread_wait_idle();
+   }
+#ifdef HAVE_GFX_INSTRUMENT
+   if (getenv("HARNESS_REQUIRE_RECORD_HOST"))
+      CHECK(gfx_instrument_get(GFX_INSTR_RECORD_HOST_LEND) >= 3,
+            "record lend lane: expected Vulkan host imports");
+#endif
+   most = lendrec_count;
+   CHECK(most == 3 && lendrec_copied,
+         "record lend lane: %u frames held, %u copied", most, lendrec_copied);
+   run_frames(6);
+   lendrec_give_back("drawing on");
+   /* What came back is lent again */
+   for (i = 0; i < 30 && lendrec_count < 2; i++)
+   {
+      run_frames(1);
+      video_thread_wait_idle();
+   }
+   CHECK(lendrec_count == 2, "record lend lane: %u frames lent again",
+         lendrec_count);
+   *rec_st                   = saved;
+   video_st->record_gpu_size = saved_size;
+   video_thread_record_stop(video_st->data);
+   run_frames(6);
+   /* The wrapper goes with two of its frames held */
+   set_threaded_via_setting(false);
+   run_frames(4);
+   lendrec_give_back("the wrapper gone");
+   if (stamp)
+      stamp(0);
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] record lend lane\n");
 }
 
 /* A recording stopped while a frame that reads it back is drawing:
@@ -16300,6 +17054,7 @@ static void record_stop_in_flight(void)
    video_driver_state_t *video_st = video_state_get_ptr();
    recording_state_t    *rec_st   = recording_state_get_ptr();
    recording_state_t saved;
+   size_t saved_size = video_st->record_gpu_size;
    uint8_t *saved_buf;
    uint8_t *buf;
    thread_video_t *thr;
@@ -16328,6 +17083,7 @@ static void record_stop_in_flight(void)
    rec_st->gpu_dims            = vp.dims;
    rec_st->gpu_bgrx            = true;
    rec_st->enable              = true;
+   video_st->record_gpu_size   = area * 4;
    video_st->record_gpu_buffer = buf;
    rec_st->data                = (void*)&reclane_driver;
    for (i = 0; i < 32 && !reclane_pushes; i++)
@@ -16357,11 +17113,12 @@ static void record_stop_in_flight(void)
    CHECK(took < 200000,
          "record stop lane: the stop waited %lld us for the frame",
          (long long)took);
-   CHECK(!rec_st->data && !video_st->record_gpu_buffer,
+   CHECK(!rec_st->data && !video_st->record_gpu_buffer && !video_st->record_gpu_size,
          "record stop lane: the recording is still open");
 
    /* recording_deinit() freed buf as the recording's buffer */
    *rec_st                     = saved;
+   video_st->record_gpu_size   = saved_size;
    video_st->record_gpu_buffer = saved_buf;
 }
 
@@ -16423,6 +17180,146 @@ static void record_gpu_stop_in_flight(void)
    run_frames(2);
    if (failures == had)
       fprintf(stderr, "[pass] GPU recording frame leases (drawing, queued, idle)\n");
+}
+
+/* A GPU recording's frames, in the order they were shown: the core stamps
+ * its run into each, eight stripes for its low bits, and every third is a
+ * dupe, which shows the one before it again, with the statistics over
+ * some. A driver that reads a frame
+ * some frames after it was shown leaves none out, and gives none twice,
+ * a device reset or a screenshot in between included. */
+#define RECSEQ_RUNS 90
+static unsigned recseq_dims, recseq_pushes, recseq_bad, recseq_last;
+static int      recseq_step;
+
+static bool recseq_push_video(void *data,
+      const struct record_video_data *v)
+{
+   unsigned i, x, y, got = 0;
+   unsigned width  = VIDEO_SCALE_W(recseq_dims);
+   unsigned height = VIDEO_SCALE_H(recseq_dims);
+   (void)data;
+   if (v->is_dupe || !v->data)
+      return true;
+   /* What most of a stripe is: there may be text over it */
+   for (i = 0; i < 8; i++)
+   {
+      unsigned lit = 0, all = 0;
+      for (y = 0; y < height; y += 8)
+      {
+         const uint8_t *row = (const uint8_t*)v->data
+            + (ptrdiff_t)y * v->pitch;
+         for (x = width * i / 8 + 2; x < width * (i + 1) / 8 - 2; x += 4, all++)
+            if (row[(size_t)x * 4] > 127)
+               lit++;
+      }
+      if (lit * 2 > all)
+         got |= 1u << i;
+   }
+   /* From one to the next: 1 for a new run, 0 for its dupe, then 2 */
+   if (recseq_pushes++)
+   {
+      int step = (int)((got - recseq_last) & 0xff);
+      if (     (recseq_step >= 0 && step != (recseq_step == 1 ? 0
+                  : recseq_step == 0 ? 2 : 1))
+            || step > 2)
+         if (++recseq_bad < 6)
+            fprintf(stderr, "record order lane: frame %u is %d runs on, "
+                  "after %d\n", recseq_pushes, step, recseq_step);
+      recseq_step = step;
+   }
+   recseq_last = got;
+   return true;
+}
+
+static const record_driver_t recseq_driver = {
+   NULL, NULL, recseq_push_video, reclane_push_audio, NULL, "recseq", NULL, NULL
+};
+
+static void lane_record_order(void)
+{
+   struct video_viewport vp;
+   unsigned i, had                = failures;
+   settings_t *settings           = config_get_ptr();
+   bool saved_stats               = settings->bools.video_statistics_show;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   recording_state_t *rec_st      = recording_state_get_ptr();
+   dylib_t lib                    = runloop_state_get_ptr()->lib_handle;
+   void (*stamp)(unsigned)        = lib
+      ? (void (*)(unsigned))dylib_proc(lib, "harness_core_stamp") : NULL;
+   recording_state_t saved;
+   size_t saved_size;
+   uint8_t *saved_buf;
+   uint8_t *buf;
+   size_t area;
+
+   CHECK(stamp != NULL, "record order lane: harness core lacks harness_core_stamp");
+   if (!stamp)
+      return;
+   set_threaded_via_setting(false);
+   run_frames(4);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   stamp(1);
+   run_frames(3);
+   memset(&vp, 0, sizeof(vp));
+   video_driver_get_viewport_info(&vp);
+   area = VIDEO_SCALE_AREA(vp.dims);
+   if (!area || !(buf = (uint8_t*)malloc(area * 4)))
+      return;
+   saved                       = *rec_st;
+   saved_size                  = video_st->record_gpu_size;
+   saved_buf                   = video_st->record_gpu_buffer;
+   recseq_dims                 = vp.dims;
+   recseq_pushes               = recseq_bad = 0;
+   recseq_step                 = -1;
+   rec_st->driver              = &recseq_driver;
+   rec_st->gpu_dims            = vp.dims;
+   rec_st->gpu_bgrx            = true;
+   rec_st->enable              = true;
+   video_st->record_gpu_size   = area * 4;
+   video_st->record_gpu_buffer = buf;
+   /* The driver hears of the recording a frame ahead of its first read */
+   run_frames(1);
+   rec_st->data                = (void*)&recseq_driver;
+   for (i = 0; i < RECSEQ_RUNS; i++)
+   {
+      if (i == RECSEQ_RUNS / 3 || i == 2 * RECSEQ_RUNS / 3)
+         video_st->current_video->set_nonblock_state(video_st->data,
+               i == RECSEQ_RUNS / 3, false, 1);
+      /* Comes and goes on a dupe as well as on a frame */
+      settings->bools.video_statistics_show = i % 20 >= 10 && i % 20 < 17;
+      run_frames(1);
+      /* A screenshot's redraw is not a frame of the recording's, and
+       * takes none from it */
+      if (     (i == RECSEQ_RUNS / 2 || i == RECSEQ_RUNS / 2 + 10)
+            && video_st->poke && video_st->poke->read_viewport_begin)
+      {
+         video_readback_t rb;
+         memset(&rb, 0, sizeof(rb));
+         if (video_st->poke->read_viewport_begin(video_st->data,
+                  &rb, false))
+            rb.release(rb.handle);
+         else
+            CHECK(false, "record order lane: no screenshot");
+      }
+   }
+   *rec_st                     = saved;
+   video_st->record_gpu_size   = saved_size;
+   video_st->record_gpu_buffer = saved_buf;
+   free(buf);
+   stamp(0);
+   settings->bools.video_statistics_show = saved_stats;
+   run_frames(4);
+   fprintf(stderr, "[baseline] record order lane: %u of %u frames, %u wrong\n",
+         recseq_pushes, RECSEQ_RUNS, recseq_bad);
+   CHECK(recseq_pushes + 6 >= RECSEQ_RUNS,
+         "record order lane: only %u of %u frames came", recseq_pushes,
+         RECSEQ_RUNS);
+   CHECK(!recseq_bad, "record order lane: %u frames out of order",
+         recseq_bad);
+   if (failures == had)
+      fprintf(stderr, "[pass] record order lane\n");
 }
 
 static void lane_record_format(void)
@@ -16593,7 +17490,7 @@ static bool pixlane_skip_record(void *data, const struct record_video_data *v)
 }
 
 static const record_driver_t pixlane_skip_recorder = {
-   NULL, NULL, pixlane_skip_record, NULL, NULL, "conversion-skip", NULL
+   NULL, NULL, pixlane_skip_record, NULL, NULL, "conversion-skip", NULL, NULL
 };
 
 static void pixlane_skip_cache(void *userdata, const void *data,
@@ -16948,7 +17845,6 @@ static void recread_get_poke(void *data, const video_poke_interface_t **iface)
 }
 
 static int            recread_pitch;
-static const uint8_t *recread_data;
 static unsigned       recread_pushes;
 static unsigned       recread_bad;
 
@@ -16962,7 +17858,6 @@ static bool recread_push_video(void *data,
       return true;
    recread_pushes++;
    recread_pitch = v->pitch;
-   recread_data  = (const uint8_t*)v->data;
    bpp           = (unsigned)((v->pitch < 0 ? -v->pitch : v->pitch)
          / RECREAD_W);
    /* Every pixel, walked with the pitch the encoder is handed */
@@ -16978,7 +17873,7 @@ static bool recread_push_video(void *data,
 }
 
 static const record_driver_t recread_rec_driver = {
-   NULL, NULL, recread_push_video, reclane_push_audio, NULL, "recread", NULL
+   NULL, NULL, recread_push_video, reclane_push_audio, NULL, "recread", NULL, NULL
 };
 
 static void record_reader_once(thread_video_t *thr, bool bgrx)
@@ -16986,15 +17881,12 @@ static void record_reader_once(thread_video_t *thr, bool bgrx)
    video_driver_state_t *video_st = video_state_get_ptr();
    recording_state_t    *rec_st   = recording_state_get_ptr();
    const char *mode               = bgrx ? "BGRX" : "BGR24";
-   size_t      size               = (size_t)RECREAD_W * RECREAD_H * 4;
+   size_t      size               = (size_t)RECREAD_W * RECREAD_H * (bgrx ? 4 : 3);
    recording_state_t saved;
+   size_t saved_size = video_st->record_gpu_size;
    uint8_t *saved_buf;
-   uint8_t *buf;
    unsigned i;
 
-   if (!(buf = (uint8_t*)malloc(size)))
-      return;
-   memset(buf, 0, size);
    retro_atomic_store_release_int(&recread_bgrx_reads, 0);
    retro_atomic_store_release_int(&recread_bgr24_reads, 0);
    recread_pushes = 0;
@@ -17006,7 +17898,8 @@ static void record_reader_once(thread_video_t *thr, bool bgrx)
    rec_st->gpu_dims            = VIDEO_SCALE_PACK(RECREAD_W, RECREAD_H);
    rec_st->gpu_bgrx            = bgrx;
    rec_st->enable              = true;
-   video_st->record_gpu_buffer = buf;
+   video_st->record_gpu_size   = size;
+   video_st->record_gpu_buffer = NULL;
    rec_st->data                = (void*)&recread_rec_driver;
 
    /* The wrapper's readback starts a few frames behind */
@@ -17016,7 +17909,11 @@ static void record_reader_once(thread_video_t *thr, bool bgrx)
    rec_st->data                = NULL;
    video_thread_wait_idle();
    video_thread_record_stop(thr);
+   CHECK(!video_st->record_gpu_buffer,
+         "record reader lane (%s): allocated an unused fallback frame", mode);
+   free(video_st->record_gpu_buffer);
    *rec_st                     = saved;
+   video_st->record_gpu_size   = saved_size;
    video_st->record_gpu_buffer = saved_buf;
 
    CHECK(recread_pushes > 0, "record reader lane (%s): no frame recorded",
@@ -17030,15 +17927,11 @@ static void record_reader_once(thread_video_t *thr, bool bgrx)
       CHECK(!recread_bad,
             "record reader lane (%s): %u pixels not as the driver read "
             "them", mode, recread_bad);
-      CHECK(recread_data < buf || recread_data >= buf + size,
-            "record reader lane (%s): the frame went through the main "
-            "thread's buffer rather than straight from the read", mode);
    }
    CHECK(retro_atomic_load_acquire_int(bgrx
             ? &recread_bgr24_reads : &recread_bgrx_reads) == 0,
          "record reader lane (%s): the driver was asked for the other "
          "format", mode);
-   free(buf);
 }
 
 static void lane_record_reader(void)
@@ -17099,8 +17992,22 @@ static void lane_record_reader(void)
 static bool game_only_read(uint8_t *buf, bool game_only)
 {
    video_driver_state_t *video_st = video_state_get_ptr();
+   const char *driver             = getenv("HARNESS_VIDEO_DRIVER");
    bool bottom_up                 = true;
    config_get_ptr()->bools.video_record_game_only = game_only;
+   /* A driver that reads a frame some frames after it was drawn: one from
+    * after the setting, for the frames before it are read first */
+   if (driver && (!strcmp(driver, "metal") || !strcmp(driver, "gl1")))
+   {
+      unsigned i, got = 0;
+      for (i = 0; i < 64 && got < 8; i++)
+      {
+         run_frames(1);
+         got += video_st->current_video->read_viewport_bgrx(video_st->data,
+               buf, false, &bottom_up);
+      }
+      return got == 8;
+   }
    return video_st->current_video->read_viewport_bgrx(video_st->data, buf,
          false, &bottom_up);
 }
@@ -17177,6 +18084,443 @@ static void lane_record_game_only(bool full_read_has_ui)
    run_frames(2);
    if (failures == had)
       fprintf(stderr, "[pass] record game only lane\n");
+}
+
+/* A screenshot whose frame is still with the GPU when it is asked for: the
+ * task waits for it, encodes it out of the memory it is lent, rows of any
+ * pitch, and lets go of it once. */
+#define SBLANE_W     64
+#define SBLANE_H     40
+#define SBLANE_PITCH 300
+static uint8_t sblane_px[SBLANE_PITCH * SBLANE_H];
+static uintptr_t sblane_asker;
+static unsigned sblane_begun, sblane_waited, sblane_released, sblane_told;
+static bool sblane_fails, sblane_wait_on_asker, sblane_told_ok;
+static bool sblane_hdr, sblane_hdr_asked;
+/* It has a poll(), as one that only a thread with GL's context may touch:
+ * that and release() are the asker's, and its rows run upwards */
+static bool sblane_polled, sblane_astray;
+static unsigned sblane_polls;
+
+static bool sblane_poll(void *handle, bool block)
+{
+   if (sthread_get_current_thread_id() != sblane_asker)
+      sblane_astray = true;
+   sblane_polls++;
+   return block || sblane_polls >= 3;
+}
+
+static const void *sblane_wait(void *handle, ptrdiff_t *pitch)
+{
+   sblane_waited++;
+   if (sthread_get_current_thread_id() == sblane_asker)
+      sblane_wait_on_asker = true;
+   if (sblane_polled && sblane_polls < 3)
+      sblane_astray = true;
+   *pitch = SBLANE_PITCH;
+   if (sblane_fails)
+      return NULL;
+   if (sblane_polled)
+   {
+      *pitch = -SBLANE_PITCH;
+      return (const uint8_t*)handle + SBLANE_PITCH * (SBLANE_H - 1);
+   }
+   return handle;
+}
+
+/* Dark above, bright below */
+static bool sblane_wait_hdr(void *handle, uint16_t *rgb,
+      struct rpng_hdr_metadata *meta)
+{
+   unsigned i;
+   ptrdiff_t pitch;
+   if (!sblane_wait(handle, &pitch))
+      return false;
+   for (i = 0; i < SBLANE_W * SBLANE_H * 3; i++)
+      rgb[i] = i < SBLANE_W * SBLANE_H * 3 / 2 ? 0x1111 : 0xA5C3;
+   memset(meta, 0, sizeof(*meta));
+   meta->colour_primaries      = 9;
+   meta->transfer_function     = 16;
+   meta->video_full_range_flag = 1;
+   return true;
+}
+
+static void sblane_release(void *handle)
+{
+   if (handle == sblane_px)
+      sblane_released++;
+   if (     sblane_polled
+         && sthread_get_current_thread_id() != sblane_asker)
+      sblane_astray = true;
+}
+
+static bool sblane_begin(void *data, video_readback_t *rb, bool hdr)
+{
+   (void)data;
+   sblane_hdr_asked = hdr;
+   rb->handle   = sblane_px;
+   rb->poll     = sblane_polled ? sblane_poll : NULL;
+   rb->wait     = sblane_hdr ? NULL : sblane_wait;
+   rb->wait_hdr = sblane_hdr ? sblane_wait_hdr : NULL;
+   rb->release  = sblane_release;
+   rb->dims     = VIDEO_SCALE_PACK(SBLANE_W, SBLANE_H);
+   sblane_begun++;
+   return true;
+}
+
+static void sblane_done(retro_task_t *task, void *task_data,
+      void *user_data, const char *error)
+{
+   (void)task;
+   (void)task_data;
+   (void)user_data;
+   sblane_told_ok = !error;
+   sblane_told++;
+}
+
+static void screenshot_begin_once(bool fails, bool hdr)
+{
+   char path[PATH_MAX_LENGTH];
+   struct texture_image image;
+   unsigned x, y, i, asked, bad = 0;
+   snprintf(path, sizeof(path), "%s/shot.png", harness_dir);
+   filestream_delete(path);
+   sblane_fails = fails;
+   sblane_hdr   = hdr;
+   sblane_begun = sblane_waited = sblane_released = sblane_told = 0;
+   sblane_wait_on_asker = sblane_astray = false;
+   sblane_polls = 0;
+   CHECK(take_screenshot_notify(NULL, path, false, false, true, true, false,
+            sblane_done, NULL), "screenshot lane: refused");
+   asked = sblane_begun;
+   for (i = 0; i < 600 && !sblane_told; i++)
+   {
+      run_frames(1);
+      task_queue_check();
+      if (!sblane_told)
+         retro_sleep(1);
+   }
+   run_frames(4);
+   CHECK(asked == 1 && sblane_told == 1 && sblane_waited == 1
+         && sblane_released == 1 && !sblane_wait_on_asker,
+         "screenshot lane: begun %u, told %u, waited %u%s, released %u",
+         asked, sblane_told, sblane_waited,
+         sblane_wait_on_asker ? " on the asking thread" : "",
+         sblane_released);
+   CHECK(!sblane_astray, "screenshot lane: a polled read was touched too "
+         "early, or on the wrong thread");
+   CHECK(sblane_hdr_asked, "screenshot lane: an HDR frame was not welcome");
+   CHECK(sblane_told_ok == !fails, "screenshot lane: said it %s",
+         sblane_told_ok ? "worked" : "failed");
+   memset(&image, 0, sizeof(image));
+   image.supports_rgba = false;
+   if (fails)
+      CHECK(!path_is_valid(path), "screenshot lane: a failed read left a file");
+   else if (!image_texture_load(&image, path))
+      CHECK(false, "screenshot lane: no picture at %s", path);
+   else
+   {
+      CHECK(image.width == SBLANE_W && image.height == SBLANE_H,
+            "screenshot lane: %ux%u", image.width, image.height);
+      if (hdr)
+      {
+         /* 16 bits a channel, the right way up */
+         uint8_t head[26] = {0};
+         RFILE *file      = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+               RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         if (file)
+         {
+            filestream_read(file, head, sizeof(head));
+            filestream_close(file);
+         }
+         CHECK(head[24] == 16 && head[25] == 2,
+               "screenshot lane: an HDR frame became %u bits, type %u",
+               head[24], head[25]);
+         CHECK(image.width == SBLANE_W && image.height == SBLANE_H
+               && (image.pixels[0] & 0xff)
+                < (image.pixels[SBLANE_W * SBLANE_H - 1] & 0xff),
+               "screenshot lane: an HDR frame is upside down");
+      }
+      else if (image.width == SBLANE_W && image.height == SBLANE_H)
+         for (y = 0; y < SBLANE_H; y++)
+            for (x = 0; x < SBLANE_W; x++)
+            {
+               const uint8_t *p = sblane_px + x * 4 + SBLANE_PITCH
+                  * (sblane_polled ? SBLANE_H - 1 - y : y);
+               if ((image.pixels[y * SBLANE_W + x] & 0xffffff)
+                     != (uint32_t)(p[2] << 16 | p[1] << 8 | p[0]))
+                  bad++;
+            }
+      CHECK(!bad, "screenshot lane: %u pixels are not the frame's", bad);
+      image_texture_free(&image);
+   }
+   filestream_delete(path);
+}
+
+/* As the screenshot's poll task does, then as at the driver's end */
+static void screenshot_poll(video_readback_t *rb)
+{
+   unsigned i;
+   for (i = 0; rb->poll && !rb->poll(rb->handle, i > 200) && i < 400; i++)
+      run_frames(1);
+}
+
+/* The driver's own, against what read_viewport gives of the same frame */
+static void screenshot_begin_real(bool threaded)
+{
+   struct video_viewport vp;
+   video_readback_t rb;
+   ptrdiff_t pitch                = 0;
+   unsigned x, y, w, h, bad       = 0;
+   uint8_t *buf                   = NULL;
+   const uint8_t *px              = NULL;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   set_threaded_via_setting(threaded);
+   run_frames(4);
+   expect_wrapper(threaded, "screenshot lane");
+   video_st = video_state_get_ptr();
+   command_event(CMD_EVENT_PAUSE, NULL);
+   run_frames(2);
+   memset(&vp, 0, sizeof(vp));
+   memset(&rb, 0, sizeof(rb));
+   video_driver_get_viewport_info(&vp);
+   w = VIDEO_SCALE_W(vp.dims);
+   h = VIDEO_SCALE_H(vp.dims);
+   if (     (buf = (uint8_t*)malloc((size_t)w * h * 3))
+         && video_st->current_video->read_viewport(video_st->data, buf, false))
+   {
+      bool begun = video_st->poke->read_viewport_begin(video_st->data, &rb,
+            false);
+      CHECK(begun, "screenshot lane: the driver began no read");
+      if (begun)
+      {
+         const char *drv = getenv("HARNESS_VIDEO_DRIVER");
+         /* D3D9 resets its device for another present interval, which
+          * no surface of the read may stand in the way of */
+         if (drv && !strncmp(drv, "d3d9", 4))
+         {
+            video_st->current_video->set_nonblock_state(video_st->data,
+                  true, false, 1);
+            run_frames(2);
+            video_st->current_video->set_nonblock_state(video_st->data,
+                  false, false, 1);
+         }
+         /* It is not of the driver's frames any more */
+         run_frames(4);
+         screenshot_poll(&rb);
+         px = (const uint8_t*)rb.wait(rb.handle, &pitch);
+         CHECK(px && rb.dims == vp.dims, "screenshot lane: read %ux%u of %ux%u",
+               VIDEO_SCALE_W(rb.dims), VIDEO_SCALE_H(rb.dims), w, h);
+         if (px && rb.dims == vp.dims)
+            for (y = 0; y < h; y++)
+               for (x = 0; x < w; x++)
+                  if (memcmp(px + (ptrdiff_t)y * pitch + x * 4,
+                           buf + ((size_t)(h - 1 - y) * w + x) * 3, 3))
+                     bad++;
+         CHECK(!bad, "screenshot lane (%s): %u pixels differ from "
+               "read_viewport's", threaded ? "threaded" : "unthreaded", bad);
+         rb.release(rb.handle);
+      }
+   }
+   else
+      CHECK(false, "screenshot lane: read_viewport failed");
+   free(buf);
+   command_event(CMD_EVENT_UNPAUSE, NULL);
+   run_frames(2);
+}
+
+/* An HDR frame that way, against what read_viewport_hdr gives of it */
+static void screenshot_begin_hdr(bool threaded)
+{
+   struct video_viewport vp;
+   video_readback_t rb;
+   struct rpng_hdr_metadata meta[2];
+   size_t row;
+   unsigned y, h, bad             = 0;
+   uint16_t *old_way              = NULL;
+   uint16_t *rgb                  = NULL;
+   video_driver_state_t *video_st = NULL;
+   set_threaded_via_setting(threaded);
+   run_frames(4);
+   video_st = video_state_get_ptr();
+   command_event(CMD_EVENT_PAUSE, NULL);
+   run_frames(2);
+   memset(&vp, 0, sizeof(vp));
+   memset(&rb, 0, sizeof(rb));
+   memset(meta, 0, sizeof(meta));
+   video_driver_get_viewport_info(&vp);
+   row     = (size_t)VIDEO_SCALE_W(vp.dims) * 3;
+   h       = VIDEO_SCALE_H(vp.dims);
+   old_way = (uint16_t*)malloc(row * h * 2);
+   rgb     = (uint16_t*)malloc(row * h * 2);
+   if (     old_way && rgb
+         && video_st->current_video->read_viewport_hdr(video_st->data,
+            old_way, false, &meta[0])
+         && video_st->poke->read_viewport_begin(video_st->data, &rb, true))
+   {
+      run_frames(4);
+      screenshot_poll(&rb);
+      CHECK(rb.wait_hdr != NULL, "screenshot lane: an HDR frame came as SDR");
+      if (rb.wait_hdr)
+      {
+         CHECK(rb.dims == vp.dims, "screenshot lane: HDR read %ux%u of %ux%u",
+               VIDEO_SCALE_W(rb.dims), VIDEO_SCALE_H(rb.dims),
+               VIDEO_SCALE_W(vp.dims), h);
+         CHECK(rb.wait_hdr(rb.handle, rgb, &meta[1]),
+               "screenshot lane: an HDR read failed");
+         if (rb.dims == vp.dims)
+            for (y = 0; y < h; y++)
+               if (memcmp(rgb + y * row, old_way + (h - 1 - y) * row, row * 2))
+                  bad++;
+         CHECK(!bad, "screenshot lane (%s): %u HDR rows differ from "
+               "read_viewport_hdr's", threaded ? "threaded" : "unthreaded",
+               bad);
+         CHECK(meta[1].colour_primaries == meta[0].colour_primaries
+               && meta[1].max_cll == meta[0].max_cll
+               && fabs(meta[1].max_fall - meta[0].max_fall) < 0.01
+               && meta[1].max_luminance == meta[0].max_luminance
+               && meta[1].max_cll > 0.0f,
+               "screenshot lane: HDR metadata: primaries %u and %u, "
+               "brightest %f and %f nits, on average %f and %f",
+               meta[1].colour_primaries, meta[0].colour_primaries,
+               meta[1].max_cll, meta[0].max_cll,
+               meta[1].max_fall, meta[0].max_fall);
+      }
+      rb.release(rb.handle);
+   }
+   else
+      CHECK(false, "screenshot lane: an HDR read failed");
+   free(old_way);
+   free(rgb);
+   command_event(CMD_EVENT_UNPAUSE, NULL);
+   run_frames(2);
+}
+
+/* The driver goes while screenshots of its frames are being encoded, or
+ * held behind one that is: they are seen through first. */
+static void screenshot_begin_reinit(bool threaded, bool tasks)
+{
+   char path[3][PATH_MAX_LENGTH];
+   unsigned i;
+   struct texture_image image;
+   struct video_viewport vp;
+   const char *mode = tasks ? "threaded tasks" : "unthreaded tasks";
+   set_threaded_via_setting(threaded);
+   run_frames(4);
+   if (tasks)
+      task_queue_set_threaded();
+   else
+      task_queue_unset_threaded();
+   task_queue_check();
+   memset(&vp, 0, sizeof(vp));
+   video_driver_get_viewport_info(&vp);
+   sblane_told = 0;
+   for (i = 0; i < 3; i++)
+   {
+      snprintf(path[i], sizeof(path[i]), "%s/shot_%u.png", harness_dir, i);
+      filestream_delete(path[i]);
+      CHECK(take_screenshot_notify(NULL, path[i], false, false, true, true,
+               false, sblane_done, NULL), "screenshot lane: %u refused", i);
+   }
+   set_threaded_via_setting(!threaded);
+   for (i = 0; i < 2000 && sblane_told < 3; i++)
+   {
+      run_frames(1);
+      task_queue_check();
+      retro_sleep(1);
+   }
+   CHECK(sblane_told == 3, "screenshot lane (%s): %u of 3 came through a "
+         "driver's end", mode, sblane_told);
+   for (i = 0; i < 3; i++)
+   {
+      memset(&image, 0, sizeof(image));
+      if (image_texture_load(&image, path[i]))
+      {
+         CHECK(image.width == VIDEO_SCALE_W(vp.dims)
+               && image.height == VIDEO_SCALE_H(vp.dims),
+               "screenshot lane (%s): %ux%u of %ux%u", mode, image.width,
+               image.height, VIDEO_SCALE_W(vp.dims), VIDEO_SCALE_H(vp.dims));
+         image_texture_free(&image);
+      }
+      else
+         CHECK(false, "screenshot lane (%s): %u is no picture", mode, i);
+      filestream_delete(path[i]);
+   }
+}
+
+static void lane_screenshot_begin(void)
+{
+   static video_poke_interface_t poke;
+   unsigned i, had                     = failures;
+   settings_t *settings                = config_get_ptr();
+   video_driver_state_t *video_st      = video_state_get_ptr();
+   const video_poke_interface_t *saved = NULL;
+   bool saved_gpu                      = settings->bools.video_gpu_screenshot;
+   bool saved_tasks                    = task_queue_is_threaded();
+   bool hdr                            = false;
+
+   set_threaded_via_setting(false);
+   run_frames(4);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   video_st = video_state_get_ptr();
+   saved    = video_st->poke;
+   if (!saved || !video_st->current_video->read_viewport)
+   {
+      fprintf(stderr, "[skip] screenshot lane (no readback)\n");
+      return;
+   }
+   for (i = 0; i < sizeof(sblane_px); i++)
+      sblane_px[i] = (uint8_t)(i * 7 + (i >> 8) * 13);
+   poke                     = *saved;
+   poke.read_viewport_begin = sblane_begin;
+   video_st->poke           = &poke;
+   settings->bools.video_gpu_screenshot = true;
+   sblane_asker             = sthread_get_current_thread_id();
+   task_queue_set_threaded();
+   task_queue_check();
+   CHECK(task_queue_is_threaded(), "screenshot lane: tasks have no thread");
+   screenshot_begin_once(false, false);
+   screenshot_begin_once(true, false);
+   screenshot_begin_once(false, true);
+   screenshot_begin_once(true, true);
+   sblane_polled            = true;
+   screenshot_begin_once(false, false);
+   screenshot_begin_once(true, false);
+   screenshot_begin_once(false, true);
+   sblane_polled            = false;
+   video_st->poke           = saved;
+
+   if (saved->read_viewport_begin)
+   {
+      hdr = video_st->current_video->read_viewport_hdr
+         && video_st->current_video->read_viewport_hdr(video_st->data, NULL,
+               false, NULL);
+      CHECK(hdr || !getenv("HARNESS_HDR_MODE"),
+            "screenshot lane: the output is not in HDR");
+      if (hdr)
+      {
+         screenshot_begin_hdr(false);
+         screenshot_begin_hdr(true);
+      }
+      screenshot_begin_real(false);
+      screenshot_begin_real(true);
+      screenshot_begin_reinit(false, true);
+      screenshot_begin_reinit(true, true);
+      screenshot_begin_reinit(false, false);
+      set_threaded_via_setting(false);
+      run_frames(2);
+   }
+   if (saved_tasks)
+      task_queue_set_threaded();
+   else
+      task_queue_unset_threaded();
+   task_queue_check();
+   settings->bools.video_gpu_screenshot = saved_gpu;
+   if (failures == had)
+      fprintf(stderr, "[pass] screenshot lane%s%s\n",
+            saved->read_viewport_begin ? ", the driver's own too" : "",
+            hdr ? ", and in HDR" : "");
 }
 
 static void lane_gpu_readback(void)
@@ -18048,6 +19392,11 @@ static void lane_surface_planar(void)
    if (!real_driver())
    {
       fprintf(stderr, "[skip] surface planar lane (no real driver)\n");
+      return;
+   }
+   if (!driver_makes_textures())
+   {
+      fprintf(stderr, "[skip] surface planar lane (driver makes no textures)\n");
       return;
    }
    for (j = 0; j < PH; j++)
@@ -19060,6 +20409,12 @@ static void lane_display_past_top(void)
    bool opened                = false;
    int unthreaded, threaded;
 
+   /* No display driver to draw through either */
+   if (real_driver() && !driver_makes_textures())
+   {
+      fprintf(stderr, "[skip] past-top lane (driver makes no textures)\n");
+      return;
+   }
    if (!menu_is_up())
    {
       command_event(CMD_EVENT_MENU_TOGGLE, NULL);
@@ -20866,6 +22221,119 @@ static void lane_screen_shader_teardown(void)
 #include "surface_pitch.h"
 #include "preview_surface.h"
 
+#ifdef __APPLE__
+/* ------------------------------------------------------------------ */
+/* Lane: a Metal hardware core on the real driver                       */
+/*   The core clears a texture per sync index to a color and hands it   */
+/*   over (libretro_metal.h). What is on the screen has to be that      */
+/*   color, and after the core changes it the new one, with threaded    */
+/*   video off and on, and again after going back: the switches restart */
+/*   the video and with it the core's context.                          */
+/* ------------------------------------------------------------------ */
+
+/* The core draws the color and it is what the screen shows */
+static void hw_metal_shows(unsigned rgb, const char *name)
+{
+   unsigned dims          = 0;
+   unsigned frames        = hwlane_core_call("harness_core_hw_metal_frames");
+   uint8_t *pixels;
+   void (*color)(unsigned) = (void (*)(unsigned))dylib_proc(
+         runloop_state_get_ptr()->lib_handle, "harness_core_hw_metal_color");
+
+   color(rgb);
+   run_frames(12);
+   frames = hwlane_core_call("harness_core_hw_metal_frames") - frames;
+   CHECK(frames >= 6, "%s: the core drew only %u of 12 frames", name, frames);
+   pixels = frame_mem_lane_read(&dims);
+   CHECK(pixels != NULL, "%s: no read", name);
+   if (pixels)
+   {
+      const uint8_t *p = pixels + ((size_t)(VIDEO_SCALE_H(dims) / 2)
+            * VIDEO_SCALE_W(dims) + VIDEO_SCALE_W(dims) / 2) * 3;
+      int blue  = (int)( rgb        & 0xff) - p[0];
+      int green = (int)((rgb >>  8) & 0xff) - p[1];
+      int red   = (int)((rgb >> 16) & 0xff) - p[2];
+      CHECK(abs(red) <= 2 && abs(green) <= 2 && abs(blue) <= 2,
+            "%s: %02x%02x%02x is on the screen, the core drew %06x", name,
+            p[2], p[1], p[0], rgb);
+      free(pixels);
+   }
+}
+
+/* A video restart, with the core asking for its context to be kept
+ * (cache_context) or not. Kept, it is told nothing and draws on with the
+ * textures, the queue and the interface it has. */
+static void hw_metal_restart(bool keep, unsigned rgb, const char *name)
+{
+   int flags         = DRIVER_VIDEO_MASK | DRIVER_INPUT_MASK;
+   unsigned resets   = hwlane_core_call("harness_core_hw_metal_resets");
+   unsigned destroys = hwlane_core_call("harness_core_hw_metal_destroys");
+
+   video_state_get_ptr()->hw_render.cache_context = keep;
+   command_event(CMD_EVENT_REINIT, &flags);
+   resets   = hwlane_core_call("harness_core_hw_metal_resets") - resets;
+   destroys = hwlane_core_call("harness_core_hw_metal_destroys") - destroys;
+   CHECK(resets == (keep ? 0 : 1) && destroys == resets,
+         "%s: a restart destroyed the context %u and reset it %u time(s), %s",
+         name, destroys, resets, keep ? "kept" : "not kept");
+   hw_metal_shows(rgb, name);
+}
+
+static void lane_hw_metal_mode(bool threaded, const char *name)
+{
+   static const unsigned colors[3] = { 0xc8285a, 0x2864c8, 0x50be3c };
+   dylib_t lib = runloop_state_get_ptr()->lib_handle;
+   unsigned c, mask, indices = 0;
+
+   if (!lib || !dylib_proc(lib, "harness_core_hw_metal_color"))
+   {
+      CHECK(0, "%s: harness core lacks its exports", name);
+      return;
+   }
+   set_threaded_via_setting(threaded);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(6);
+   expect_wrapper(threaded, name);
+   CHECK(hwlane_core_call("harness_core_hw_metal_active"),
+         "%s: the core got no Metal interface", name);
+   hwlane_core_call("harness_core_hw_metal_indices");
+
+   for (c = 0; c < 3; c++)
+      hw_metal_shows(colors[c], name);
+
+   for (mask = hwlane_core_call("harness_core_hw_metal_indices"); mask;
+         mask &= mask - 1)
+      indices++;
+   CHECK(indices > 1, "%s: the core rendered into the texture it had just "
+         "handed over", name);
+
+   hw_metal_restart(true,  colors[0], name);
+   hw_metal_restart(true,  colors[1], name);
+   hw_metal_restart(false, colors[2], name);
+   /* The next mode change finds a core that keeps its context, holding an
+    * interface that is not the one in front any more */
+   video_state_get_ptr()->hw_render.cache_context = true;
+}
+
+static void lane_hw_metal(void)
+{
+   unsigned had    = failures;
+   unsigned resets   = hwlane_core_call("harness_core_hw_metal_resets");
+   unsigned destroys = hwlane_core_call("harness_core_hw_metal_destroys");
+   lane_hw_metal_mode(false, "Metal hardware core lane, threaded off");
+   lane_hw_metal_mode(true,  "Metal hardware core lane, threaded on");
+   lane_hw_metal_mode(false, "Metal hardware core lane, threaded off again");
+   resets   = hwlane_core_call("harness_core_hw_metal_resets") - resets;
+   destroys = hwlane_core_call("harness_core_hw_metal_destroys") - destroys;
+   CHECK(destroys == resets, "Metal hardware core lane: %u context resets, "
+         "%u destroyed", resets, destroys);
+   if (failures == had)
+      fprintf(stderr, "[pass] Metal hardware core lane (%u context resets)\n",
+            resets);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
    char cfg_path[512];
@@ -20877,6 +22345,8 @@ int main(int argc, char *argv[])
    FILE *cfg;
    char core_path[512];
    unsigned cycles = argc > 1 ? (unsigned)atoi(argv[1]) : 10;
+
+   lane_presentable_teardown();
 
    /* A scratch directory of our own. path_mkdir() rather than a
     * shell: on Windows system() is cmd.exe, which has no mkdir -p and
@@ -20990,6 +22460,10 @@ int main(int argc, char *argv[])
       fprintf(stderr, "FAIL: retroarch_main_init failed\n");
       return 1;
    }
+#ifdef _WIN32
+   /* As the program does next: it destroys a window no driver takes */
+   ui_companion_driver_init_first(false, false, 0);
+#endif
    {
       const char *requested = getenv("HARNESS_VIDEO_DRIVER");
       const char *actual    = video_driver_get_ident();
@@ -21046,6 +22520,19 @@ int main(int argc, char *argv[])
       goto shutdown;
    }
 
+   if (getenv("HARNESS_SCREENSHOT_ONLY"))
+   {
+      lane_screenshot_begin();
+      goto shutdown;
+   }
+   if (getenv("HARNESS_RECORD_ONLY"))
+   {
+      lane_record_format();
+      lane_record_order();
+      lane_record_lend();
+      lane_record_fit();
+      goto shutdown;
+   }
    if (getenv("HARNESS_HDR_MODE"))
    {
       lane_hdr_surface();
@@ -21064,6 +22551,14 @@ int main(int argc, char *argv[])
       lane_movie_ring();
       goto shutdown;
    }
+
+#ifdef __APPLE__
+   if (getenv("HARNESS_CORE_HW_METAL"))
+   {
+      lane_hw_metal();
+      goto shutdown;
+   }
+#endif
 
    /* The harness core as a hardware core: its own lanes, alone. */
    if (getenv("HARNESS_CORE_HW_VULKAN"))
@@ -21144,6 +22639,7 @@ int main(int argc, char *argv[])
       lane_pacing_fast_display();
       lane_pacing_after_stall();
       lane_pacing_rate();
+      lane_display_frame_time();
       goto shutdown;
    }
    if (getenv("HARNESS_GEOMETRY_ONLY"))
@@ -21289,6 +22785,7 @@ int main(int argc, char *argv[])
       lane_pacing_fast_display();
       lane_pacing_after_stall();
       lane_pacing_rate();
+      lane_display_frame_time();
    }
    if (!real_driver())
       lane_cached_framebuffer();
@@ -21299,10 +22796,27 @@ int main(int argc, char *argv[])
       lane_lent_window_paused();
    if (     real_driver()
          && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl1")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "glcore")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl2")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl3")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "x11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "xvideo")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gdi")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d8")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d9_hlsl")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d10")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d11")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d12")))
+   {
       lane_paused_kept_frame();
+      lane_threaded_kept_frame();
+   }
+   if (getenv("HARNESS_VIDEO_DRIVER")
+         && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "x11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "xvideo")))
+      lane_idle_menu_kept();
    if (     real_driver()
          && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d12")
@@ -21346,12 +22860,54 @@ int main(int argc, char *argv[])
       lane_x11_wsi_connection();
    if (     real_driver()
          && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d10")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "metal")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d12")))
       lane_gpu_readback();
-   if (real_driver() && !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan"))
+   if (     real_driver()
+         && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl1")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "glcore")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d8")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d9_hlsl")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d10")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d12")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "metal")))
+      lane_screenshot_begin();
+   if (     real_driver()
+         && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
+            || !strncmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d", 3)
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl1")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "glcore")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl2")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl3")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "x11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "xvideo")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gdi")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "metal")))
       lane_record_format();
-   if (real_driver() && !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl1"))
+   if (     real_driver()
+         && (  !strncmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d", 3)
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl1")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "glcore")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl2")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl3")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "x11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "xvideo")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gdi")))
+   {
+      lane_record_order();
+      lane_record_lend();
+      lane_record_fit();
+   }
+   if (     real_driver()
+         && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "gl1")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "metal")))
       lane_record_game_only(true);
    if (     real_driver()
          && (   !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "sdl2")
@@ -21385,6 +22941,7 @@ int main(int argc, char *argv[])
 #ifdef HAVE_VIDEO_WINDOWS
       lane_window_layout_lent();
       test_window_redraw_restriction();
+      test_window_rearranged();
 #endif
       lane_movie_ring();
       lane_suppress_screensaver();

@@ -22,6 +22,7 @@
 #include "SDL.h"
 
 #include "../video_defines.h"
+#include "../video_frame_held.h"
 #include "../video_windows.h"
 #include "../font_driver.h"
 #include "../../retroarch.h"
@@ -44,7 +45,6 @@ typedef struct sdl2_tex
    SDL_Texture *tex;
 
    unsigned dims;
-   size_t pitch;
    bool active;
    bool rgb32;
 } sdl2_tex_t;
@@ -74,6 +74,7 @@ typedef struct _sdl2_video
 
    sdl2_tex_t frame; /* ptr alignment */
    sdl2_tex_t menu;  /* ptr alignment */
+   video_frame_held_t frame_held; /* what frame.tex holds, for its redraws */
    sdl2_tex_t font;  /* ptr alignment */
 #ifdef HAVE_THREADS
 #define SDL2_MENU_MEM_MAX 6

@@ -170,7 +170,14 @@ void gfx_dvd_player_target(gfx_thumbnail_t *t, struct gfx_media_target *target)
 static int pdf_page;
 void gfx_thumbnail_document_boundary(void *user, bool last) {}
 void gfx_thumbnail_leave_spread(gfx_thumbnail_t *thumbnail) { (void)thumbnail; }
-bool gfx_thumbnail_toggle_spread(void *user, const char *path) { return false; }
+bool gfx_thumbnail_toggle_spread(void *user, const char *path)
+{
+   gfx_thumbnail_t *picture = (gfx_thumbnail_t*)user;
+   if (!path || strcmp(path, "/pictures/a.png"))
+      return false;
+   picture->spread = !picture->spread;
+   return true;
+}
 bool gfx_thumbnail_scroll_spread(void *user, float rows) { return false; }
 void gfx_thumbnail_draw_media(const struct gfx_media_view *view, bool opaque,
       void *userdata, unsigned video_dims, gfx_thumbnail_t *thumbnail,
@@ -217,6 +224,13 @@ void gfx_thumbnail_reset(gfx_thumbnail_t *t)
 { (void)t; if (!viewer_opening) abort(); }
 void gfx_thumbnail_request_file(const char *path, gfx_thumbnail_t *t, unsigned n)
 { (void)path; (void)t; (void)n; if (!viewer_opening) abort(); viewer_requests++; }
+bool gfx_thumbnail_set_content_image_path(gfx_thumbnail_path_data_t *p,
+      const char *path)
+{
+   if (!viewer_opening) abort();
+   strlcpy(p->content_path, path, sizeof(p->content_path));
+   return true;
+}
 bool gfx_thumbnail_set_content_image(gfx_thumbnail_path_data_t *p,
       const char *dir, const char *name)
 {
@@ -2636,7 +2650,7 @@ static void picture_shaders(void)
    unsigned i, side, opened = settings_opened;
    const enum menu_action viewer_keys[] = {
       MENU_ACTION_SCAN, MENU_ACTION_INFO,
-      MENU_ACTION_SEARCH, MENU_ACTION_SCROLL_UP, MENU_ACTION_SCROLL_DOWN,
+      MENU_ACTION_SCROLL_UP, MENU_ACTION_SCROLL_DOWN,
       MENU_ACTION_UP, MENU_ACTION_DOWN, MENU_ACTION_LEFT,
       MENU_ACTION_RIGHT, MENU_ACTION_OK, MENU_ACTION_CANCEL
    };
@@ -2683,6 +2697,15 @@ static void picture_shaders(void)
       CHECK(media->controls.target.image);
       CHECK(media->controls.layout.button_count == 4);
       CHECK(media->controls.visible);
+      media->settings_open = true;
+      CHECK(!menu_media_controls_action(media, MENU_ACTION_SEARCH, 1000001));
+      CHECK(!picture->spread);
+      media->settings_open = false;
+      media->controls.row_focus = true;
+      CHECK(menu_media_controls_action(media, MENU_ACTION_SEARCH, 1000001));
+      CHECK(picture->spread && !media->controls.row_focus);
+      CHECK(menu_media_controls_action(media, MENU_ACTION_SEARCH, 1000001));
+      CHECK(!picture->spread);
       for (i = 0; i < sizeof(viewer_keys) / sizeof(viewer_keys[0]); i++)
          CHECK(!menu_media_controls_action(media, viewer_keys[i], 1000001));
       CHECK(settings_opened == opened);

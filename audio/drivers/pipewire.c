@@ -24,6 +24,8 @@
 #include <spa/param/props.h>
 #include <pipewire/pipewire.h>
 
+#include <time.h>
+
 #include <boolean.h>
 #include <retro_miscellaneous.h>
 #include <retro_atomic.h>
@@ -37,10 +39,30 @@
 #define RINGBUFFER_SIZE    (1u << 22)
 #define RINGBUFFER_MASK    (RINGBUFFER_SIZE - 1)
 
+/* Only a blocked I/O operation needs a deadline. An unrelated loop
+ * signal may prompt another check, but cannot restart its timeout. */
+static bool pwire_wait_io(pipewire_core_t *pw, int64_t *deadline)
+{
+   struct timespec ts;
+   int64_t now, remaining;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+      return false;
+   now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+   if (!*deadline)
+      *deadline = now + (int64_t)PIPEWIRE_STREAM_WAIT_MS * 1000000;
+   remaining = *deadline - now;
+   return remaining > 0 && pipewire_loop_wait_ms(pw,
+         (unsigned)((remaining + 999999) / 1000000));
+}
+
 #ifdef HAVE_MICROPHONE
 #include "../microphone_driver.h"
 
 #define MIC_DEFAULT_CHANNELS   1
+/* Two of the longest quantum a graph runs, 8192 frames at 48 kHz. */
+#define MIC_BACKLOG_MS         350
+/* Half of this holds the longest read, a 2048-frame slice. */
+#define MIC_BACKLOG_FRAMES     4096
 #endif
 
 typedef struct pipewire_audio
@@ -199,6 +221,7 @@ static void pwire_capture_process_cb(void *data)
    buf = b->buffer;
    if ((p = buf->datas[0].data) == NULL)
    {
+      pw_stream_queue_buffer(mic->stream, b);
       pw_thread_loop_signal(mic->pw->thread_loop, false);
       return;
    }
@@ -319,6 +342,22 @@ static void pwire_microphone_close_mic(void *driver_context, void *mic_context)
    }
 }
 
+/* What the capture ring holds. Past the high-water mark the oldest goes,
+ * down to half of it, so a stretch nobody read leaves no lasting lag. */
+static int32_t pwire_microphone_readable(pipewire_microphone_t *mic, uint32_t *idx)
+{
+   int32_t readable = spa_ringbuffer_get_read_index(&mic->ring, idx);
+   if (readable > (int32_t)mic->highwater_mark)
+   {
+      uint32_t stale = (uint32_t)readable - mic->highwater_mark / 2;
+      stale         -= stale % mic->frame_size;
+      *idx          += stale;
+      readable      -= (int32_t)stale;
+      spa_ringbuffer_read_update(&mic->ring, *idx);
+   }
+   return readable;
+}
+
 /* Sleeps until the capture ring holds len bytes, then says how many it
  * holds. The same wait pwire_microphone_read() does, without the copy:
  * one PIPEWIRE_STREAM_WAIT_MS bound on the thread loop, so a graph that
@@ -327,6 +366,7 @@ static void pwire_microphone_close_mic(void *driver_context, void *mic_context)
 static size_t pwire_microphone_wait_readable(void *driver_context,
       void *mic_context, size_t len)
 {
+   int64_t deadline = 0;
    uint32_t idx;
    int32_t  readable;
    const char            *error = NULL;
@@ -342,10 +382,10 @@ static size_t pwire_microphone_wait_readable(void *driver_context,
 
    for (;;)
    {
-      readable = spa_ringbuffer_get_read_index(&mic->ring, &idx);
+      readable = pwire_microphone_readable(mic, &idx);
       if (readable >= (int32_t)len)
          break;
-      if (!pipewire_loop_wait_ms(pw->thread_loop, PIPEWIRE_STREAM_WAIT_MS))
+      if (!pwire_wait_io(pw, &deadline))
          break;
       if (pw_stream_get_state(mic->stream, &error) != PW_STREAM_STATE_STREAMING)
       {
@@ -360,6 +400,7 @@ static size_t pwire_microphone_wait_readable(void *driver_context,
 
 static int pwire_microphone_read(void *driver_context, void *mic_context, void *s, size_t len)
 {
+   int64_t deadline = 0;
    uint32_t idx;
    int32_t readable;
    const char          *error = NULL;
@@ -374,7 +415,7 @@ static int pwire_microphone_read(void *driver_context, void *mic_context, void *
    for (;;)
    {
       /* get no of available bytes to read data from buffer */
-      readable = spa_ringbuffer_get_read_index(&mic->ring, &idx);
+      readable = pwire_microphone_readable(mic, &idx);
 
       if (readable < (int32_t)len)
       {
@@ -384,7 +425,7 @@ static int pwire_microphone_read(void *driver_context, void *mic_context, void *
             break;
          }
 
-         if (!pipewire_loop_wait_ms(pw->thread_loop, PIPEWIRE_STREAM_WAIT_MS))
+         if (!pwire_wait_io(pw, &deadline))
          {
             /* No capture cycle within the bound: read nothing this
              * call rather than hold the caller. */
@@ -458,7 +499,6 @@ static void *pwire_microphone_open_mic(void *driver_context,
       goto error;
 
    mic->pw = (pipewire_core_t*)driver_context;
-   mic->highwater_mark = 0;
 
    pw_thread_loop_lock(mic->pw->thread_loop);
 
@@ -479,6 +519,9 @@ static void *pwire_microphone_open_mic(void *driver_context,
    pwire_set_position(MIC_DEFAULT_CHANNELS, mic->info.position);
    mic->info.rate     = rate;
    mic->frame_size    = pwire_calc_frame_size(mic->info.format, MIC_DEFAULT_CHANNELS);
+   buf_samples        = MAX(MAX(latency * 2, MIC_BACKLOG_MS) * (uint64_t)rate / 1000,
+         MIC_BACKLOG_FRAMES);
+   mic->highwater_mark = (uint32_t)MIN(RINGBUFFER_SIZE, buf_samples * mic->frame_size);
 
    props = pw_properties_new(PW_KEY_MEDIA_TYPE,          PW_RARCH_MEDIA_TYPE_AUDIO,
                              PW_KEY_MEDIA_CATEGORY,      PW_RARCH_MEDIA_CATEGORY_RECORD,
@@ -520,31 +563,8 @@ static void *pwire_microphone_open_mic(void *driver_context,
 
    /* As for playback: wait for the stream to connect or fail, and
     * fail the open at the bound if the daemon never gets it there. */
-   {
-      unsigned waited_ms = 0;
-      enum pw_stream_state st;
-      const char *err = NULL;
-      for (;;)
-      {
-         st = pw_stream_get_state(mic->stream, &err);
-         if (st != PW_STREAM_STATE_CONNECTING && st != PW_STREAM_STATE_UNCONNECTED)
-            break;
-         if (pipewire_loop_wait_ms(mic->pw->thread_loop, PIPEWIRE_LOOP_WAIT_STEP_MS))
-            continue;
-         waited_ms += PIPEWIRE_LOOP_WAIT_STEP_MS;
-         if (waited_ms >= PIPEWIRE_SYNC_WAIT_MS)
-         {
-            RARCH_ERR("[PipeWire] Capture stream did not connect within %u ms.\n",
-                  PIPEWIRE_SYNC_WAIT_MS);
-            goto unlock_error;
-         }
-      }
-      if (st == PW_STREAM_STATE_ERROR)
-      {
-         RARCH_ERR("[PipeWire] Capture stream failed to connect: %s.\n", err ? err : "?");
-         goto unlock_error;
-      }
-   }
+   if (!pipewire_wait_ready(mic->pw, mic->stream))
+      goto unlock_error;
    pw_thread_loop_unlock(mic->pw->thread_loop);
 
    *new_rate = mic->info.rate;
@@ -665,6 +685,10 @@ static void pwire_playback_process_cb(void *data)
    buf = b->buffer;
    if ((p = buf->datas[0].data) == NULL)
    {
+      /* Queue an empty output chunk; the previous contents are stale. */
+      if (buf->datas[0].chunk)
+         buf->datas[0].chunk->size = 0;
+      pw_stream_queue_buffer(audio->stream, b);
       pw_thread_loop_signal(audio->pw->thread_loop, false);
       return;
    }
@@ -804,8 +828,9 @@ static struct audio_device_list *pwire_enumerate_sinks(void)
    /* A daemon that does not answer has enumerated nothing; the list
     * is whatever the registry delivered before the deadline. */
    pipewire_core_wait_resync(pw);
-   if (pw->devicelist)
-      sl = audio_device_list_snapshot(pw->devicelist);
+   /* Transfer the list while registry callbacks are excluded. */
+   sl = pw->devicelist;
+   pw->devicelist = NULL;
    pw_thread_loop_unlock(pw->thread_loop);
 
    pipewire_core_deinit(pw);
@@ -822,14 +847,25 @@ static void *pwire_init(const char *device, unsigned rate,
    const struct spa_pod *params[1];
    uint8_t             buffer[1024];
    struct pw_properties     *props = NULL;
-   pipewire_audio_t         *audio = (pipewire_audio_t*)calloc(1, sizeof(*audio));
+   pipewire_core_t             *pw = NULL;
+   pipewire_audio_t         *audio = NULL;
    struct spa_pod_builder        b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 
-   if (!audio)
-      return NULL;
-
-   if (!pipewire_core_init(&audio->pw, "audio_driver", &pwire_registry_events))
+   /* An offline daemon needs no playback ring on each retry. */
+   if (!pipewire_core_init(&pw, "audio_driver", &pwire_registry_events))
+   {
+      pipewire_core_deinit(pw);
       goto error;
+   }
+   audio = (pipewire_audio_t*)calloc(1, sizeof(*audio));
+   if (!audio)
+   {
+      pw_thread_loop_unlock(pw->thread_loop);
+      pipewire_core_deinit(pw);
+      goto error;
+   }
+   audio->pw = pw;
+   audio->pw->reinit_request = &audio_state_get_ptr()->reinit_request;
 
    /* unlock, run the loop and wait, this will trigger the callbacks */
    if (!pipewire_core_wait_resync(audio->pw))
@@ -913,31 +949,8 @@ static void *pwire_init(const char *device, unsigned rate,
    /* The state callback signals once the stream has connected (to
     * paused) or failed. A daemon that never gets it there fails the
     * init at the bound instead of holding the thread that opened it. */
-   {
-      unsigned waited_ms = 0;
-      enum pw_stream_state st;
-      const char *err = NULL;
-      for (;;)
-      {
-         st = pw_stream_get_state(audio->stream, &err);
-         if (st != PW_STREAM_STATE_CONNECTING && st != PW_STREAM_STATE_UNCONNECTED)
-            break;
-         if (pipewire_loop_wait_ms(audio->pw->thread_loop, PIPEWIRE_LOOP_WAIT_STEP_MS))
-            continue;
-         waited_ms += PIPEWIRE_LOOP_WAIT_STEP_MS;
-         if (waited_ms >= PIPEWIRE_SYNC_WAIT_MS)
-         {
-            RARCH_ERR("[PipeWire] Stream did not connect within %u ms.\n",
-                  PIPEWIRE_SYNC_WAIT_MS);
-            goto unlock_error;
-         }
-      }
-      if (st == PW_STREAM_STATE_ERROR)
-      {
-         RARCH_ERR("[PipeWire] Stream failed to connect: %s.\n", err ? err : "?");
-         goto unlock_error;
-      }
-   }
+   if (!pipewire_wait_ready(audio->pw, audio->stream))
+      goto unlock_error;
    pw_thread_loop_unlock(audio->pw->thread_loop);
 
    *new_rate = audio->info.rate;
@@ -954,6 +967,7 @@ error:
 
 static ssize_t pwire_write(void *data, const void *buf_, size_t len)
 {
+   int64_t deadline = 0;
    size_t written          = 0;
    const uint8_t *buf      = (const uint8_t*)buf_;
    pipewire_audio_t *audio = (pipewire_audio_t*)data;
@@ -991,7 +1005,7 @@ static ssize_t pwire_write(void *data, const void *buf_, size_t len)
           * streaming signals nothing; the bound turns that into a
           * write of what went rather than a thread held inside the
           * driver. */
-         if (!pipewire_loop_wait_ms(audio->pw->thread_loop, PIPEWIRE_STREAM_WAIT_MS))
+         if (!pwire_wait_io(audio->pw, &deadline))
             break;
          if (pw_stream_get_state(audio->stream, &error) != PW_STREAM_STATE_STREAMING)
          {
@@ -1011,6 +1025,7 @@ static ssize_t pwire_write(void *data, const void *buf_, size_t len)
       idx += (uint32_t)n;
       spa_ringbuffer_write_update(&audio->ring, idx);
       written += n;
+      deadline = 0; /* A long blocking write is still making progress. */
    }
 
    pw_thread_loop_unlock(audio->pw->thread_loop);
@@ -1287,6 +1302,7 @@ static size_t pwire_buffer_size(void *data)
  * then, or 0 once the stream has left the streaming state. */
 static size_t pwire_wait_writable(void *data, size_t len)
 {
+   int64_t deadline = 0;
    uint32_t idx;
    int32_t  filled, avail;
    pipewire_audio_t *audio = (pipewire_audio_t*)data;
@@ -1310,7 +1326,7 @@ static size_t pwire_wait_writable(void *data, size_t len)
       /* As in pwire_write(): no cycle within the bound means no space
        * is coming from this call, which the pipeline treats as a pass
        * to skip, not a device gone. */
-      if (!pipewire_loop_wait_ms(audio->pw->thread_loop, PIPEWIRE_STREAM_WAIT_MS))
+      if (!pwire_wait_io(audio->pw, &deadline))
       {
          pw_thread_loop_unlock(audio->pw->thread_loop);
          return 0;

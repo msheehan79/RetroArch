@@ -265,12 +265,24 @@ static void smb_cached_back(unsigned kind)
          "cached Back fixture selects a folder beyond the first window");
    if (!selected) goto finish;
    {
-      menu_entry_t snapshot, draw;
+      char snapshot_path_text[NAME_MAX_LENGTH];
+      char snapshot_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view snapshot;
+      char draw_path_text[NAME_MAX_LENGTH];
+      char draw_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view draw;
+      char snapshot_text[MENU_LABEL_MAX_LENGTH], draw_text[MENU_LABEL_MAX_LENGTH];
       const char *view;
       MENU_ENTRY_INITIALIZE(snapshot);
+      snapshot.path_buffer = snapshot_path_text;
+      snapshot.value_buffer = snapshot_value_text;
       MENU_ENTRY_INITIALIZE(draw);
+      draw.path_buffer = draw_path_text;
+      draw.value_buffer = draw_value_text;
+      snapshot.rich_label = snapshot_text;
+      draw.rich_label = draw_text;
       snapshot.flags = draw.flags = MENU_ENTRY_FLAG_PATH_ENABLED
-            | MENU_ENTRY_FLAG_VALUE_ENABLED | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+            | MENU_ENTRY_FLAG_VALUE_ENABLED;
       menu_entry_get(&snapshot, 0, selected, list, true);
       view = menu_entry_get_draw(&draw, selected, list);
       CHECK(list->list[selected].type == FILE_TYPE_DIRECTORY
@@ -284,6 +296,7 @@ static void smb_cached_back(unsigned kind)
             "folder redraw borrows the path before entering the child");
 #endif
       MENU_ENTRY_INITIALIZE(draw);
+      draw.value_buffer = draw_value_text;
       draw.flags = snapshot.flags;
       view = menu_entry_get_draw(&draw, 0, list);
       CHECK(list->list[0].type == FILE_TYPE_PARENT_DIRECTORY
@@ -339,9 +352,13 @@ static void smb_cached_back(unsigned kind)
             "cached Back restores the selected filename in a bounded window without network results");
    if (hit && list && menu_st->selection_ptr < list->size)
    {
-      menu_entry_t draw;
+      char draw_path_text[NAME_MAX_LENGTH];
+      char draw_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view draw;
       const char *view;
       MENU_ENTRY_INITIALIZE(draw);
+      draw.path_buffer = draw_path_text;
+      draw.value_buffer = draw_value_text;
       draw.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED;
       view = menu_entry_get_draw(&draw, menu_st->selection_ptr, list);
       CHECK(menu_string_store_has(list->strings, list->list[menu_st->selection_ptr].path),
@@ -492,6 +509,7 @@ static void smb_progressive_browser(enum menu_action completion_action,
    bool threaded = task_queue_is_threaded();
    bool filter_extensions = settings->bools.menu_navigation_browser_filter_supported_extensions_enable;
    size_t index, old_index = 0, prior_capacity;
+   uintptr_t preview_member = 0;
    unsigned frames, max_inserts = 0;
    unsigned old_extension_mode = settings->uints.menu_file_browser_extension_display;
    menu_ctx_driver_t *driver = NULL;
@@ -585,6 +603,7 @@ static void smb_progressive_browser(enum menu_action completion_action,
    for (index = 0; buf && index < buf->size; index++)
       if (string_is_equal(buf->list[index].path, "z_0017.rom"))
       {
+         preview_member = (uintptr_t)buf->list[index].path;
          menu_st->selection_ptr = old_index = index;
          selected = true;
          break;
@@ -592,9 +611,13 @@ static void smb_progressive_browser(enum menu_action completion_action,
    CHECK(selected, "an initial SMB result can be selected");
    if (selected)
    {
-      menu_entry_t draw;
+      char draw_path_text[NAME_MAX_LENGTH];
+      char draw_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view draw;
       const char *view;
       MENU_ENTRY_INITIALIZE(draw);
+      draw.path_buffer = draw_path_text;
+      draw.value_buffer = draw_value_text;
       draw.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED;
       view = menu_entry_get_draw(&draw, old_index, buf);
       CHECK(buf->browser_preview && !buf->browser_sortable
@@ -663,8 +686,18 @@ static void smb_progressive_browser(enum menu_action completion_action,
    CHECK(max_inserts <= MENU_FILEBROWSER_ROW_FRAME_MAX + 1 && frames > 1,
          "SMB row construction yields between bounded batches");
    buf = selection_buf();
-   CHECK(buf && buf->size > 1 && !menu_string_store_has(buf->strings, buf->list[1].path),
-         "published rows adopt walk names independently of preview storage");
+   CHECK(buf && buf->size > 1
+         && menu_string_store_has(buf->strings, buf->list[1].path) == !search,
+         "searches joining an unfiltered walk copy only matching names");
+   if (!search)
+   {
+      for (index = 0; buf && index < buf->size; index++)
+         if ((uintptr_t)buf->list[index].path == preview_member)
+            break;
+      CHECK(buf && index < buf->size && preview_member
+            && string_is_equal(buf->list[index].path, "z_0017.rom"),
+            "SMB preview and completed listing share the same filename");
+   }
    CHECK(rows_test_parent_first && buf && buf->size
          && buf->list[0].type == FILE_TYPE_PARENT_DIRECTORY,
          "staged listing preserves the preview parent position");
@@ -697,9 +730,13 @@ static void smb_progressive_browser(enum menu_action completion_action,
             ? MENU_FILE_BROWSER_EXTENSION_STATE_FULL : MENU_FILE_BROWSER_EXTENSION_STATE_HIDDEN;
          if (string_is_equal(name, "README"))
          {
-            menu_entry_t entry;
+            char entry_path_text[NAME_MAX_LENGTH];
+            struct menu_row_view entry;
+            char title_text[MENU_LABEL_MAX_LENGTH];
             MENU_ENTRY_INITIALIZE(entry);
-            entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+            entry.path_buffer = entry_path_text;
+            entry.rich_label = title_text;
+            entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
             saw_readme = menu_entry_get_draw(&entry, index, buf) == name
                   && !entry.rich_label[0] && !entry.path[0];
             if (extension_mode != MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS)
@@ -719,11 +756,15 @@ static void smb_progressive_browser(enum menu_action completion_action,
          if (!search && extension_mode == MENU_FILE_BROWSER_EXTENSION_DISPLAY_DUPLICATES_ONLY
                && (string_is_equal(name, "LICENSE") || string_is_equal(name, "LICENSE.rom")))
          {
-            menu_entry_t entry;
+            char entry_path_text[NAME_MAX_LENGTH];
+            struct menu_row_view entry;
+            char title_text[MENU_LABEL_MAX_LENGTH];
             char hint[256];
             expected = MENU_FILE_BROWSER_EXTENSION_STATE_HINT;
             MENU_ENTRY_INITIALIZE(entry);
-            entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+            entry.path_buffer = entry_path_text;
+            entry.rich_label = title_text;
+            entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
             menu_entry_get_draw(&entry, index, buf);
             snprintf(hint, sizeof(hint), "LICENSE (%s)", string_is_equal(name, "LICENSE")
                   ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_EXTENSION) : "rom");
@@ -744,10 +785,14 @@ static void smb_progressive_browser(enum menu_action completion_action,
                      ? "a_001same (bin)" : "a_001same (rom)") : stem;
             for (draw = 0; draw < 2; draw++)
             {
-               menu_entry_t entry;
+               char entry_path_text[NAME_MAX_LENGTH];
+               struct menu_row_view entry;
+               char title_text[MENU_LABEL_MAX_LENGTH];
                const char *view;
                MENU_ENTRY_INITIALIZE(entry);
-               entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+               entry.path_buffer = entry_path_text;
+               entry.rich_label = title_text;
+               entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
                view = menu_entry_get_draw(&entry, index, buf);
                if (view != name)
                   correct = false;
@@ -1077,7 +1122,10 @@ static void large_archive_progressive(const char *fixture_dir, bool threaded)
    struct dir_listing oracle  = {0};
    menu_rows_t *buf;
    char zip[600], small[600], at17[32];
+   uintptr_t preview_path = 0;
    size_t depth               = stack ? stack->size : 0;
+   unsigned old_mode = settings->uints.menu_file_browser_extension_display;
+   unsigned bindings = 0;
    unsigned i, frames, max_inserts = 0;
    bool was_threaded          = task_queue_is_threaded();
    bool placeholder = false, previewed = false, order = true;
@@ -1092,6 +1140,8 @@ static void large_archive_progressive(const char *fixture_dir, bool threaded)
       CHECK(false, "archive fixtures written");
       return;
    }
+   settings->uints.menu_file_browser_extension_display =
+         MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS;
 #ifdef HAVE_THREADS
    if (threaded)
       task_queue_set_threaded();
@@ -1145,7 +1195,8 @@ static void large_archive_progressive(const char *fixture_dir, bool threaded)
          previewed = string_is_equal(buf->list[buf->size - 1].path,
                msg_hash_to_str(MSG_LOADING));
          CHECK(menu_string_store_has(buf->strings, buf->list[17].path),
-               "nested archive preview owns a pooled member path");
+               "nested archive preview uses a pooled member path");
+         preview_path = (uintptr_t)buf->list[17].path;
          menu_st->selection_ptr = 17;
          strlcpy(at17, buf->list[17].path ? buf->list[17].path : "",
                sizeof(at17));
@@ -1167,6 +1218,11 @@ static void large_archive_progressive(const char *fixture_dir, bool threaded)
          "a large archive opens on its first batch and builds in bounded steps");
    CHECK(buf && buf->size == LARGE_ARCHIVE_MEMBERS,
          "a large archive ends with every member and no loading row");
+   for (i = 0; buf && i < buf->size; i++)
+      if (!i || buf->list[i].actiondata != buf->list[i - 1].actiondata)
+         bindings++;
+   CHECK(bindings == 1 && buf->list[0].actiondata,
+         "full archive names share callbacks across consecutive members");
    /* The order is the folder sort's, applied to the same names. */
    for (i = 0; i < LARGE_ARCHIVE_MEMBERS; i++)
    {
@@ -1179,15 +1235,43 @@ static void large_archive_progressive(const char *fixture_dir, bool threaded)
       order = string_is_equal(buf->list[i].path, oracle.entries[i].name);
    dir_listing_clear(&oracle);
    CHECK(order, "a large archive keeps nested member paths in sorted order");
+   CHECK(buf && buf->size > 17 && preview_path
+         && (uintptr_t)buf->list[17].path == preview_path,
+         "archive preview and completed menu share the selected member path");
    CHECK(buf && buf->list == rows_test_items,
          "a large archive is published by ownership transfer without copying rows");
    CHECK(menu_st->selection_ptr == 17 && buf && buf->size > 17
          && string_is_equal(buf->list[17].path, at17),
          "a large archive keeps the cursor on its member when complete");
 
+   if (stack && stack->size > depth)
+   {
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+            stack->list[stack->size - 1].actiondata;
+      if (cbs && !cbs->data.search)
+         cbs->data.search = (menu_search_terms_t*)calloc(1, sizeof(*cbs->data.search));
+      CHECK(cbs && cbs->data.search, "archive search allocated");
+      if (cbs && cbs->data.search)
+      {
+         cbs->data.search->size = 2;
+         menu_search_set_term(cbs->data.search, 0, "sets/");
+         menu_search_set_term(cbs->data.search, 1, "GAME 00037");
+         menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH | MENU_ST_FLAG_PREVENT_POPULATE;
+         menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+               MENU_ACTION_NOOP, cpu_features_get_time_usec());
+         buf = selection_buf();
+         CHECK(buf && buf->size == 1 && !menu_dirwalk_pending()
+               && !menu_displaylist_filebrowser_pending()
+               && string_is_equal(buf->list[0].path, "Sets/game 00037.sfc")
+               && menu_string_store_has(buf->strings, buf->list[0].path),
+               "filtered archive returns one pooled nested match inline");
+      }
+   }
+
    menu_st->driver_ctx = (menu_ctx_driver_t*)rows_test_driver;
    free(driver);
 restore:
+   settings->uints.menu_file_browser_extension_display = old_mode;
    while (stack && stack->size > depth)
       menu_rows_pop(stack, NULL);
    menu_displaylist_filebrowser_deinit();
@@ -1497,7 +1581,10 @@ static void check_browser_badges(void)
    for (i = 0; i < ARRAY_SIZE(cases); i++)
    {
       menu_file_list_cbs_t cbs = {0};
-      menu_entry_t entry;
+      char entry_path_text[NAME_MAX_LENGTH];
+      char entry_value_text[NAME_MAX_LENGTH];
+      struct menu_row_view entry;
+      char title_text[MENU_LABEL_MAX_LENGTH];
       unsigned width = 99;
       const char *badge;
       item.type = cases[i].type;
@@ -1510,7 +1597,8 @@ static void check_browser_badges(void)
          CHECK(!cbs.action_label && menu_cbs_get_file_caption(&item) == item.path,
                "plain caption borrows the browser path without a label callback");
          MENU_ENTRY_INITIALIZE(entry);
-         entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+         entry.path_buffer = entry_path_text;
+         entry.rich_label = title_text;
          menu_entry_get(&entry, 0, 0, &list, true);
          CHECK(string_is_equal(entry.path, item.path),
                "plain title falls back to the represented path");
@@ -1518,7 +1606,8 @@ static void check_browser_badges(void)
          CHECK(!menu_cbs_get_file_caption(&item), "formatted captions require resolution");
          item.path = "Example.rom";
          MENU_ENTRY_INITIALIZE(entry);
-         entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+         entry.path_buffer = entry_path_text;
+         entry.rich_label = title_text;
          menu_entry_get_draw(&entry, 0, &list);
          CHECK(string_is_equal(entry.rich_label, "Example"),
                "hidden extension works without a label callback");
@@ -1527,6 +1616,7 @@ static void check_browser_badges(void)
       }
       badge = menu_cbs_get_file_badge(&item, &width);
       MENU_ENTRY_INITIALIZE(entry);
+      entry.value_buffer = entry_value_text;
       entry.flags = MENU_ENTRY_FLAG_VALUE_ENABLED;
       menu_entry_get_draw(&entry, 0, &list);
       CHECK(badge && string_is_equal(badge, cases[i].text)
@@ -1536,12 +1626,14 @@ static void check_browser_badges(void)
       if (item.type == FILE_TYPE_PARENT_DIRECTORY)
       {
          MENU_ENTRY_INITIALIZE(entry);
+         entry.path_buffer = entry_path_text;
          entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
          CHECK(menu_entry_has_browser_badge(&list, 0),
                "parent row skips the standard empty value");
          CHECK(menu_entry_get_draw(&entry, 0, &list) == item.path
                && !*entry.value, "parent row borrows its title without a value");
          MENU_ENTRY_INITIALIZE(entry);
+         entry.path_buffer = entry_path_text;
          entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED;
          menu_entry_get(&entry, 0, 0, &list, true);
          CHECK(string_is_equal(entry.path, item.path), "parent action retains its path");
@@ -1704,7 +1796,7 @@ int main(int argc, char *argv[])
          menu_rows_t *list;
          size_t i;
          bool found = false;
-         unsigned images = 0, image_date = 0, hints = 0;
+         unsigned images = 0, image_date = 0, hints = 0, pooled_matches = 0;
          bool by_date = pass == 1 || pass == 3;
          unsigned expected = pass == 0 ? FILE_TYPE_PLAIN
                : pass == 1 ? FILE_TYPE_IMAGE : FILE_TYPE_IMAGEVIEWER;
@@ -1716,7 +1808,7 @@ int main(int argc, char *argv[])
          CHECK(!generic_action_ok_displaylist_push(NULL, fixture_dir,
                MENU_ENUM_LABEL_FAVORITES_STR, FILE_TYPE_DIRECTORY, 0, 0,
                ACTION_OK_DL_CONTENT_LIST), "open local file browser");
-         /* A filtered rebuild adopts the matches and releases the rest. */
+         /* A filtered rebuild keeps only matching names. */
          if (pass == 4)
          {
             struct menu_state *menu = menu_state_get_ptr();
@@ -1743,18 +1835,27 @@ int main(int argc, char *argv[])
          for (i = 0; i < list->size; i++)
             if (string_is_equal(list->list[i].path, "Example (USA).rom"))
             {
-               menu_entry_t entry;
+               char entry_path_text[NAME_MAX_LENGTH];
+               char entry_value_text[NAME_MAX_LENGTH];
+               struct menu_row_view entry;
                MENU_ENTRY_INITIALIZE(entry);
+               entry.path_buffer = entry_path_text;
+               entry.value_buffer = entry_value_text;
                entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED | MENU_ENTRY_FLAG_PATH_ENABLED;
                menu_entry_get(&entry, 0, (unsigned)i, list, true);
                found = true;
                CHECK(string_is_equal(entry.path, "Example (USA).rom"), "path survives sort");
                {
-                  menu_entry_t draw;
+                  char draw_path_text[NAME_MAX_LENGTH];
+                  char draw_value_text[NAME_MAX_LENGTH];
+                  struct menu_row_view draw;
+                  char title_text[MENU_LABEL_MAX_LENGTH];
                   const char *view;
                   MENU_ENTRY_INITIALIZE(draw);
-                  draw.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED
-                        | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+                  draw.path_buffer = draw_path_text;
+                  draw.value_buffer = draw_value_text;
+                  draw.rich_label = title_text;
+                  draw.flags = MENU_ENTRY_FLAG_PATH_ENABLED | MENU_ENTRY_FLAG_VALUE_ENABLED;
                   view = menu_entry_get_draw(&draw, i, list);
                   CHECK(view == list->list[i].path && !draw.path[0],
                         "live draw borrows the row without copying its path");
@@ -1817,10 +1918,15 @@ int main(int argc, char *argv[])
                      (const menu_file_list_cbs_t*)list->list[i].actiondata;
                if (cbs && cbs->file_extension_state == MENU_FILE_BROWSER_EXTENSION_STATE_HINT)
                   hints++;
+               if (pass == 4 && menu_string_store_has(list->strings, list->list[i].path))
+                  pooled_matches++;
             }
          CHECK(hints == 40, "completed listing keeps all duplicate stem hints");
          if (pass == 4)
+         {
             CHECK(!images && !found, "filtered folder excludes rejected names");
+            CHECK(pooled_matches == 40, "local search keeps matching names in pooled storage");
+         }
          else
          {
             CHECK(images == 2, "both image extensions listed");

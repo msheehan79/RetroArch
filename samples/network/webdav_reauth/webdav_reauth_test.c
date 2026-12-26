@@ -167,6 +167,25 @@ static void test_get(http_transfer_data_t *challenge, const char *tmp)
       filestream_close(done.file);
 }
 
+/* A download that cannot start calls nobody back: the read that asked
+ * for it fails, and the retry reports it.  The state is freed by both,
+ * which LeakSanitizer checks. */
+static void test_get_not_started(http_transfer_data_t *challenge,
+      const char *tmp)
+{
+   done_t done = {0};
+   stub_reset();
+   stub_refuse_download = true;
+   CHECK(!webdav_read("saves/a.srm", tmp, NULL, on_done, &done) && !done.calls,
+         "GET not started: must fail, without a report");
+   webdav_read_cb(NULL, challenge, new_cb_state("saves/a.srm", tmp, &done),
+         NULL);
+   stub_refuse_download = false;
+   CHECK(done.calls == 1 && !done.success,
+         "GET retry not started: must be reported failed once, was %u time(s)",
+         done.calls);
+}
+
 static void test_delete(http_transfer_data_t *challenge)
 {
    done_t done = {0};
@@ -277,6 +296,43 @@ static void test_put(http_transfer_data_t *challenge, const char *tmp)
    filestream_close(rfile);
 }
 
+/* An upload is hashed anew for each attempt */
+static void test_put_hashes_afresh(http_transfer_data_t *challenge, const char *tmp)
+{
+   done_t                done  = {0};
+   RFILE                *rfile = open_upload(tmp);
+   http_transfer_data_t  ok;
+   cloud_sync_version_t  v;
+   MD5_CTX               md5;
+   unsigned char         digest[16];
+   char                  want[33];
+   retro_task_callback_t cb;
+   webdav_cb_state_t    *st = new_cb_state("saves/a.srm", NULL, &done);
+
+   MD5_Init(&md5);
+   MD5_Update(&md5, upload, sizeof(upload) - 1);
+   MD5_Final(digest, &md5);
+   cloud_sync_md5_hex(want, digest);
+   memset(&v, 0, sizeof(v));
+   make_response(&ok, 201, NULL, NULL, 0);
+   st->rfile   = rfile;
+   st->version = &v;
+   stub_reset();
+   webdav_do_update(true, st);
+   cb             = stub_req.cb;
+   stub_req.count = 0;
+   cb(NULL, challenge, stub_req.user_data, NULL);
+   CHECK(stub_req.count == 1 && !*v.md5, "PUT: sent again, nothing told yet");
+   if (stub_req.count)
+   {
+      stub_req.count = 0;
+      stub_req.cb(NULL, &ok, stub_req.user_data, NULL);
+   }
+   CHECK(done.calls == 1 && done.success && !strcmp(v.md5, want),
+         "PUT: MD5 \"%s\", wanted \"%s\"", v.md5, want);
+   filestream_close(rfile);
+}
+
 /* A stale nonce is one challenge, then success: still retried. */
 static void test_stale_nonce_recovers(http_transfer_data_t *challenge,
       const char *tmp)
@@ -316,6 +372,48 @@ static void test_stale_nonce_recovers(http_transfer_data_t *challenge,
       CHECK(!strcmp(got, body), "stale nonce: got \"%s\"", got);
       filestream_close(done.file);
    }
+}
+
+/* What the refused attempt received is no part of the file's MD5 */
+static void test_reauth_hashes_afresh(http_transfer_data_t *challenge,
+      const char *tmp)
+{
+   static char body[]       = "server-copy";
+   static char ok_headers[] = "Content-Length: 11\0";
+   done_t                done = {0};
+   http_transfer_data_t  ok;
+   cloud_sync_version_t  v;
+   retro_task_callback_t cb;
+   void                 *st;
+
+   make_response(&ok, 200, ok_headers, body, sizeof(body) - 1);
+   memset(&v, 0, sizeof(v));
+   stub_reset();
+   filestream_write_file(tmp, body, sizeof(body) - 1);
+   CHECK(webdav_read("saves/a.srm", tmp, &v, on_done, &done)
+         && stub_req.count == 1 && stub_tap,
+         "hash afresh: the read must start, tapped");
+   if (stub_req.count != 1 || !stub_tap)
+      return;
+   stub_tap(stub_tap_data, "Unauthorized", 12);
+   cb             = stub_req.cb;
+   st             = stub_req.user_data;
+   stub_req.count = 0;
+   stub_tap       = NULL;
+   cb(NULL, challenge, st, NULL);
+   CHECK(stub_req.count == 1 && stub_tap && stub_tap_data == st,
+         "hash afresh: the retry is tapped as well");
+   if (stub_req.count == 1 && stub_tap)
+   {
+      stub_tap(stub_tap_data, body, sizeof(body) - 1);
+      stub_req.count = 0;
+      stub_req.cb(NULL, &ok, stub_req.user_data, NULL);
+   }
+   CHECK(done.calls == 1 && done.success
+         && !strcmp(v.md5, "f58e01fd182f9903a00e68efc223ad2d"),
+         "hash afresh: MD5 \"%s\" is not that of the file", v.md5);
+   if (done.file)
+      filestream_close(done.file);
 }
 
 /* The challenge is server input.  Each block is allocated to its exact
@@ -399,6 +497,85 @@ static void test_rejected_challenge_after_digest(void)
    webdav_cleanup_digest();
 }
 
+/* The answer to a challenge, whole: RFC 2617 3.5's example, and the same
+ * inputs with the challenge changed, the responses worked out apart from
+ * the driver. */
+static void test_digest_answers(void)
+{
+#define HEAD "Authorization: Digest username=\"Mufasa\", " \
+      "realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", " \
+      "uri=\"/dir/index.html\", "
+#define ASK  "WWW-Authenticate: Digest realm=\"testrealm@host.com\", " \
+      "nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\""
+#define CNONCE "cnonce=\"0a4f113b\", "
+#define MD5_QOP "response=\"6629fae49393a05397450978507c4ef1\"\r\n"
+   static const struct { const char *user, *ask, *answer; } c[] = {
+      { "Mufasa", ASK ", qop=\"auth,auth-int\", opaque=\"5ccc\"",
+        HEAD CNONCE "qop=auth, nc=00000001, opaque=\"5ccc\", " MD5_QOP },
+      { "Mufasa", ASK ", qop=auth, algorithm=md5",
+        HEAD "algorithm=MD5, " CNONCE "qop=auth, nc=00000001, " MD5_QOP },
+      { "Mufasa", ASK ", algorithm=MD5-sess , qop=\"auth\"",
+        HEAD "algorithm=MD5-sess, " CNONCE "qop=auth, nc=00000001, "
+        "response=\"8e3825c57e897f5a0dec6c2d4e5059d0\"\r\n" },
+      { "Mufasa", ASK,
+        HEAD "response=\"670fd8c2df070c60b045671b8b24ff02\"\r\n" },
+      { "Mu\"fa\\sa", "WWW-Authenticate: Digest realm=\"a \\\"b\\\" c\", "
+        "nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\"",
+        "Authorization: Digest username=\"Mu\\\"fa\\\\sa\", "
+        "realm=\"a \\\"b\\\" c\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", "
+        "uri=\"/dir/index.html\", "
+        "response=\"5d450c3e8d67f78482ff795377929d07\"\r\n" }
+   };
+   settings_t     *settings  = config_get_ptr();
+   webdav_state_t *webdav_st = webdav_state_get_ptr();
+   char            saved_user[64], saved_pass[64];
+   unsigned        i;
+
+   strlcpy(saved_user, settings->arrays.webdav_username, sizeof(saved_user));
+   strlcpy(saved_pass, settings->arrays.webdav_password, sizeof(saved_pass));
+   strlcpy(settings->arrays.webdav_password, "Circle Of Life",
+         sizeof(settings->arrays.webdav_password));
+
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      http_transfer_data_t resp;
+      const char          *h;
+      char                 blk[512];
+      size_t               n = strlcpy(blk, c[i].ask, sizeof(blk) - 1);
+
+      blk[n + 1] = '\0';
+      strlcpy(settings->arrays.webdav_username, c[i].user,
+            sizeof(settings->arrays.webdav_username));
+      make_response(&resp, 401, blk, NULL, 0);
+      CHECK(webdav_needs_reauth(&resp), "digest[%u]: challenge refused", i);
+      strlcpy(webdav_st->cnonce, "0a4f113b", sizeof(webdav_st->cnonce));
+      h = webdav_get_auth_header("GET", "http://host.com/dir/index.html");
+      CHECK(h && !strcmp(h, c[i].answer), "digest[%u]: sent\n  %swanted\n  %s",
+            i, h ? h : "nothing\n", c[i].answer);
+      webdav_cleanup_digest();
+   }
+
+   /* SHA-256 offered first, MD5 after it */
+   {
+      static char both[] =
+         "WWW-Authenticate: Digest realm=\"r\", nonce=\"n1\", algorithm=SHA-256\0"
+         "WWW-Authenticate: Digest realm=\"r\", nonce=\"n2\", algorithm=MD5\0";
+      http_transfer_data_t resp;
+      make_response(&resp, 401, both, NULL, 0);
+      CHECK(webdav_needs_reauth(&resp) && !strcmp(webdav_st->nonce, "n2"),
+            "two challenges: the MD5 one must be answered");
+      webdav_cleanup_digest();
+      CHECK(!parse_challenge("WWW-Authenticate: Digest realm=\"r\", "
+               "nonce=\"n1\", algorithm=SHA-256"),
+            "SHA-256 alone cannot be answered with MD5");
+   }
+
+   strlcpy(settings->arrays.webdav_username, saved_user,
+         sizeof(settings->arrays.webdav_username));
+   strlcpy(settings->arrays.webdav_password, saved_pass,
+         sizeof(settings->arrays.webdav_password));
+}
+
 /* Basic auth with both fields at their configured maximum: the
  * header is the prefix, the Base64 of "user:password" and CRLF. */
 static void test_basic_auth_full_length(void)
@@ -476,13 +653,17 @@ int main(void)
 
    test_options(&challenge);
    test_get(&challenge, tmp);
+   test_get_not_started(&challenge, tmp);
    test_put(&challenge, tmp);
    test_delete(&challenge);
    test_move(&challenge);
    test_mkcol(&challenge);
+   test_put_hashes_afresh(&challenge, tmp);
    test_stale_nonce_recovers(&challenge, tmp);
+   test_reauth_hashes_afresh(&challenge, tmp);
    test_malformed_challenges();
    test_rejected_challenge_after_digest();
+   test_digest_answers();
    test_basic_auth_full_length();
 
    stub_reset();

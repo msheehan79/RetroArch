@@ -79,7 +79,6 @@ char *dir_get_ptr(enum rarch_dir_type type)
 const char *path_get(enum rarch_path_type type) { (void)type; return ""; }
 bool path_get_mtime(const char *path, int64_t *mtime)
 { (void)path; (void)mtime; return false; }
-void path_linked_list_free(struct path_linked_list *l) { (void)l; }
 size_t fill_pathname_join_delim(char *s, const char *dir, const char *path,
       const char delim, size_t len)
 { (void)delim; return fill_pathname_join(s, dir, path, len); }
@@ -125,7 +124,7 @@ static bool bind_differs(unsigned user, unsigned id)
    memset(&setting, 0, sizeof(setting));
    setting.type         = ST_BIND;
    setting.index_offset = user;
-   setting.bind_type    = MENU_SETTINGS_BIND_BEGIN + id;
+   setting.detail.bind_type    = MENU_SETTINGS_BIND_BEGIN + id;
    return differs_from(&setting, MENU_CHANGED_SETTING_SOURCE_CONFIG);
 }
 

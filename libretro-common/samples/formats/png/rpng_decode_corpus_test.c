@@ -60,9 +60,11 @@
 #include <stdint.h>
 
 #include <boolean.h>
+#include <retro_endianness.h>
 #include <encodings/crc32.h>
 #include <formats/rpng.h>
 #include <formats/image.h>
+#include <formats/image_cms.h>
 #include <streams/trans_stream.h>
 
 /* ------------------------------------------------------------------ */
@@ -193,9 +195,17 @@ static uint8_t *deflate_all(const uint8_t *in, size_t in_len, size_t *out_len)
 
 /* Sample values are a deterministic function of position and channel so
  * the expected ARGB output can be recomputed without storing it. */
+static int palette_runs;
+static image_cms_t *test_cms;
+static const uint8_t linear_gamma[] = { 0, 1, 0x86, 0xa0 }; /* 100000 */
+
 static unsigned sample_at(unsigned x, unsigned y, unsigned ch, unsigned maxv)
 {
    unsigned v = (x * 37u + y * 101u + ch * 17u);
+   if (palette_runs && x < 64)
+      return (y + (x < 32 ? 0 : (x & 1) * 9)) & maxv;
+   if (test_cms)
+      v++; /* Give tRNS a nonblack sample that changes under gamma. */
    v ^= (v >> 5);
    return v % (maxv + 1u);
 }
@@ -337,7 +347,9 @@ static unsigned pixel_stride(const struct fmt *f)
  * (the supports_rgba ABGR words; XRGB2101010 for 16-bit RGB). */
 static int trns_key;
 static int trns_oor;
+static int trns_low_mismatch;
 static int decode_rgba;
+static int split_idat;
 static int decode_10bit;
 
 static int has_key(const struct fmt *f)
@@ -349,7 +361,7 @@ static int matches_key(const struct fmt *f, unsigned x, unsigned y)
 {
    unsigned maxv = (f->depth >= 8) ? 255u : ((1u << f->depth) - 1u);
    unsigned c;
-   if (trns_oor)
+   if (trns_oor || trns_low_mismatch)
       return 0;
    for (c = 0; c < f->channels; c++)
       if (sample_at(x, y, c, maxv) != sample_at(0, 0, c, maxv))
@@ -369,6 +381,8 @@ static int add_trns(struct buf *b, const struct fmt *f)
       key[c * 2 + 0] = (uint8_t)(f->depth == 16 ? v : 0);
       key[c * 2 + 1] = (uint8_t)(f->depth == 16 ? (v ^ 0x5a) : v);
    }
+   if (trns_low_mismatch)
+      key[2 * trns_low_mismatch - 1] ^= 1;
    if (trns_oor) /* depth < 16: one past the largest sample */
    {
       unsigned oor = (f->depth == 8) ? 256u : (1u << f->depth);
@@ -402,8 +416,8 @@ static uint8_t *build_png(const struct fmt *f, unsigned width, unsigned height,
    {
       uint8_t *row = stream + (size_t)y * (pitch + 1);
       pack_row(raw, f, y, width);
-      row[0] = (uint8_t)ftype;
-      filter_row(row + 1, raw, y ? prev : NULL, pitch, bpp, ftype);
+      row[0] = ftype < 0 ? (uint8_t)(3 + ((y / 3) & 1)) : (uint8_t)ftype;
+      filter_row(row + 1, raw, y ? prev : NULL, pitch, bpp, row[0]);
       memcpy(prev, raw, pitch);
    }
    slen = (pitch + 1) * (size_t)height;
@@ -419,6 +433,8 @@ static uint8_t *build_png(const struct fmt *f, unsigned width, unsigned height,
    if (!buf_add(&b, png_sig, sizeof(png_sig)))
       goto done;
    if (!chunk(&b, "IHDR", ihdr, sizeof(ihdr)))
+      goto done;
+   if (test_cms && !chunk(&b, "gAMA", linear_gamma, sizeof(linear_gamma)))
       goto done;
    if (f->color_type == 3)
    {
@@ -439,7 +455,26 @@ static uint8_t *build_png(const struct fmt *f, unsigned width, unsigned height,
       goto done;
    if (!(comp = deflate_all(stream, slen, &clen)))
       goto done;
-   if (!chunk(&b, "IDAT", comp, clen))
+   if (split_idat)
+   {
+      size_t off = 0;
+      while (off < clen)
+      {
+         size_t n = off ? 1021 : 1;
+         if (split_idat == 2 && off)
+         {
+            n = 127;
+            if ((off - 1) % (3 * n) == 0 && !chunk(&b, "IDAT", comp, 0))
+               goto done;
+         }
+         if (n > clen - off)
+            n = clen - off;
+         if (!chunk(&b, "IDAT", comp + off, n))
+            goto done;
+         off += n;
+      }
+   }
+   else if (!chunk(&b, "IDAT", comp, clen))
       goto done;
    if (!chunk(&b, "IEND", NULL, 0))
       goto done;
@@ -494,6 +529,9 @@ static void pack_pass_row(uint8_t *dst, const struct fmt *f,
          unsigned slot = i % per;
          dst[i / per] |= (uint8_t)(v << (8u - f->depth * (slot + 1u)));
       }
+      /* Padding in one pass must never become a later sample. */
+      if (pw % per)
+         dst[n - 1] |= (uint8_t)((1u << (8 - (pw % per) * f->depth)) - 1);
       return;
    }
    for (i = 0; i < pw; i++)
@@ -548,8 +586,8 @@ static uint8_t *build_png_adam7(const struct fmt *f, unsigned width,
       {
          uint8_t *row = stream + slen;
          pack_pass_row(raw, f, pass, sy, pw);
-         row[0] = (uint8_t)ftype;
-         filter_row(row + 1, raw, sy ? prev : NULL, pitch, bpp, ftype);
+         row[0] = ftype < 0 ? (uint8_t)(3 + ((sy / 3) & 1)) : (uint8_t)ftype;
+         filter_row(row + 1, raw, sy ? prev : NULL, pitch, bpp, row[0]);
          memcpy(prev, raw, pitch);
          slen += pitch + 1;
       }
@@ -566,6 +604,8 @@ static uint8_t *build_png_adam7(const struct fmt *f, unsigned width,
    if (!buf_add(&b, png_sig, sizeof(png_sig)))
       goto done;
    if (!chunk(&b, "IHDR", ihdr, sizeof(ihdr)))
+      goto done;
+   if (test_cms && !chunk(&b, "gAMA", linear_gamma, sizeof(linear_gamma)))
       goto done;
    if (f->color_type == 3)
    {
@@ -761,6 +801,47 @@ static uint32_t expect_pixel_mode(const struct fmt *f,
    return v;
 }
 
+/* Packed Adam7 expansion uses the tail of each destination row.
+ * Keep the logical width distinct from a caller's padded stride. */
+static void check_padded_adam7(const uint8_t *png, size_t len,
+      const uint32_t *want, unsigned width, unsigned height)
+{
+   size_t stride = width + 5;
+   uint32_t *dst = (uint32_t*)malloc(stride * height * sizeof(*dst));
+   uint32_t *data = NULL;
+   rpng_t *r = rpng_alloc();
+   unsigned w = 0, h = 0, x, y;
+   int ret;
+   if (!r || !dst || !rpng_set_buf_ptr(r, (void*)png, len) || !rpng_start(r))
+      goto fail;
+   memset(dst, 0xa5, stride * height * sizeof(*dst));
+   while (rpng_iterate_image(r)) { }
+   if (!rpng_set_output(r, dst, stride))
+      goto fail;
+   rpng_set_want_10bit(r, decode_10bit);
+   do
+   {
+      ret = rpng_process_image(r, (void**)&data, len, &w, &h, decode_rgba != 0);
+   } while (ret == IMAGE_PROCESS_NEXT);
+   if (ret != IMAGE_PROCESS_END || data != dst || w != width || h != height)
+      goto fail;
+   for (y = 0; y < h; y++)
+   {
+      if (memcmp(dst + stride * y, want + (size_t)w * y, w * sizeof(*dst)))
+         goto fail;
+      for (x = w; x < stride; x++)
+         if (dst[stride * y + x] != 0xa5a5a5a5u)
+            goto fail;
+   }
+   goto done;
+fail:
+   printf("FAIL padded Adam7 %ux%u\n", width, height);
+   failures++;
+done:
+   free(dst);
+   rpng_free(r);
+}
+
 static void check_image_mode(const struct fmt *f, unsigned width,
       unsigned height, int ftype, int interlaced)
 {
@@ -771,6 +852,21 @@ static void check_image_mode(const struct fmt *f, unsigned width,
    uint32_t *got;
    unsigned dw = 0, dh = 0, x, y;
 
+#if SIZE_MAX <= 0xFFFFFFFFu
+   /* rpng refuses these on a 32-bit host */
+   if (width > 0x4000u || height > 0x4000u)
+   {
+      if (png && (got = decode(png, len, false, &dw, &dh)))
+      {
+         printf("FAIL %-8s w=%-5u h=%u: decoded on a 32-bit host\n",
+               f->name, width, height);
+         failures++;
+         free(got);
+      }
+      free(png);
+      return;
+   }
+#endif
    if (!png)
    {
       printf("FAIL %-8s w=%-5u f=%d i=%d: could not build test image\n",
@@ -802,6 +898,10 @@ static void check_image_mode(const struct fmt *f, unsigned width,
          if (has_key(f) && matches_key(f, x, y))
             want &= (decode_10bit && f->depth == 16 && f->color_type == 2)
                ? 0x3fffffffu : 0x00ffffffu;
+         else if (test_cms && decode_10bit && f->depth == 16 && f->color_type == 2)
+            image_cms_row_2101010(test_cms, &want, 1);
+         else if (test_cms)
+            image_cms_row(test_cms, &want, 1, decode_rgba != 0);
          if (want != have)
          {
             printf("FAIL %-8s w=%-5u f=%d: pixel (%u,%u) want %08x got %08x\n",
@@ -823,6 +923,8 @@ static void check_image_mode(const struct fmt *f, unsigned width,
       }
       free(streamed);
    }
+   if (interlaced)
+      check_padded_adam7(png, len, got, width, height);
    check_rows(png, len, got, width, height, interlaced,
          decode_10bit && f->depth == 16, f->name, ftype);
    free(png); free(got);
@@ -903,11 +1005,169 @@ int main(void)
       printf("%u interlaced combinations checked\n", n);
    }
 
-   /* Adam7 streams past a slice beyond their largest pass: the decode
-    * then holds one pass at a time, sliding what the inflate made past
-    * each one down before the next.  Every pass's data has to come out
-    * right after the slides, the last pass's partly slid-in start
-    * included. */
+   /* Every packed-byte remainder and each merge boundary, including
+    * a final even sample with no corresponding odd sample. */
+   for (fi = 0; fi < nfmt; fi++)
+      if (formats[fi].depth < 8)
+         for (wi = 1; wi <= 65; wi++)
+            check_image_mode(&formats[fi], wi, 17, -1, 1);
+   decode_10bit = 1;
+   check_image_mode(&formats[6], 701, 301, 3, 1);
+   decode_10bit = 0;
+
+   /* Even the first two passes wrap at this size. */
+   check_image_mode(&formats[14], 1025, 1057, 4, 1);
+   /* Wide lines on both sides of the three-row history limit. */
+   check_image_mode(&formats[14], 2305, 37, 3, 1);
+   check_image_mode(&formats[14], 4097, 35, 4, 1);
+
+   /* Split the zlib header before the first pixel. Exercise partial
+    * input, multiple wraps and a final short fill with every filter. */
+   decode_rgba = split_idat = 1;
+   check_image_mode(&formats[13], 513, 1027, 3, 1);
+   /* Draining the last pixel must not signal END before IEND.
+    * Truncate within IEND and the preceding IDAT CRC. */
+   {
+      size_t len, cut;
+      unsigned w, h;
+      uint8_t *png = build_png(&formats[5], 71, 37, 0, &len);
+      if (!png)
+         return 1;
+      for (cut = 1; cut <= 16; cut++)
+      {
+         uint32_t *pixels = decode(png, len - cut, true, &w, &h);
+         if (pixels)
+         {
+            printf("FAIL streaming accepted PNG missing %u bytes\n",
+                  (unsigned)cut);
+            failures++;
+            free(pixels);
+         }
+      }
+      free(png);
+   }
+   /* Direct callback pairs overwrite the previous predictor with
+    * their second row. Include a single pixel and changes in parity. */
+   for (wi = 1; wi <= 17; wi++)
+   {
+      check_image_mode(&formats[13], wi, 67, -1, 0);
+      check_image_mode(&formats[13], wi, 66, 4, 0);
+   }
+   /* One-fill grayscale rings share the output. Exercise the final
+    * predictor and paired rows with fragmented input near the limit. */
+   for (fi = 0; fi <= 4; fi++)
+      for (ft = 0; ft < 5; ft++)
+         check_image_mode(&formats[fi], 701, 89, ft, 0);
+   for (wi = 1; wi <= 33; wi++)
+   {
+      check_image_mode(&formats[3], wi, 2, 2, 0);
+      check_image_mode(&formats[4], wi, 2, 2, 0);
+   }
+   /* Solid, repeating-pair and mixed packed indices in the same row.
+    * Exercise each vector remainder and partially filled final byte. */
+   for (fi = 0; fi < 3; fi++) /* gray1..4 and plt1..4 */
+   {
+      palette_runs = 1;
+      for (wi = 96; wi < 112; wi++)
+      {
+         check_image_mode(&formats[fi], wi, 17, 0, 0);
+         check_image_mode(&formats[fi + 7], wi, 17, 0, 0);
+      }
+      palette_runs = 0;
+      for (ft = 0; ft < 5; ft++)
+      {
+         check_image_mode(&formats[fi], 701, 301, ft, 0);
+         check_image_mode(&formats[fi + 7], 701, 301, ft, 0);
+      }
+   }
+   /* Exercise gray and gray-alpha Sub and Up with every vector remainder. */
+   for (ft = 1; ft <= 2; ft++)
+   {
+      for (wi = 16; wi < 32; wi++)
+      {
+         check_image_mode(&formats[3], wi, 9, ft, 0);
+         check_image_mode(&formats[4], wi, 9, ft, 0);
+         check_image_mode(&formats[11], wi, 9, ft, 0);
+         check_image_mode(&formats[12], wi, 9, ft, 0);
+      }
+      check_image_mode(&formats[3], 701, 301, ft, 0);
+      check_image_mode(&formats[4], 701, 301, ft, 0);
+      check_image_mode(&formats[11], 701, 301, ft, 0);
+      check_image_mode(&formats[12], 701, 301, ft, 0);
+   }
+   /* The second Average row supplies the predictor across pairs. */
+   for (wi = 2; wi <= 7; wi++)
+      check_image_mode(&formats[6], wi, 9, 3, 0);
+   check_image_mode(&formats[6], 701, 301, 3, 0);
+   check_image_mode(&formats[5], 2, 9, 3, 0);
+   check_image_mode(&formats[5], 701, 301, 3, 0);
+   /* Exercise complete Sub blocks and every possible trailing pixel count. */
+   for (wi = 0; wi < 16; wi++)
+   {
+      check_image_mode(&formats[5], 32 + wi, 9, 1, 0);
+      check_image_mode(&formats[6], 32 + wi, 9, 1, 0);
+   }
+   check_image_mode(&formats[5], 701, 301, 2, 0);
+   check_image_mode(&formats[6], 701, 301, 2, 0);
+   for (ft = 0; ft < 5; ft++)
+   {
+      check_image_mode(&formats[13], 701, 301, ft, 0);
+      check_image_mode(&formats[13], 256, 256, ft, 0);
+      check_image_mode(&formats[13], 16385, 5, ft, 0);
+   }
+   /* Alternate runs of Average and Paeth across odd-sized ring fills. */
+   check_image_mode(&formats[13], 733, 301, -1, 0);
+   check_image_mode(&formats[13], 113, 119, -1, 0);
+   decode_rgba = 0;
+   check_image_mode(&formats[5], 701, 301, 2, 0);
+   check_image_mode(&formats[6], 701, 301, 2, 0);
+   /* The longest eligible in-place line, then a line one byte too
+    * long. Cross several wraps with both paired and unpaired rows. */
+   check_image_mode(&formats[3], 16383, 35, -1, 0);
+   check_image_mode(&formats[3], 16384, 35, -1, 0);
+   check_image_mode(&formats[10], 1023, 399, 0, 0);
+   check_image_mode(&formats[6], 733, 301, -1, 0);
+   /* In-place RGB rows hold their predecessor across ring wraps. */
+   for (ft = 3; ft <= 4; ft++)
+   {
+      check_image_mode(&formats[5], 701, 301, ft, 0);
+      check_image_mode(&formats[6], 701, 301, ft, 0);
+      check_image_mode(&formats[13], 701, 301, ft, 0);
+      check_image_mode(&formats[14], 16385, 5, ft, 0);
+   }
+   check_image_mode(&formats[5], 733, 301, 1, 0);
+   check_image_mode(&formats[6], 733, 301, 1, 0);
+   /* Empty chunks interrupt runs of equal-sized payloads. Cross
+    * both the inline descriptor limit and the first heap capacity. */
+   split_idat = 2;
+   check_image_mode(&formats[13], 701, 301, 0, 0);
+   split_idat = 0;
+
+   /* Height one has no odd row to borrow. Cross the 64-pixel
+    * conversion block and end on a partially filled packed byte. */
+   for (fi = 0; fi < sizeof(formats) / sizeof(formats[0]); fi++)
+      check_image_mode(&formats[fi], 523, 1, 1, 1);
+
+   /* Alternate single and paired callback flushes with narrow even
+    * samples, full pixels and an unpaired final even row. */
+   for (fi = 0; fi < sizeof(formats) / sizeof(formats[0]); fi++)
+   {
+      check_image_mode(&formats[fi], 137, 67, -1, 0);
+      check_image_mode(&formats[fi], 137, 67, -1, 1);
+      /* A single odd row, then a pair with and without a final
+       * even row. Narrow samples reuse the delivered odd slots. */
+      check_image_mode(&formats[fi], 31, 2, 4, 1);
+      check_image_mode(&formats[fi], 31, 6, 4, 1);
+      check_image_mode(&formats[fi], 31, 7, 4, 1);
+   }
+
+   /* At 256 RGBA8 pixels the ring holds 128 full-width lines.
+    * Adam7 filter tags push height 128 just beyond that capacity. */
+   check_image_mode(&formats[13], 256, 127, 4, 1);
+   check_image_mode(&formats[13], 256, 128, 4, 1);
+
+   /* Adam7 reuses the buffer from its base at each pass boundary.
+    * Cover exact fills, empty passes and a streaming seventh pass. */
    {
       static const unsigned big_fmts[] = { 5, 13 }; /* rgb8, rgba8 */
       unsigned i, n = 0;
@@ -918,6 +1178,24 @@ int main(void)
             check_image_mode(&formats[big_fmts[i]],  701, 300, ft, 1);
             n += 2;
          }
+      /* Direct RGBA8 keeps pass seven's raw history across input
+       * fragments, output extensions and a wrap on an odd width. */
+      decode_rgba = 1;
+      /* Alternate single and paired callback writes as the odd rows
+       * reuse already delivered even rows. Cover both final parities. */
+      check_image_mode(&formats[13], 137, 66, -1, 1);
+      check_image_mode(&formats[13], 137, 67, -1, 1);
+      n += 2;
+      for (ft = 0; ft < 5; ft++)
+      {
+         check_image_mode(&formats[13], 701, 301, ft, 1);
+         n++;
+      }
+      decode_rgba = 0;
+      check_image_mode(&formats[14], 1, 32769, 4, 1);
+      check_image_mode(&formats[13], 65537, 1, 1, 1);
+      check_image_mode(&formats[4], 701, 301, 3, 1);
+      n += 3;
       printf("%u large interlaced images checked\n", n);
    }
 
@@ -957,6 +1235,59 @@ int main(void)
                n += 2;
             }
       trns_oor = 0;
+      /* Gray16 must compare both bytes, even though only the high
+       * byte is displayed. Include scalar and vector-sized rows. */
+      trns_low_mismatch = 1;
+      for (wi = 1; wi <= 17; wi++)
+      {
+         check_image_mode(&formats[4], wi, 9, 0, 0);
+         check_image_mode(&formats[4], wi, 9, 2, 1);
+         n += 2;
+      }
+      /* Flip one discarded bit in each RGB16 channel in turn.
+       * Include exact matches in all three output layouts. */
+      for (trns_low_mismatch = 0; trns_low_mismatch <= 3; trns_low_mismatch++)
+         for (wi = 3; wi <= 9; wi++)
+         {
+            decode_rgba = 0;
+            check_image_mode(&formats[6], wi, 9, 0, 0);
+            decode_rgba = 1;
+            check_image_mode(&formats[6], wi, 9, 1, 1);
+            decode_rgba = 0;
+            decode_10bit = 1;
+            check_image_mode(&formats[6], wi, 9, 2, 0);
+            decode_10bit = 0;
+            n += 3;
+         }
+      trns_low_mismatch = 0;
+      /* The transparent sample retains its original RGB. All other
+       * samples follow the same transform as a full output row. */
+      {
+         struct image_cms_space sp;
+         image_cms_space_srgb(&sp);
+         image_cms_space_set_gamma(&sp, 1.0);
+         test_cms = image_cms_new(&sp, IMAGE_CMS_10BIT);
+         if (!test_cms)
+            return 1;
+         for (fi = 0; fi < 7; fi++)
+         {
+            check_image_mode(&formats[fi], 47, 17, 1, 0);
+            check_image_mode(&formats[fi], 47, 17, 2, 1);
+            n += 2;
+         }
+         for (decode_rgba = 0; decode_rgba < 2; decode_rgba++)
+            for (fi = 0; fi < nfmt; fi++)
+            {
+               check_image_mode(&formats[fi], 1, 17, 4, 1);
+               check_image_mode(&formats[fi], 79, 19, 3, 1);
+            }
+         decode_rgba = 0;
+         decode_10bit = 1;
+         check_image_mode(&formats[6], 79, 19, 3, 1);
+         decode_10bit = 0;
+         image_cms_free(test_cms);
+         test_cms = NULL;
+      }
       trns_key = 0;
       printf("%u colour-key combinations checked\n", n);
    }

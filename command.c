@@ -25,6 +25,9 @@
 #ifdef HAVE_NETWORKING
 #include <net/net_compat.h>
 #include <net/net_socket.h>
+#elif defined(HAVE_STDIN_CMD) && !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 #include <lists/dir_list.h>
 #include <retro_dirent.h>
@@ -556,6 +559,11 @@ command_t* command_stdin_new(void)
 #ifdef HAVE_NETWORKING
    if (!socket_nonblock(STDIN_FILENO))
       return NULL;
+#elif defined(F_GETFL) && defined(O_NONBLOCK)
+   /* Or the next poll stops everything until there is a line */
+   int flags = fcntl(STDIN_FILENO, F_GETFL);
+   if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0)
+      return NULL;
 #endif
 #endif
 
@@ -992,7 +1000,7 @@ static bool command_screenshot(command_t *cmd)
    if (!take_screenshot_notify(settings->paths.directory_screenshot,
             runloop_st->runtime_content_path_basename, false,
             video_driver_cached_frame_is_hw_render(), false, true,
-            command_screenshot_done, d))
+            cmd->reply_image_to && cmd->reply_dest, command_screenshot_done, d))
    {
       free(d);
       return false;
@@ -1450,7 +1458,10 @@ static char *command_menu_answer(bool has_from, unsigned from,
    size_t             i;
    size_t             first;
    char              *out;
-   menu_entry_t      *entry;
+   struct menu_row_view view;
+   struct menu_row_view *entry = &view;
+   char row_title[MENU_LABEL_MAX_LENGTH];
+   char row_path[NAME_MAX_LENGTH], row_value[NAME_MAX_LENGTH];
 
    if (!(out = (char*)malloc(size)))
       return NULL;
@@ -1458,11 +1469,6 @@ static char *command_menu_answer(bool has_from, unsigned from,
    {
       *out_len = strlcpy(out, "CLOSED\n", size);
       return out;
-   }
-   if (!(entry = (menu_entry_t*)malloc(sizeof(*entry))))
-   {
-      free(out);
-      return NULL;
    }
    {
       menu_rows_t *stack = MENU_LIST_GET(list, 0);
@@ -1513,13 +1519,14 @@ static char *command_menu_answer(bool has_from, unsigned from,
       char       *value;
       const char *shown;
       MENU_ENTRY_INITIALIZE((*entry));
+      entry->rich_label = row_title;
+      entry->path_buffer = row_path;
+      entry->value_buffer = row_value;
       entry->flags |= MENU_ENTRY_FLAG_PATH_ENABLED
-                    | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
                     | MENU_ENTRY_FLAG_VALUE_ENABLED;
       menu_entry_get(entry, 0, i, NULL, true);
-      label = *entry->rich_label ? entry->rich_label : entry->path;
-      value = entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD
-         ? entry->password_value : entry->value;
+      label = *row_title ? row_title : row_path;
+      value = row_value;
       command_menu_clean(label);
       command_menu_clean(value);
       /* a choice in a list of them has no value, only whether it is the
@@ -1534,7 +1541,6 @@ static char *command_menu_answer(bool has_from, unsigned from,
    if (i < count)
       _len += (size_t)snprintf(out + _len, size - _len, "MORE %u\n",
             (unsigned)i);
-   free(entry);
    *out_len = _len;
    return out;
 }
@@ -2009,27 +2015,14 @@ static bool command_network_host_like(const char *s)
       && !string_is_equal(s, "checkpoint");
 }
 
-bool command_network_send(const char *cmd_)
+/* @buf is cut up in place */
+static bool command_network_send_buf(char *buf)
 {
-   char buf[4096];
    char *ptr;
    const char *cmd      = NULL;
    const char *host     = NULL;
    const char *port_str = NULL;
    uint16_t port        = DEFAULT_NETWORK_CMD_PORT;
-   size_t len;
-
-   if (!cmd_ || !*cmd_)
-      return false;
-
-   len = strlen(cmd_);
-   if (len >= sizeof(buf))
-      return false;
-
-   if (!network_init())
-      return false;
-
-   memcpy(buf, cmd_, len + 1);
 
    /* ";host;port" ends it, the two read from the end and only where they
     * can be no STEPS step: a list separates its steps with ";" too */
@@ -2079,6 +2072,22 @@ bool command_network_send(const char *cmd_)
       return false;
 
    return udp_send_packet(host, port, cmd);
+}
+
+bool command_network_send(const char *cmd_)
+{
+   char *buf;
+   bool sent;
+
+   if (!cmd_ || !*cmd_ || strlen(cmd_) >= 4096)
+      return false;
+
+   if (!network_init() || !(buf = strdup(cmd_)))
+      return false;
+
+   sent = command_network_send_buf(buf);
+   free(buf);
+   return sent;
 }
 #endif
 
@@ -4037,7 +4046,7 @@ static void command_run_frames_end(const char *how)
    char   last[48];
    size_t _len;
    /* a queue run dry pauses, with nothing to tell */
-   if (command_run_frames_st.queued && string_is_equal(how, "DONE"))
+   if (command_run_frames_st.queued && !strcmp(how, "DONE"))
    {
       command_run_frames_finish();
       command_run_frames_st.dry_since = cpu_features_get_time_usec();
@@ -4051,7 +4060,7 @@ static void command_run_frames_end(const char *how)
       size_t n = (size_t)snprintf(command_run_frames_st.prev,
             sizeof(command_run_frames_st.prev), "PREVIOUS %s %u", how,
             command_run_frames_st.ran);
-      if (string_is_equal(how, "STOPPED") && n < sizeof(command_run_frames_st.prev))
+      if (!strcmp(how, "STOPPED") && n < sizeof(command_run_frames_st.prev))
          n += (size_t)snprintf(command_run_frames_st.prev + n,
                sizeof(command_run_frames_st.prev) - n, " STOP %u",
                command_run_frames_st.stopped);
@@ -4077,7 +4086,7 @@ static void command_run_frames_end(const char *how)
          /* which stop held, where one did, then the step it ended on,
           * from 1: the last when all ran */
          _len = 0;
-         if (string_is_equal(how, "STOPPED"))
+         if (!strcmp(how, "STOPPED"))
             _len = (size_t)snprintf(last, sizeof(last), "STOP %u\n",
                   command_run_frames_st.stopped);
          snprintf(last + _len, sizeof(last) - _len, "STEP %u\n",
@@ -5062,33 +5071,23 @@ static void command_steps_report(command_t *cmd, long idle,
    cmd->replier(cmd, out, _len);
 }
 
-/* STEPS <step>[; <step>...][|on]
- *
- * Runs a stretch of play as one request: "run <frames>", "press
- * <player> <controls> <frames>" and "until <condition>", in order, then
- * answers with how it ended and what WATCH watches. A "stop
- * <condition>" entry ends the list after any frame where it holds, so a
- * death does not play out the rest; "stop becomes <condition>" only
- * after one where it starts to, so one already true does not end the
- * list at its first frame. "checkpoint" keeps the state
- * STATE rollback returns to. The whole list runs no longer than a wait
- * does; past that it answers WAITING and the step it was on, and the
- * next request carries on from there.
- *
- * With on, it answers at once and the steps go behind those still
- * queued, so the content plays on while the next stretch is planned,
- * and pauses once they have all run. A stop or a failure since the last
- * queued STEPS is answered instead, and its steps are dropped; with no
- * steps it only asks. */
-bool command_steps(command_t *cmd, const char *arg)
+struct command_steps_work
 {
-   char                list[1024];
-   char                why[160];
    /* the stops go ahead of the steps, in the slots left before them,
     * and a queued list's marker ahead of those */
    struct command_step steps[1 + COMMAND_STOPS_MAX + COMMAND_STEPS_MAX];
-   struct command_step *first = steps + 1 + COMMAND_STOPS_MAX;
    struct command_cond stops[COMMAND_STOPS_MAX];
+   char                list[1024];
+};
+
+/* command_steps() with room to work in, zeroed */
+static bool command_steps_parse(command_t *cmd, const char *arg,
+      struct command_steps_work *work)
+{
+   char                why[160];
+   char                *list  = work->list;
+   struct command_cond *stops = work->stops;
+   struct command_step *first = work->steps + 1 + COMMAND_STOPS_MAX;
    unsigned            ids[ARRAY_SIZE(command_input_names)];
    unsigned            count    = 0;
    unsigned            frames   = 0;
@@ -5102,10 +5101,10 @@ bool command_steps(command_t *cmd, const char *arg)
    char               *next;
    char               *bar;
 
-   if (!arg || strlcpy(list, arg, sizeof(list)) >= sizeof(list))
+   if (!arg || strlcpy(list, arg, sizeof(work->list)) >= sizeof(work->list))
    {
       command_reply_error(cmd, "STEPS", "steps separated by \";\", in at "
-            "most %u characters", (unsigned)sizeof(list) - 1);
+            "most %u characters", (unsigned)sizeof(work->list) - 1);
       return false;
    }
    if ((bar = strrchr(list, '|')))
@@ -5122,8 +5121,6 @@ bool command_steps(command_t *cmd, const char *arg)
          return false;
       }
    }
-   memset(steps, 0, sizeof(steps));
-   memset(stops, 0, sizeof(stops));
    budget = command_frames_default();
    for (entry = list; entry; entry = next)
    {
@@ -5339,6 +5336,39 @@ bool command_steps(command_t *cmd, const char *arg)
       command_run_frames_queue(first - nstops - 1, 1 + nstops + count);
    command_steps_report(cmd, idle, count);
    return true;
+}
+
+/* STEPS <step>[; <step>...][|on]
+ *
+ * Runs a stretch of play as one request: "run <frames>", "press
+ * <player> <controls> <frames>" and "until <condition>", in order, then
+ * answers with how it ended and what WATCH watches. A "stop
+ * <condition>" entry ends the list after any frame where it holds, so a
+ * death does not play out the rest; "stop becomes <condition>" only
+ * after one where it starts to, so one already true does not end the
+ * list at its first frame. "checkpoint" keeps the state
+ * STATE rollback returns to. The whole list runs no longer than a wait
+ * does; past that it answers WAITING and the step it was on, and the
+ * next request carries on from there.
+ *
+ * With on, it answers at once and the steps go behind those still
+ * queued, so the content plays on while the next stretch is planned,
+ * and pauses once they have all run. A stop or a failure since the last
+ * queued STEPS is answered instead, and its steps are dropped; with no
+ * steps it only asks. */
+bool command_steps(command_t *cmd, const char *arg)
+{
+   bool ret;
+   struct command_steps_work *work = (struct command_steps_work*)
+      calloc(1, sizeof(*work));
+   if (!work)
+   {
+      command_reply_error(cmd, "STEPS", "out of memory");
+      return false;
+   }
+   ret = command_steps_parse(cmd, arg, work);
+   free(work);
+   return ret;
 }
 
 /* GET_INPUT [player]

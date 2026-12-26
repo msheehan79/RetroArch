@@ -139,6 +139,7 @@ jobs:
             rslc_ext_test
             rslc_ext_build_test
             rslc_plane_test
+            rslc_air_test
             s16_to_float_test
             float_to_s16_test
             float_to_s32_test
@@ -149,6 +150,7 @@ jobs:
             snprintf
             unbase64_test
             crc32_test
+            endianness_test
             # SHA-1/SHA-256 instructions against the scalar rounds; the
             # cross lanes below run the ARM ones.
             sha_hw_test
@@ -395,12 +397,14 @@ jobs:
             net_upnp_test
             net_mdns_test
             # net_http: a 3xx handed back unfollowed, a DELETE body's
-            # Content-Length, the caller's Accept-Encoding/User-Agent.
+            # Content-Length, the caller's Accept-Encoding/User-Agent, an
+            # address of the caller's, the kept head, HTTP/1.0, a cancel.
             net_http_options_test
             # socket_poll past FD_SETSIZE sockets.
             socket_poll_test
             # Half floats both ways, against F16C.
             float16_test
+            matrix_4x4_test
             # TrueType and CID-keyed CFF glyphs, metrics and kerning.
             rtt_test
             rjson_test
@@ -578,6 +582,8 @@ jobs:
             seh_test
             # The link bus alone, one check per rule.
             link_bus_test
+            # The link between machines: consoles in processes of their own.
+            link_net_test
             # The link scheduler: consoles on libco cothreads over the bus.
             link_sched_test
             # Its cothreads' guarded stacks: a fault below one kills a child.
@@ -2169,7 +2175,7 @@ jobs:
     name: task_queue samples under mingw-w64 + Wine
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: build-essential gcc-mingw-w64-x86-64 libz-mingw-w64-dev wine wine64
+      APT_PKGS: build-essential ffmpeg gcc-mingw-w64-x86-64 libz-mingw-w64-dev wine wine64
     timeout-minutes: 15
 
     steps:
@@ -2346,7 +2352,7 @@ jobs:
         run: |
           set -eu
           . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
-          for d in rslc rslc_build rslc_ext; do
+          for d in rslc rslc_build rslc_ext rslc_air; do
             ( cd "$d" && make clean && make CC=x86_64-w64-mingw32-gcc all && timeout 120 wine "./${d}_test.exe" && make clean )
           done
           ( cd rslc_ext && make CC=x86_64-w64-mingw32-gcc rslc_plane_test && timeout 120 wine ./rslc_plane_test.exe && make clean )

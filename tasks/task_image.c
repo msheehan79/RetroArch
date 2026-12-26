@@ -38,7 +38,8 @@ enum image_flags_enum
    IMAGE_FLAG_IS_FINISHED                = (1 << 0),
    /* The caller takes half floats (TASK_IMAGE_LOAD_HDR): an HDR video
     * still is asked for them where the driver offers FP16. */
-   IMAGE_FLAG_WANT_HDR                   = (1 << 1)
+   IMAGE_FLAG_WANT_HDR                   = (1 << 1),
+   IMAGE_FLAG_INLINE_RESULT              = (1 << 2)
 };
 
 struct nbio_image_handle
@@ -60,6 +61,14 @@ struct task_image_state
 {
    nbio_handle_t nbio;
    struct nbio_image_handle image;
+};
+
+/* Only callbacks opting into borrowed images use this larger state.
+ * The queue runs cleanup after the callback has moved any pixels. */
+struct task_image_inline
+{
+   struct task_image_state state;
+   struct texture_image result;
 };
 
 /* Decode-time window, shared by every image task in a tick.
@@ -128,6 +137,8 @@ static void task_image_cleanup(nbio_handle_t *nbio)
 
    if (image)
    {
+      if (image->flags & IMAGE_FLAG_INLINE_RESULT)
+         image_texture_free(&((struct task_image_inline*)nbio)->result);
       image_loader_free(image->loader);
       image->loader = NULL;
       if (image->art)
@@ -214,7 +225,15 @@ static int task_image_thumbnail_setup(nbio_handle_t *nbio, bool partial)
          (image->flags & IMAGE_FLAG_WANT_HDR) ? GFX_SURFACE_REQ_HDR : 0);
 
    req.jpeg_thumbnail = true;
-   if (!(image->loader = image_loader_new(image->type, &req)))
+   /* Thumbnail tasks keep the loader after the result descriptor.
+    * Initialise only here so the channel order reflects any reinit. */
+   if (image->flags & IMAGE_FLAG_INLINE_RESULT)
+      image->loader = image_loader_init_inplace(
+            (struct task_image_inline*)nbio + 1, image_loader_size(),
+            image->type, &req);
+   else
+      image->loader = image_loader_new(image->type, &req);
+   if (!image->loader)
       return -1;
    /* Headed for image_texture_scale's cap: where the decoder can, the
     * rows go straight to that size and the full-size image is never
@@ -349,7 +368,10 @@ bool task_image_load_handler(retro_task_t *task)
          && (image && (image->flags & IMAGE_FLAG_IS_FINISHED))
          && ((!((flg & RETRO_TASK_FLG_CANCELLED) > 0))))
    {
-      struct texture_image *img = (struct texture_image*)malloc(sizeof(struct texture_image));
+      bool borrowed = (image->flags & IMAGE_FLAG_INLINE_RESULT) != 0;
+      struct texture_image *img = borrowed
+            ? &((struct task_image_inline*)nbio)->result
+            : (struct texture_image*)malloc(sizeof(*img));
 
       if (img)
       {
@@ -358,7 +380,8 @@ bool task_image_load_handler(retro_task_t *task)
                   image->upscale_threshold, image->downscale_cap);
          else
          {
-            free(img);
+            if (!borrowed)
+               free(img);
             img = NULL;
          }
       }
@@ -465,6 +488,7 @@ typedef struct
    uint64_t tag;
    task_image_set_cb_t cb;
    image_texture_request_t req;
+   struct texture_image *images; /* optional inline results after items */
    unsigned n;
    unsigned upscale_threshold;
    unsigned downscale_cap;
@@ -541,7 +565,8 @@ static void task_image_set_one(unsigned i, void *ud)
       ptr = data_transfer_ptr(dt, &len);
    }
    if (     (artwork || data_transfer_complete(dt)) && ptr && len
-         && (item->data.img = (struct texture_image*)malloc(sizeof(*item->data.img))))
+         && (item->data.img = set->images ? &set->images[i]
+            : (struct texture_image*)malloc(sizeof(*item->data.img))))
    {
       if (image_texture_load_buffer_sink_probe(dt, &kept, item->data.img,
                type, ptr, len, &set->req, task_image_set_cancelled,
@@ -551,7 +576,8 @@ static void task_image_set_one(unsigned i, void *ud)
                set->upscale_threshold, set->downscale_cap);
       else
       {
-         free(item->data.img);
+         if (!set->images)
+            free(item->data.img);
          item->data.img = NULL;
       }
    }
@@ -599,11 +625,15 @@ static void task_image_set_done(retro_task_t *task, void *task_data,
    {
       task_image_set_item_t *item = task_image_set_items(set) + i;
       if (set->flags & IMAGE_FLAG_IS_FINISHED)
+      {
          set->cb(item->data.img, item->png_probe, item->ud);
+         if (set->images && item->data.img)
+            image_texture_free(item->data.img);
+      }
       else
          set->cb(NULL, 0, item->ud);
    }
-   /* Every image now belongs to its callback. Cleanup only needs
+   /* All results have been delivered or released. Cleanup only needs
     * to walk the items when retirement skipped delivery. */
    set->n = 0;
 }
@@ -618,7 +648,8 @@ static void task_image_set_release_images(task_image_set_t *set)
       if (item->data.img)
       {
          image_texture_free(item->data.img);
-         free(item->data.img);
+         if (!set->images)
+            free(item->data.img);
       }
    }
 }
@@ -638,6 +669,9 @@ bool task_push_image_load_set(const char *const *paths,
    retro_task_t *t;
    unsigned i;
    size_t count = n;
+   bool inline_images = (load_flags & TASK_IMAGE_LOAD_BORROW_IMAGES) != 0;
+   size_t stride = sizeof(task_image_set_item_t)
+         + (inline_images ? sizeof(struct texture_image) : 0);
    size_t bytes;
    char *dst = NULL;
    bool borrow = (load_flags & TASK_IMAGE_LOAD_BORROW_PATHS) != 0;
@@ -645,9 +679,9 @@ bool task_push_image_load_set(const char *const *paths,
    /* Owned strings follow the items and share their lifetime. Borrowed
     * strings need neither a sizing pass nor storage in the set. */
    if (!paths || !n || !cb
-         || count > ((size_t)-1 - sizeof(*set)) / sizeof(task_image_set_item_t))
+         || count > ((size_t)-1 - sizeof(*set)) / stride)
       return false;
-   bytes = sizeof(*set) + count * sizeof(task_image_set_item_t);
+   bytes = sizeof(*set) + count * stride;
    if (!borrow)
       for (i = 0; i < n; i++)
       {
@@ -660,8 +694,10 @@ bool task_push_image_load_set(const char *const *paths,
       return false;
    set = (task_image_set_t*)t->state;
    set->n = n;
+   set->images = inline_images
+         ? (struct texture_image*)(task_image_set_items(set) + count) : NULL;
    if (!borrow)
-      dst = (char*)(task_image_set_items(set) + count);
+      dst = (char*)task_image_set_items(set) + count * stride;
    for (i = 0; i < n; i++)
    {
       task_image_set_item_t *item = task_image_set_items(set) + i;
@@ -682,6 +718,11 @@ bool task_push_image_load_set(const char *const *paths,
    set->downscale_cap     = downscale_cap;
    set->flags             = (load_flags & TASK_IMAGE_LOAD_HDR)
       ? IMAGE_FLAG_WANT_HDR : 0;
+   if (load_flags & TASK_IMAGE_LOAD_HDR)
+   {
+      gfx_surface_requirements_t want;
+      gfx_surface_query_requirements(0, &want);
+   }
    t->handler  = task_image_set_handler;
    t->cleanup  = task_image_set_cleanup;
    t->callback = task_image_set_done;
@@ -719,7 +760,11 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
    struct nbio_image_handle   *image = NULL;
    retro_task_t                   *t;
    struct task_image_state *state;
-   size_t state_size = sizeof(*state) + (artwork ? sizeof(task_image_art_t) : 0);
+   bool borrowed = (load_flags & TASK_IMAGE_LOAD_BORROW_IMAGES) != 0;
+   size_t base_size = borrowed
+         ? sizeof(struct task_image_inline) + image_loader_size()
+         : sizeof(*state);
+   size_t state_size = base_size + (artwork ? sizeof(task_image_art_t) : 0);
    size_t path_size = 0;
 
    /* Unsupported audio has no artwork loader; do not read its audio payload just
@@ -758,7 +803,7 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
 
    image->type                       = type;
    image->loader                     = NULL;
-   image->art = artwork ? (task_image_art_t*)(state + 1) : NULL;
+   image->art = artwork ? (task_image_art_t*)((char*)state + base_size) : NULL;
    if (image->art)
       memset(image->art, 0, sizeof(*image->art));
    image->frame_duration             = 0;
@@ -768,7 +813,20 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
    image->flags                      = (load_flags & TASK_IMAGE_LOAD_HDR)
       ? IMAGE_FLAG_WANT_HDR : 0;
 
+   if (borrowed)
+   {
+      struct task_image_inline *in = (struct task_image_inline*)state;
+      memset(&in->result, 0, sizeof(in->result));
+      image->flags |= IMAGE_FLAG_INLINE_RESULT;
+   }
    image->supports_rgba              = supports_rgba;
+   /* HDR can have been switched since the last look: the decode reads
+    * what this leaves. */
+   if (load_flags & TASK_IMAGE_LOAD_HDR)
+   {
+      gfx_surface_requirements_t want;
+      gfx_surface_query_requirements(0, &want);
+   }
 
    switch (image->type)
    {

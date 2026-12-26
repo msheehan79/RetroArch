@@ -50,6 +50,12 @@ struct retro_hw_render_callback *video_driver_get_hw_context(void)
 
 void video_driver_cached_frame_retire(void)     { retires++; }
 
+static uint32_t disp_flags;
+void video_driver_modify_disp_flags(uint32_t set, uint32_t clear)
+{
+   disp_flags = (disp_flags | set) & ~clear;
+}
+
 /* d3d9_present times itself on the perf counter, told in microseconds
  * at its rate: QPC here, as the real one is where there is no rdtsc */
 retro_time_t cpu_features_get_time_usec(void)
@@ -554,8 +560,8 @@ static void lifetime_run(HWND w, bool ex)
                   &core_texture, NULL)), "core default-pool texture created");
       if (!core_texture)
          break;
-      d3d9_hlsl_hw_set_texture(&d3d, core_texture);
-      d3d9_hlsl_hw_set_texture(&d3d, core_texture);
+      d3d9_hw_set_texture(&d3d, core_texture);
+      d3d9_hw_set_texture(&d3d, core_texture);
       CHECK(d3d.hw.tex_dims == VIDEO_SCALE_PACK(64, 32),
             "repeated texture handoff retains dimensions");
       CHECK(SUCCEEDED(IDirect3DDevice9_CreateTexture(d3d.dev, 32, 16, 1,
@@ -563,17 +569,17 @@ static void lifetime_run(HWND w, bool ex)
                   &replacement, NULL)), "replacement texture created");
       if (!replacement)
          break;
-      d3d9_hlsl_hw_set_texture(&d3d, replacement);
+      d3d9_hw_set_texture(&d3d, replacement);
       IDirect3DTexture9_Release(replacement);
       replacement = NULL;
       CHECK(d3d.hw.tex_dims == VIDEO_SCALE_PACK(32, 16)
             && SUCCEEDED(IDirect3DTexture9_GetLevelDesc(d3d.hw.tex, 0, &desc))
             && desc.Width == 32 && desc.Height == 16,
             "frontend owns replacement after core releases it");
-      if (d3d9_hlsl_hw_reset_costs(&d3d))
+      if (d3d9_hw_reset_costs(&d3d))
       {
-         d3d9_hlsl_hw_context_destroy(&d3d);
-         d3d9_hlsl_hw_context_destroy(&d3d);
+         d3d9_hw_context_destroy(&d3d);
+         d3d9_hw_context_destroy(&d3d);
          CHECK(destroys == i + 1 && !d3d.hw.tex && !core_texture,
                "plain D3D9 reset releases both owners once");
       }
@@ -583,17 +589,17 @@ static void lifetime_run(HWND w, bool ex)
          CHECK(!destroys && !resets && core_texture
                && SUCCEEDED(IDirect3DTexture9_GetLevelDesc(d3d.hw.tex, 0, &desc)),
                "Ex reset preserves core and frontend resources");
-         d3d9_hlsl_hw_set_texture(&d3d, NULL);
+         d3d9_hw_set_texture(&d3d, NULL);
          IDirect3DTexture9_Release(core_texture);
          core_texture = NULL;
       }
       else
       {
-         d3d9_hlsl_hw_context_reset(&d3d);
+         d3d9_hw_context_reset(&d3d);
          CHECK(resets == i + 1, "plain D3D9 reset restores context once");
       }
    }
-   d3d9_hlsl_hw_set_texture(&d3d, NULL);
+   d3d9_hw_set_texture(&d3d, NULL);
    if (core_texture)
       IDirect3DTexture9_Release(core_texture);
    core_texture = NULL;
@@ -603,6 +609,92 @@ static void lifetime_run(HWND w, bool ex)
    memset(&hw_callbacks, 0, sizeof(hw_callbacks));
    printf("%s lifetime: %u reset cycles, %u failures\n",
          ex ? "D3D9Ex" : "D3D9", i, fails - before);
+}
+
+/* A driver that goes with a texture still bound takes its device with
+ * it: the texture let go, nothing the device holds may hold it back;
+ * nor once a draw read it, whose state the runtime may keep until the
+ * next. */
+static void unbind_run(HWND w, bool ex, bool drawn)
+{
+   d3d9_video_t *d3d       = (d3d9_video_t*)calloc(1, sizeof(*d3d));
+   LPDIRECT3DTEXTURE9 tex  = NULL;
+   ULONG left              = 1;
+
+   if (d3d && (d3d->dev = make_device(w, ex, D3DSWAPEFFECT_DISCARD)))
+   {
+      if (SUCCEEDED(d3d9_tex_create(d3d->dev, 16, 16, 1, 0,
+                  D3DFMT_A8R8G8B8, &tex)))
+      {
+         IDirect3DDevice9_SetTexture(d3d->dev, 0,
+               (IDirect3DBaseTexture9*)tex);
+         if (drawn)
+         {
+            static const float tri[3][6] = {
+               { 0, 0, 0, 1, 0, 0 }, { 9, 0, 0, 1, 1, 0 }, { 0, 9, 0, 1, 0, 1 }
+            };
+            IDirect3DDevice9_SetFVF(d3d->dev, D3DFVF_XYZRHW | D3DFVF_TEX1);
+            IDirect3DDevice9_BeginScene(d3d->dev);
+            IDirect3DDevice9_DrawPrimitiveUP(d3d->dev, D3DPT_TRIANGLELIST,
+                  1, tri, sizeof(tri[0]));
+            IDirect3DDevice9_EndScene(d3d->dev);
+         }
+         /* Two holders, as of a preset's image: the twin stays for one */
+         IDirect3DTexture9_AddRef(tex);
+         d3d9_tex_release(tex);
+         CHECK(!!d3d9_tex_twin(tex) == ex, "a shared texture keeps its twin");
+         d3d9_tex_release(tex);
+      }
+      d3d9_hlsl_deinitialize(d3d);
+      left = IDirect3DDevice9_Release(d3d->dev);
+   }
+   if (!tex || left)
+      fails++;
+   printf("[%s] D3D9%s: a bound texture%s does not keep the device (%lu left)\n",
+         (!tex || left) ? "FAIL" : "pass", ex ? "Ex" : "",
+         drawn ? " drawn with" : "", (unsigned long)left);
+   free(d3d);
+}
+
+/* A device that will not reset, here for a target in the default pool
+ * that something still holds: the frontend is asked for a new driver, and
+ * the device is still the driver's to give back, not one left behind. */
+static void dead_run(HWND w)
+{
+   D3DPRESENT_PARAMETERS pp;
+   d3d9_video_t *d3d       = (d3d9_video_t*)calloc(1, sizeof(*d3d));
+   LPDIRECT3DDEVICE9 dev   = NULL;
+   LPDIRECT3DTEXTURE9 held = NULL;
+   ULONG left              = 1;
+   bool refused = false, reset = false;
+
+   memset(&pp, 0, sizeof(pp));
+   pp.Windowed             = TRUE;
+   pp.SwapEffect           = D3DSWAPEFFECT_DISCARD;
+   pp.BackBufferFormat     = D3DFMT_X8R8G8B8;
+   pp.BackBufferWidth      = pp.BackBufferHeight = 64;
+   pp.hDeviceWindow        = w;
+   pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+
+   disp_flags = 0;
+   if (d3d && (dev = d3d->dev = make_device(w, false, D3DSWAPEFFECT_DISCARD))
+         && SUCCEEDED(IDirect3DDevice9_CreateTexture(dev, 16, 16, 1,
+               D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+               &held, NULL)))
+   {
+      refused = !d3d9_hlsl_reset(d3d, &pp) && d3d->dev == dev
+         && (disp_flags & VIDEO_FLAG_GPU_DEVICE_LOST);
+      IDirect3DTexture9_Release(held);
+      disp_flags = 0;
+      reset   = d3d9_hlsl_reset(d3d, &pp) && !disp_flags
+         && d3d->present_interval == D3DPRESENT_INTERVAL_IMMEDIATE;
+      d3d9_hlsl_deinitialize(d3d);
+      left    = IDirect3DDevice9_Release(d3d->dev);
+   }
+   CHECK(refused, "a device that will not reset asks for a new driver");
+   CHECK(reset, "and resets once nothing holds it back");
+   CHECK(!left, "and is given back");
+   free(d3d);
 }
 
 static void recursive_run(void)
@@ -617,26 +709,26 @@ static void recursive_run(void)
       CHECK(false, "shared device eventcount created");
       return;
    }
-   CHECK(d3d9_hlsl_hw_lock_context(&d3d), "first core turn notices frontend");
-   CHECK(!d3d9_hlsl_hw_lock_context(&d3d) && d3d.hw.core_depth == 2,
+   CHECK(d3d9_hw_lock_context(&d3d), "first core turn notices frontend");
+   CHECK(!d3d9_hw_lock_context(&d3d) && d3d.hw.core_depth == 2,
          "recursive core turn preserves ownership");
-   d3d9_hlsl_hw_unlock_context(&d3d);
+   d3d9_hw_unlock_context(&d3d);
    CHECK(retro_atomic_load_acquire_int(&d3d.hw.turn) == D3D9_HW_TURN_CORE,
          "inner unlock keeps core turn");
-   d3d9_hlsl_hw_unlock_context(&d3d);
+   d3d9_hw_unlock_context(&d3d);
    CHECK(!retro_atomic_load_acquire_int(&d3d.hw.turn)
          && !retro_atomic_load_relaxed_int(&d3d.hw.core_tid),
          "outer unlock clears core turn and thread identity");
-   d3d9_hlsl_hw_enter(&d3d);
-   d3d9_hlsl_hw_enter(&d3d);
-   d3d9_hlsl_hw_leave(&d3d);
+   d3d9_hw_enter(&d3d);
+   d3d9_hw_enter(&d3d);
+   d3d9_hw_leave(&d3d);
    CHECK(retro_atomic_load_acquire_int(&d3d.hw.turn) == D3D9_HW_TURN_FRONTEND,
          "inner frontend leave keeps its turn");
-   d3d9_hlsl_hw_leave(&d3d);
-   CHECK(d3d9_hlsl_hw_lock_context(&d3d), "frontend turn invalidates core state");
-   d3d9_hlsl_hw_unlock_context(&d3d);
-   CHECK(!d3d9_hlsl_hw_lock_context(&d3d), "uncontended core turn preserves state");
-   d3d9_hlsl_hw_unlock_context(&d3d);
+   d3d9_hw_leave(&d3d);
+   CHECK(d3d9_hw_lock_context(&d3d), "frontend turn invalidates core state");
+   d3d9_hw_unlock_context(&d3d);
+   CHECK(!d3d9_hw_lock_context(&d3d), "uncontended core turn preserves state");
+   d3d9_hw_unlock_context(&d3d);
    retro_eventcount_free(&d3d.hw.turn_ec);
 }
 
@@ -676,24 +768,225 @@ static void test_wait_registered(d3d9_video_t *d3d)
 static DWORD WINAPI frontend_turn(void *data)
 {
    turn_test_t *t = (turn_test_t*)data;
-   d3d9_hlsl_hw_enter(t->video);
+   d3d9_hw_enter(t->video);
    t->frontend_result = IDirect3DDevice9_SetRenderState(t->video->dev,
          D3DRS_CULLMODE, D3DCULL_NONE);
    SetEvent(t->acquired);
    test_wait(t->release);
-   d3d9_hlsl_hw_leave(t->video);
+   d3d9_hw_leave(t->video);
    return 0;
 }
 
 static DWORD WINAPI core_turn(void *data)
 {
    turn_test_t *t = (turn_test_t*)data;
-   t->core_used = d3d9_hlsl_hw_lock_context(t->video);
+   t->core_used = d3d9_hw_lock_context(t->video);
    retro_atomic_store_release_int(&t->core_acquired, 1);
    t->core_result = IDirect3DDevice9_GetRenderState(t->video->dev,
          D3DRS_CULLMODE, &t->core_state);
-   d3d9_hlsl_hw_unlock_context(t->video);
+   d3d9_hw_unlock_context(t->video);
    return 0;
+}
+
+/* A font of one glyph's worth of atlas, for d3d9_font_init */
+static uint8_t           test_atlas_pixels[16 * 16];
+static struct font_atlas test_atlas;
+
+static struct font_atlas *test_font_atlas(void *data)
+{
+   (void)data;
+   return &test_atlas;
+}
+
+static void test_font_free(void *data) { (void)data; }
+
+static font_renderer_driver_t test_font_driver;
+
+int font_renderer_create_default(const font_renderer_driver_t **drv,
+      void **handle, const char *font_path, unsigned font_size,
+      enum font_atlas_format format)
+{
+   (void)font_path; (void)font_size; (void)format;
+   memset(&test_atlas, 0, sizeof(test_atlas));
+   test_atlas.buffer        = test_atlas_pixels;
+   test_atlas.width         = 16;
+   test_atlas.height        = 16;
+   test_font_driver.get_atlas = test_font_atlas;
+   test_font_driver.free    = test_font_free;
+   *drv                     = &test_font_driver;
+   *handle                  = &test_atlas;
+   return true;
+}
+
+/* What the video thread does with the device between two frames: the
+ * notifications' fonts and icons, and the menu's picture */
+enum outside_use
+{
+   OUTSIDE_FONT_INIT = 0,
+   OUTSIDE_FONT_FREE,
+   OUTSIDE_LOAD,
+   OUTSIDE_UPDATE,
+   OUTSIDE_UNLOAD,
+   OUTSIDE_LOAD_WRAP,
+   OUTSIDE_UPDATE_WRAP,
+   OUTSIDE_UNLOAD_WRAP,
+   OUTSIDE_COMPRESSED,
+   OUTSIDE_MENU,
+   OUTSIDE_COUNT
+};
+
+static const char *const outside_names[OUTSIDE_COUNT] = {
+   "a font made", "a font dropped", "a texture made", "a texture filled",
+   "a texture dropped", "a texture made for the main thread",
+   "a texture filled for the main thread",
+   "a texture dropped for the main thread", "a compressed texture made",
+   "the menu's picture"
+};
+
+typedef struct outside_test
+{
+   d3d9_video_t *video;
+   void *font;
+   uintptr_t texture;
+   enum outside_use use;
+   bool worked;
+} outside_test_t;
+
+static DWORD WINAPI outside_use_thread(void *data)
+{
+   static uint32_t pixels[8 * 8];
+   outside_test_t *t = (outside_test_t*)data;
+   struct texture_image img;
+   struct d3d9_texture_info info;
+   struct d3d9_hlsl_update_cmd update;
+   struct d3d9_hlsl_unload_cmd unload;
+   struct texture_compressed tc;
+   memset(&img, 0, sizeof(img));
+   img.pixels    = pixels;
+   img.width     = img.height = 8;
+   info.userdata = t->video;
+   info.data     = &img;
+   info.type     = TEXTURE_FILTER_LINEAR;
+   update.d3d    = unload.d3d = t->video;
+   update.ti     = &img;
+   update.id     = unload.id = t->texture;
+   switch (t->use)
+   {
+      case OUTSIDE_FONT_INIT:
+         t->font    = d3d9_font_init(t->video, NULL, 12.0f, false);
+         t->worked  = t->font && ((d3d9_font_t*)t->font)->texture;
+         break;
+      case OUTSIDE_FONT_FREE:
+         d3d9_font_free(t->font, false);
+         t->font    = NULL;
+         t->worked  = true;
+         break;
+      case OUTSIDE_LOAD:
+         t->texture = d3d9_hlsl_load_texture(t->video, &img, false,
+               TEXTURE_FILTER_LINEAR);
+         t->worked  = t->texture != 0;
+         break;
+      case OUTSIDE_UPDATE:
+         t->worked  = d3d9_hlsl_update_texture(t->video, t->texture, &img,
+               false) == VIDEO_TEXTURE_UPDATE_DONE;
+         break;
+      case OUTSIDE_UNLOAD:
+         d3d9_hlsl_unload_texture(t->video, false, t->texture);
+         t->worked  = true;
+         break;
+      case OUTSIDE_LOAD_WRAP:
+         t->texture = d3d9_hlsl_video_texture_load_wrap_d3d(&info);
+         t->worked  = t->texture != 0;
+         break;
+      case OUTSIDE_UPDATE_WRAP:
+         t->worked  = d3d9_hlsl_update_texture_wrap(&update) != 0;
+         break;
+      case OUTSIDE_UNLOAD_WRAP:
+         d3d9_hlsl_video_texture_unload_wrap_d3d(&unload);
+         t->worked  = true;
+         break;
+      case OUTSIDE_COMPRESSED:
+         /* No image: refused, but not before its turn */
+         memset(&tc, 0, sizeof(tc));
+         t->worked  = !d3d9_device_load_texture_compressed(t->video, &tc,
+               false, TEXTURE_FILTER_LINEAR);
+         break;
+      case OUTSIDE_MENU:
+         d3d9_hlsl_set_menu_texture_frame(t->video, pixels, false,
+               VIDEO_SCALE_PACK(8, 8), 1.0f);
+         t->worked  = t->video->menu->tex != NULL;
+         break;
+      default:
+         break;
+   }
+   return 0;
+}
+
+/* None of it while the core has the device: two threads in one Direct3D 9
+ * device hung in the display driver when a core loaded its textures as
+ * the notifications' fonts were made. */
+static void outside_frame_run(HWND w, bool ex)
+{
+   static d3d9_video_t d3d;
+   static overlay_t menu;
+   unsigned i, before = fails;
+   outside_test_t t;
+   memset(&d3d, 0, sizeof(d3d));
+   memset(&menu, 0, sizeof(menu));
+   memset(&t, 0, sizeof(t));
+   d3d.dev  = make_device(w, ex, D3DSWAPEFFECT_DISCARD);
+   d3d.menu = &menu;
+   CHECK(d3d.dev != NULL, "device for the uses outside a frame");
+   if (!d3d.dev)
+      return;
+   d3d.hw.enable = d3d.hw.shared = true;
+   if (!retro_eventcount_init(&d3d.hw.turn_ec))
+      ExitProcess(1);
+   t.video = &d3d;
+   for (i = 0; i < OUTSIDE_COUNT; i++)
+   {
+      HANDLE thread;
+      DWORD start = GetTickCount();
+      bool early  = false;
+      t.use       = (enum outside_use)i;
+      t.worked    = false;
+      d3d9_hw_lock_context(&d3d);
+      if (!(thread = CreateThread(NULL, 0, outside_use_thread, &t, 0, NULL)))
+         ExitProcess(1);
+      while (!retro_atomic_load_acquire_int(&d3d.hw.turn_ec.waiters))
+      {
+         if (WaitForSingleObject(thread, 1) == WAIT_OBJECT_0)
+         {
+            early = true;
+            break;
+         }
+         if (GetTickCount() - start >= 5000)
+            ExitProcess(1);
+      }
+      if (early)
+      {
+         fails++;
+         printf("[FAIL] D3D9%s: %s while the core had the device\n",
+               ex ? "Ex" : "", outside_names[i]);
+      }
+      d3d9_hw_unlock_context(&d3d);
+      test_wait(thread);
+      CloseHandle(thread);
+      CHECK(t.worked, outside_names[i]);
+      CHECK(!d3d.hw.fe_depth
+            && !retro_atomic_load_acquire_int(&d3d.hw.turn),
+            "the device is given back after it");
+      CHECK(early || d3d9_hw_lock_context(&d3d),
+            "and the core told that it was used");
+      if (!early)
+         d3d9_hw_unlock_context(&d3d);
+   }
+   if (menu.tex)
+      d3d9_tex_release((LPDIRECT3DTEXTURE9)menu.tex);
+   retro_eventcount_free(&d3d.hw.turn_ec);
+   IDirect3DDevice9_Release(d3d.dev);
+   printf("%s outside a frame: %u uses, %u failures\n",
+         ex ? "D3D9Ex" : "D3D9", i, fails - before);
 }
 
 static void contention_run(HWND w, bool ex)
@@ -722,8 +1015,8 @@ static void contention_run(HWND w, bool ex)
       t.release = CreateEvent(NULL, FALSE, FALSE, NULL);
       if (!t.acquired || !t.release)
          ExitProcess(1);
-      d3d9_hlsl_hw_lock_context(&d3d);
-      d3d9_hlsl_hw_lock_context(&d3d);
+      d3d9_hw_lock_context(&d3d);
+      d3d9_hw_lock_context(&d3d);
       CHECK(SUCCEEDED(IDirect3DDevice9_SetRenderState(d3d.dev,
                   D3DRS_CULLMODE, D3DCULL_CW)), "core sets its device state");
       frontend = CreateThread(NULL, 0, frontend_turn, &t, 0, NULL);
@@ -733,11 +1026,11 @@ static void contention_run(HWND w, bool ex)
       CHECK((retro_atomic_load_acquire_int(&d3d.hw.turn)
                & D3D9_HW_TURN_WAITING) != 0,
             "frontend registers priority behind core");
-      d3d9_hlsl_hw_unlock_context(&d3d);
+      d3d9_hw_unlock_context(&d3d);
       CHECK((retro_atomic_load_acquire_int(&d3d.hw.turn)
                & D3D9_HW_TURN_CORE) != 0,
             "recursive unlock keeps waiting frontend excluded");
-      d3d9_hlsl_hw_unlock_context(&d3d);
+      d3d9_hw_unlock_context(&d3d);
       core = CreateThread(NULL, 0, core_turn, &t, 0, NULL);
       if (!core)
          ExitProcess(1);
@@ -800,7 +1093,7 @@ static void ring_run(HWND w, bool ex, bool dupe)
    if (!d3d.dev)
       return;
    d3d.hw.enable = true;
-   poke.hw_ring_install = d3d9_hlsl_hw_ring_install;
+   poke.hw_ring_install = d3d9_hw_ring_install;
    poke.hw_ring_fence_new = hw_fence_issued_new;
    poke.hw_ring_fence_free = hw_fence_issued_free;
    poke.hw_ring_fence_signal = hw_fence_issued_signal;
@@ -846,7 +1139,7 @@ static void ring_run(HWND w, bool ex, bool dupe)
    video_thread_hw_note_claim(&thr, 0);
    video_thread_hw_before_frame(&thr, 0, false);
    CHECK(d3d.hw.ring_tex == textures[0], "claimed frame installs its own texture");
-   d3d9_hlsl_hw_take_texture(&d3d, d3d.hw.ring_tex);
+   d3d9_hw_take_texture(&d3d, d3d.hw.ring_tex);
    video_thread_hw_after_frame(&thr, 0);
    retro_atomic_store_release_int(&thr.frame.state, VIDEO_THREAD_RING_MAKE(1, 1, true));
    retro_eventcount_notify(&thr.frame.ring);
@@ -870,11 +1163,11 @@ static void ring_run(HWND w, bool ex, bool dupe)
       video_thread_hw_note_claim(&thr, i);
       video_thread_hw_before_frame(&thr, i, false);
       CHECK(d3d.hw.ring_tex == textures[i], "drain installs each queued texture");
-      d3d9_hlsl_hw_take_texture(&d3d, d3d.hw.ring_tex);
+      d3d9_hw_take_texture(&d3d, d3d.hw.ring_tex);
       video_thread_hw_after_frame(&thr, i);
    }
    retro_atomic_store_release_int(&thr.frame.state, VIDEO_THREAD_RING_MAKE(1, 0, false));
-   d3d9_hlsl_invalidate_hw_render_cache(&d3d);
+   d3d9_invalidate_hw_render_cache(&d3d);
    video_thread_hw_forget(&thr);
    CHECK(!video_thread_hw_holds_frame(&thr) && !d3d.hw.tex && !d3d.hw.ring_tex,
          "drained teardown clears cached and borrowed textures");
@@ -1034,10 +1327,17 @@ int main(void)
    present_run(w);
    layout_run();
    recursive_run();
+   unbind_run(w, false, false);
+   unbind_run(w, true, false);
+   unbind_run(w, false, true);
+   unbind_run(w, true, true);
+   dead_run(w);
    lifetime_run(w, false);
    lifetime_run(w, true);
    contention_run(w, false);
    contention_run(w, true);
+   outside_frame_run(w, false);
+   outside_frame_run(w, true);
    ring_run(w, false, false);
    ring_run(w, true, false);
    ring_run(w, false, true);

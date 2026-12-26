@@ -220,7 +220,7 @@ static const title_enum_map_t title_enum_map[] = {
    { MENU_ENUM_LABEL_DEFERRED_ONSCREEN_OVERLAY_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_ONSCREEN_OVERLAY_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_OSK_OVERLAY_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_OSK_OVERLAY_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_OVERLAY_LIGHTGUN_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_OVERLAY_LIGHTGUN_SETTINGS, TITLE_VARIANT_PLAIN },
-   { MENU_ENUM_LABEL_DEFERRED_OVERLAY_EDITOR_LIST, MENU_ENUM_LABEL_VALUE_OVERLAY_EDITOR, TITLE_VARIANT_PLAIN },
+   { MENU_ENUM_LABEL_DEFERRED_OVERLAY_EDITOR_LIST, MENU_ENUM_LABEL_VALUE_OVERLAY_PARAMETERS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_OVERLAY_MOUSE_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_OVERLAY_MOUSE_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_MENU_VIEWS_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_MENU_VIEWS_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_SETTINGS_VIEWS_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_SETTINGS_VIEWS_SETTINGS, TITLE_VARIANT_PLAIN },
@@ -289,6 +289,7 @@ static const title_enum_map_t title_enum_map[] = {
    { MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_HDR_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_GAME_SCREENS_SETTINGS, TITLE_VARIANT_PLAIN },
+   { MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_NEXT_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_LAYOUT_NEXT_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_HEADSET_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_VIDEO_DLSS_NR_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_DLSS_NR_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_VIDEO_OUTPUT_SETTINGS_LIST, MENU_ENUM_LABEL_VALUE_VIDEO_OUTPUT_SETTINGS, TITLE_VARIANT_PLAIN },
@@ -307,6 +308,8 @@ static const title_enum_map_t title_enum_map[] = {
    { MENU_ENUM_LABEL_JOYPAD_AUTOCONFIG_DIR, MENU_ENUM_LABEL_VALUE_JOYPAD_AUTOCONFIG_DIR, TITLE_VARIANT_FILL },
    { MENU_ENUM_LABEL_CACHE_DIRECTORY, MENU_ENUM_LABEL_VALUE_CACHE_DIRECTORY, TITLE_VARIANT_FILL },
    { MENU_ENUM_LABEL_SYSTEM_DIRECTORY, MENU_ENUM_LABEL_VALUE_SYSTEM_DIRECTORY, TITLE_VARIANT_FILL },
+   { MENU_ENUM_LABEL_NFC_TAG_DIRECTORY, MENU_ENUM_LABEL_VALUE_NFC_TAG_DIRECTORY, TITLE_VARIANT_FILL },
+   { MENU_ENUM_LABEL_NFC_TAG, MENU_ENUM_LABEL_VALUE_NFC_TAG, TITLE_VARIANT_FILL },
    { MENU_ENUM_LABEL_ASSETS_DIRECTORY, MENU_ENUM_LABEL_VALUE_ASSETS_DIRECTORY, TITLE_VARIANT_FILL },
    { MENU_ENUM_LABEL_SAVEFILE_DIRECTORY, MENU_ENUM_LABEL_VALUE_SAVEFILE_DIRECTORY, TITLE_VARIANT_FILL },
    { MENU_ENUM_LABEL_OVERLAY_DIRECTORY, MENU_ENUM_LABEL_VALUE_OVERLAY_DIRECTORY, TITLE_VARIANT_FILL },
@@ -421,6 +424,8 @@ static const title_enum_map_t title_enum_map[] = {
    { MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_MANUAL_CONTENT_SCAN_CORE_NAME, MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_CORE_NAME, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_DISK_INDEX, MENU_ENUM_LABEL_VALUE_DISK_INDEX, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS_ADD, MENU_ENUM_LABEL_VALUE_INPUT_PLAYS_AS_ADD, TITLE_VARIANT_PLAIN },
+   { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT, MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SORT, TITLE_VARIANT_PLAIN },
+   { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP, MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_GROUP, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS, MENU_ENUM_LABEL_VALUE_QUICK_MENU_VIEWS_SETTINGS, TITLE_VARIANT_PLAIN },
    { MENU_ENUM_LABEL_PLAYLISTS_TAB, MENU_ENUM_LABEL_VALUE_PLAYLISTS_TAB, TITLE_VARIANT_PLAIN },
 };
@@ -449,6 +454,15 @@ static const title_enum_map_t *title_enum_lookup(const char *label)
    int row = menu_label_index_find(&ix, title_enum_map,
          ARRAY_SIZE(title_enum_map), menu_cbs_title_enum_row, label);
    return row < 0 ? NULL : &title_enum_map[row];
+}
+
+/* A parent in the navigation stack need not be the active screen.
+ * Only borrow static titles that do not depend on its path or state. */
+const char *menu_cbs_plain_title(const char *label)
+{
+   const title_enum_map_t *e = label ? title_enum_lookup(label) : NULL;
+   return e && e->variant == TITLE_VARIANT_PLAIN
+         ? msg_hash_to_str((enum msg_hash_enums)e->title) : NULL;
 }
 
 static int action_get_title_from_enum(
@@ -750,6 +764,37 @@ static int action_get_title_mixer_stream_actions(const char *path, const char *l
    return 0;
 }
 #endif
+
+static int action_get_title_playlist_view_folder(const char *path,
+      const char *label, unsigned menu_type, char *s, size_t len)
+{
+   enum playlist_view_group_mode mode = playlist_get_view_group_mode(playlist_get_cached());
+   const char *title = path ? path : "";
+   size_t title_len, used;
+   if (!*title)
+      title = msg_hash_to_str(mode == PLAYLIST_VIEW_GROUP_FOLDER
+            ? MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_NO_FOLDER
+            : MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_UNKNOWN);
+   else if (mode == PLAYLIST_VIEW_GROUP_FOLDER)
+   {
+      const char *p;
+      for (p = title; *p; p++)
+         if ((*p == '/' || *p == '\\') && p[1])
+            title = p + 1;
+   }
+   title_len = strlen(title);
+   if (mode == PLAYLIST_VIEW_GROUP_SYSTEM && title_len > 4
+         && !strcmp(title + title_len - 4, ".lpl"))
+      title_len -= 4;
+   used = MIN(title_len, len ? len - 1 : 0);
+   if (len)
+   {
+      memcpy(s, title, used);
+      s[used] = '\0';
+      menu_entries_search_append_terms_len(s, len, used);
+   }
+   return 0;
+}
 
 static int action_get_title_deferred_playlist_list(const char *path, const char *label, unsigned menu_type, char *s, size_t len)
 {
@@ -1377,6 +1422,7 @@ int menu_cbs_init_bind_title(menu_file_list_cbs_t *cbs,
 #ifdef HAVE_NETWORKING
       {MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_NETPLAY_MITM_SERVER,                      action_get_title_dropdown_item},
 #endif
+      {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER, action_get_title_playlist_view_folder},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_LIST,                                              action_get_title_deferred_playlist_list},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_SETTINGS,                                  action_get_title_deferred_playlist_list},
    };

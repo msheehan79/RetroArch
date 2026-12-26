@@ -559,7 +559,7 @@ static void frontend_darwin_get_env(int *argc, char *argv[],
              application_data
        );
        NSString *bundleVersionString = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
-       NSInteger bundleVersion = [bundleVersionString integerValue] || 1;
+       NSInteger bundleVersion = [bundleVersionString intValue] || 1;
        configuration_set_uint(settings, settings->uints.bundle_assets_extract_version_current, (uint)bundleVersion);
     }
 
@@ -1124,9 +1124,17 @@ char *frontend_clipboard_get_file(void)
 }
 
 #if TARGET_OS_OSX || (TARGET_OS_IPHONE && !TARGET_OS_TV)
+#if TARGET_OS_OSX && MAC_OS_X_VERSION_MAX_ALLOWED < 1060
+@interface NSPasteboard (RetroArchClipboardItems)
+- (NSArray *)pasteboardItems;
+@end
+#endif
+
 /* Keep native file lists separate from single-file consumers such as Paste Path. */
 char *frontend_clipboard_get_files(void)
 {
+   /* Fast enumeration requires the Leopard Objective-C runtime. */
+   NSUInteger i, count;
    NSArray *files = nil;
 #if TARGET_OS_OSX
    NSPasteboard *board = [NSPasteboard generalPasteboard];
@@ -1146,10 +1154,8 @@ char *frontend_clipboard_get_files(void)
       NSArray *items = nil;
       NSMutableArray *paths = [NSMutableArray array];
 #if TARGET_OS_OSX
-#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
       if ([board respondsToSelector:@selector(pasteboardItems)])
          items = [board pasteboardItems];
-#endif
       if (![items count])
          items = [NSArray arrayWithObject:board];
 #else
@@ -1157,8 +1163,9 @@ char *frontend_clipboard_get_files(void)
       if (![items count])
          return NULL;
 #endif
-      for (id item in items)
+      for (i = 0, count = [items count]; i < count; i++)
       {
+         id item = [items objectAtIndex:i];
 #if TARGET_OS_OSX
          NSString *value = [item stringForType:@"public.file-url"];
          NSURL *url = value ? [NSURL URLWithString:value] : nil;
@@ -1173,11 +1180,14 @@ char *frontend_clipboard_get_files(void)
       }
       files = paths;
    }
-   for (id path in files)
+   for (i = 0, count = [files count]; i < count; i++)
+   {
+      id path = [files objectAtIndex:i];
       if (![path isKindOfClass:[NSString class]] || ![path hasPrefix:@"/"] ||
             [path rangeOfString:@"\n"].location != NSNotFound ||
             [path rangeOfString:@"\r"].location != NSNotFound)
          return NULL;
+   }
 
    joined = [files componentsJoinedByString:@"\n"];
    utf8 = [joined UTF8String];
@@ -1188,7 +1198,7 @@ char *frontend_clipboard_get_files(void)
 #endif
 
 #if TARGET_OS_OSX
-#import <AppKit/NSBitmapImageRep.h>
+#import <ApplicationServices/ApplicationServices.h>
 #endif
 #ifdef HAVE_CLIPBOARD_PNG_WRITE
 bool frontend_clipboard_set_image(const struct texture_image *image)
@@ -1205,7 +1215,17 @@ bool frontend_clipboard_set_image(const struct texture_image *image)
    return [board setData:data forType:@"public.png"];
 }
 #endif
+#if TARGET_OS_OSX && defined(HAVE_COCOA) && defined(HAVE_RQR)
 bool frontend_clipboard_get_image(struct clipboard_image *image)
+{
+   return frontend_clipboard_get_image_or_visit_png(image, NULL);
+}
+
+bool frontend_clipboard_get_image_or_visit_png(struct clipboard_image *image,
+      bool (*visit)(const void *, size_t))
+#else
+bool frontend_clipboard_get_image(struct clipboard_image *image)
+#endif
 {
 #if TARGET_OS_OSX || (TARGET_OS_IPHONE && !TARGET_OS_TV)
    CGImageRef source;
@@ -1214,24 +1234,37 @@ bool frontend_clipboard_get_image(struct clipboard_image *image)
    size_t w, h;
 #if TARGET_OS_OSX
    NSData *data = [[NSPasteboard generalPasteboard] dataForType:@"public.png"];
-#if __has_feature(objc_arc)
-   __attribute__((objc_precise_lifetime))
+   CGImageSourceRef decoder;
+#if defined(HAVE_COCOA) && defined(HAVE_RQR)
+   if (data && visit && visit([data bytes], [data length]))
+   {
+      image->pixels = NULL;
+      return true;
+   }
 #endif
-   NSBitmapImageRep *rep;
    if (!data)
       data = [[NSPasteboard generalPasteboard] dataForType:NSTIFFPboardType];
-   rep = data ? [NSBitmapImageRep imageRepWithData:data] : nil;
-   source = [rep CGImage];
+   if (!data)
+      return false;
+   /* ImageIO reads pasteboard data directly on Tiger and later. */
+#if __has_feature(objc_arc)
+   decoder = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+#else
+   decoder = CGImageSourceCreateWithData((CFDataRef)data, NULL);
+#endif
+   if (!decoder)
+      return false;
+   source = CGImageSourceCreateImageAtIndex(decoder, 0, NULL);
+   CFRelease(decoder);
 #else
 #if __has_feature(objc_arc)
    __attribute__((objc_precise_lifetime))
 #endif
    UIImage *value = [[UIPasteboard generalPasteboard] image];
-   source = [value CGImage];
+   source = CGImageRetain([value CGImage]);
 #endif
    if (!source)
       return false;
-   CGImageRetain(source);
    w = CGImageGetWidth(source);
    h = CGImageGetHeight(source);
    if (!w || !h || w > CLIPBOARD_MAX_PIXELS / h ||

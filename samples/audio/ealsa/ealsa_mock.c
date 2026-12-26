@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <retro_endianness.h>
 #include "ealsa_mock.h"
 
 /* The ABI the driver uses, as it spells it - the mock has to agree
@@ -29,8 +30,14 @@ typedef signed long   m_sframes_t;
 #define M_P_FIRST_INTERVAL  M_P_SAMPLE_BITS
 #define M_P_LAST_INTERVAL   M_P_TICK_TIME
 #define M_ACCESS_RW_INTERLEAVED 3
-#define M_FMT_S16_LE   2
-#define M_FMT_FLOAT_LE 14
+/* A device of the host's byte order */
+#ifdef MSB_FIRST
+#define M_FMT_S16      3
+#define M_FMT_FLOAT    15
+#else
+#define M_FMT_S16      2
+#define M_FMT_FLOAT    14
+#endif
 #define M_INFO_PAUSE   0x00080000
 
 struct m_interval { unsigned int min, max; unsigned int openmin:1, openmax:1, integer:1, empty:1; };
@@ -73,6 +80,7 @@ struct m_ctl_elem_value
 #define M_IOCTL_PAUSE         _IOW('A', 0x45, int)
 #define M_IOCTL_WRITEI_FRAMES _IOW('A', 0x50, struct m_xferi)
 #define M_IOCTL_CTL_ELEM_READ _IOWR('U', 0x12, struct m_ctl_elem_value)
+#define M_CAPTURE_FD 98
 #define M_CTL_FD 99
 
 static char refine_why_buf[128];
@@ -177,6 +185,12 @@ int ealsa_mock_open(const char *path, int flags)
       fds++;
       return M_CTL_FD;
    }
+   if (!caps.open_fails && strstr(path, "pcmC0D3c")
+         && (flags & O_ACCMODE) == O_RDONLY && (flags & O_NONBLOCK))
+   {
+      fds++;
+      return M_CAPTURE_FD;
+   }
    /* only card 0, device 0 exists */
    if (caps.open_fails || !strstr(path, "pcmC0D0p"))
    {
@@ -211,15 +225,15 @@ static int refine(struct m_hw_params *p)
    if (caps.refine_fails) { snprintf(refine_why_buf, sizeof(refine_why_buf), "refine_fails"); errno = EINVAL; return -1; }
    if (!mask_has(mmask(p, M_P_ACCESS), M_ACCESS_RW_INTERLEAVED)) { snprintf(refine_why_buf, sizeof(refine_why_buf), "access"); errno = EINVAL; return -1; }
    {
-      int want_float = mask_has(mmask(p, M_P_FORMAT), M_FMT_FLOAT_LE);
-      int want_s16   = mask_has(mmask(p, M_P_FORMAT), M_FMT_S16_LE);
+      int want_float = mask_has(mmask(p, M_P_FORMAT), M_FMT_FLOAT);
+      int want_s16   = mask_has(mmask(p, M_P_FORMAT), M_FMT_S16);
       int ok_float   = want_float && caps.allow_float;
       int ok_s16     = want_s16   && caps.allow_s16;
       if (!ok_float && !ok_s16) { snprintf(refine_why_buf, sizeof(refine_why_buf), "format"); errno = EINVAL; return -1; }
       /* the device settles on one */
       memset(mmask(p, M_P_FORMAT)->bits, 0, sizeof(mmask(p, M_P_FORMAT)->bits));
-      if (ok_float) mmask(p, M_P_FORMAT)->bits[M_FMT_FLOAT_LE >> 5] |= 1u << (M_FMT_FLOAT_LE & 31);
-      else          mmask(p, M_P_FORMAT)->bits[M_FMT_S16_LE   >> 5] |= 1u << (M_FMT_S16_LE   & 31);
+      if (ok_float) mmask(p, M_P_FORMAT)->bits[M_FMT_FLOAT >> 5] |= 1u << (M_FMT_FLOAT & 31);
+      else          mmask(p, M_P_FORMAT)->bits[M_FMT_S16 >> 5] |= 1u << (M_FMT_S16 & 31);
    }
    lo = rate->min > caps.rate_min ? rate->min : caps.rate_min;
    hi = rate->max < caps.rate_max ? rate->max : caps.rate_max;
@@ -318,8 +332,8 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          took_buffer   = took_period * miv(p, M_P_PERIODS)->min;
          miv(p, M_P_PERIOD_SIZE)->max = took_period;
          miv(p, M_P_BUFFER_SIZE)->min = miv(p, M_P_BUFFER_SIZE)->max = took_buffer;
-         took_format   = mask_has(mmask(p, M_P_FORMAT), M_FMT_FLOAT_LE)
-               ? M_FMT_FLOAT_LE : M_FMT_S16_LE;
+         took_format   = mask_has(mmask(p, M_P_FORMAT), M_FMT_FLOAT)
+               ? M_FMT_FLOAT : M_FMT_S16;
          committed     = 1;
          return 0;
       }
@@ -349,6 +363,8 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          }
          if (!committed) { errno = EBADFD; return -1; }
          started = 1;
+         if (fd == M_CAPTURE_FD)
+            queued = 64;
          return 0;
       case M_IOCTL_DROP:
          started = 0; queued = 0;
@@ -357,6 +373,27 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          if (!caps.can_pause) { errno = ENOSYS; return -1; }
          paused = *(int*)arg ? 1 : 0;
          return 0;
+      case _IOR('A', 0x51, struct m_xferi):
+      {
+         struct m_xferi *x = (struct m_xferi*)arg;
+         size_t i;
+         if (xrun_pending && fd == M_CAPTURE_FD)
+         {
+            xrun_pending--;
+            errno = EPIPE;
+            return -1;
+         }
+         if (fd != M_CAPTURE_FD || !started || x->frames > queued)
+         {
+            errno = EAGAIN;
+            return -1;
+         }
+         for (i = 0; i < x->frames; i++)
+            ((int16_t*)x->buf)[i] = (int16_t)(64 - queued + i);
+         queued -= x->frames;
+         x->result = x->frames;
+         return 0;
+      }
       case M_IOCTL_WRITEI_FRAMES:
       {
          struct m_xferi *x = (struct m_xferi*)arg;
@@ -385,7 +422,7 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
             room = caps.max_write_frames;
          if (first_len < sizeof(first_bytes))
          {
-            size_t fb = (took_format == M_FMT_FLOAT_LE ? 4 : 2) * took_channels;
+            size_t fb = (took_format == M_FMT_FLOAT ? 4 : 2) * took_channels;
             size_t bytes = sizeof(first_bytes) - first_len;
             if (room * fb < bytes)
                bytes = room * fb;
@@ -427,6 +464,11 @@ int ealsa_mock_poll(void *fds_, unsigned n, int timeout)
       }
       pfd->revents = (short)poll_result;
       return 1;
+   }
+   if (pfd->fd == M_CAPTURE_FD)
+   {
+      pfd->revents = started && queued ? POLLIN : 0;
+      return pfd->revents ? 1 : 0;
    }
    if (!paused && !frozen && queued < took_buffer)
    {

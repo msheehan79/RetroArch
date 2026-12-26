@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -28,7 +29,6 @@
 
 #include <file/file_path.h>
 #include <compat/strl.h>
-#include <gfx/video_frame.h>
 #include <streams/file_stream.h>
 #include <encodings/base64.h>
 #include <string/stdstring.h>
@@ -88,14 +88,20 @@ enum screenshot_task_flags
 static retro_atomic_int_t screenshot_file_claim =
    RETRO_ATOMIC_INT_INITIALIZER(0);
 
+/* Frames being read back that the video driver cannot go without
+ * (holds_driver). Up on the main thread, down on the task's. */
+static retro_atomic_int_t screenshot_holds_driver =
+   RETRO_ATOMIC_INT_INITIALIZER(0);
+
 typedef struct screenshot_task_state screenshot_task_state_t;
 
 struct screenshot_task_state
 {
-   struct scaler_ctx scaler;
-   uint8_t *out_buffer;
    const void *frame;
    void *userbuf;
+   /* The frame while the GPU has it: @frame is NULL until it was waited
+    * for, and lent by it from then on. No handle, no read back. */
+   video_readback_t readback;
 
    int pitch;
    unsigned dims;
@@ -110,7 +116,6 @@ struct screenshot_task_state
    int   image_b64_len;
    /* SS_TASK_FLAG_MEMORY: what the encoder writes into */
    uint8_t *png;
-   size_t   png_size;
    char filename[PATH_MAX_LENGTH];
    char shotname[NAME_MAX_LENGTH];
    /* Colour-space metadata for an HDR screenshot (SS_TASK_FLAG_HDR). The
@@ -122,16 +127,6 @@ struct screenshot_task_state
    intfstream_t   *enc_s;
 #endif
 };
-
-/* The image encoders are pure (bytes in -> bytes out); this task owns
- * all file I/O at the edge.  The preferred shape is encode-to-memory
- * followed by one open/bulk-write/close (filestream_write_file): the
- * compressor is never interleaved with many small VFS writes, the file
- * handle is held for the shortest possible time, and slow media (SD
- * cards, console filesystems) see a single large sequential write.
- * When the in-memory encode cannot allocate (very large frames on
- * memory-constrained platforms), we fall back to streaming the encode
- * straight into the file, which needs only a few rows of scratch. */
 
 #if defined(HAVE_RPNG)
 /* Opens the file and begins the encode: the header is written, the
@@ -152,21 +147,25 @@ static bool screenshot_png_begin(screenshot_task_state_t *state,
    {
       /* the rows, a filter byte each, with room for deflate's own
        * framing and the chunks: what a frame cannot compress still fits */
-      state->png_size = (size_t)VIDEO_SCALE_H(dims)
+      size_t png_size = (size_t)VIDEO_SCALE_H(dims)
          * (VIDEO_SCALE_W(dims) * 3 + 1);
-      state->png_size += state->png_size / 16 + 1024;
-      if (     !(state->png = (uint8_t*)malloc(state->png_size))
+      png_size += png_size / 16 + 1024;
+      if (     !(state->png = (uint8_t*)malloc(png_size))
             || !(state->enc_s = intfstream_open_memory(state->png,
                   RETRO_VFS_FILE_ACCESS_WRITE,
-                  RETRO_VFS_FILE_ACCESS_HINT_NONE, state->png_size)))
+                  RETRO_VFS_FILE_ACCESS_HINT_NONE, png_size)))
          return false;
    }
    else if (!(state->enc_s = intfstream_open_file(state->filename,
          RETRO_VFS_FILE_ACCESS_WRITE,
          RETRO_VFS_FILE_ACCESS_HINT_NONE)))
       return false;
-   if (!(state->enc = rpng_encode_begin(data, state->enc_s,
-         VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), pitch, fmt, hdr)))
+   state->enc = rpng_encode_restart(NULL,
+         data, state->enc_s,
+         VIDEO_SCALE_W(hdr ? dims : state->dims),
+         VIDEO_SCALE_H(hdr ? dims : state->dims),
+         pitch, fmt, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), hdr);
+   if (!state->enc)
    {
       intfstream_close(state->enc_s);
       free(state->enc_s);
@@ -178,32 +177,119 @@ static bool screenshot_png_begin(screenshot_task_state_t *state,
    return true;
 }
 
-/* Closes the file and lets go of the encoder and the scaled copy.  A
- * file not written through (@done false) is removed rather than left
- * half-written. */
+/* The encoder is finished. Transfer only owned frame storage to the
+ * callback, leaving mapped files and driver-owned pixels untouched. */
+static void screenshot_png_base64(screenshot_task_state_t *state,
+      const uint8_t *png, size_t len)
+{
+   if (state->userbuf && png != state->userbuf)
+   {
+      size_t capacity = (size_t)abs(state->pitch) * VIDEO_SCALE_H(state->dims);
+      size_t encoded = base64_into((char*)state->userbuf, capacity, png, len);
+      if (encoded != (size_t)-1)
+      {
+         state->image_b64 = (char*)state->userbuf;
+         state->image_b64_len = (int)encoded;
+         state->userbuf = NULL;
+         return;
+      }
+   }
+   state->image_b64 = base64(png, (int)len, &state->image_b64_len);
+}
+
+static void screenshot_png_callback_image(screenshot_task_state_t *state,
+      int64_t len)
+{
+   RFILE *file;
+   const uint8_t *png;
+   int64_t mapped = 0;
+
+   if (len > SCREENSHOT_IMAGE_MAX)
+      return;
+   file = filestream_open(state->filename, RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS);
+   if (!file)
+      file = filestream_open(state->filename, RETRO_VFS_FILE_ACCESS_READ,
+            RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   if (!file)
+      return;
+
+   if (len <= 0)
+      len = filestream_get_size(file);
+   if (len > 0 && len <= SCREENSHOT_IMAGE_MAX)
+   {
+      png = filestream_get_mapped_ptr(file, &mapped);
+      if (!png || mapped != len)
+      {
+         size_t capacity = (size_t)abs(state->pitch) * VIDEO_SCALE_H(state->dims);
+         void *dst = state->userbuf;
+         size_t bytes = ((size_t)len + 2) / 3 * 4 + 1;
+         if (dst && (size_t)len <= capacity && capacity < bytes)
+            png = filestream_read(file, dst, len) == len
+               ? (const uint8_t*)dst : NULL;
+         else
+         {
+            /* Transfer the packed frame to the callback when it fits
+             * both the file and its backwards Base64 expansion. */
+            uint8_t *out = dst && capacity >= bytes
+               ? (uint8_t*)dst : (uint8_t*)malloc(bytes);
+            png = NULL;
+            if (out && filestream_read(file, out, len) == len
+                  && base64_inplace(out, (size_t)len, bytes) == bytes - 1)
+            {
+               if (out == dst)
+                  state->userbuf = NULL;
+               state->image_b64 = (char*)out;
+               state->image_b64_len = (int)(bytes - 1);
+            }
+            else if (out != dst)
+               free(out);
+         }
+      }
+      if (png)
+         screenshot_png_base64(state, png, (size_t)len);
+   }
+   filestream_close(file);
+}
+
+/* Release the encoder and remove incomplete files. */
 static void screenshot_png_end(screenshot_task_state_t *state, bool done)
 {
-   rpng_encode_free(state->enc);
+   if (done)
+      rpng_encode_recycle(state->enc);
+   else
+      rpng_encode_free(state->enc);
    state->enc = NULL;
    if (state->enc_s)
    {
       int64_t len = intfstream_tell(state->enc_s);
+      size_t capacity = state->png ? (size_t)intfstream_get_size(state->enc_s) : 0;
       intfstream_close(state->enc_s);
       free(state->enc_s);
       state->enc_s = NULL;
       if (state->flags & SS_TASK_FLAG_MEMORY)
       {
          if (done && len > 0 && len <= SCREENSHOT_IMAGE_MAX)
-            state->image_b64 = base64(state->png, (int)len,
-                  &state->image_b64_len);
+         {
+            size_t encoded = base64_inplace(state->png, (size_t)len, capacity);
+            if (encoded != (size_t)-1)
+            {
+               state->image_b64 = (char*)state->png;
+               state->image_b64_len = (int)encoded;
+               state->png = NULL;
+            }
+            else
+               screenshot_png_base64(state, state->png, (size_t)len);
+         }
       }
       else if (!done)
          filestream_delete(state->filename);
+      else if ((state->flags & SS_TASK_FLAG_WANT_IMAGE)
+            && string_is_equal_noncase(path_get_extension(state->filename), "png"))
+         screenshot_png_callback_image(state, len);
    }
    free(state->png);
    state->png = NULL;
-   free(state->out_buffer);
-   state->out_buffer = NULL;
 }
 #elif defined(HAVE_RBMP)
 static bool screenshot_save_bmp(const char *path, const void *frame,
@@ -234,89 +320,80 @@ static bool screenshot_save_bmp(const char *path, const void *frame,
 #endif
 
 #if defined(HAVE_RPNG)
-/* Chooses what the encoder reads - the source itself where no
- * resampling is needed, the scaled BGR24 copy where it is - and begins
- * the encode. */
+/* Keep the original frame for the encoder, including thumbnails. */
 static bool screenshot_encode_begin(screenshot_task_state_t *state)
 {
-   struct scaler_ctx *scaler     = (struct scaler_ctx*)&state->scaler;
-   const uint8_t* input          = (const uint8_t*)state->frame
-      + ((int)VIDEO_SCALE_H(state->dims) - 1) * state->pitch;
+   enum rpng_pixfmt fmt;
+   const uint8_t *input;
 
    if (!state->frame)
       return false;
+   input = (const uint8_t*)state->frame
+      + (ptrdiff_t)(VIDEO_SCALE_H(state->dims) - 1) * state->pitch;
 
-   /* HDR screenshot: the frame is 48-bit RGB (three uint16_t per pixel),
-    * bottom-up, and carries colour-space metadata. Encode a 16-bit PNG
-    * tagged with the HDR chunks, using the same negative-pitch top-down
-    * trick as the BGR24 fast path. Never resampled. */
    if (state->flags & SS_TASK_FLAG_HDR)
       return screenshot_png_begin(state, input, state->out_dims,
             -state->pitch, RPNG_PIXFMT_RGB48, &state->hdr);
 
-   /* Fast path: source is already BGR24 and no resampling is
-    * needed, so hand the source buffer directly to the PNG
-    * encoder. The encoder walks rows via `data += pitch` with a
-    * signed pitch, so a bottom-up source is encoded top-down for
-    * free by starting at the last row and passing a negative row
-    * stride (same trick take_screenshot_raw uses via
-    * screenshot_dump's pitch argument).
-    *
-    * This avoids allocating a second full-frame BGR24 buffer and
-    * the flip-and-copy the scaler would otherwise do between them;
-    * at 4K that is ~48 MiB of allocation and copy per screenshot. */
-   if (     (state->flags & SS_TASK_FLAG_BGR24)
-         &&  state->out_dims == state->dims)
-      return screenshot_png_begin(state, input, state->out_dims,
-            -state->pitch, RPNG_PIXFMT_BGR24, NULL);
-
-   /* Same idea for the raw-framebuffer formats: when no resampling is
-    * needed, feed the core's XRGB8888/RGB565 rows straight to the
-    * encoder (which converts per row) instead of converting the whole
-    * frame into a BGR24 buffer first - that is a width*height*3
-    * allocation plus a full extra pass over every pixel (~24 MiB at
-    * 4K), for output that is pixel-identical. */
-   if (     !(state->flags & SS_TASK_FLAG_BGR24)
-         &&  state->out_dims == state->dims)
-      return screenshot_png_begin(state, input, state->out_dims,
-            -state->pitch,
-            (state->pixel_format_type == RETRO_PIXEL_FORMAT_XRGB8888)
-                  ? RPNG_PIXFMT_XRGB8888
-                  : RPNG_PIXFMT_RGB565,
-            NULL);
-
-   /* Resampled (a save state's thumbnail at the core's own size): the
-    * scaled copy is made here, in one go, and encoded in steps.  It is
-    * the output's size, which for a thumbnail is the core's. */
    if (state->flags & SS_TASK_FLAG_BGR24)
-      scaler->in_fmt             = SCALER_FMT_BGR24;
+      fmt = RPNG_PIXFMT_BGR24;
    else if (state->pixel_format_type == RETRO_PIXEL_FORMAT_XRGB8888)
-      scaler->in_fmt             = SCALER_FMT_ARGB8888;
+      fmt = RPNG_PIXFMT_XRGB8888;
    else
-      scaler->in_fmt             = SCALER_FMT_RGB565;
-
-   if (!video_frame_convert_to_bgr24(
-         scaler,
-         state->out_buffer,
-         input,
-         VIDEO_SCALE_W(state->dims),
-         VIDEO_SCALE_H(state->dims),
-         -state->pitch,
-         VIDEO_SCALE_W(state->out_dims),
-         VIDEO_SCALE_H(state->out_dims),
-         VIDEO_SCALE_W(state->out_dims) * 3))
-   {
-      scaler_ctx_gen_reset(&state->scaler);
-      return false;
-   }
-
-   scaler_ctx_gen_reset(&state->scaler);
-
-   return screenshot_png_begin(state, state->out_buffer, state->out_dims,
-         (signed)(VIDEO_SCALE_W(state->out_dims) * 3),
-         RPNG_PIXFMT_BGR24, NULL);
+      fmt = RPNG_PIXFMT_RGB565;
+   return screenshot_png_begin(state, input, state->out_dims,
+         -state->pitch, fmt, NULL);
 }
 #endif
+
+static void screenshot_readback_release(screenshot_task_state_t *state)
+{
+   if (!state->readback.handle)
+      return;
+   /* its rows were @frame */
+   state->frame = NULL;
+   state->readback.release(state->readback.handle);
+   state->readback.handle = NULL;
+   if (state->readback.holds_driver)
+      retro_atomic_fetch_sub_int(&screenshot_holds_driver, 1);
+}
+
+/* On the task's thread: the frame the GPU was asked for, encoded right
+ * out of the driver's memory. */
+static void screenshot_readback_land(screenshot_task_state_t *state)
+{
+   ptrdiff_t pitch     = 0;
+   const uint8_t *rows = NULL;
+   if (state->frame || !state->readback.handle)
+      return;
+   if (state->readback.wait_hdr)
+   {
+      size_t height  = VIDEO_SCALE_H(state->dims);
+      bool landed;
+      pitch          = (ptrdiff_t)VIDEO_SCALE_W(state->dims) * 6;
+      state->userbuf = malloc(pitch * height);
+      landed         = state->userbuf
+            && state->readback.wait_hdr(state->readback.handle,
+               (uint16_t*)state->userbuf, &state->hdr);
+      if (!state->readback.poll)
+         screenshot_readback_release(state);
+      if (landed)
+      {
+         state->flags |= SS_TASK_FLAG_HDR;
+         state->frame  = (const uint8_t*)state->userbuf + (height - 1) * pitch;
+         state->pitch  = -(int)pitch;
+      }
+      return;
+   }
+   if ((rows = (const uint8_t*)state->readback.wait(
+               state->readback.handle, &pitch)))
+   {
+      /* From the bottom, as every frame here is held */
+      state->frame = rows
+         + (ptrdiff_t)(VIDEO_SCALE_H(state->dims) - 1) * pitch;
+      state->pitch = -(int)pitch;
+   }
+}
 
 /* The whole screenshot at once, for a caller that asked for no task. */
 static bool screenshot_dump_direct(screenshot_task_state_t *state)
@@ -378,6 +455,8 @@ static void task_screenshot_handler(retro_task_t *task)
    if (task_get_progress(task) == 100)
       goto task_finished;
 
+   screenshot_readback_land(state);
+
    /* Take screenshot */
 #if defined(HAVE_RPNG)
    /* Encoded a bounded number of rows per check under the shared
@@ -426,21 +505,6 @@ static void task_screenshot_handler(retro_task_t *task)
    if (ret)
       state->flags |= SS_TASK_FLAG_WRITTEN;
 
-   /* The PNG for the callback, read back here on the task's thread
-    * rather than on the main one: the encoder streams it into the
-    * file and keeps no copy, and the file has just been written */
-   if (     ret
-         && (state->flags & SS_TASK_FLAG_WANT_IMAGE)
-         && string_is_equal_noncase(path_get_extension(state->filename), "png"))
-   {
-      void    *png = NULL;
-      int64_t  len = 0;
-      if (     filestream_read_file(state->filename, &png, &len)
-            && len > 0 && len <= SCREENSHOT_IMAGE_MAX)
-         state->image_b64 = base64(png, (int)len, &state->image_b64_len);
-      free(png);
-   }
-
    /* Report any errors; the frame's are its caller's to report */
    if (!ret && !(state->flags & SS_TASK_FLAG_MEMORY))
    {
@@ -483,15 +547,12 @@ task_finished:
    if (state && state->userbuf)
       free(state->userbuf);
 
-   /* With a callback, state is freed there */
+   /* With a poll() it goes on the main thread, in the callback */
+   if (state && !state->readback.poll)
+      screenshot_readback_release(state);
+
    if (state && !task->callback)
-   {
-      free(state);
-      /* Must explicitly set task->state to NULL here,
-       * to avoid potential heap-use-after-free errors */
-      state       = NULL;
       task->state = NULL;
-   }
 }
 
 /* Screenshots taken while one is encoding: held, in order, and pushed
@@ -504,6 +565,63 @@ task_finished:
 #define SCREENSHOTS_HELD_MAX 4
 static retro_task_t *screenshots_held[SCREENSHOTS_HELD_MAX];
 static unsigned      screenshots_held_count = 0;
+
+static void task_screenshot_callback(retro_task_t *task,
+      void *task_data,
+      void *user_data, const char *error);
+
+/* The driver is on its way out: what it reads back is waited for */
+static bool screenshot_poll_block = false;
+
+/* Asks the driver, once a check, whether the frame is there. On the main
+ * thread, the only one that a read with a poll() can be asked on. */
+static void task_screenshot_poll_handler(retro_task_t *task)
+{
+   retro_task_t *shot             = (retro_task_t*)task->state;
+   screenshot_task_state_t *state = (screenshot_task_state_t*)shot->state;
+   if (     (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         || state->readback.poll(state->readback.handle,
+            screenshot_poll_block))
+      task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+/* It is: the screenshot's own task encodes it */
+static void task_screenshot_poll_callback(retro_task_t *task,
+      void *task_data,
+      void *user_data, const char *error)
+{
+   retro_task_t *shot = (retro_task_t*)task->state;
+   task->state        = NULL;
+   if (     !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         && task_queue_push(shot))
+      return;
+   /* Never queued, so it ends here */
+   task_set_flags(shot, RETRO_TASK_FLG_CANCELLED, true);
+   task_screenshot_handler(shot);
+   task_screenshot_callback(shot, NULL, shot->user_data, NULL);
+   free(shot);
+}
+
+static bool screenshot_push(retro_task_t *task)
+{
+   screenshot_task_state_t *state = (screenshot_task_state_t*)task->state;
+   if (state->readback.poll)
+   {
+      retro_task_t *poll = task_init();
+      if (!poll)
+         return false;
+      poll->handler  = task_screenshot_poll_handler;
+      poll->callback = task_screenshot_poll_callback;
+      poll->state    = task;
+      task_set_flags(poll, RETRO_TASK_FLG_MAIN_THREAD
+            | RETRO_TASK_FLG_MUTE, true);
+      if (task_queue_push(poll))
+         return true;
+      free(poll);
+      return false;
+   }
+   return task_queue_push(task);
+}
 
 /* From a screenshot's callback: the next held one takes the claim. */
 static void screenshots_release_held(void)
@@ -518,7 +636,36 @@ static void screenshots_release_held(void)
       screenshots_held[i - 1] = screenshots_held[i];
    screenshots_held[--screenshots_held_count] = NULL;
    ((screenshot_task_state_t*)task->state)->flags |= SS_TASK_FLAG_CLAIM;
-   task_queue_push(task);
+   if (!screenshot_push(task))
+      task_queue_push(task);
+}
+
+static bool screenshot_task_finder(retro_task_t *task, void *user_data)
+{
+   (void)user_data;
+   return task->handler == task_screenshot_handler
+      ||  task->handler == task_screenshot_poll_handler;
+}
+
+/* One of them is on its way: not once the queue was emptied under it */
+static bool screenshot_driver_held(void *data)
+{
+   task_finder_data_t find;
+   (void)data;
+   if (!retro_atomic_load_acquire_int(&screenshot_holds_driver))
+      return false;
+   find.func     = screenshot_task_finder;
+   find.userdata = NULL;
+   return task_queue_find(&find);
+}
+
+void task_screenshot_let_go_of_driver(void)
+{
+   if (!retro_atomic_load_acquire_int(&screenshot_holds_driver))
+      return;
+   screenshot_poll_block = true;
+   task_queue_wait(screenshot_driver_held, NULL);
+   screenshot_poll_block = false;
 }
 
 static void task_screenshot_callback(retro_task_t *task,
@@ -535,6 +682,8 @@ static void task_screenshot_callback(retro_task_t *task,
 
    if (!(state = (screenshot_task_state_t*)task->state))
       return;
+
+   screenshot_readback_release(state);
 
 #if defined(HAVE_GFX_WIDGETS)
    if (    !(state->flags & SS_TASK_FLAG_SILENCE)
@@ -572,10 +721,6 @@ static void task_screenshot_callback(retro_task_t *task,
    }
 
    free(state->image_b64);
-   free(state);
-   /* Must explicitly set task->state to NULL here,
-    * to avoid potential heap-use-after-free errors */
-   state       = NULL;
    task->state = NULL;
 }
 
@@ -673,6 +818,8 @@ static void screenshot_rotate(
 }
 
 /* Take frame bottom-up. */
+/* Or @readback, for one the GPU has yet to hand over: only a task can wait
+ * for it. */
 static bool screenshot_dump(
       const char *screenshot_dir,
       const char *name_base,
@@ -681,6 +828,7 @@ static bool screenshot_dump(
       int pitch,
       bool bgr24,
       void *userbuf,
+      const video_readback_t *readback,
       bool savestate,
       uint32_t runloop_flags,
       bool fullpath,
@@ -688,16 +836,29 @@ static bool screenshot_dump(
       unsigned pixel_format_type,
       const struct rpng_hdr_metadata *hdr,
       unsigned frame_max,
-      retro_task_callback_t cb, void *user_data)
+      bool want_image, retro_task_callback_t cb, void *user_data)
 {
    settings_t *settings           = config_get_ptr();
    bool history_list_enable       = settings->bools.history_list_enable
       && !frame_max;
-   screenshot_task_state_t *state = (screenshot_task_state_t*)
-         calloc(1, sizeof(*state));
+   retro_task_t *task = NULL;
+   screenshot_task_state_t *state;
+   void *allocation;
 
-   if (!state)
-      return false;
+   if (use_thread)
+   {
+      if (!(task = task_init_with_state(sizeof(*state))))
+         return false;
+      allocation = task;
+      state = (screenshot_task_state_t*)task->state;
+      memset(state, 0, sizeof(*state));
+   }
+   else
+   {
+      if (!(state = (screenshot_task_state_t*)calloc(1, sizeof(*state))))
+         return false;
+      allocation = state;
+   }
 
    /* If fullpath is true, name_base already contains a
     * static path + filename to save the screenshot to. */
@@ -720,8 +881,10 @@ static bool screenshot_dump(
    state->pitch                  = pitch;
    state->frame                  = frame;
    state->userbuf                = userbuf;
+   if (readback)
+      state->readback            = *readback;
    state->cb                     = cb;
-   if (cb)
+   if (want_image && cb && use_thread)
       state->flags              |= SS_TASK_FLAG_WANT_IMAGE;
 #if defined(HAVE_GFX_WIDGETS)
    if (gfx_widgets_ready())
@@ -826,7 +989,7 @@ static bool screenshot_dump(
                struct retro_system_info sysinfo;
                if (!core_get_system_info(&sysinfo))
                {
-                  free(state);
+                  free(allocation);
                   return false;
                }
 
@@ -863,52 +1026,22 @@ static bool screenshot_dump(
          if (!path_is_directory(new_screenshot_dir))
             if (!path_mkdir(new_screenshot_dir))
             {
-               free(state);
+               free(allocation);
                return false;
             }
       }
    }
 
-#if defined(HAVE_RPNG)
-   /* Only allocate the BGR24 output buffer when screenshot_dump_direct
-    * will actually use the scaler, i.e. when the output dimensions
-    * differ from the source.  At matching dimensions every source
-    * format (BGR24 viewport read-backs, XRGB8888 and RGB565 core
-    * framebuffers, HDR) is encoded directly with a negative pitch and
-    * no intermediate buffer is needed. */
-   if (   !(state->flags & SS_TASK_FLAG_HDR)
-       && state->out_dims != dims)
+
+   if (task)
    {
-      if (!(state->out_buffer = (uint8_t*)malloc(
-            VIDEO_SCALE_AREA(state->out_dims) * 3)))
-      {
-         free(state);
-         return false;
-      }
-   }
-#endif
-
-   if (use_thread)
-   {
-      retro_task_t *task = task_init();
-
-      if (!task)
-      {
-         if (state->out_buffer)
-            free(state->out_buffer);
-         free(state);
-         return false;
-      }
-
-      task->type         = TASK_TYPE_NONE;
-      task->state        = state;
       task->handler      = task_screenshot_handler;
       if (savestate || frame_max)
          task->flags    |=  RETRO_TASK_FLG_MUTE;
       else
          task->flags    &= ~RETRO_TASK_FLG_MUTE;
       task->user_data    = user_data;
-      if (     state->cb
+      if (     state->cb || state->readback.poll
 #if defined(HAVE_GFX_WIDGETS)
             || (state->flags & SS_TASK_FLAG_WIDGETS_READY)
 #endif
@@ -946,7 +1079,7 @@ static bool screenshot_dump(
       }
 
       if (     (frame_max || (state->flags & SS_TASK_FLAG_CLAIM))
-            && task_queue_push(task))
+            && screenshot_push(task))
          return true;
 
       if (state->flags & SS_TASK_FLAG_CLAIM)
@@ -955,11 +1088,6 @@ static bool screenshot_dump(
          task_free_title(task);
 
       free(task);
-
-      if (state->out_buffer)
-         free(state->out_buffer);
-
-      free(state);
 
       return false;
    }
@@ -995,12 +1123,18 @@ static bool take_screenshot_viewport(
       bool use_thread,
       unsigned pixel_format_type,
       unsigned frame_max,
-      retro_task_callback_t cb, void *user_data)
+      bool want_image, retro_task_callback_t cb, void *user_data)
 {
    struct video_viewport vp;
    unsigned output_size;
    video_driver_state_t *video_st = video_state_get_ptr();
    uint8_t *buffer                = NULL;
+#if defined(HAVE_RPNG)
+   /* A thumbnail is scaled, which HDR rows are not */
+   bool native_hdr                = !frame_max && !savestate;
+#else
+   bool native_hdr                = false;
+#endif
 
    vp.pos                         = VIDEO_POS_PACK(0, 0);
    vp.dims                        = 0;
@@ -1011,12 +1145,39 @@ static bool take_screenshot_viewport(
    if (!VIDEO_SCALE_W(vp.dims) || !VIDEO_SCALE_H(vp.dims))
       return false;
 
+   /* The task waits for the GPU and not this thread, where the driver can */
+   if (     use_thread
+         && video_st->poke && video_st->poke->read_viewport_begin)
+   {
+      video_readback_t readback;
+      memset(&readback, 0, sizeof(readback));
+      if (video_st->poke->read_viewport_begin(video_st->data, &readback,
+               native_hdr))
+      {
+         if (readback.holds_driver)
+            retro_atomic_fetch_add_int(&screenshot_holds_driver, 1);
+         if (screenshot_dump(screenshot_dir,
+                  name_base,
+                  NULL, readback.dims, 0, false, NULL, &readback,
+                  savestate, runloop_flags, fullpath, use_thread,
+                  RETRO_PIXEL_FORMAT_XRGB8888, NULL, frame_max,
+                  want_image, cb, user_data))
+            return true;
+         readback.release(readback.handle);
+         if (readback.holds_driver)
+            retro_atomic_fetch_sub_int(&screenshot_holds_driver, 1);
+         return false;
+      }
+   }
+
    /* Prefer a native HDR read-back when the driver offers one. This path is
     * entirely additive: if read_viewport_hdr is absent or returns false
     * (e.g. not in HDR mode, or the driver has no HDR read-back), we fall
     * straight through to the ordinary 8-bit SDR read_viewport below, so
     * normal screenshots are unaffected. */
-   if (video_st->current_video->read_viewport_hdr && !frame_max)
+   if (native_hdr && video_st->current_video->read_viewport_hdr
+         && video_st->current_video->read_viewport_hdr(video_st->data,
+               NULL, runloop_flags & RUNLOOP_FLAG_IDLE, NULL))
    {
       struct rpng_hdr_metadata hdr;
       uint16_t *hdr_buffer = (uint16_t*)malloc(VIDEO_SCALE_AREA(vp.dims) * 6);
@@ -1039,9 +1200,9 @@ static bool take_screenshot_viewport(
             if (screenshot_dump(screenshot_dir,
                      name_base,
                      hdr_buffer, vp.dims,
-                     VIDEO_SCALE_W(vp.dims) * 6, false, hdr_buffer,
+                     VIDEO_SCALE_W(vp.dims) * 6, false, hdr_buffer, NULL,
                      savestate, runloop_flags, fullpath, use_thread,
-                     pixel_format_type, &hdr, 0, cb, user_data))
+                     pixel_format_type, &hdr, 0, want_image, cb, user_data))
                return true;
          }
          free(hdr_buffer);
@@ -1071,9 +1232,9 @@ static bool take_screenshot_viewport(
       if (screenshot_dump(screenshot_dir,
                name_base,
                buffer, vp.dims,
-               VIDEO_SCALE_W(vp.dims) * 3, true, buffer,
+               VIDEO_SCALE_W(vp.dims) * 3, true, buffer, NULL,
                savestate, runloop_flags, fullpath, use_thread,
-               pixel_format_type, NULL, frame_max, cb, user_data))
+               pixel_format_type, NULL, frame_max, want_image, cb, user_data))
          return true;
    }
 
@@ -1133,7 +1294,7 @@ static bool take_screenshot_raw(
       bool fullpath, bool use_thread,
       unsigned pixel_format_type,
       unsigned frame_max,
-      retro_task_callback_t cb, void *user_data)
+      bool want_image, retro_task_callback_t cb, void *user_data)
 {
    /* Pull a heap-owned copy of the cached frame's pixels via the
     * lifetime-safe callback API.  The screenshot task is deferred
@@ -1176,6 +1337,7 @@ static bool take_screenshot_raw(
             (int)(-copy.pitch),
             false,
             copy.buffer, /* the task frees it once written */
+            NULL,
             savestate,
             runloop_flags,
             fullpath,
@@ -1183,7 +1345,7 @@ static bool take_screenshot_raw(
             pixel_format_type,
             NULL,
             frame_max,
-            cb, user_data))
+            want_image, cb, user_data))
       return true;
 
    /* screenshot_dump only takes ownership on success; on failure
@@ -1204,7 +1366,7 @@ static bool take_screenshot_choice(
       bool supports_vp_read,
       unsigned pixel_format_type,
       unsigned frame_max,
-      retro_task_callback_t cb, void *user_data
+      bool want_image, retro_task_callback_t cb, void *user_data
       )
 {
    if (supports_vp_read)
@@ -1213,17 +1375,22 @@ static bool take_screenshot_choice(
       if (video_st->poke && video_st->poke->set_texture_enable)
          video_st->poke->set_texture_enable(video_st->data,
                false, false);
-      if (!(runloop_flags & RUNLOOP_FLAG_IDLE))
+      /* Unless reading draws it, on this thread; with threaded video this
+       * is the frame that takes the menu's switch along */
+      if (     !(runloop_flags & RUNLOOP_FLAG_IDLE)
+            && (  !video_st->poke
+               || !video_st->poke->read_viewport_begin
+               || VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st)))
          video_driver_cached_frame();
       return take_screenshot_viewport(screenshot_dir,
             name_base, savestate, runloop_flags, fullpath, use_thread,
-            pixel_format_type, frame_max, cb, user_data);
+            pixel_format_type, frame_max, want_image, cb, user_data);
    }
 
    if (!has_valid_framebuffer)
       return take_screenshot_raw(video_st, screenshot_dir,
             name_base, savestate, runloop_flags, fullpath, use_thread,
-            pixel_format_type, frame_max, cb, user_data);
+            pixel_format_type, frame_max, want_image, cb, user_data);
 
    return false;
 }
@@ -1235,7 +1402,7 @@ bool take_screenshot(
       bool fullpath, bool use_thread)
 {
    return take_screenshot_notify(screenshot_dir, name_base, savestate,
-         has_valid_framebuffer, fullpath, use_thread, NULL, NULL);
+         has_valid_framebuffer, fullpath, use_thread, false, NULL, NULL);
 }
 
 static bool take_screenshot_or_frame(
@@ -1243,7 +1410,7 @@ static bool take_screenshot_or_frame(
       const char *name_base,
       bool savestate, bool has_valid_framebuffer,
       bool fullpath, bool use_thread, unsigned frame_max,
-      retro_task_callback_t cb, void *user_data)
+      bool want_image, retro_task_callback_t cb, void *user_data)
 {
    bool ret                       = false;
    uint32_t runloop_flags         = runloop_get_flags();
@@ -1288,6 +1455,7 @@ static bool take_screenshot_or_frame(
          prefer_vp_read,
          video_st->pix_fmt,
          frame_max,
+         want_image,
          cb,
          user_data
          );
@@ -1302,10 +1470,10 @@ bool take_screenshot_notify(
       const char *name_base,
       bool savestate, bool has_valid_framebuffer,
       bool fullpath, bool use_thread,
-      retro_task_callback_t cb, void *user_data)
+      bool want_image, retro_task_callback_t cb, void *user_data)
 {
    return take_screenshot_or_frame(screenshot_dir, name_base, savestate,
-         has_valid_framebuffer, fullpath, use_thread, 0, cb, user_data);
+         has_valid_framebuffer, fullpath, use_thread, 0, want_image, cb, user_data);
 }
 
 bool take_frame_notify(unsigned max_width, unsigned max_height,
@@ -1323,6 +1491,6 @@ bool take_frame_notify(unsigned max_width, unsigned max_height,
       return false;
    return take_screenshot_or_frame(NULL, NULL, false,
          video_driver_cached_frame_is_hw_render(), false, true,
-         VIDEO_SCALE_PACK(max_width, max_height), cb, user_data);
+         VIDEO_SCALE_PACK(max_width, max_height), true, cb, user_data);
 #endif
 }

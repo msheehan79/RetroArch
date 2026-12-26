@@ -27,6 +27,7 @@
 #include <boolean.h>
 #include <encodings/crc32.h>
 #include <formats/image.h>
+#include <formats/rbmp.h>
 #include <formats/data_transfer.h>
 #include <formats/rjpeg_encode.h>
 #include <formats/image_orientation.h>
@@ -36,6 +37,7 @@
 #include "../image_cms/jpeg_fixtures.h"
 #include "../image_cms/webp_fixtures.h"
 #include <streams/image_texture_file.h>
+#include <streams/file_stream.h>
 #ifdef HAVE_THREADS
 #include <rthreads/rthreads.h>
 #endif
@@ -88,21 +90,14 @@ static uint32_t expect_argb(unsigned x, unsigned y)
 
 static uint32_t expect_rgba(unsigned x, unsigned y)
 {
-   uint32_t v;
-   uint8_t b[4];
-   b[0] = (uint8_t)x;
-   b[1] = (uint8_t)y;
-   b[2] = (uint8_t)(x ^ y);
-   b[3] = 0xff;
-   memcpy(&v, b, 4);
-   return v;
+   return 0xff000000u | (((x ^ y) & 0xff) << 16) | ((y & 0xff) << 8) | (x & 0xff);
 }
 
 static uint8_t *make_png_size(size_t *out_len, bool apng,
-      unsigned width, unsigned height, size_t split)
+      unsigned width, unsigned height, size_t split, unsigned channels)
 {
    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
-   size_t raw_len = (size_t)height * (width * 3 + 1);
+   size_t raw_len = (size_t)height * (width * channels + 1);
    uint8_t *raw   = (uint8_t*)malloc(raw_len);
    size_t zcap    = raw_len + (raw_len / 65535 + 2) * 5 + 8;
    uint8_t *z     = (uint8_t*)malloc(zcap);
@@ -115,13 +110,15 @@ static uint8_t *make_png_size(size_t *out_len, bool apng,
       exit(1);
    for (y = 0; y < height; y++)
    {
-      uint8_t *row = raw + y * (width * 3 + 1);
+      uint8_t *row = raw + y * (width * channels + 1);
       row[0] = 0;
       for (x = 0; x < width; x++)
       {
-         row[1 + x * 3] = (uint8_t)x;
-         row[2 + x * 3] = (uint8_t)y;
-         row[3 + x * 3] = (uint8_t)(x ^ y);
+         row[1 + x * channels] = (uint8_t)x;
+         row[2 + x * channels] = (uint8_t)y;
+         row[3 + x * channels] = (uint8_t)(x ^ y);
+         if (channels == 4)
+            row[4 + x * channels] = 255;
       }
    }
    z[zlen++] = 0x78;
@@ -155,7 +152,7 @@ static uint8_t *make_png_size(size_t *out_len, bool apng,
       put_be32(ihdr,     width);
       put_be32(ihdr + 4, height);
       ihdr[8]  = 8;
-      ihdr[9]  = 2;   /* RGB */
+      ihdr[9]  = channels == 4 ? 6 : 2;
       ihdr[10] = 0;
       ihdr[11] = 0;
       ihdr[12] = 0;
@@ -184,7 +181,7 @@ static uint8_t *make_png_size(size_t *out_len, bool apng,
 
 static uint8_t *make_png(size_t *out_len, bool apng)
 {
-   return make_png_size(out_len, apng, W, H, IDAT_SPLIT);
+   return make_png_size(out_len, apng, W, H, IDAT_SPLIT, 3);
 }
 
 static int pixels_match(const struct texture_image *img, bool rgba)
@@ -334,7 +331,12 @@ static void *rows_begin(void *user, unsigned w, unsigned h)
 
 static void rows_put(void *user, unsigned y, const uint8_t *px)
 {
-   memcpy((uint8_t*)user + y * W * 4, px, W * 4);
+   /* Rows are bytes, an image is words */
+   uint32_t *row = (uint32_t*)user + y * W;
+   unsigned x;
+   for (x = 0; x < W; x++, px += 4)
+      row[x] = (uint32_t)px[0]         | ((uint32_t)px[1] <<  8)
+             | ((uint32_t)px[2] << 16) | ((uint32_t)px[3] << 24);
 }
 
 static bool rows_finish(void *user, uint32_t **pixels, unsigned *w, unsigned *h)
@@ -1147,7 +1149,7 @@ static void check_png_window(bool apng)
    size_t len;
    unsigned steps = 0;
    bool released = false;
-   uint8_t *png = make_png_size(&len, apng, 513, 385, apng ? 8192 : 1048576);
+   uint8_t *png = make_png_size(&len, apng, 513, 385, apng ? 8192 : 1048576, 3);
    struct window_input input = {png, 0};
    data_transfer_t *dt = data_transfer_open_window_reader(len, 0, window_read, &input);
    image_loader_t *l = image_loader_new(IMAGE_TYPE_PNG, NULL);
@@ -1196,6 +1198,69 @@ static void grey_block(void *ud, unsigned c, unsigned x, unsigned y, uint8_t *px
       if (col >= JPEG_W) col = JPEG_W - 1;
       px[i] = ((const uint8_t*)ud)[row * JPEG_W + col];
    }
+}
+
+static bool near_word(uint32_t got, uint32_t want)
+{
+   unsigned i;
+   for (i = 0; i < 32; i += 8)
+   {
+      int d = (int)((got >> i) & 0xff) - (int)((want >> i) & 0xff);
+      if (d < -3 || d > 3)
+         return false;
+   }
+   return true;
+}
+
+/* A JPEG of one colour gives the same words whole and capped, in either
+ * channel order, whatever the host's byte order */
+static void check_jpeg_words(void)
+{
+   /* 0x32, 0xC8, 0x64 as Y, Cb and Cr */
+   static uint8_t y[64 * 64], cb[32 * 64], cr[32 * 64];
+   size_t cap   = rjpeg_encode_bound(64, 64), n;
+   uint8_t *buf = (uint8_t*)malloc(cap);
+   rjpeg_encoder_t e;
+   int kind, rgba;
+   if (!buf) abort();
+   memset(y, 144, sizeof(y));
+   memset(cb, 103, sizeof(cb));
+   memset(cr, 61, sizeof(cr));
+   rjpeg_encoder_init(&e, 95);
+   for (kind = 0; kind < 3; kind++)
+   {
+      if (kind == 2)
+      {
+         struct rjpeg_encode_source grey = {0};
+         static uint8_t flat[JPEG_W * JPEG_H];
+         memset(flat, 0x70, sizeof(flat));
+         grey.block = grey_block;
+         grey.user  = flat;
+         grey.grey  = 1;
+         n = rjpeg_encode_blocks(&e, buf, cap, 64, 64, &grey);
+      }
+      else
+         n = (kind ? rjpeg_encode_progressive : rjpeg_encode)(&e, buf, cap,
+               64, 64, RJPEG_ENCODE_422, y, 64, cb, 32, cr, 32);
+      for (rgba = 0; rgba < 2; rgba++)
+      {
+         struct texture_image whole = {0}, capped = {0};
+         image_texture_request_t req = {0};
+         uint32_t want = kind == 2 ? 0xff707070u
+               : rgba ? 0xff64c832u : 0xff32c864u;
+         req.rgba = rgba != 0;
+         CHECK(n && image_texture_load_buffer_request(&whole,
+                  IMAGE_TYPE_JPEG, buf, n, &req, NULL, NULL)
+               && near_word(whole.pixels[70], want), "JPEG words, whole");
+         CHECK(n && image_texture_load_buffer_sink(NULL, NULL, &capped,
+                  IMAGE_TYPE_JPEG, buf, n, &req, 16,
+                  &image_texture_downscale_sink) && capped.width == 16
+               && near_word(capped.pixels[5], want), "JPEG words, capped");
+         image_texture_free(&whole);
+         image_texture_free(&capped);
+      }
+   }
+   free(buf);
 }
 
 static void check_jpeg_window(enum jpeg_test_mode mode, bool profile)
@@ -1286,7 +1351,8 @@ static void check_jpeg_window(enum jpeg_test_mode mode, bool profile)
          released = true;
    } while (st == IMAGE_LOADER_RUNNING && ++steps < 10000);
    if (mode == TEST_PROGRESSIVE)
-      CHECK(preview.pixels && preview.width == 65 && preview.height == 49,
+      CHECK(preview.pixels && preview.width == 65 && preview.height == 49
+            && preview.pixels[0] >> 24 == 0xff,
             "DC preview before final output");
    else
       CHECK(!preview.pixels, "baseline decode has no progressive preview");
@@ -1330,6 +1396,57 @@ static void check_jpeg_window(enum jpeg_test_mode mode, bool profile)
    free(buf);
 }
 
+static bool read_signature(RFILE *file, void *ud)
+{
+   int *value = (int*)ud;
+   *value = filestream_getc(file);
+   return true;
+}
+
+static bool keep_after_signature(RFILE *file, void *ud)
+{
+   read_signature(file, ud);
+   return false;
+}
+
+static void check_bmp_reuse(void)
+{
+   uint8_t data[78] = { 'B', 'M', 78 };
+   rbmp_t *bmp = rbmp_alloc();
+   unsigned w, h, i;
+   uint32_t *first = NULL;
+   data[10] = 54;
+   data[14] = 40;
+   data[26] = 1;
+   data[28] = 24;
+   for (i = 0; i < 4; i++)
+   {
+      struct texture_image ref = {0};
+      image_texture_request_t req = {0};
+      uint32_t *p;
+      unsigned j;
+      req.rgba = i & 1;
+      data[18] = i == 1 ? 1 : 3;
+      exif32(data + 22, i & 1 ? -2 : 2, 1);
+      for (j = 54; j < sizeof(data); j++)
+         data[j] = (uint8_t)(j * 7 + i);
+      if (i == 3)
+         CHECK(!rbmp_decode_buffer(bmp, data, 12, &w, &h, false),
+               "accepted truncated BMP");
+      CHECK(image_texture_load_buffer_request(&ref, IMAGE_TYPE_BMP, data,
+               sizeof(data), &req, NULL, NULL), "BMP reference");
+      p = rbmp_decode_buffer(bmp, data, sizeof(data), &w, &h, req.rgba);
+      CHECK(p && ref.pixels && w == ref.width && h == ref.height
+            && !memcmp(p, ref.pixels, w * h * sizeof(*p)), "BMP reuse pixels");
+      if (!i)
+         first = p;
+      else
+         CHECK(p == first, "lost BMP capacity");
+      image_texture_free(&ref);
+   }
+   rbmp_free(bmp);
+}
+
 int main(void)
 {
    size_t len = 0, apng_len = 0;
@@ -1339,6 +1456,7 @@ int main(void)
    image_texture_request_t req;
    image_loader_t *l;
 
+   check_bmp_reuse();
    check_webp_prefix(webp_lossless_p3, sizeof(webp_lossless_p3), 1);
    check_vp8_window();
    check_vp8l_window();
@@ -1352,6 +1470,7 @@ int main(void)
    check_png_window(true);
    check_jpeg_previews(false);
    check_jpeg_previews(true);
+   check_jpeg_words();
    check_jpeg_window(TEST_PROGRESSIVE, false);
    check_jpeg_window(TEST_PROGRESSIVE, true);
    check_jpeg_window(TEST_BASELINE, true);
@@ -1374,6 +1493,28 @@ int main(void)
          "finished image equals the reference, format fields clear");
    image_loader_free(l);
    image_texture_free(&img);
+
+   /* The task owns this storage across loader cleanup and reuse. */
+   {
+      size_t bytes = image_loader_size();
+      void *storage = malloc(bytes);
+      unsigned pass;
+      CHECK(storage && !image_loader_init_inplace(storage, bytes - 1,
+               IMAGE_TYPE_PNG, &req), "undersized loader storage rejected");
+      for (pass = 0; storage && pass < 2; pass++)
+      {
+         memset(storage, 0xa5, bytes);
+         memset(&img, 0, sizeof(img));
+         l = image_loader_init_inplace(storage, bytes, IMAGE_TYPE_PNG, &req);
+         CHECK(l && image_loader_start(l, png, len, len)
+               && image_loader_step(l, NULL, 0) == IMAGE_LOADER_DONE
+               && image_loader_finish(l, &img) && pixels_match(&img, false),
+               "caller-owned loader storage produces reference pixels");
+         image_loader_free(l);
+         image_texture_free(&img);
+      }
+      free(storage);
+   }
 
    /* 2: timed steps */
    {
@@ -1515,6 +1656,32 @@ int main(void)
       free(s.pixels);
    }
 
+   /* Same dimensions, different inflate padding. The first RGBA
+    * decode may need a larger buffer. The second must reuse it. */
+   {
+      struct rpng_pool pool = {0};
+      image_texture_request_t request = {0};
+      size_t rgba_len;
+      uint8_t *rgba = make_png_size(&rgba_len, false, W, H, IDAT_SPLIT, 4);
+      uint32_t *previous = NULL;
+      unsigned pass;
+      request.rgba = true;
+      for (pass = 0; pass < 3; pass++)
+      {
+         struct texture_image frame = {0};
+         CHECK(image_texture_load_buffer_sink_pooled(&pool, NULL, NULL,
+                  &frame, IMAGE_TYPE_PNG, pass ? rgba : png,
+                  pass ? rgba_len : len, &request, NULL, NULL, NULL, 0, NULL)
+               && pixels_match(&frame, true), "pooled PNG output");
+         if (pass == 2)
+            CHECK(previous && previous == frame.pixels, "reuse padded PNG output");
+         previous = frame.pixels;
+         rpng_pool_recycle_output(&pool, frame.pixels);
+      }
+      rpng_pool_release(&pool);
+      free(rgba);
+   }
+
    /* 5b: a file load answers the APNG question from its own read */
    {
       static const char *still_name = "image_loader_probe_still.png";
@@ -1550,6 +1717,21 @@ int main(void)
                NULL, NULL, &probe_anim, 2, &image_texture_downscale_sink)
             && probe_anim == 1, "row sink identifies an animated PNG");
       image_texture_free(&img);
+      {
+         struct image_png_batch batch = {0};
+         struct texture_image first = {0};
+         CHECK(image_texture_load_request_sink_batch(&batch, &first, anim_name,
+                  &req, NULL, NULL, &probe_anim, 2, &image_texture_downscale_sink)
+               && probe_anim == 1, "batch decodes animated PNG");
+         CHECK(image_texture_load_request_sink_batch(&batch, &img, still_name,
+                  &req, NULL, NULL, &probe_still, 4096, &image_texture_downscale_sink)
+               && probe_still == 0, "batch resets animation verdict");
+         image_png_batch_release(&batch);
+         CHECK(first.pixels && pixels_match(&img, false),
+               "returned images survive batch reuse and release");
+         image_texture_free(&first);
+         image_texture_free(&img);
+      }
       remove(still_name);
       remove(anim_name);
    }
@@ -1575,6 +1757,23 @@ int main(void)
          }
       }
       paths[5] = NULL;
+      {
+         void *spare = NULL;
+         int first = -1;
+         RFILE *held;
+         filestream_open_read_cached(names[0], read_signature, &first, &spare);
+         CHECK(first == 137, "consume the first PNG signature");
+         held = filestream_open_read_cached(names[1], keep_after_signature,
+               &first, &spare);
+         filestream_open_read_cached(names[2], read_signature, &first, &spare);
+         first = -1;
+         filestream_open_read_cached(names[4], read_signature, &first, &spare);
+         free(spare);
+         CHECK(first == 137 && held && filestream_getc(held) == 'P',
+               "escaped stream keeps its cursor across failed opens and reuse");
+         if (held)
+            filestream_close(held);
+      }
       req.rgba = false;
       /* Exercise successive joins with the same output storage. */
       for (batch = 0; batch < 16; batch++)
@@ -1609,6 +1808,21 @@ int main(void)
          }
       }
       CHECK(ok, "successive sets decode their files; missing, empty and NULL paths stay empty");
+      {
+         const char *many[33];
+         struct texture_image *out = (struct texture_image*)calloc(33, sizeof(*out));
+         for (i = 0; i < 33; i++)
+            many[i] = names[i % 2];
+         ok = out && image_texture_load_set(many, out, 33, &req) == 33;
+         for (i = 0; out && i < 33; i++)
+         {
+            if (!pixels_match(&out[i], false))
+               ok = 0;
+            image_texture_free(&out[i]);
+         }
+         free(out);
+         CHECK(ok, "sets larger than the worker count retain every decoded image");
+      }
       for (i = 0; i < 5; i++)
          if (i != 2 && i != 3)
             remove(names[i]);
@@ -1622,6 +1836,14 @@ int main(void)
          if (hits[i] != 1)
             ok = 0;
       CHECK(ok, "image_texture_set_run calls every index exactly once");
+      memset(hits, 0, sizeof(hits));
+      ok = 1;
+      for (i = 0; i < 16; i++)
+         image_texture_set_run_pooled(4, set_hit, hits);
+      for (i = 0; i < 64; i++)
+         if (hits[i] != (i < 4 ? 16 : 0))
+            ok = 0;
+      CHECK(ok, "small pooled batches join before reusing the canvas");
    }
 
    test_orientation();

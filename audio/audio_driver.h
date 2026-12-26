@@ -121,6 +121,16 @@ typedef struct audio_binaural
  * over, which at 48kHz is about 21ms and 3ms respectively. */
 #define AUDIO_PAUSE_HIST_FRAMES         2048
 
+/* Frames the pause tail spans: the only place the driver invents audio. */
+#define AUDIO_PAUSE_TAIL_FRAMES        512
+
+/* Period the pause tail repeats, and the window it is matched over, in output
+ * frames. 96..1024 is roughly 47Hz to 500Hz at 48kHz. */
+#define AUDIO_PAUSE_TAIL_MIN_PERIOD    96
+#define AUDIO_PAUSE_TAIL_MAX_PERIOD    1024
+#define AUDIO_PAUSE_TAIL_CORR_FRAMES   128
+#define AUDIO_PAUSE_SEARCH_SAMPLES (AUDIO_PAUSE_TAIL_MAX_PERIOD + AUDIO_PAUSE_TAIL_CORR_FRAMES)
+
 /* A session's consoles, RUNLOOP_CONSOLES */
 #define AUDIO_SESSION_CONSOLES 4
 
@@ -543,6 +553,9 @@ typedef struct audio_driver
    /* After a short or failed write_end, the producer may still read
     * the unaccepted suffix until the next driver call. */
    bool lend_tail_readable;
+   /* Optional immediate producer space in bytes when write_avail()
+    * also counts a downstream queue serviced by another thread. */
+   size_t (*queue_write_avail)(void *data);
 } audio_driver_t;
 
 /* What a driver's device-clock word holds until it has an estimate.
@@ -565,6 +578,7 @@ typedef bool (*audio_driver_float_gate_t)(void);
 typedef struct
 {
    double   offered;                   /* sink_offered */
+   double   refused;                   /* sink_refused */
    uint64_t consumed;                  /* frames_consumed() */
    uint64_t consumed_alt;              /* frames_consumed_fallback(), where there is one */
    double   pipe;                      /* what the pipe ring held, in nominal device frames */
@@ -577,6 +591,7 @@ typedef struct
    int64_t  usec;
    double   offered;
    double   consumed;
+   double   produced;                  /* the source's count to show */
 } audio_sink_sum_t;
 
 /* What the pipe holds after each publish, a window at a time, and the
@@ -584,7 +599,8 @@ typedef struct
  * last broke off: audio_driver_sink_steer(). */
 typedef struct
 {
-   double   sum;                       /* this window's fills */
+   double   sum;                       /* this window's fills, with what a full ring refused */
+   double   sum_ring;                  /* and without */
    double   st, sy, stt, sty;          /* the fit: seconds, frames */
    double   last;                      /* the newest window's fill */
    double   ref;                       /* the fill to hold; 0 = not taken */
@@ -593,6 +609,7 @@ typedef struct
    unsigned n;                         /* fills in this window */
    unsigned points;                    /* windows in the fit */
    int      slack_seen;                /* pipe_late_slack_passes the fit began under */
+   bool     settled;                   /* a whole baseline has set the bias once */
 } audio_sink_fill_t;
 
 typedef struct
@@ -703,9 +720,9 @@ typedef struct
     * Backing storage for every int16 and every float scratch buffer the
     * driver owns. The named buffer pointers below (output_samples_int16,
     * sample_accum, rewind_buf, input_data_int16; input_data, synth_buf,
-    * output_samples_buf) all point into one of these two blocks and are
-    * never freed individually. See audio_driver_init_internal() for the
-    * layout.
+    * output_samples_buf) all point into one of these two arenas and are
+    * never freed individually. Both are one block, owned through
+    * arena_int16. See audio_driver_init_internal() for the layout.
     */
    int16_t *arena_int16;                                 /* ptr alignment */
    float   *arena_float;                                 /* ptr alignment */
@@ -951,6 +968,8 @@ typedef struct
     * once a frame on the main thread with no audio lock held; see
     * audio_driver_take_reinit_request(). */
    retro_atomic_int_t reinit_request;
+   /* Main-thread deadline while reconnecting a lost PipeWire daemon. */
+   retro_time_t pipewire_retry_at;
    /* Odd while a holder of the state lock - a pass - runs. */
    retro_atomic_int_t pass_seq;
    /* The last flush's core format, for the mixer off the flush's thread. */
@@ -988,7 +1007,7 @@ typedef struct
    retro_time_t last_flush_time;
    /* Exponential moving averages of the flush interval and of the
     * interval its audio takes at 1.0x */
-   retro_time_t avg_flush_delta;
+   double avg_flush_delta;
    double avg_expected_delta;
 
    /* The menu's silence at Menu Frame Rate 'Display Rate' is measured
@@ -1034,8 +1053,13 @@ typedef struct
                                           pipeline's ring, or off it what was offered
                                           with the ratio in force divided out. Owned
                                           by the thread that closes the windows. */
+   double   sink_refused;              /* what a full pipe did not take, counted the same */
    uint64_t sink_offered_raw;          /* output frames offered, as offered */
    uint64_t sink_accepted;             /* output frames the driver took */
+   uint64_t sink_accepted_seen;        /* sink_accepted at the last write */
+   /* The driver's underrun count at the first write the device took
+    * frames from after the stream was reset; see underruns_based. */
+   size_t   underruns_base;
    /* The estimate: windows of a few seconds, each read as a change in
     * the counts above and in the device's consumption, kept when it
     * measures the clocks and summed; the bias is the summed ratio.
@@ -1140,6 +1164,18 @@ typedef struct
     * concealed with a continuation of the waveform rather than a decaying
     * DC level. See audio_driver_pause_fade(). */
    float                 pause_hist[AUDIO_PAUSE_HIST_FRAMES * 2];
+   /* The pause tail's own: its period search, then its ramp and the
+    * same narrowed. The output buffers are not free then, an
+    * unfinished write can still be in them. */
+   union
+   {
+      float mono[AUDIO_PAUSE_SEARCH_SAMPLES];
+      struct
+      {
+         float   ramp[AUDIO_PAUSE_TAIL_FRAMES * 2];
+         int16_t pcm[AUDIO_PAUSE_TAIL_FRAMES * 2];
+      } tail;
+   } pause_scratch;
    unsigned              pause_hist_pos;
    unsigned              pause_hist_fill;
    /* Output frames still to be dropped after a pause tail has been written.
@@ -1158,6 +1194,10 @@ typedef struct
     * while the device plays down what it queued. See
     * audio_driver_fastforward_end(). */
    retro_atomic_int_t    ff_drain_frames;
+   /* Set at the first write the device took frames from after the
+    * stream was reset, with underruns_base: silence while loading is
+    * not counted. */
+   retro_atomic_int_t    underruns_based;
 
    /* The layout the device was opened with - AUDIO_LAYOUT_STEREO
     * unless the driver reports a wider one - its channel count, and
@@ -1516,7 +1556,9 @@ enum audio_runloop_snapshot_bits
     * audio_driver_compute_rate_adjust() */
    AUDIO_SNAP_AUDIO_PACED   = (1 << 13),
    AUDIO_SNAP_WRITER_HELD   = (1 << 14),
-   AUDIO_SNAP_MENU_SOURCE   = (1 << 15)
+   AUDIO_SNAP_MENU_SOURCE   = (1 << 15),
+   /* No core runs: what reaches the device is the menu's feed */
+   AUDIO_SNAP_MENU_FEEDS    = (1 << 16)
 };
 
 /**
@@ -1911,8 +1953,9 @@ void audio_driver_set_core_multi(bool core_multi);
  * not intercepting. */
 void audio_driver_set_float_gate(audio_driver_float_gate_t gate);
 
-/* Periods the device played silence for want of audio since the driver
- * was initialised, where the driver counts them; 0 otherwise. */
+/* Periods the device played silence for want of audio since it first
+ * took frames after the stream was reset, where the driver counts them;
+ * 0 otherwise. */
 size_t audio_driver_get_underruns(void);
 
 enum audio_thread_grant audio_driver_get_thread_grant(void);

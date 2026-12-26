@@ -178,13 +178,14 @@ typedef struct gfx_thumbnail_tag
 
 /* Queued requests outlive the caller's path. Keep a copy with the tag
  * so cancellation and completion still release both with one free. */
-static gfx_thumbnail_tag_t *gfx_thumbnail_new_tag(const char *path, size_t len)
+static gfx_thumbnail_tag_t *gfx_thumbnail_new_tag(const char *path, size_t len,
+      size_t extra)
 {
    gfx_thumbnail_tag_t *tag;
    char *copy;
-   if (len > (size_t)-1 - sizeof(*tag) - 1)
+   if (len > (size_t)-1 - sizeof(*tag) - 1 - extra)
       return NULL;
-   tag = (gfx_thumbnail_tag_t*)malloc(sizeof(*tag) + len + 1);
+   tag = (gfx_thumbnail_tag_t*)malloc(sizeof(*tag) + len + 1 + extra);
    if (!tag)
       return NULL;
    copy = (char*)(tag + 1);
@@ -281,7 +282,7 @@ static bool gfx_thumbnail_park_image(gfx_thumbnail_tag_t *tag,
    p->downscale_cap     = gfx_thumbnail_downscale_cap();
    p->owner             = tag;
    gfx_thumb_parked_n++;
-   free(img);
+   memset(img, 0, sizeof(*img));
    return true;
 }
 
@@ -1609,15 +1610,24 @@ void gfx_thumbnail_animate_group(gfx_thumbnail_t *first,
       gfx_thumbnail_advance(third, current_time);
 }
 
-/* A still's decode has come back, the image (NULL: nothing) the
- * thumbnail's to upload or free, the tag to free. Immediate uploads
- * borrow both from the caller until this function returns. @task is the image
- * task it came from, NULL for a set's, which holds no stream to adopt;
- * @png_probe is its verdict on an animated PNG (-1: unknown). */
+/* A queued upload can outlive its task, so the image and tag may
+ * have different owners. Immediate uploads borrow both. */
+enum gfx_still_ownership
+{
+   GFX_STILL_TAKE_BOTH,
+   GFX_STILL_BORROW_TAG,
+   GFX_STILL_BORROW_IMAGE,
+   GFX_STILL_BORROW_BOTH
+};
+
+/* Only individual image tasks can lend a video stream. png_probe is
+ * the animated PNG verdict, or -1 when the decoder did not probe. */
 static void gfx_thumbnail_still_landed(retro_task_t *task,
       struct texture_image *img, gfx_thumbnail_tag_t *thumbnail_tag,
-      int png_probe, bool immediate)
+      int png_probe, enum gfx_still_ownership ownership)
 {
+   bool immediate = ownership == GFX_STILL_BORROW_BOTH;
+   bool borrowed = ownership == GFX_STILL_BORROW_IMAGE;
    gfx_thumbnail_state_t *p_gfx_thumb = &gfx_thumb_st;
    struct texture_image *src          = NULL;
    bool fade_enabled                  = false;
@@ -1670,6 +1680,8 @@ static void gfx_thumbnail_still_landed(retro_task_t *task,
       GFX_THUMB_STATUS_STORE(&thumbnail_tag->thumbnail->status,
             GFX_THUMBNAIL_STATUS_UNKNOWN);
       thumbnail_tag->thumbnail = NULL;
+      if (!borrowed)
+         free(img);
       return;
    }
 
@@ -1703,6 +1715,8 @@ static void gfx_thumbnail_still_landed(retro_task_t *task,
             gfx_thumbnail_parked_drop(p);
          }
       }
+      else if (s && borrowed)
+         up = gfx_surface_take_image(s, img);
       else if (s)
          up = immediate ? gfx_surface_submit_image_now_borrowed(s, img)
                         : gfx_surface_submit_image(s, img);
@@ -1782,7 +1796,7 @@ open_anim:
 
 end:
    /* Clean up */
-   if (img && !immediate)
+   if (img && !immediate && !borrowed)
    {
       image_texture_free(img);
       free(img);
@@ -1795,8 +1809,7 @@ end:
          gfx_thumbnail_init_fade(p_gfx_thumb,
                thumbnail_tag->thumbnail);
 
-      /* Immediate and parked hits borrow stack tags for this call. */
-      if (!immediate && !thumbnail_tag->parked)
+      if (ownership == GFX_STILL_TAKE_BOTH || borrowed)
          free(thumbnail_tag);
    }
 }
@@ -1806,14 +1819,15 @@ static void gfx_thumbnail_handle_upload(
 {
    (void)err;
    gfx_thumbnail_still_landed(task, (struct texture_image*)task_data,
-         (gfx_thumbnail_tag_t*)user_data, task_image_png_probe(task), false);
+         (gfx_thumbnail_tag_t*)user_data, task_image_png_probe(task),
+         GFX_STILL_BORROW_IMAGE);
 }
 
 static void gfx_thumbnail_set_landed(struct texture_image *img,
       int png_probe, void *item_ud)
 {
    gfx_thumbnail_still_landed(NULL, img,
-         (gfx_thumbnail_tag_t*)item_ud, png_probe, false);
+         (gfx_thumbnail_tag_t*)item_ud, png_probe, GFX_STILL_BORROW_IMAGE);
 }
 
 /* How many stills a set takes: the cores the decode can use, where
@@ -1869,7 +1883,7 @@ static bool gfx_thumbnail_unpark(gfx_thumbnail_t *thumbnail,
       tag.upscale_threshold = upscale_threshold;
       thumbnail->list_id    = tag.list_id;
       GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
-      gfx_thumbnail_still_landed(NULL, NULL, &tag, -1, false);
+      gfx_thumbnail_still_landed(NULL, NULL, &tag, -1, GFX_STILL_BORROW_TAG);
       return true;
    }
    return false;
@@ -1880,7 +1894,8 @@ static bool gfx_thumbnail_unpark(gfx_thumbnail_t *thumbnail,
 static bool gfx_thumbnail_push_single(gfx_thumbnail_tag_t *tag)
 {
    if (task_push_image_load_ex(tag->path,
-            GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS,
+            GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS
+               | TASK_IMAGE_LOAD_BORROW_IMAGES,
             tag->upscale_threshold, gfx_thumbnail_downscale_cap(),
             gfx_thumbnail_handle_upload, tag))
       return true;
@@ -1943,7 +1958,8 @@ void gfx_thumbnail_flush_requests(void)
       count = j;
       if (count == 1)
          queued = task_push_image_load_ex(first->path,
-               GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS,
+               GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS
+                  | TASK_IMAGE_LOAD_BORROW_IMAGES,
                first->upscale_threshold, cap,
                gfx_thumbnail_handle_upload, first);
       else
@@ -1951,7 +1967,8 @@ void gfx_thumbnail_flush_requests(void)
          /* Each tag owns its path through gfx_thumbnail_set_landed. */
          paths[0] = first->path;
          queued = task_push_image_load_set(paths, &gfx_thumb_pending[i], count,
-               GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS,
+               GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS
+                  | TASK_IMAGE_LOAD_BORROW_IMAGES,
                first->upscale_threshold, cap,
                gfx_thumbnail_set_landed, first->list_id);
       }
@@ -1959,7 +1976,8 @@ void gfx_thumbnail_flush_requests(void)
       if (!queued)
          for (j = 0; j < count; j++)
             gfx_thumbnail_still_landed(NULL, NULL,
-                  (gfx_thumbnail_tag_t*)gfx_thumb_pending[i + j], -1, false);
+                  (gfx_thumbnail_tag_t*)gfx_thumb_pending[i + j], -1,
+                  GFX_STILL_TAKE_BOTH);
       i += count;
    }
 }
@@ -2136,18 +2154,47 @@ static const char *gfx_thumbnail_update_path_values(
       enum gfx_thumbnail_lookup *lookup);
 
 #ifdef HAVE_OZONE
-static void gfx_thumbnail_load_initial_cover(gfx_thumbnail_path_data_t *path_data,
-      playlist_t *playlist, size_t idx, gfx_thumbnail_t *thumbnail,
-      unsigned upscale_threshold, unsigned *downscale_cap)
+static void gfx_thumbnail_load_initial_file(const char *path,
+      gfx_thumbnail_t *thumbnail, unsigned upscale_threshold,
+      unsigned *downscale_cap, struct image_png_batch *batch)
 {
-   const settings_t *settings;
-   const char *path = NULL;
-   enum gfx_thumbnail_lookup lookup = GFX_THUMB_PATH_UNCHECKED;
    enum image_type_enum type;
    struct texture_image img = {0};
    gfx_thumbnail_tag_t tag = {0};
    image_texture_request_t req;
    int png_probe = -1;
+
+   type = image_texture_get_type(path);
+   if (type != IMAGE_TYPE_PNG && type != IMAGE_TYPE_JPEG)
+      return;
+   gfx_surface_image_request(&req, gfx_thumbnail_use_rgba(), GFX_SURFACE_REQ_HDR);
+   req.jpeg_thumbnail = true;
+   if (*downscale_cap == UINT_MAX)
+      *downscale_cap = gfx_thumbnail_downscale_cap();
+   if (!image_texture_load_request_sink_batch(batch, &img, path, &req, NULL, NULL,
+            &png_probe, *downscale_cap, &image_texture_downscale_sink))
+   {
+      image_texture_free(&img);
+      return;
+   }
+   image_texture_scale(&img, upscale_threshold, *downscale_cap);
+   tag.thumbnail = thumbnail;
+   tag.list_id = gfx_thumb_st.list_id;
+   tag.path = path;
+   thumbnail->list_id = tag.list_id;
+   thumbnail->file_hash = gfx_thumbnail_file_hash(path, NULL);
+   GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
+   gfx_thumbnail_still_landed(NULL, &img, &tag, png_probe, GFX_STILL_BORROW_BOTH);
+   image_texture_free(&img);
+}
+
+static void gfx_thumbnail_load_initial_cover(gfx_thumbnail_path_data_t *path_data,
+      playlist_t *playlist, size_t idx, gfx_thumbnail_t *thumbnail,
+      gfx_thumbnail_cover_batch_t *batch)
+{
+   const settings_t *settings;
+   const char *path = NULL;
+   enum gfx_thumbnail_lookup lookup = GFX_THUMB_PATH_UNCHECKED;
 
    if (!gfx_thumbnail_set_content_playlist(path_data, playlist, idx))
       return;
@@ -2170,28 +2217,26 @@ static void gfx_thumbnail_load_initial_cover(gfx_thumbnail_path_data_t *path_dat
       }
       return;
    }
-   type = image_texture_get_type(path);
-   if (type != IMAGE_TYPE_PNG && type != IMAGE_TYPE_JPEG)
-      return;
-   gfx_surface_image_request(&req, gfx_thumbnail_use_rgba(), GFX_SURFACE_REQ_HDR);
-   req.jpeg_thumbnail = true;
-   if (*downscale_cap == UINT_MAX)
-      *downscale_cap = gfx_thumbnail_downscale_cap();
-   if (!image_texture_load_request_sink_probe(&img, path, &req, NULL, NULL,
-            &png_probe, *downscale_cap, &image_texture_downscale_sink))
+   gfx_thumbnail_load_initial_file(path, thumbnail, batch->upscale_threshold,
+         &batch->downscale_cap, batch->png_batch);
+}
+
+void gfx_thumbnail_request_cover_file(gfx_thumbnail_cover_batch_t *batch,
+      const char *path, gfx_thumbnail_t *thumbnail)
+{
+   if (!batch->load_now)
    {
-      image_texture_free(&img);
+      gfx_thumbnail_request_file(path, thumbnail, batch->upscale_threshold);
       return;
    }
-   image_texture_scale(&img, upscale_threshold, *downscale_cap);
-   tag.thumbnail = thumbnail;
-   tag.list_id = gfx_thumb_st.list_id;
-   tag.path = path;
-   thumbnail->list_id = tag.list_id;
-   thumbnail->file_hash = gfx_thumbnail_file_hash(path, NULL);
-   GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
-   gfx_thumbnail_still_landed(NULL, &img, &tag, png_probe, true);
-   image_texture_free(&img);
+
+   /* A missing or unreadable local override can fall through to the next
+    * candidate before the first draw, without queuing a duplicate decode. */
+   if (path_is_valid(path))
+      gfx_thumbnail_load_initial_file(path, thumbnail,
+            batch->upscale_threshold, &batch->downscale_cap, batch->png_batch);
+   if (GFX_THUMB_STATUS_LOAD(&thumbnail->status) == GFX_THUMBNAIL_STATUS_UNKNOWN)
+      GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_MISSING);
 }
 
 void gfx_thumbnail_cover_batch_init(gfx_thumbnail_cover_batch_t *batch,
@@ -2201,6 +2246,7 @@ void gfx_thumbnail_cover_batch_init(gfx_thumbnail_cover_batch_t *batch,
    const settings_t *settings = config_get_ptr();
    /* One cleanup pass for the entire visible and prefetched range. */
    gfx_thumbnail_reap_players();
+   batch->png_batch = NULL;
    batch->paths = paths;
    batch->playlist = playlist;
    batch->anim = anim_get_ptr();
@@ -2233,7 +2279,7 @@ void gfx_thumbnail_process_cover(gfx_thumbnail_cover_batch_t *batch,
          thumbnail->delay_timer = gfx_thumb_st.stream_delay;
       if (visible && batch->load_now)
          gfx_thumbnail_load_initial_cover(batch->paths, batch->playlist,
-               idx, thumbnail, batch->upscale_threshold, &batch->downscale_cap);
+               idx, thumbnail, batch);
    }
    gfx_thumbnail_process_stream(batch->paths, batch->anim, GFX_THUMBNAIL_RIGHT,
          batch->playlist, idx, thumbnail, true, batch->upscale_threshold,
@@ -2302,7 +2348,7 @@ void gfx_thumbnail_request(
                gfx_thumbnail_upscale_threshold))
          goto end;
 
-      if (!(thumbnail_tag = gfx_thumbnail_new_tag(thumbnail_path, path_len)))
+      if (!(thumbnail_tag = gfx_thumbnail_new_tag(thumbnail_path, path_len, 0)))
          goto end;
 
       /* Configure user data */
@@ -2418,6 +2464,7 @@ typedef struct
    struct texture_image image;
    int64_t duration;
    uint64_t bytes;
+   enum image_type_enum type;
 } gfx_file_poster_t;
 
 static void gfx_file_poster_load(retro_task_t *task)
@@ -2428,7 +2475,7 @@ static void gfx_file_poster_load(retro_task_t *task)
    if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
       goto finished;
 #ifdef HAVE_MENU
-   if (image_texture_get_type(tag->path) == IMAGE_TYPE_PDF)
+   if (poster->type == IMAGE_TYPE_PDF)
    {
       rpdf_t *pdf = rpdf_open(tag->path);
       if (pdf)
@@ -2452,7 +2499,7 @@ static void gfx_file_poster_load(retro_task_t *task)
    }
 #endif
 #ifdef HAVE_RAVI
-   if (image_texture_get_type(tag->path) == IMAGE_TYPE_AVI)
+   if (poster->type == IMAGE_TYPE_AVI)
    {
       gfx_anim_preview_t *session = gfx_anim_preview_open(tag->path, 1);
       if (session)
@@ -2511,23 +2558,42 @@ static void gfx_file_poster_done(retro_task_t *task,
    }
    tag->path = NULL;
    /* The image is the first member and transfers with its allocation. */
-   gfx_thumbnail_still_landed(NULL, (struct texture_image*)data, tag, -1, false);
+   gfx_thumbnail_still_landed(NULL, (struct texture_image*)data, tag, -1,
+         GFX_STILL_BORROW_TAG);
 }
 
-static bool gfx_file_poster_push(gfx_thumbnail_tag_t *tag)
+static bool gfx_file_poster_push(const char *path, size_t len,
+      enum image_type_enum type, gfx_thumbnail_t *thumbnail,
+      int64_t *duration, uint64_t *bytes)
 {
-   retro_task_t *task = task_init();
+   retro_task_t *task;
+   gfx_thumbnail_tag_t *tag;
    gfx_file_poster_t *poster;
-   if (!task) return false;
+   if (len > (size_t)-1 - sizeof(*tag) - 1
+         || !(task = task_init_with_state(sizeof(*tag) + len + 1)))
+      return false;
+
+   /* The queue keeps the tag and path through completion. Only the
+    * image allocation can transfer to the renderer. */
+   tag = (gfx_thumbnail_tag_t*)task->state;
+   memset(tag, 0, sizeof(*tag));
+   memcpy(tag + 1, path, len + 1);
+   tag->path = (const char*)(tag + 1);
+   tag->thumbnail = thumbnail;
+   tag->list_id = thumbnail->list_id;
+   tag->poster_duration = duration;
+   tag->poster_bytes = bytes;
    poster = (gfx_file_poster_t*)calloc(1, sizeof(*poster));
    if (poster)
    {
+      poster->type = type;
       poster->image.supports_rgba = gfx_thumbnail_use_rgba();
       task->task_data = poster;
       task->handler = gfx_file_poster_load;
       task->callback = gfx_file_poster_done;
       task->user_data = tag;
-      if (task_queue_push(task)) return true;
+      if (task_queue_push(task))
+         return true;
       free(poster);
    }
    free(task);
@@ -2539,9 +2605,11 @@ static void gfx_thumbnail_poster_done(retro_task_t *task,
       void *data, void *userdata, const char *err)
 {
    gfx_thumbnail_tag_t *tag = (gfx_thumbnail_tag_t*)userdata;
-   /* Scrolling can reuse this stable slot before the previous task lands. */
+   /* The original request follows the tag. A folder still identifies
+    * its slot even when tag->path now names the selected child. */
+   const char *request = (const char*)(tag + 1);
    if (tag->list_id != gfx_thumb_st.list_id
-         || !gfx_thumbnail_has_file(tag->thumbnail, tag->path))
+         || !gfx_thumbnail_has_file(tag->thumbnail, request))
       tag->thumbnail = NULL;
    else
    {
@@ -2552,7 +2620,7 @@ static void gfx_thumbnail_poster_done(retro_task_t *task,
       if (tag->poster_bytes)
          *tag->poster_bytes = task_image_source_size(task);
 #if defined(HAVE_MENU) && !defined(GFX_MEDIA_ONLY) && (defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI) || defined(HAVE_PIX16))
-      if (tag->poster_bytes && data && !err)
+      if (tag->path && data && !err)
          menu_tiles_media_icon(tag->path, (struct texture_image*)data);
 #endif
       if (task_image_detach_video_stream(task, &stream, &type,
@@ -2565,7 +2633,8 @@ static void gfx_thumbnail_poster_done(retro_task_t *task,
       }
    }
    tag->path = NULL; /* Do not reopen an animation for a grid still. */
-   gfx_thumbnail_still_landed(task, (struct texture_image*)data, tag, -1, false);
+   gfx_thumbnail_still_landed(task, (struct texture_image*)data, tag, -1,
+         GFX_STILL_TAKE_BOTH);
 }
 
 /* Keep the folder as the slot identity. Resolve a child on the worker
@@ -2575,7 +2644,9 @@ static void gfx_thumbnail_folder_scan(retro_task_t *task)
    gfx_thumbnail_tag_t *tag = (gfx_thumbnail_tag_t*)task->user_data;
    struct RDIR *dir = NULL;
    unsigned remaining = 32, best = 0;
-   char *child = NULL;
+   char *child = (char*)task->state;
+   size_t folder_len = (size_t)(child - tag->path) - 1;
+   size_t prefix = 0;
    if (!(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
       dir = retro_opendir(tag->path);
    while (dir && remaining-- && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
@@ -2584,6 +2655,7 @@ static void gfx_thumbnail_folder_scan(retro_task_t *task)
       const char *name = retro_dirent_get_name(dir);
       enum image_type_enum type;
       unsigned rank;
+      size_t len;
       if (!name || !*name || *name == '.')
          continue;
       type = image_texture_get_type(name);
@@ -2595,19 +2667,34 @@ static void gfx_thumbnail_folder_scan(retro_task_t *task)
             || string_is_equal_noncase(name,"folder.jpg")
             || string_is_equal_noncase(name,"folder.png")))
          rank = 3;
-      if (rank <= best || retro_dirent_is_dir(dir,NULL)
-            || strlen(tag->path) + strlen(name) + 2 > PATH_MAX_LENGTH)
+      if (rank <= best || retro_dirent_is_dir(dir, NULL))
          continue;
-      if (!child && !(child = (char*)malloc(PATH_MAX_LENGTH)))
-         break;
-      fill_pathname_join(child,tag->path,name,PATH_MAX_LENGTH);
+      len = strlen(name);
+      if (folder_len + len + 2 > PATH_MAX_LENGTH)
+         continue;
+      /* Keep the prefix across candidates. A long path spills once,
+       * even if a better cover appears later in the scan. */
+      if (child == task->state && len >= NAME_MAX_LENGTH)
+      {
+         char *large = (char*)malloc(PATH_MAX_LENGTH);
+         if (!large)
+            break;
+         child = large;
+         prefix = 0;
+      }
+      if (!prefix)
+      {
+         memcpy(child, tag->path, folder_len + 1);
+         prefix = fill_pathname_slash(child, folder_len + 2);
+      }
+      memcpy(child + prefix, name, len + 1);
       best = rank;
       if (best == 3)
          break;
    }
    if (dir)
       retro_closedir(dir);
-   task->task_data = child;
+   task->task_data = best ? child : NULL;
    task_set_flags(task,RETRO_TASK_FLG_FINISHED,true);
 }
 
@@ -2615,20 +2702,27 @@ static void gfx_thumbnail_folder_done(retro_task_t *task,
       void *data, void *userdata, const char *err)
 {
    gfx_thumbnail_tag_t *tag = (gfx_thumbnail_tag_t*)userdata;
+   bool borrowed = data == task->state;
+   bool queued = false;
    if (tag->list_id == gfx_thumb_st.list_id &&
-         gfx_thumbnail_has_file(tag->thumbnail,tag->path))
+         gfx_thumbnail_has_file(tag->thumbnail, tag->path))
    {
-      if (data && !err && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
-            && task_push_image_load_ex((const char*)data,
-               GFX_THUMBNAIL_LOAD_FLAGS,0,192,gfx_thumbnail_poster_done,tag))
-      {
-         free(data);
-         return;
-      }
-      gfx_thumbnail_set_missing(tag->thumbnail);
+      unsigned flags = GFX_THUMBNAIL_LOAD_FLAGS;
+      /* Keep the inline child for tile artwork. Oversized names are
+       * copied by the image task and their scan buffer is freed below. */
+      tag->path = borrowed ? (const char*)data : NULL;
+      if (borrowed)
+         flags |= TASK_IMAGE_LOAD_BORROW_PATHS;
+      queued = data && !err && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+            && task_push_image_load_ex((const char*)data, flags, 0, 192,
+                  gfx_thumbnail_poster_done, tag);
+      if (!queued)
+         gfx_thumbnail_set_missing(tag->thumbnail);
    }
-   free(data);
-   free(tag);
+   if (!borrowed)
+      free(data);
+   if (!queued)
+      free(tag);
 }
 
 /* Move an active poster on the menu thread. The decoder worker keeps
@@ -2734,7 +2828,24 @@ void gfx_thumbnail_request_poster(const char *path, gfx_thumbnail_t *thumbnail,
    thumbnail->file_hash = gfx_thumbnail_file_hash(path, &len);
    if (duration_us)
       *duration_us = 0;
-   if (!(tag = gfx_thumbnail_new_tag(path, len)))
+#if defined(HAVE_MENU) || defined(HAVE_RAVI)
+   if (duration_us || bytes)
+   {
+      enum image_type_enum type = image_texture_get_type_len(path, len);
+      if (type == IMAGE_TYPE_PDF || type == IMAGE_TYPE_AVI)
+      {
+         thumbnail->list_id = gfx_thumb_st.list_id;
+         GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
+         if (!gfx_file_poster_push(path, len, type, thumbnail, duration_us, bytes))
+            gfx_thumbnail_set_missing(thumbnail);
+         return;
+      }
+   }
+#endif
+   /* Keep the folder identity and a writable child path together.
+    * The scan and the subsequent decode share this allocation. */
+   if (!(tag = gfx_thumbnail_new_tag(path, len, !duration_us && !bytes
+            ? MIN(len, PATH_MAX_LENGTH) + NAME_MAX_LENGTH + 1 : 0)))
       return;
    tag->poster_duration = duration_us;
    tag->poster_bytes = bytes;
@@ -2749,6 +2860,7 @@ void gfx_thumbnail_request_poster(const char *path, gfx_thumbnail_t *thumbnail,
       retro_task_t *scan = task_queue_is_threaded() ? task_init() : NULL;
       if (scan)
       {
+         scan->state = (char*)(tag + 1) + len + 1;
          scan->handler = gfx_thumbnail_folder_scan;
          scan->callback = gfx_thumbnail_folder_done;
          scan->user_data = tag;
@@ -2759,17 +2871,6 @@ void gfx_thumbnail_request_poster(const char *path, gfx_thumbnail_t *thumbnail,
       free(tag);
       gfx_thumbnail_set_missing(thumbnail);
    }
-#if defined(HAVE_MENU) || defined(HAVE_RAVI)
-   else if (image_texture_get_type(path) == IMAGE_TYPE_PDF
-         || image_texture_get_type(path) == IMAGE_TYPE_AVI)
-   {
-      if (!gfx_file_poster_push(tag))
-      {
-         free(tag);
-         gfx_thumbnail_set_missing(thumbnail);
-      }
-   }
-#endif
    else if (!task_push_image_load_ex(tag->path,
             GFX_THUMBNAIL_LOAD_FLAGS | TASK_IMAGE_LOAD_BORROW_PATHS,
             0, image_cap, gfx_thumbnail_poster_done, tag))
@@ -2845,7 +2946,7 @@ static uint32_t gfx_spread_pixel(uint32_t color,bool swap_rb)
 
 static bool gfx_spread_read_image(struct texture_image *image,struct rpdf *pdf,
       unsigned page,const char *path,gfx_anim_preview_t **animation,
-      struct gfx_spread_load *load)
+      struct gfx_spread_load *load, const uint32_t **frame_out, bool *swap)
 {
    if (gfx_spread_cancelled(load)) return false;
    if (animation && path && gfx_anim_preview_probe(path)==1)
@@ -2856,43 +2957,107 @@ static bool gfx_spread_read_image(struct texture_image *image,struct rpdf *pdf,
       const uint32_t *frame=gfx_anim_preview_next(session,&delay,&argb);
       if (frame)
       {
-         size_t i,n;
-         image->width=VIDEO_SCALE_W(session->dims);
-         image->height=VIDEO_SCALE_H(session->dims);
-         n=(size_t)image->width*image->height;
-         image->pixels=(uint32_t*)malloc(n*sizeof(*frame));
-         if (image->pixels)
-         {
-            for (i=0;i<n;i++)
-               image->pixels[i]=gfx_spread_pixel(frame[i],argb==image->supports_rgba);
-            gfx_anim_preview_rewind(session);
-            *animation=session;
-            return true;
-         }
+         image->width = VIDEO_SCALE_W(session->dims);
+         image->height = VIDEO_SCALE_H(session->dims);
+         *frame_out = frame;
+         *swap = argb == image->supports_rgba;
+         *animation = session;
+         return true;
       }
       gfx_anim_preview_close(session);
    }
    return gfx_thumbnail_read_page(image,pdf,page,path,load);
 }
 
+/* Round the 32.32 step up to preserve exact pixel boundaries.
+ * For scaled widths up to 4092, accumulated error is less than
+ * width / 2^32 < 1 / width, the smallest nonzero fractional gap. */
+static uint64_t gfx_spread_step(unsigned source, unsigned width)
+{
+   return (((uint64_t)source << 32) + width - 1) / width;
+}
+
+/* Keep one copy of each loop under Clang. Otherwise it duplicates
+ * the scaler in both callers and the blit in animation updates. */
+#if defined(__clang__)
+__attribute__((noinline))
+#endif
+static void gfx_spread_scale_line(uint32_t *dst, const uint32_t *src,
+      unsigned width, uint64_t step, bool swap)
+{
+   uint64_t pos = 0;
+   unsigned x;
+   if (swap)
+      for (x = 0; x < width; x++, pos += step)
+         dst[x] = gfx_spread_pixel(src[pos >> 32], true);
+   else
+      for (x = 0; x < width; x++, pos += step)
+         dst[x] = src[pos >> 32];
+}
+
+/* Write directly into the spread while the decoder still lends its frame. */
+#if defined(__clang__)
+__attribute__((noinline))
+#endif
+static void gfx_spread_blit(uint32_t *pixels, unsigned pitch, unsigned width,
+      unsigned height, const uint32_t *frame, unsigned w, unsigned h, bool swap)
+{
+   uint64_t step = width && width != w ? gfx_spread_step(w, width) : 0;
+   unsigned x, y;
+   for (y = 0; y < height; y++)
+   {
+      const uint32_t *src = frame + (size_t)((uint64_t)y * h / height) * w;
+      uint32_t *dst = pixels + (size_t)y * pitch;
+      if (width == w)
+      {
+         if (!swap)
+            memcpy(dst, src, width * sizeof(*dst));
+         else
+            for (x = 0; x < width; x++)
+               dst[x] = gfx_spread_pixel(src[x], true);
+      }
+      else
+         gfx_spread_scale_line(dst, src, width, step, swap);
+   }
+}
+
+/* Take the outgoing row only after decoding succeeds. Match dimensions
+ * exactly so a smaller page never pins a larger allocation. */
+static uint32_t *gfx_spread_pixels(struct texture_image *slot,
+      unsigned width, unsigned height)
+{
+   size_t count = (size_t)width * height;
+   if (slot && slot->pixels && !slot->compressed
+         && slot->width == width && slot->height == height)
+   {
+      uint32_t *pixels = slot->pixels;
+      slot->pixels = NULL;
+      return pixels;
+   }
+   if (!height || count / height != width || count > SIZE_MAX / sizeof(uint32_t))
+      return NULL;
+   return (uint32_t*)malloc(count * sizeof(uint32_t));
+}
+
 static bool gfx_thumbnail_compose_view(struct texture_image *image,struct rpdf *pdf,
       unsigned page,const char *path,const char *next_path,bool spread,unsigned *split,gfx_anim_preview_t **animations,
-      struct gfx_spread_load *load)
+      struct gfx_spread_load *load, struct texture_image *slot)
 {
    struct texture_image other={0};
+   const uint32_t *first = NULL, *second = NULL;
+   bool swap_first = false, swap_second = false;
    uint32_t *pixels;
-   unsigned x,y,left,right,w,h;
+   unsigned y, left, right, w, h;
    double scale;
-   if (split) *split=0;
-   other.supports_rgba=image->supports_rgba;
-   if (!gfx_spread_read_image(image,pdf,page,path,animations,load))
+   if (split) *split = 0;
+   other.supports_rgba = image->supports_rgba;
+   if (!gfx_spread_read_image(image, pdf, page, path, animations, load,
+            &first, &swap_first))
       return false;
-   if (!spread || (pdf && page+1>=rpdf_pages(pdf)) || (!pdf && !next_path)) return true;
-   if (!gfx_spread_read_image(&other,pdf,page+1,next_path,animations ? animations+1 : NULL,load))
-   {
-      image_texture_free(&other);
-      return true;
-   }
+   if (!spread || (pdf && page + 1 >= rpdf_pages(pdf)) || (!pdf && !next_path)
+         || !gfx_spread_read_image(&other, pdf, page + 1, next_path,
+            animations ? animations + 1 : NULL, load, &second, &swap_second))
+      goto single;
    /* Fit both pages at equal height, bounded by the upload texture size. */
    h=MAX(image->height,other.height);
    scale=(double)image->width/image->height+(double)other.width/other.height;
@@ -2900,24 +3065,49 @@ static bool gfx_thumbnail_compose_view(struct texture_image *image,struct rpdf *
    if (h*scale>4092) h=MAX(1u,(unsigned)(4092/scale));
    left=MAX(1u,(unsigned)((double)image->width*h/image->height));
    right=MAX(1u,(unsigned)((double)other.width*h/other.height));
-   if (left>4092 || right>4092) { image_texture_free(&other); return true; }
-   w=left+4+right;
-   pixels=(uint32_t*)calloc((size_t)w*h,sizeof(*pixels));
-   if (pixels)
+   if (left > 4092 || right > 4092)
+      goto single;
+   w = left + 4 + right;
+   if (!(pixels = gfx_spread_pixels(slot, w, h)))
+      goto single;
+   gfx_spread_blit(pixels, w, left, h, first ? first : image->pixels,
+         image->width, image->height, swap_first);
+   for (y = 0; y < h; y++)
+      memset(pixels + y * w + left, 0, 4 * sizeof(*pixels));
+   gfx_spread_blit(pixels + left + 4, w, right, h, second ? second : other.pixels,
+         other.width, other.height, swap_second);
+   if (split) *split = left;
+   image_texture_free(image);
+   image->pixels = pixels;
+   image->width = w;
+   image->height = h;
+   image->supports_rgba = other.supports_rgba;
+   if (second)
+      gfx_anim_preview_rewind(animations[1]);
+   goto done;
+
+single:
+   if (second)
    {
-      for (y=0;y<h;y++)
-      {
-         uint32_t *dst=pixels+y*w;
-         const uint32_t *l=image->pixels+(size_t)((uint64_t)y*image->height/h)*image->width;
-         const uint32_t *r=other.pixels+(size_t)((uint64_t)y*other.height/h)*other.width;
-         for (x=0;x<left;x++) dst[x]=l[(uint64_t)x*image->width/left];
-         for (x=0;x<right;x++) dst[left+4+x]=r[(uint64_t)x*other.width/right];
-      }
-      if (split) *split=left;
-      image_texture_free(image);
-      image->pixels=pixels; image->width=w; image->height=h;
-      image->supports_rgba=other.supports_rgba;
+      gfx_anim_preview_close(animations[1]);
+      animations[1] = NULL;
    }
+   /* A lone page must outlive the decoder's next frame. */
+   if (first)
+   {
+      if (!(image->pixels = gfx_spread_pixels(slot, image->width, image->height)))
+      {
+         image_texture_free(&other);
+         gfx_anim_preview_close(animations[0]);
+         animations[0] = NULL;
+         return gfx_thumbnail_read_page(image, pdf, page, path, load);
+      }
+      gfx_spread_blit(image->pixels, image->width, image->width, image->height,
+            first, image->width, image->height, swap_first);
+   }
+done:
+   if (first)
+      gfx_anim_preview_rewind(animations[0]);
    image_texture_free(&other);
    return true;
 }
@@ -2927,7 +3117,7 @@ bool gfx_thumbnail_read_view(struct texture_image *image,struct rpdf *pdf,
 {
    struct gfx_spread_load load;
    gfx_spread_load_init(&load);
-   return gfx_thumbnail_compose_view(image,pdf,page,path,next_path,spread,NULL,NULL,&load);
+   return gfx_thumbnail_compose_view(image,pdf,page,path,next_path,spread,NULL,NULL,&load,NULL);
 }
 
 struct gfx_spread_animation
@@ -2941,11 +3131,12 @@ struct gfx_spread_reader
 {
    struct rpdf *pdf;
    char *file_paths;
-   struct retro_array_size file_paths_size;
-   const char **files;
+   char **files;
    unsigned count,start,width,height,first[2];
    double position;
    bool rgba;
+   bool dirty[2]; /* Cached rows changed since the last successful draw. */
+   uint8_t borrowed_slot; /* One-based, zero for the composed viewport. */
    struct gfx_spread_load *load;
    struct gfx_spread_animation animations[2][2];
    struct texture_image rows[2];
@@ -2958,6 +3149,14 @@ static void gfx_spread_clear_animations(struct gfx_spread_reader *r,unsigned slo
    for (i=0;i<2;i++)
       gfx_anim_preview_close(r->animations[slot][i].session);
    memset(r->animations[slot],0,sizeof(r->animations[slot]));
+}
+
+/* An unscaled row always hides these lines, even during fractional
+ * scrolling. Its cache key fixes the row number across Home changes. */
+static void gfx_spread_separator(struct texture_image *image)
+{
+   memset(image->pixels, 0, (size_t)MIN(image->height, 3u)
+         * image->width * sizeof(*image->pixels));
 }
 
 bool gfx_spread_animate(struct gfx_spread_reader *r,int64_t now)
@@ -2976,7 +3175,7 @@ bool gfx_spread_animate(struct gfx_spread_reader *r,int64_t now)
          const uint32_t *frame=NULL;
          bool argb=false;
          int duration;
-         unsigned x,y,w,h;
+         unsigned w,h;
          if (!session || now<a->due) continue;
          if (gfx_anim_preview_feed(session))
          {
@@ -2995,19 +3194,14 @@ bool gfx_spread_animate(struct gfx_spread_reader *r,int64_t now)
          }
          w=VIDEO_SCALE_W(session->dims);
          h=VIDEO_SCALE_H(session->dims);
-         for (y=0;y<image->height;y++)
-         {
-            const uint32_t *src=frame+(size_t)((uint64_t)y*h/image->height)*w;
-            uint32_t *dst=image->pixels+(size_t)y*image->width+a->x;
-            for (x=0;x<a->width;x++)
-            {
-               uint32_t c=src[(uint64_t)x*w/a->width];
-               dst[x]=gfx_spread_pixel(c,argb==r->rgba);
-            }
-         }
+         gfx_spread_blit(image->pixels + a->x, image->width, a->width,
+               image->height, frame, w, h, argb == r->rgba);
+         r->dirty[slot] = true;
          a->due=now+(int64_t)duration*1000;
          changed=true;
       }
+      if (changed && row && r->borrowed_slot == slot + 1)
+         gfx_spread_separator(image);
    }
    return changed;
 }
@@ -3017,8 +3211,7 @@ void gfx_spread_close(struct gfx_spread_reader *r)
    if (!r) return;
    gfx_spread_clear_animations(r,0);
    gfx_spread_clear_animations(r,1);
-   free(r->files);
-   RETRO_ARRAY_FREE(r->file_paths, r->file_paths_size);
+   free(r->file_paths);
    image_texture_free(&r->rows[0]);
    image_texture_free(&r->rows[1]);
    image_texture_free(&r->view);
@@ -3030,62 +3223,110 @@ static bool gfx_spread_scan_active(void *data)
    return !gfx_spread_cancelled(data);
 }
 
-static bool gfx_spread_add_file(void *ctx, const char *path, int type)
+struct gfx_spread_scan
 {
-   struct gfx_spread_reader *r = (struct gfx_spread_reader*)ctx;
-   size_t start = r->file_paths_size.count;
-   size_t bytes = strlen(path) + 1;
+   struct gfx_spread_reader *reader;
+   struct retro_array_size storage;
+   size_t prefix;
+};
+
+static bool gfx_spread_add_file(void *ctx, const char *name, int type)
+{
+   struct gfx_spread_scan *scan = (struct gfx_spread_scan*)ctx;
+   struct gfx_spread_reader *r = scan->reader;
+   size_t start = scan->storage.count;
+   size_t bytes = strlen(name) + 1;
+   size_t total = scan->prefix + bytes;
    (void)type;
-   if (r->count == UINT_MAX || bytes > SIZE_MAX - start ||
-         RETRO_ARRAY_RESIZE(char, r->file_paths, r->file_paths_size, start + bytes) != start + bytes)
+   if (total > PATH_MAX_LENGTH)
+      return true;
+   if (r->count == UINT_MAX || total > SIZE_MAX - start)
       return false;
-   memcpy(r->file_paths + start, path, bytes);
+   if (!RETRO_ARRAY_RESERVE(char, r->file_paths, scan->storage, start + total))
+      return false;
+   if (start)
+      memmove(r->file_paths + start, r->file_paths, scan->prefix);
+   memcpy(r->file_paths + start + scan->prefix, name, bytes);
+   scan->storage.count += total;
    r->count++;
    return true;
 }
 
 static int gfx_spread_compare_files(const void *a, const void *b)
 {
-   return dir_list_compare_paths(*(const char *const*)a, *(const char *const*)b, false);
+   return dir_list_compare_paths(*(char *const*)a, *(char *const*)b, false);
 }
 
-static bool gfx_spread_list(struct gfx_spread_reader *r, const char *dir,
-      bool hidden, struct gfx_spread_load *load)
+static bool gfx_spread_list(struct gfx_spread_reader *r, const char *selected,
+      unsigned *page, bool hidden, struct gfx_spread_load *load)
 {
+   char *dir;
+   const char *name = path_basename(selected);
+   struct gfx_spread_scan scan = {0};
    dir_list_iter_t *iter;
    int result;
    unsigned i;
-   size_t prefix;
-   const char *path;
+   size_t offset, padding, total;
+   char *path;
    if (load && gfx_spread_cancelled(load))
       return false;
-   iter = dir_list_iter_new_path_sink(dir, "png|jpg|jpeg|bmp|tga|webp|dds|gif",
-         false, hidden, false, gfx_spread_add_file, r);
+   scan.reader = r;
+   /* Open the directory from the first path slot. The iterator keeps
+    * its own directory handle, so the slot can grow during the walk. */
+   total = strlen(selected);
+   total = total < PATH_MAX_LENGTH ? total + 1 : PATH_MAX_LENGTH;
+   if (!RETRO_ARRAY_RESERVE(char, r->file_paths, scan.storage,
+            total <= 128 ? MAX(total * 4, 16) : total))
+      return false;
+   dir = r->file_paths;
+   scan.prefix = fill_pathname_basedir(dir, selected, total);
+   iter = dir_list_iter_new_sink(dir, "png|jpg|jpeg|bmp|tga|webp|dds|gif",
+         false, hidden, false, gfx_spread_add_file, &scan);
    if (!iter)
       return false;
+   if (scan.prefix && scan.prefix < PATH_MAX_LENGTH - 1
+         && dir[scan.prefix - 1] != '/' && dir[scan.prefix - 1] != '\\')
+   {
+      dir[scan.prefix++] = '/';
+      dir[scan.prefix] = '\0';
+   }
    result = dir_list_iter_step(iter, load ? gfx_spread_scan_active : NULL, load);
    dir_list_iter_free(iter);
    if (result <= 0 || !r->count || (load && gfx_spread_cancelled(load)))
       return false;
 
-   /* Build the index after enumeration. Both pages of a spread can now
-    * borrow their paths at once, until the reader closes. */
-   r->files = (const char**)calloc(r->count, sizeof(*r->files));
-   if (!r->files)
+   /* Place the aligned index in the path buffer's spare capacity.
+    * Grow exactly once if needed, before taking any pointers into it. */
+   offset = scan.storage.count;
+   padding = (sizeof(char*) - offset % sizeof(char*)) % sizeof(char*);
+   if (padding > SIZE_MAX - offset)
       return false;
-   /* Every path has the same directory prefix. Sort the names alone. */
-   prefix = strlen(dir);
-   if (prefix && dir[prefix - 1] != '/' && dir[prefix - 1] != '\\')
-      prefix++;
+   offset += padding;
+   if (r->count > (SIZE_MAX - offset) / sizeof(*r->files))
+      return false;
+   total = offset + r->count * sizeof(*r->files);
+   if (total > scan.storage.capacity)
+   {
+      path = (char*)realloc(r->file_paths, total);
+      if (!path)
+         return false;
+      r->file_paths = path;
+   }
+   r->files = (char**)(r->file_paths + offset);
    path = r->file_paths;
    for (i = 0; i < r->count; i++)
    {
-      r->files[i] = path + prefix;
-      path += strlen(path) + 1;
+      r->files[i] = path + scan.prefix;
+      path = r->files[i] + strlen(r->files[i]) + 1;
    }
    qsort(r->files, r->count, sizeof(*r->files), gfx_spread_compare_files);
+   *page = r->count;
    for (i = 0; i < r->count; i++)
-      r->files[i] -= prefix;
+   {
+      r->files[i] -= scan.prefix;
+      if (*page == r->count && string_is_equal(name, path_basename(r->files[i])))
+         *page = i;
+   }
    return true;
 }
 
@@ -3099,17 +3340,11 @@ static struct gfx_spread_reader *gfx_spread_open_internal(struct rpdf *pdf,
    if (pdf) r->count=rpdf_pages(pdf);
    else if (path)
    {
-      char dir[PATH_MAX_LENGTH];
-      const char *name = path_basename(path);
-      fill_pathname_basedir(dir,path,sizeof(dir));
-      if (!gfx_spread_list(r, dir, hidden, load))
+      if (!gfx_spread_list(r, path, &page, hidden, load))
       {
          gfx_spread_close(r);
          return NULL;
       }
-      for (page = 0; page < r->count; page++)
-         if (string_is_equal(name, path_basename(r->files[page])))
-            break;
    }
    if (page>=r->count) { gfx_spread_close(r); return NULL; }
    r->start=page%2;
@@ -3126,13 +3361,15 @@ static struct texture_image *gfx_spread_row(struct gfx_spread_reader *r,unsigned
 {
    gfx_anim_preview_t *sessions[2]={NULL,NULL};
    unsigned first=r->start+row*2,slot=row%2,split,side;
+   bool preserve = r->borrowed_slot == slot + 1;
    struct texture_image image={0};
    struct gfx_spread_load local;
    image.supports_rgba=r->rgba;
    if (r->first[slot]==first) return &r->rows[slot];
    if (!r->load) gfx_spread_load_init(&local);
    if (!gfx_thumbnail_compose_view(&image,r->pdf,first,r->files ? r->files[first] : NULL,
-         r->files && first+1<r->count ? r->files[first+1] : NULL,true,&split,r->files ? sessions : NULL,r->load ? r->load : &local))
+         r->files && first+1<r->count ? r->files[first+1] : NULL,true,&split,r->files ? sessions : NULL,
+         r->load ? r->load : &local, preserve ? &r->view : &r->rows[slot]))
    { image_texture_free(&image); return NULL; }
    if (!split) gfx_anim_preview_close(sessions[1]);
    gfx_spread_clear_animations(r,slot);
@@ -3143,7 +3380,17 @@ static struct texture_image *gfx_spread_row(struct gfx_spread_reader *r,unsigned
       a->x=side ? split+4 : 0;
       a->width=side ? image.width-a->x : (split ? split : image.width);
    }
-   image_texture_free(&r->rows[slot]);
+   /* Keep the displayed row available if the next decode fails.
+    * Its allocation becomes the viewport when the cache evicts it. */
+   if (preserve)
+   {
+      image_texture_free(&r->view);
+      r->view = r->rows[slot];
+      r->borrowed_slot = 0;
+   }
+   else
+      image_texture_free(&r->rows[slot]);
+   r->dirty[slot] = true;
    r->rows[slot]=image; r->first[slot]=first;
    return &r->rows[slot];
 }
@@ -3151,16 +3398,82 @@ static struct texture_image *gfx_spread_row(struct gfx_spread_reader *r,unsigned
 /* Borrow a viewport assembled from the two rows intersecting the scroll position. */
 const struct texture_image *gfx_spread_view(const struct gfx_spread_reader *reader)
 {
-   return &reader->view;
+   return reader->borrowed_slot
+      ? &reader->rows[reader->borrowed_slot - 1] : &reader->view;
+}
+
+/* Draw the visible strip of one spread. The first three scanlines
+ * separate successive rows. Only clear pixels the image won't cover. */
+static void gfx_spread_draw_strip(const struct gfx_spread_reader *r,
+      const struct texture_image *src, unsigned row, unsigned first,
+      unsigned lines, uint32_t *dst)
+{
+   size_t pitch = r->width * sizeof(*dst);
+   unsigned y;
+   unsigned gap = row && first < 3 ? MIN(3 - first, lines) : 0;
+   if (gap)
+   {
+      memset(dst, 0, gap * pitch);
+      first += gap;
+      lines -= gap;
+      dst += (size_t)gap * r->width;
+   }
+   if (!lines)
+      return;
+   if (src->width == r->width && src->height == r->height)
+   {
+      memcpy(dst, src->pixels + (size_t)first * r->width, lines * pitch);
+      return;
+   }
+
+   {
+      double scale = MIN((double)r->width / src->width,
+            (double)r->height / src->height);
+      unsigned sw = MAX(1u, (unsigned)(src->width * scale));
+      unsigned sh = MAX(1u, (unsigned)(src->height * scale));
+      unsigned dx = (r->width - sw) / 2;
+      unsigned dy = (r->height - sh) / 2;
+      unsigned right = r->width - sw - dx;
+      uint64_t step = sw != src->width ? gfx_spread_step(src->width, sw) : 0;
+      for (y = first; y < first + lines; y++, dst += r->width)
+      {
+         const uint32_t *line;
+         if (y < dy || y >= dy + sh)
+         {
+            memset(dst, 0, pitch);
+            continue;
+         }
+         line = src->pixels + (size_t)((uint64_t)(y - dy) * src->height / sh) * src->width;
+         if (dx)
+            memset(dst, 0, dx * sizeof(*dst));
+         if (sw == src->width)
+            memcpy(dst + dx, line, sw * sizeof(*dst));
+         else
+            gfx_spread_scale_line(dst + dx, line, sw, step, false);
+         if (right)
+            memset(dst + dx + sw, 0, right * sizeof(*dst));
+      }
+   }
 }
 
 bool gfx_spread_move(struct gfx_spread_reader *r,float rows,struct texture_image *out,unsigned *page)
 {
-   unsigned row,x,y,offset;
+   unsigned row,offset;
    unsigned last;
    double position;
    struct texture_image *top,*bottom=NULL;
    if (!r) return false;
+   /* Opening on an odd index anchors pairs there. Re-pair from file
+    * zero on Home, restoring the old alignment if decoding fails. */
+   if (rows == GFX_SPREAD_HOME && r->start)
+   {
+      r->start = 0;
+      if (!gfx_spread_row(r, 0))
+      {
+         r->start = 1;
+         return false;
+      }
+   }
    last=(r->count-1-r->start)/2;
    position=r->position+rows;
    if (position<0) position=0;
@@ -3168,38 +3481,46 @@ bool gfx_spread_move(struct gfx_spread_reader *r,float rows,struct texture_image
    row=(unsigned)position;
    if (!(top=gfx_spread_row(r,row))) return false;
    if (position>row && row<last && !(bottom=gfx_spread_row(r,row+1))) return false;
-   if (!r->view.pixels)
+   if (!r->width)
    {
       r->width=MIN(top->width,2560u);
       r->height=MAX(1u,(unsigned)((uint64_t)top->height*r->width/top->width));
       if (r->height>4096) { r->width=MAX(1u,r->width*4096/r->height); r->height=4096; }
-      r->view.pixels=(uint32_t*)malloc((size_t)r->width*r->height*4);
-      if (!r->view.pixels) return false;
-      r->view.width=r->width; r->view.height=r->height; r->view.supports_rgba=r->rgba;
    }
    offset=(unsigned)((position-row)*r->height);
-   for (y=0;y<r->height;y++)
+   if (!offset && top->width == r->width && top->height == r->height
+         && !top->compressed)
    {
-      unsigned local=y+offset;
-      struct texture_image *src=local<r->height ? top : bottom;
-      uint32_t *dst=r->view.pixels+(size_t)y*r->width;
-      unsigned sw,sh,dx,dy;
-      double scale;
-      local%=r->height;
-      scale=MIN((double)r->width/src->width,(double)r->height/src->height);
-      sw=MAX(1u,(unsigned)(src->width*scale)); sh=MAX(1u,(unsigned)(src->height*scale));
-      dx=(r->width-sw)/2; dy=(r->height-sh)/2;
-      memset(dst,0,r->width*sizeof(*dst));
-      if (local<dy || local>=dy+sh || (row+(y+offset>=r->height)>0 && local<3)) continue;
-      {
-         const uint32_t *line=src->pixels+(size_t)((uint64_t)(local-dy)*src->height/sh)*src->width;
-         if (sw==src->width) memcpy(dst+dx,line,sw*4);
-         else for (x=0;x<sw;x++) dst[dx+x]=line[(uint64_t)x*src->width/sw];
-      }
+      unsigned slot = row % 2;
+      if (row && r->borrowed_slot != slot + 1)
+         gfx_spread_separator(top);
+      r->borrowed_slot = slot + 1;
    }
+   else
+   {
+      /* Animation refreshes keep the same crop. A move or a switch
+       * from a borrowed row invalidates both visible strips. */
+      bool redraw = position != r->position || r->borrowed_slot || !r->view.pixels;
+      if (!r->view.pixels)
+      {
+         r->view.pixels = gfx_spread_pixels(NULL, r->width, r->height);
+         if (!r->view.pixels)
+            return false;
+         r->view.width = r->width;
+         r->view.height = r->height;
+         r->view.supports_rgba = r->rgba;
+      }
+      r->borrowed_slot = 0;
+      if (redraw || r->dirty[row % 2])
+         gfx_spread_draw_strip(r, top, row, offset, r->height - offset, r->view.pixels);
+      if (offset && (redraw || r->dirty[(row + 1) % 2]))
+         gfx_spread_draw_strip(r, bottom, row + 1, 0, offset,
+               r->view.pixels + (size_t)(r->height - offset) * r->width);
+   }
+   r->dirty[0] = r->dirty[1] = false;
    r->position=position;
    *page=r->start+2*row;
-   *out=r->view;
+   *out = *gfx_spread_view(r);
    return true;
 }
 
@@ -3216,8 +3537,8 @@ struct gfx_spread_job
    struct texture_image image;
    unsigned page;
    float rows;
-   bool moving, spread, ready;
-   char path[PATH_MAX_LENGTH];
+   bool moving, spread, ready, pending_home;
+   /* Only layout changes carry an owned path after the job. */
 };
 
 void gfx_spread_cancel(struct gfx_spread_job **slot)
@@ -3240,16 +3561,17 @@ void gfx_thumbnail_leave_spread(gfx_thumbnail_t *t)
 
 static void gfx_spread_load_task(retro_task_t *task)
 {
-   struct gfx_spread_job *job = (struct gfx_spread_job*)task->user_data;
+   struct gfx_spread_job *job = (struct gfx_spread_job*)task->state;
+   const char *path = job->moving ? NULL : (const char*)(job + 1);
    if (!gfx_spread_cancelled(&job->load) &&
          !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
    {
       if (!job->spread)
-         job->ready = gfx_thumbnail_read_page(&job->image,NULL,0,job->path,&job->load);
+         job->ready = gfx_thumbnail_read_page(&job->image,NULL,0,path,&job->load);
       else
       {
          if (!job->moving)
-            job->reader = gfx_spread_open_internal(NULL,0,job->path,
+            job->reader = gfx_spread_open_internal(NULL,0,path,
                   job->image.supports_rgba,job->load.hidden,&job->load);
          if (job->reader)
          {
@@ -3265,7 +3587,7 @@ static void gfx_spread_load_task(retro_task_t *task)
 static void gfx_spread_loaded(retro_task_t *task, void *data,
       void *userdata, const char *err)
 {
-   struct gfx_spread_job *job = (struct gfx_spread_job*)userdata;
+   struct gfx_spread_job *job = (struct gfx_spread_job*)task->state;
    if (job->slot)
    {
       bool shown;
@@ -3279,11 +3601,13 @@ static void gfx_spread_loaded(retro_task_t *task, void *data,
          gfx_spread_close(*job->current);
          *job->current = job->reader;
          job->reader = NULL;
+         if (job->pending_home && shown)
+            gfx_spread_request(job->slot, job->current, job->owner,
+                  job->present, NULL, true, false, GFX_SPREAD_HOME);
       }
    }
    if (!job->spread) image_texture_free(&job->image);
    gfx_spread_close(job->reader);
-   free(job);
 }
 
 /* A path toggles the layout. A scroll passes NULL and lends the current
@@ -3294,8 +3618,11 @@ bool gfx_spread_request(struct gfx_spread_job **slot,struct gfx_spread_reader **
 {
    struct gfx_spread_job *job;
    retro_task_t *task;
+   size_t bytes = 0;
    if (*slot)
    {
+      if (rows == GFX_SPREAD_HOME && (*slot)->moving)
+         (*slot)->pending_home = true;
       if (path && !(*slot)->moving) gfx_spread_cancel(slot);
       return true;
    }
@@ -3304,7 +3631,9 @@ bool gfx_spread_request(struct gfx_spread_job **slot,struct gfx_spread_reader **
       struct gfx_spread_reader *r = *current;
       double pos;
       unsigned row, last;
-      if (!r || !rows) return false;
+      if (!r || !rows || !spread) return false;
+      if (rows == GFX_SPREAD_HOME)
+         goto queue_move;
       /* A cache hit needs no file I/O. Keep wheel repeats immediate. */
       last = (r->count - 1 - r->start) / 2;
       pos = r->position + rows;
@@ -3315,13 +3644,20 @@ bool gfx_spread_request(struct gfx_spread_job **slot,struct gfx_spread_reader **
             (pos == row || r->first[(row+1)%2] == r->start + 2*(row+1)))
          return false;
    }
-   if (!(job = (struct gfx_spread_job*)calloc(1,sizeof(*job)))) return false;
-   if ((path && strlcpy(job->path,path,sizeof(job->path)) >= sizeof(job->path))
-         || !(task = task_init()))
+queue_move:
+   if (path)
    {
-      free(job);
-      return false;
+      bytes = strlen(path);
+      if (bytes >= PATH_MAX_LENGTH)
+         return false;
+      bytes++;
    }
+   if (!(task = task_init_with_state(sizeof(*job) + bytes)))
+      return false;
+   job = (struct gfx_spread_job*)task->state;
+   memset(job, 0, sizeof(*job));
+   if (path)
+      memcpy(job + 1, path, bytes);
    gfx_spread_load_init(&job->load);
    job->slot = slot;
    job->current = current;
@@ -3339,12 +3675,10 @@ bool gfx_spread_request(struct gfx_spread_job **slot,struct gfx_spread_reader **
    *slot = job;
    task->handler = gfx_spread_load_task;
    task->callback = gfx_spread_loaded;
-   task->user_data = job;
    if (task_queue_push(task)) return true;
    *slot = NULL;
    if (job->moving) *current = job->reader;
    free(task);
-   free(job);
    return false;
 }
 
@@ -3526,6 +3860,7 @@ void gfx_thumbnail_request_file_ex(
    gfx_thumbnail_tag_t *thumbnail_tag = NULL;
    bool audio_only = false;
    size_t path_len;
+   enum image_type_enum type;
 
    if (!thumbnail)
       return;
@@ -3541,9 +3876,10 @@ void gfx_thumbnail_request_file_ex(
       return;
 
    thumbnail->file_hash = gfx_thumbnail_file_hash(file_path, &path_len);
+   type = image_texture_get_type_len(file_path, path_len);
 
 #ifdef HAVE_MENU
-   if (image_texture_get_type_len(file_path, path_len) == IMAGE_TYPE_PDF)
+   if (type == IMAGE_TYPE_PDF)
    {
       gfx_thumbnail_open_document(thumbnail, file_path);
       return;
@@ -3553,9 +3889,9 @@ void gfx_thumbnail_request_file_ex(
    /* Video containers take the sliding window before the still task
     * is ever queued; see gfx_thumbnail_try_video_open. */
    if (gfx_thumbnail_try_video_open(thumbnail, file_path,
-            image_texture_get_type_len(file_path, path_len), allow_music ? &audio_only : NULL))
+            type, allow_music ? &audio_only : NULL))
       return;
-#ifdef HAVE_AUDIOMIXER
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
    if (audio_only && gfx_thumbnail_request_music_file(file_path, thumbnail))
       return;
 #endif
@@ -3563,7 +3899,7 @@ void gfx_thumbnail_request_file_ex(
    /* Load thumbnail */
    if (gfx_thumbnail_unpark(thumbnail, file_path, gfx_thumbnail_upscale_threshold))
       return;
-   if (!(thumbnail_tag = gfx_thumbnail_new_tag(file_path, path_len)))
+   if (!(thumbnail_tag = gfx_thumbnail_new_tag(file_path, path_len, 0)))
       return;
 
    /* Configure user data.
@@ -4309,6 +4645,7 @@ static void gfx_thumbnail_draw_internal(
       unsigned thumb_aspect = (unsigned)retro_atomic_load_acquire_int(
             &thumbnail->display_aspect);
       uint8_t thumb_flags = thumbnail->flags;
+      bool own_blend = !p_disp->blend_on;
       float thumbnail_alpha = opaque ? 1.0f : thumbnail->alpha * alpha;
       static const float white[16] = COLOR_HEX_TO_FLOAT(0xffffff, 1.0f);
       float tint[16];
@@ -4328,7 +4665,9 @@ static void gfx_thumbnail_draw_internal(
             y += view->pan_y * (draw_height - height) * 0.5f;
       }
 
-      gfx_display_blend_begin(dispctx, userdata);
+      /* Tile grids and XMB already blend the surrounding icons. */
+      if (own_blend)
+         gfx_display_blend_begin(dispctx, userdata);
 
       /* Configure draw object
        * > Note: Colour, width/height and position must
@@ -4500,7 +4839,8 @@ static void gfx_thumbnail_draw_internal(
          gfx_display_draw(dispctx, &draw, userdata, video_dims);
       }
 
-      gfx_display_blend_end(dispctx, userdata);
+      if (own_blend)
+         gfx_display_blend_end(dispctx, userdata);
    }
 }
 
@@ -4518,6 +4858,29 @@ void gfx_thumbnail_draw_rounded(void *userdata, unsigned video_dims,
 {
    gfx_thumbnail_draw_internal(userdata, video_dims, thumbnail, x, y, dims,
          GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL, false, false, radius, NULL);
+}
+
+void gfx_thumbnail_draw_game_preview(unsigned video_dims,
+      int x, int y, unsigned dims)
+{
+   gfx_display_t *disp = disp_get_ptr();
+   const gfx_game_preview_t *preview = disp->game_preview;
+   float w, h;
+   if (!preview)
+      return;
+   gfx_thumbnail_fit(preview->dims, 0, 0, dims, 1.0f, &w, &h);
+   if (w < 1 || h < 1)
+      return;
+   x += (VIDEO_SCALE_W(dims) - (int)w) / 2;
+   y += (VIDEO_SCALE_H(dims) - (int)h) / 2;
+   /* Wait until the sliding panel fits inside the render target. */
+   if (x < 0 || y < 0 || x + (unsigned)w > VIDEO_SCALE_W(video_dims)
+         || y + (unsigned)h > VIDEO_SCALE_H(video_dims))
+      return;
+   gfx_display_flush_batch(disp);
+   preview->draw(preview->driver, preview->chain, video_dims,
+         VIDEO_POS_PACK(x, y),
+         VIDEO_SCALE_PACK((unsigned)w, (unsigned)h));
 }
 
 void gfx_thumbnail_draw_shader(void *userdata, unsigned video_dims,
@@ -4819,14 +5182,22 @@ bool gfx_thumbnail_set_system(gfx_thumbnail_path_data_t *path_data,
                || (string_is_equal(system, "favorites")
                    && string_is_equal(playlist_file, FILE_PATH_CONTENT_FAVORITES));
 
-            /* This means we have to work a little harder
-             * i.e. check whether the cached playlist file
-             * matches the database name */
+            /* Match the clipped filename stem without staging a copy.
+             * A dot before an archive delimiter belongs to the archive. */
             if (!playlist_valid)
             {
-               char playlist_name[NAME_MAX_LENGTH];
-               fill_pathname(playlist_name, playlist_file, "", sizeof(playlist_name));
-               playlist_valid = string_is_equal(playlist_name, system);
+               const char *member = path_get_archive_delim(playlist_file);
+               size_t n = 0, dot = NAME_MAX_LENGTH;
+               while (n < NAME_MAX_LENGTH - 1 && playlist_file[n])
+               {
+                  if (playlist_file[n] == '.')
+                     dot = n;
+                  n++;
+               }
+               if (dot < n && (!member || member >= playlist_file + n
+                        || member < playlist_file + dot))
+                  n = dot;
+               playlist_valid = !strncmp(playlist_file, system, n) && !system[n];
             }
 
             /* If we have a valid playlist, extract thumbnail modes */
@@ -4895,9 +5266,10 @@ bool gfx_thumbnail_set_content(gfx_thumbnail_path_data_t *path_data, const char 
 
 /* Sets current thumbnail content to the specified image.
  * Returns true if content is valid */
-bool gfx_thumbnail_set_content_image(
+static bool gfx_thumbnail_set_image_source(
       gfx_thumbnail_path_data_t *path_data,
-      const char *img_dir, const char *img_name)
+      const char *img_dir, const char *img_name,
+      const char *full_path)
 {
    enum rarch_content_type media;
    const char *ext;
@@ -4927,7 +5299,7 @@ bool gfx_thumbnail_set_content_image(
    path_data->playlist_index       = 0;
    path_data->playlist_use_filename = false;
 
-   if ((!img_dir || !*img_dir) || (!img_name || !*img_name))
+   if ((!full_path && (!img_dir || !*img_dir)) || (!img_name || !*img_name))
       return false;
 
    /* Images, and WebM/MP4 files (whose video track the thumbnail
@@ -4948,9 +5320,10 @@ bool gfx_thumbnail_set_content_image(
       return false;
 
    /* Streamed media in archives keeps its content-core load path. */
-   compressed_dir = path_is_compressed_file(img_dir);
+   compressed_dir = !full_path && path_is_compressed_file(img_dir);
    if (media != RARCH_CONTENT_IMAGE
-         && (compressed_dir || path_contains_compressed_file(img_dir)))
+         && (compressed_dir || path_contains_compressed_file(
+               full_path ? full_path : img_dir)))
       return false;
 
    /* Clip before stripping the extension, just as fill_pathname does.
@@ -4964,7 +5337,9 @@ bool gfx_thumbnail_set_content_image(
    path_remove_extension(path_data->content_label);
 
    /* Set file path */
-   if (compressed_dir)
+   if (full_path)
+      strlcpy(path_data->content_path, full_path, sizeof(path_data->content_path));
+   else if (compressed_dir)
       fill_pathname_join_delim(path_data->content_path,
             img_dir, img_name, '#', sizeof(path_data->content_path));
    else
@@ -4992,6 +5367,19 @@ bool gfx_thumbnail_set_content_image(
 
    /* Redundant error check */
    return *path_data->content_path;
+}
+
+bool gfx_thumbnail_set_content_image(gfx_thumbnail_path_data_t *path_data,
+      const char *img_dir, const char *img_name)
+{
+   return gfx_thumbnail_set_image_source(path_data, img_dir, img_name, NULL);
+}
+
+bool gfx_thumbnail_set_content_image_path(gfx_thumbnail_path_data_t *path_data,
+      const char *path)
+{
+   return gfx_thumbnail_set_image_source(path_data, NULL,
+         path && *path ? path_basename(path) : NULL, path);
 }
 
 /* Sets current thumbnail content to the specified playlist entry.
@@ -5035,13 +5423,7 @@ bool gfx_thumbnail_set_content_playlist(
    path_data->playlist_index          = 0;
    path_data->playlist_use_filename   = false;
 
-   if (!playlist)
-      return false;
-
-   if (idx >= playlist_get_size(playlist))
-      return false;
-
-   /* Read playlist values */
+   /* The getter leaves entry NULL for a missing playlist or row. */
    playlist_get_index(playlist, idx, &entry);
 
    if (!entry)
@@ -5145,10 +5527,10 @@ void gfx_thumbnail_dir_config_capture(gfx_thumbnail_dir_config_t *cfg)
 /* Try the generated name first. On a miss, reuse the extension
  * position for every alternate format in repository order. */
 static bool gfx_thumbnail_find_local(char *path, char *extension,
-      bool allow_non_png)
+      bool allow_non_png, bool known_missing)
 {
    size_t i, capacity;
-   if (path_is_valid(path))
+   if (!known_missing && path_is_valid(path))
       return true;
    if (!allow_non_png)
       return false;
@@ -5164,7 +5546,7 @@ static bool gfx_thumbnail_find_local(char *path, char *extension,
       if (len >= capacity)
          continue;
       memcpy(extension, gfx_thumbnail_image_exts[i].suffix, len + 1);
-      if (path_is_valid(path))
+      if (!known_missing && path_is_valid(path))
          return true;
    }
    return false;
@@ -5264,10 +5646,7 @@ static const char *gfx_thumbnail_update_path_values(
       const char *ext = path_get_extension(path_data->content_path);
       enum rarch_content_type media = path_is_media_type_ext(
             path_data->content_path, ext);
-      /* imageviewer content is identical for left and right thumbnails */
-      if (media == RARCH_CONTENT_IMAGE || media == RARCH_CONTENT_MUSIC)
-         strlcpy(thumbnail_path,
-               path_data->content_path, PATH_MAX_LENGTH * sizeof(char));
+      bool admitted = media == RARCH_CONTENT_IMAGE || media == RARCH_CONTENT_MUSIC;
       /* A WebM or MP4 file is likewise its own (animated) thumbnail.
        *
        * Where the platform can reserve address space the load opens
@@ -5284,14 +5663,22 @@ static const char *gfx_thumbnail_update_path_values(
        * Without reservation support the open degrades to a whole-file
        * read, so the length-based test is still the right one there.
        * This mirrors the admission in gfx_thumbnail_anim_open. */
-      else if (gfx_thumbnail_is_video(image_texture_get_type_ext(ext))
-               && (data_transfer_reserve_supported()
-                     ? gfx_anim_preview_window_admit(0)
-                     : gfx_anim_preview_admit(
-                        (uint64_t)path_get_size(
-                           path_data->content_path), 0)))
-         strlcpy(thumbnail_path,
-               path_data->content_path, PATH_MAX_LENGTH * sizeof(char));
+      if (!admitted && gfx_thumbnail_is_video(image_texture_get_type_ext(ext)))
+         admitted = data_transfer_reserve_supported()
+               ? gfx_anim_preview_window_admit(0)
+               : gfx_anim_preview_admit(
+                     (uint64_t)path_get_size(path_data->content_path), 0);
+      if (!admitted)
+      {
+         *thumbnail_path = '\0';
+         return NULL;
+      }
+
+      /* Dispatch consumes the path here or gives its task an owned tag.
+       * Only explicit path updates need a persistent slot copy. */
+      if (lookup)
+         return path_data->content_path;
+      strlcpy(thumbnail_path, path_data->content_path, PATH_MAX_LENGTH);
    }
    else
    {
@@ -5311,12 +5698,12 @@ static const char *gfx_thumbnail_update_path_values(
 
       strlcpy(name, path_data->content_img, capacity);
       thumbnail_found = gfx_thumbnail_find_local(thumbnail_path, NULL,
-            playlist_allow_non_png);
+            playlist_allow_non_png, false);
       if (!thumbnail_found && *path_data->content_img_full)
       {
          strlcpy(name, path_data->content_img_full, capacity);
          thumbnail_found = gfx_thumbnail_find_local(thumbnail_path, NULL,
-               playlist_allow_non_png);
+               playlist_allow_non_png, false);
       }
 
       /* Explicit filename matching also accepts a title-only local image. */
@@ -5333,8 +5720,11 @@ static const char *gfx_thumbnail_update_path_values(
             {
                memcpy(name, filename, title_len);
                memcpy(name + title_len, ".png", sizeof(".png"));
+               /* The untagged filename often equals the label we just
+                * missed. Preserve the final suffix without probing again. */
                thumbnail_found = gfx_thumbnail_find_local(thumbnail_path,
-                     name + title_len, playlist_allow_non_png);
+                     name + title_len, playlist_allow_non_png,
+                     string_is_equal(name, path_data->content_img));
             }
             else
                *name = '\0';
@@ -5417,16 +5807,198 @@ size_t gfx_thumbnail_get_content_dir(gfx_thumbnail_path_data_t *path_data,
    return name_len;
 }
 
+#ifdef HAVE_MENU
+/* An extracted member lives beside the archive, under its own subfolders.
+ * Both spans fit since the full entry path fits and we omit the archive
+ * filename and '#'. */
+static void gfx_savestate_content_dir(char *dir, size_t capacity,
+      const char *path, const char *member, const char *base)
+{
+   if (member)
+   {
+      size_t prefix = member - path - 1;
+      size_t folders;
+      /* Blocked extraction uses the archive's own directory. */
+      if (base < member)
+      {
+         prefix = base - path;
+         memcpy(dir, path, prefix);
+         dir[prefix] = '\0';
+         return;
+      }
+      folders = base - member;
+      memcpy(dir, path, prefix);
+      dir[prefix] = '\0';
+      prefix = path_basedir(dir);
+      memcpy(dir + prefix, member, folders);
+      dir[prefix + folders] = '\0';
+   }
+   else
+      fill_pathname_basedir(dir, path, capacity);
+}
+
+/* Assemble the state name in the driver's path buffer. Ordinary playlist
+ * paths can be borrowed through the directory lookup and stem append. */
+static size_t gfx_savestate_playlist_path(char *out, size_t len,
+      const char *entry_path, const runloop_state_t *runloop_st)
+{
+   settings_t *settings = config_get_ptr();
+   const char *core = runloop_st->system.info.library_name;
+   const char *path = entry_path;
+   const char *member = NULL;
+   const char *base = path_basename(path);
+   const char *dot = NULL;
+   const char *configured = dir_get_ptr(RARCH_DIR_SAVESTATE);
+   size_t path_len = strlen(path);
+   size_t capacity = MIN(len, PATH_MAX_LENGTH);
+   size_t offset, stem_len;
+   char *dir = out;
+   char *scratch = NULL;
+   bool sorted = false;
+   bool need_dir;
+   bool expand = *path == '~' || *path == ':'
+         || path_len >= PATH_MAX_LENGTH;
+
+   /* A core that opens the archive uses its stem, even when the
+    * playlist identifies a member several directories deep. */
+   if (!expand && base > path && base[-1] == '#')
+   {
+      const char *leaf = path_basename_nocompression(base);
+      if (runloop_st->system.info.block_extract)
+      {
+         member = base;
+         dot = member - 1;
+         while (dot > path && *dot != '.')
+            dot--;
+         base = dot;
+         while (base > path && !PATH_CHAR_IS_SLASH(base[-1]))
+            base--;
+         /* Sorting needs the archive's parent, not the member's. */
+         expand = base == path
+               || (settings->bools.sort_savestates_by_content_enable
+                  && strpbrk(member, "/\\"));
+      }
+      else
+      {
+         if (leaf != base)
+            member = base;
+         expand = !*leaf || strchr(base, '#') != NULL;
+         if (settings->bools.sort_savestates_by_content_enable && !member)
+         {
+            /* A flat member shares the archive's parent. Relative
+             * names and drive roots need the extracted path rules. */
+            const char *slash = find_last_slash(path);
+            expand = expand || !slash || (slash > path && slash[-1] == ':')
+                  || strchr(base, '\\') != NULL;
+         }
+         base = leaf;
+      }
+   }
+   if (!dot)
+      dot = path_get_extension_mutable(base);
+   if (dot == base)
+      expand = true;
+
+   /* Never test a truncated directory for existence. An unsorted
+    * directory fits when both possible inputs fit (including "./"). */
+   need_dir = capacity < PATH_MAX_LENGTH
+         && (expand || capacity < 3 || path_len >= capacity
+            || strlen(configured) >= capacity
+            || settings->bools.sort_savestates_enable
+            || settings->bools.sort_savestates_by_content_enable);
+   if (expand || need_dir)
+   {
+      size_t count = (expand && need_dir) ? 2 : 1;
+      if (!(scratch = (char*)malloc(count * PATH_MAX_LENGTH)))
+         return 0;
+      if (need_dir)
+      {
+         dir = scratch + (count - 1) * PATH_MAX_LENGTH;
+         capacity = PATH_MAX_LENGTH;
+      }
+   }
+
+   if (expand)
+   {
+      char *delim;
+      fill_pathname_expand_special(scratch, entry_path, PATH_MAX_LENGTH);
+      if ((delim = (char*)path_get_archive_delim(scratch)))
+      {
+         *delim = '\0';
+         if (!runloop_st->system.info.block_extract)
+         {
+            path_basedir(scratch);
+            fill_pathname_dir(scratch, entry_path, "", PATH_MAX_LENGTH);
+         }
+      }
+      path_remove_extension(scratch);
+      member = NULL;
+      path = scratch;
+      base = path_basename(path);
+      dot  = NULL;
+   }
+
+   /* Use the configured folder, not the last content's redirection. */
+   if (settings->bools.savestates_in_content_dir || !*configured)
+      gfx_savestate_content_dir(dir, capacity, path, member, base);
+   else
+      strlcpy(dir, configured, capacity);
+
+   offset = strcspn(path, "/\\");
+
+   if (     *dir
+         && core && *core
+         && !string_is_equal(core, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_CORE))
+         && !(   settings->bools.sort_savestates_by_content_enable
+              && offset && path[offset - 1] == ':'
+              && base == path + offset + 1))
+   {
+      if (settings->bools.sort_savestates_by_content_enable)
+      {
+         offset = fill_pathname_slash(dir, capacity);
+         /* An extracted subfolder is relative to the archive. */
+         fill_pathname_parent_dir_name(dir + offset,
+               member && base > member ? member : path, capacity - offset);
+      }
+      if (settings->bools.sort_savestates_enable)
+         fill_pathname_join(dir, dir,
+               core, capacity);
+      sorted =    settings->bools.sort_savestates_enable
+               || settings->bools.sort_savestates_by_content_enable;
+   }
+
+   /* A load creates a sorted folder; an unsorted one that is
+    * missing leaves states named after the content, beside it */
+   if (!sorted && !settings->bools.savestates_in_content_dir
+         && *configured && !path_is_directory(dir))
+      gfx_savestate_content_dir(dir, capacity, path, member, base);
+
+   offset = *dir ? fill_pathname_slash(dir, capacity) : 0;
+   stem_len = dot ? (size_t)(dot - base) : strlen(base);
+   stem_len = MIN(stem_len, capacity - 1 - offset);
+   memcpy(dir + offset, base, stem_len);
+   offset += stem_len;
+   offset += strlcpy_lit(dir + offset, ".state", capacity - offset);
+   if (dir != out)
+      offset = strlcpy(out, dir, len);
+   else if (offset >= capacity)
+      offset = capacity - 1;
+   if (scratch)
+      free(scratch);
+   return offset;
+}
+#endif
+
 /* Gets the common savestate thumbnail path. */
 void gfx_savestate_thumbnail_get_path(
       char *s, size_t len,
       const char *state_name,
       int state_slot)
 {
-   size_t _len;
+   size_t _len = 0;
+#ifdef HAVE_MENU
    playlist_t *playlist = playlist_get_cached();
-   /* Holds the path state_name points into, when it is built here */
-   void *owned          = NULL;
+#endif
 
    if (!s || !len)
       return;
@@ -5445,94 +6017,19 @@ void gfx_savestate_thumbnail_get_path(
 
       if (entry && *entry->path)
       {
-         size_t _len;
-         /* Three path buffers in one heap block: even at the console
-          * PATH_MAX_LENGTH of 512 the set is most of a 2 KiB stack
-          * budget, and this runs from the menu task path.  On
-          * allocation failure the thumbnail path is simply not
-          * resolved -- the caller already treats an empty result as
-          * "no savestate thumbnail". */
-         struct gfx_ss_thumb_paths
-         {
-            char new_path[PATH_MAX_LENGTH];
-            char entry_basename[PATH_MAX_LENGTH];
-            char new_savestate_dir[PATH_MAX_LENGTH];
-         } *pb = (struct gfx_ss_thumb_paths*)calloc(1, sizeof(*pb));
-         char *new_path          = pb ? pb->new_path : NULL;
-         char *entry_basename    = pb ? pb->entry_basename : NULL;
-         char *new_savestate_dir = pb ? pb->new_savestate_dir : NULL;
-         settings_t *settings    = config_get_ptr();
-         const char *core        = runloop_st->system.info.library_name;
-         bool sorted             = false;
-         char *delim;
-
-         if (!pb)
+         _len = gfx_savestate_playlist_path(s, len, entry->path, runloop_st);
+         if (!_len)
             return;
-
-         /* The configured folder, as a content load starts from: the
-          * current one is whatever the last content was redirected to,
-          * or empty when none has run. */
-         strlcpy(new_savestate_dir, dir_get_ptr(RARCH_DIR_SAVESTATE),
-               PATH_MAX_LENGTH);
-
-         fill_pathname_expand_special(new_path, entry->path, PATH_MAX_LENGTH);
-         if ((delim = (char*)path_get_archive_delim(new_path)))
-         {
-            *delim = '\0';
-            if (!runloop_st->system.info.block_extract)
-            {
-               path_basedir(new_path);
-               fill_pathname_dir(new_path, entry->path, "", PATH_MAX_LENGTH);
-            }
-         }
-         path_remove_extension(new_path);
-
-         _len = strlcpy(entry_basename, path_basename(new_path), PATH_MAX_LENGTH);
-         _len = strlcpy_lit(entry_basename + _len, ".state", PATH_MAX_LENGTH - _len);
-
-         if (settings->bools.savestates_in_content_dir || !*new_savestate_dir)
-            fill_pathname_basedir(new_savestate_dir, new_path, PATH_MAX_LENGTH);
-
-         _len = strcspn(new_path, "/\\");
-
-         if (     *new_savestate_dir
-               && core && *core
-               && !string_is_equal(core, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_CORE))
-               && !(   settings->bools.sort_savestates_by_content_enable
-                    && _len && new_path[_len - 1] == ':'
-                    && path_basename(new_path) == new_path + _len + 1))
-         {
-            if (settings->bools.sort_savestates_by_content_enable)
-            {
-               _len = fill_pathname_slash(new_savestate_dir, PATH_MAX_LENGTH);
-               fill_pathname_parent_dir_name(new_savestate_dir + _len,
-                     new_path, PATH_MAX_LENGTH - _len);
-            }
-            if (settings->bools.sort_savestates_enable)
-               fill_pathname_join(new_savestate_dir, new_savestate_dir,
-                     core, PATH_MAX_LENGTH);
-            sorted =    settings->bools.sort_savestates_enable
-                     || settings->bools.sort_savestates_by_content_enable;
-         }
-
-         /* A load creates a sorted folder; an unsorted one that is
-          * missing leaves states named after the content, beside it */
-         if (!sorted && !path_is_directory(new_savestate_dir))
-            fill_pathname_basedir(new_savestate_dir, new_path, PATH_MAX_LENGTH);
-
-         fill_pathname_join_special(new_path,
-               new_savestate_dir, entry_basename, PATH_MAX_LENGTH);
-
-         state_name = new_path;
-         owned      = pb;
       }
    }
 #endif /* HAVE_MENU */
 
-   if (!state_name || !*state_name)
-      return;
-
-   _len = strlcpy(s, state_name, len);
+   if (!_len)
+   {
+      if (!state_name || !*state_name)
+         return;
+      _len = strlcpy(s, state_name, len);
+   }
 
    /* The historical implementation accumulated _len from
     * strlcpy / snprintf returns and used `len - _len` as the
@@ -5556,21 +6053,17 @@ void gfx_savestate_thumbnail_get_path(
    {
       int n = snprintf(s + _len, len - _len, "%d", state_slot);
       if (n < 0)
-      {
-         free(owned);
          return;
-      }
       _len += (size_t)n;
       if (_len >= len)
          _len = len - 1;
    }
    else if (state_slot < 0)
    {
-      _len = fill_pathname_join_delim(s, state_name, "auto", '.', len);
+      _len = fill_pathname_join_delim(s, s, "auto", '.', len);
       if (_len >= len)
          _len = len - 1;
    }
 
    strlcpy(s + _len, FILE_PATH_PNG_EXTENSION, len - _len);
-   free(owned);
 }

@@ -125,6 +125,40 @@ check "everything" \
   $AUDIO
 
 
+echo
+cm_flush
+echo "== big-endian branches =="
+# The MSB_FIRST code of the units below, which only big-endian targets
+# compile: retro_endianness.h takes the byte order from the compiler, so
+# it is told another. A unit that tests MSB_FIRST without including that
+# header compiles its little-endian code there, so each must include it.
+BE="-U__BYTE_ORDER__ -D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__ -DHAVE_RJPEG"
+BE_TU="libretro-common/formats/webp/rwebp.c libretro-common/formats/vp8/rvp8.c
+  libretro-common/formats/vp9/rvp9.c libretro-common/formats/h264/rh264.c
+  libretro-common/formats/bmp/rbmp.c
+  libretro-common/formats/bmp/rbmp_encode.c
+  libretro-common/formats/jpeg/rjpeg.c libretro-common/formats/png/rpng.c
+  libretro-common/formats/tga/rtga.c libretro-common/formats/pdf/rpdf.c
+  libretro-common/formats/image/image_cms.c
+  libretro-common/formats/image_texture_scale.c
+  libretro-common/formats/audio_transfer.c
+  libretro-common/formats/mp4/rmp4_audio.c
+  libretro-common/formats/mp4/rmp4_video.c
+  libretro-common/formats/webm/rwebm_audio.c
+  libretro-common/encodings/encoding_rlz4.c
+  libretro-common/encodings/encoding_rzstd.c
+  libretro-common/audio/audio_mixer.c"
+check "big-endian branches" \
+  "$BE -Wdeclaration-after-statement -Werror=declaration-after-statement" $BE_TU
+for tu in $BE_TU; do
+   if $CC $INC $BASE $BE -E -dM "$tu" 2>/dev/null | grep -q "define MSB_FIRST"; then
+      :
+   else
+      echo "FAIL  $tu does not include retro_endianness.h"
+      fail=1
+   fi
+done
+
 # mem_stats selects one platform backend out of a dozen, and its includes
 # and its bodies must both follow that one choice.  When they were two
 # separate chains, a platform matching an early arm while still defining
@@ -270,7 +304,24 @@ if command -v "$MSVC_OLD_CC" > /dev/null 2>&1; then
    # Generate x86 code with the VC8 job's Windows targets. Only the
    # native GitLab Griffin build exercises the VC8 optimizer itself.
    if command -v clang >/dev/null 2>&1; then
-      python3 tools/msvc2005_types_check.py || fail=1
+      python3 tools/msvc2005_types_check.py --griffin || fail=1
+   fi
+   # The VC8 SDK declares SHChangeNotifyRegister but lacks its source flags.
+   cat > "$CM_TMP/vc8-shell.h" <<'EOF'
+#include <windows.h>
+#include <shlobj.h>
+#undef SHCNRF_InterruptLevel
+#undef SHCNRF_ShellLevel
+EOF
+   if out=$("$MSVC_OLD_CC" $INC $BASE -Igfx/include -std=gnu89 -O2 \
+         -D_WIN32_WINNT=0x0400 -D_WIN32_WINDOWS=0x0410 \
+         -include "$CM_TMP/vc8-shell.h" -c ui/drivers/ui_win32_companion.c \
+         -o /dev/null 2>&1); then
+      echo "ok    legacy Win32: shell notification flags"
+   else
+      echo "FAIL  legacy Win32: shell notification flags"
+      show_out "$out"
+      fail=1
    fi
    for tu in menu/drivers/materialui.c menu/menu_media_browser.c \
          menu/menu_driver.c libretro-common/file/file_watch.c \
@@ -676,6 +727,12 @@ platform_video "ios coretext rasterizer" "$CORETEXT -DTARGET_OS_IPHONE=1" \
    "-I$STUBS/apple" gfx/drivers_font_renderer/coretext.c ""
 platform_video "macos font driver" "$CORETEXT" "-I$STUBS/apple" \
    gfx/font_driver.c ""
+# gl1 takes Apple's GL headers as they are, which lack names that the
+# others have; the stub is the host's without those
+platform_video "macos gl1 video" \
+   "$HOSTOFF -D__APPLE__ -D__MACH__ -DHAVE_OPENGL -DHAVE_OPENGL1 -DHAVE_OVERLAY -DHAVE_GFX_WIDGETS" \
+   "-I$STUBS/apple -Wdeclaration-after-statement -Werror=declaration-after-statement" \
+   gfx/drivers/gl1.c /usr/include/GL/gl.h
 arm "dos/djgpp"  ""         "-D__DJGPP__ -D__unix__"
 arm "linux"      ""         ""
 
@@ -789,6 +846,9 @@ check "hw ring: GLES only" \
    "-DHAVE_OPENGLES -DHAVE_OPENGLES2 $GLINC" gfx/video_thread_hw.c
 check "hw ring: Vulkan only" \
    "-DHAVE_VULKAN $GLINC" gfx/video_thread_hw.c
+check "hw ring: Metal only, C89" \
+   "$HOSTOFF -D__APPLE__ -D__MACH__ -DHAVE_METAL $C89 -Itools/platform_stubs/apple" \
+   gfx/video_thread_hw.c
 check "hw ring: no hardware API" \
    "$GLINC" gfx/video_thread_hw.c
 
@@ -1349,21 +1409,7 @@ cm_flush
 echo "== tree headers under Qt's keyword macros =="
 QTKW_CXX=${CXX:-g++}
 if command -v "$QTKW_CXX" > /dev/null 2>&1; then
-   if out=$(printf '%s\n' 'extern "C" {' \
-         '#include <retro_common_api.h>' \
-         '#include <queues/task_queue.h>' \
-         '#include "setting_list.h"' \
-         '#include "menu/menu_setting.h"' \
-         '#include "menu/menu_cbs.h"' \
-         '#include "gfx/video_shader_parse.h"' \
-         '#include "configuration.h"' \
-         '#include "ui/ui_companion_driver.h"' \
-         '#include "ui/companion/companion_core.h"' \
-         '#include "ui/companion/companion_thumbs.h"' \
-         '#include "retroarch.h"' \
-         '#include <formats/image.h>' '}' \
-         | "$QTKW_CXX" -x c++ -std=c++11 $INC $BASE -DHAVE_RGUI \
-            -Dslots= -Dsignals=public -Demit= -fsyntax-only - 2>&1); then
+   if out=$(sh tools/qt_keyword_check.sh 2>&1); then
       echo "ok    Qt companion headers"
    else
       echo "FAIL  Qt companion headers"
@@ -1430,6 +1476,28 @@ for ci_dbg in "" -DDEBUG; do
 done
 check "core_instance: static" "" core_instance.c led/led_driver.c
 
+# A declaration alone passes syntax checks even when the static build
+# omits the implementation. Resolve the real session callers together.
+session_link()
+{
+   label=$1
+   shift
+   if out=$("$CC" $INC $BASE "$@" -r gfx/video_driver.c runloop.c \
+         core_session.c gfx/video_session_hw.c -o "$CM_TMP/session.o" 2>&1) &&
+         out=$(nm -u "$CM_TMP/session.o" 2>&1) &&
+         ! printf '%s\n' "$out" | grep -q 'video_session_hw_'; then
+      echo "ok    session link: $label"
+   else
+      echo "FAIL  session link: $label"
+      printf '%s\n' "$out" | grep 'video_session_hw_' || show_out "$out"
+      fail=1
+   fi
+}
+session_link "Orbis static" $HOSTOFF -Itools/platform_stubs/orbis \
+   -DORBIS -D__ORBIS__ -D__PS4__ -DHAVE_RUNAHEAD
+session_link "static without run-ahead"
+session_link "dynamic with run-ahead" -DHAVE_RUNAHEAD -DHAVE_DYNAMIC
+
 # The Metal driver, as Objective-C against stand-ins for the parts of the
 # macOS SDK it uses (tools/platform_stubs/metal). No runner here has the
 # SDK, so the Apple jobs used to be the first to compile it. A selector
@@ -1455,8 +1523,35 @@ if command -v clang > /dev/null 2>&1; then
    fi
    done
    done
+   for metal_ownership in "" "-fobjc-arc"; do
+   if ! out=$(clang -x objective-c -fobjc-runtime=macosx-10.13 -fblocks $metal_ownership \
+         -fsyntax-only -Wall -Werror=objc-method-access $HOSTOFF -D__APPLE__ -D__MACH__ \
+         -DHAVE_METAL -DHAVE_RUNAHEAD -DHAVE_DYNAMIC -Itools/platform_stubs/metal \
+         -Itools/platform_stubs/gcd $INC $BASE gfx/video_session_metal.m 2>&1); then
+      echo "FAIL  metal session consoles (stubs) $metal_ownership"
+      show_out "$out"
+      fail=1
+   else
+      echo "ok    metal session consoles (stubs) $metal_ownership"
+   fi
+   done
 else
    echo "skip  metal video (stubs) (no clang)"
+fi
+
+# The shader library the Metal driver starts with: one mistake in it and
+# there is no library, on macOS, iOS and tvOS alike.
+if command -v clang++ > /dev/null 2>&1; then
+   if out=$(python3 tools/metal_shaders_check.py --self-test 2>&1 \
+         && python3 tools/metal_shaders_check.py 2>&1); then
+      echo "ok    metal shader library (stubs)"
+   else
+      echo "FAIL  metal shader library (stubs)"
+      show_out "$out"
+      fail=1
+   fi
+else
+   echo "skip  metal shader library (stubs) (no clang++)"
 fi
 
 # gfx/font_layout.h expands inside each driver's render function, and a

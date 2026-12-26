@@ -18,6 +18,7 @@
 #define INPUT_OVERLAY_H__
 
 #include <stdint.h>
+#include <string.h>
 #include <boolean.h>
 
 #include <retro_common_api.h>
@@ -54,6 +55,8 @@ enum overlay_type
    OVERLAY_TYPE_DPAD_AREA,
    OVERLAY_TYPE_ABXY_AREA,
    OVERLAY_TYPE_KEYBOARD,
+   OVERLAY_TYPE_ANALOG_L2,
+   OVERLAY_TYPE_ANALOG_R2,
    OVERLAY_TYPE_LAST
 };
 
@@ -91,6 +94,15 @@ enum overlay_orientation
    OVERLAY_ORIENTATION_LANDSCAPE,
    OVERLAY_ORIENTATION_PORTRAIT
 };
+
+static INLINE enum overlay_orientation input_overlay_name_orientation(const char *name)
+{
+   if (strstr(name, "landscape"))
+      return OVERLAY_ORIENTATION_LANDSCAPE;
+   if (strstr(name, "portrait"))
+      return OVERLAY_ORIENTATION_PORTRAIT;
+   return OVERLAY_ORIENTATION_NONE;
+}
 
 enum overlay_show_input_type
 {
@@ -159,7 +171,10 @@ enum OVERLAY_FLAGS
    /* Slot zero holds the page background when this flag is set. */
    OVERLAY_HAS_BASE_IMAGE     = (1 << 9),
    OVERLAY_SECONDARY_DISPLAY  = (1 << 10),
-   OVERLAY_PRIMARY_DISPLAY    = (1 << 11)
+   OVERLAY_PRIMARY_DISPLAY    = (1 << 11),
+   /* Generated controls have no stable legacy LED slot numbers. */
+   OVERLAY_HAS_SHAPES         = (1 << 12),
+   OVERLAY_HAS_TRAVEL         = (1 << 13)
 };
 
 enum OVERLAY_DESC_FLAGS
@@ -172,7 +187,9 @@ enum OVERLAY_DESC_FLAGS
    /* Only explicit page targets participate in auto-rotation. */
    OVERLAY_DESC_TARGET_PORTRAIT     = (1 << 3),
    OVERLAY_DESC_TARGET_LANDSCAPE    = (1 << 4),
-   OVERLAY_DESC_HAS_IMAGE           = (1 << 5)
+   OVERLAY_DESC_HAS_IMAGE           = (1 << 5),
+   OVERLAY_DESC_HORIZONTAL          = (1 << 6),
+   OVERLAY_DESC_INVERT              = (1 << 7)
 };
 
 enum overlay_lightgun_action
@@ -235,6 +252,9 @@ typedef struct video_overlay_interface
    void (*set_alpha)(void *data, unsigned image, float mod);
    /* Optional per-page presentation target. */
    void (*secondary_display)(void *data, bool secondary);
+   /* Optional clockwise rotation in radians about a square image's centre. */
+   void (*vertex_rotate)(void *data, unsigned image,
+         float x, float y, float w, float h, float radians);
 } video_overlay_interface_t;
 
 typedef struct overlay_eightway_config
@@ -272,6 +292,7 @@ struct overlay_desc
    float alpha_mod;
    float range_mod;
    float analog_saturate_pct;
+   float steering_origin;
    float range_x, range_y;
    /* Authored image half-extents after visual scaling, in page units. */
    float visual_range_x, visual_range_y;
@@ -315,6 +336,7 @@ struct overlay_desc
     * image shows under the overlay LED driver; 0 for none. */
    uint8_t led;
    uint8_t flags;
+   uint16_t rotation_range; /* degrees at full steering lock */
 };
 
 struct overlay
@@ -331,6 +353,7 @@ struct overlay
    uint32_t *texture_images;
 
    unsigned load_images_size;
+   unsigned rotation_target; /* One-based page, zero uses overlay_next switches. */
    unsigned source_dims; /* Base image dimensions for pixel-authored descriptors. */
    unsigned id;
 
@@ -364,11 +387,37 @@ struct overlay
    uint16_t flags;
 };
 
+/* A page override takes priority without changing the action of any
+ * button. Older presets use the first switch for the other orientation. */
+static INLINE bool input_overlay_rotation_destination(const struct overlay *page,
+      enum overlay_orientation screen, unsigned *index)
+{
+   enum overlay_orientation current = input_overlay_name_orientation(page->name);
+   unsigned flag = screen == OVERLAY_ORIENTATION_PORTRAIT
+         ? OVERLAY_DESC_TARGET_PORTRAIT : OVERLAY_DESC_TARGET_LANDSCAPE;
+   size_t i;
+   if (current == OVERLAY_ORIENTATION_NONE || current == screen)
+      return false;
+   if (page->rotation_target)
+   {
+      *index = page->rotation_target - 1;
+      return true;
+   }
+   for (i = 0; i < page->size; i++)
+      if (page->descs[i].flags & flag)
+      {
+         *index = page->descs[i].next_index;
+         return true;
+      }
+   return false;
+}
+
 typedef struct input_overlay_state
 {
    uint32_t keys[RETROK_LAST / 32 + 1];
    /* Left X, Left Y, Right X, Right Y */
    int16_t analog[4];
+   int16_t triggers[2];
    /* This is a bitmask of (1 << key_bind_id). */
    input_bits_t buttons;
 
@@ -376,6 +425,78 @@ typedef struct input_overlay_state
    uint32_t touch[OVERLAY_MAX_TOUCH];
    int touch_count;
 } input_overlay_state_t;
+
+/* Add the digital stage to this poll without changing analog pressure
+ * or clearing a button contributed by another finger. */
+static INLINE bool input_overlay_trigger_click(input_overlay_state_t *state,
+      struct overlay_v2_motion *m, enum overlay_type type)
+{
+   unsigned id = type == OVERLAY_TYPE_ANALOG_R2 ?
+         RETRO_DEVICE_ID_JOYPAD_R2 : RETRO_DEVICE_ID_JOYPAD_L2;
+   bool clicked = overlay_v2_crossed(m->digital_threshold, m->travel, &m->digital_pressed);
+   if (m->digital_pressed)
+      BIT256_SET(state->buttons, id);
+   return clicked;
+}
+
+/* Trigger releases are silent. Preserve simultaneous changes from
+ * other controls, including commands in later words. */
+static INLINE bool input_overlay_feedback_changed(input_overlay_state_t *now,
+      input_overlay_state_t *old, uint32_t released)
+{
+   if ((now->buttons.data[0] ^ old->buttons.data[0]) & ~released)
+      return true;
+   return bits_any_different(now->buttons.data + 1, old->buttons.data + 1,
+         ARRAY_SIZE(now->buttons.data) - 1);
+}
+
+/* Release the page's detents before it goes into the cache. A new
+ * contact in the hysteresis band must start from the resting state. */
+static INLINE void input_overlay_reset_travel(const struct overlay *page)
+{
+   size_t i;
+   if (!page || !(page->flags & OVERLAY_HAS_TRAVEL))
+      return;
+   for (i = 0; i < page->size; i++)
+   {
+      struct overlay_v2_motion *m = &page->motions[i];
+      m->digital_pressed = m->latched = false;
+      m->travel = 0;
+      if (m->depth)
+         m->visual_scale = 1.0f;
+   }
+}
+
+static INLINE int16_t input_overlay_steer(struct overlay_desc *desc,
+      float x, bool first_touch)
+{
+   float travel = desc->range_x * desc->analog_saturate_pct;
+   float v;
+   if (first_touch)
+      desc->steering_origin = x;
+   if (!(travel > 0.0f))
+      return 0;
+   v = (x - desc->steering_origin) / travel;
+   if (desc->flags & OVERLAY_DESC_INVERT)
+      v = -v;
+   return v <= -1.0f ? -32767 : v >= 1.0f ? 32767 : (int16_t)(v * 32767.0f);
+}
+
+/* A pedal covers the full range from one end of its track to the other.
+ * Clamp beyond the track while the original finger retains capture. */
+static INLINE int16_t input_overlay_pedal(const struct overlay_desc *desc,
+      float dx, float dy)
+{
+   bool horizontal = (desc->flags & OVERLAY_DESC_HORIZONTAL) != 0;
+   float range = horizontal ? desc->range_x : desc->range_y;
+   float v;
+   if (!(range > 0.0f))
+      return 0;
+   v = (horizontal ? dx : dy) / range;
+   if (desc->flags & OVERLAY_DESC_INVERT)
+      v = -v;
+   return v <= -1.0f ? 0 : v >= 1.0f ? 32767 : (int16_t)((v + 1.0f) * 16383.5f);
+}
 
 typedef struct input_overlay_mouse_state
 {

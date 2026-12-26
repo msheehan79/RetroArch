@@ -41,7 +41,6 @@
 #include <encodings/utf.h>
 
 #include <string.h>
-#include "d3d_sm3_shaders/effects/xmb_plastic_sm3.h"
 #include <retro_inline.h>
 #include <retro_math.h>
 #include <math.h>
@@ -52,9 +51,11 @@
 #include <d3d9.h>
 #include "../common/d3dcompiler_common.h"
 #include "../common/d3d9_common.h"
+#include "../common/d3d9_hw.h"
 
 #include "../video_driver.h"
-#include "../video_thread_hw_fence.h"
+#include "../gfx_instrument.h"
+#include "../video_frame_held.h"
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -65,7 +66,7 @@
 #endif
 
 #include <defines/d3d_defines.h>
-#include <gfx/math/matrix_4x4.h>
+#include <gfx/math/matrix_types.h>
 #include "../common/d3d_common.h"
 
 #include "../../configuration.h"
@@ -87,50 +88,7 @@
 #include "../../verbosity.h"
 #include "../../retroarch.h"
 
-#include "d3d_sm3_shaders/effects/shaders_common.h"
-
-static const char *stock_hlsl_program = CG(
-      void main_vertex
-      (
-         float3 position : POSITION,
-         float4 color    : COLOR,
-         float2 texCoord : TEXCOORD0,
-
-         uniform float4x4 modelViewProj,
-
-         out float4 oPosition : POSITION,
-         out float4 oColor : COLOR,
-         out float2 otexCoord : TEXCOORD
-      )
-      {
-         oPosition = mul(modelViewProj, float4(position, 1.0f));
-         oColor = color;
-         otexCoord = texCoord;
-      }
-
-      struct output
-      {
-         float4 color: COLOR;
-      };
-
-      struct input
-      {
-         float2 video_size;
-         float2 texture_size;
-         float2 output_size;
-         float frame_count;
-         float frame_direction;
-         float frame_rotation;
-      };
-
-      output main_fragment(float4 color : COLOR, float2 texCoord : TEXCOORD0,
-      uniform sampler2D decal : TEXUNIT0, uniform input IN)
-      {
-         output OUT;
-         OUT.color = color * tex2D(decal, texCoord);
-         return OUT;
-      }
-);
+#include "../common/d3d_builtin.h"
 
 #ifdef __WINRT__
 #error "UWP does not support D3D9"
@@ -163,6 +121,16 @@ struct shader_pass
 
 #define D3D_PI 3.14159265358979323846264338327
 
+/* What becomes of a parameter in COMPAT_IN_VERTEX or COMPAT_IN_FRAGMENT */
+enum d3d9_hlsl_macro_param
+{
+   D3D9_HLSL_PARAM_END = 0,
+   D3D9_HLSL_PARAM_KEEP,    /* stays in the #define */
+   D3D9_HLSL_PARAM_UNIFORM, /* a uniform, declared globally instead */
+   D3D9_HLSL_PARAM_STATIC   /* a vertex shader's struct without semantics,
+                               declared globally as a dummy */
+};
+
 typedef struct d3d9_hlsl_renderchain
 {
    unsigned pixel_size;
@@ -173,6 +141,10 @@ typedef struct d3d9_hlsl_renderchain
       LPDIRECT3DVERTEXBUFFER9 vertex_buf[TEXTURES];
       unsigned ptr;
       unsigned last_dims[TEXTURES];
+      /* The frame last uploaded, for a redraw to draw it from its slot
+       * again */
+      video_frame_held_t kept;
+      bool sampled; /* a pass reads the earlier frames */
    } prev;
    LPDIRECT3DDEVICE9 dev;
    D3DVIEWPORT9 *out_vp;
@@ -387,6 +359,7 @@ static bool d3d9_hlsl_renderchain_fit_frame(d3d9_hlsl_renderchain_t *chain,
       d3d9_sw_fb_release(chain->sw_fb, chain->prev.tex[i]);
       chain->prev.tex[i]       = tex;
       chain->prev.last_dims[i] = 0;
+      chain->prev.kept.held_src = NULL;
    }
    first->tex             = chain->prev.tex[chain->prev.ptr];
    first->last_dims       = 0;
@@ -405,6 +378,55 @@ static bool d3d9_hlsl_renderchain_fit_frame(d3d9_hlsl_renderchain_t *chain,
 #define CTAB_REGSET_SAMPLER 3
 #define CTAB_NOT_FOUND      ((int)-1)
 
+/* The constant @name in a constant table of @hdr_avail bytes at @hdr */
+static int d3d9_hlsl_ctab_search(const uint8_t *hdr, size_t hdr_avail,
+      const char *name, int *out_regset, int *out_count)
+{
+   DWORD num_constants;
+   DWORD const_info_offset;
+   DWORD ci;
+
+   if (hdr_avail < 28)
+      return CTAB_NOT_FOUND;
+
+   num_constants     = *(const DWORD*)(hdr + 12);
+   const_info_offset = *(const DWORD*)(hdr + 16);
+
+   for (ci = 0; ci < num_constants; ci++)
+   {
+      size_t entry_off = const_info_offset + ci * 20;
+      const uint8_t *entry;
+      DWORD name_offset;
+      WORD  reg_set, reg_index;
+      const char *cname;
+
+      if (entry_off + 20 > hdr_avail)
+         break;
+
+      entry       = hdr + entry_off;
+      name_offset = *(const DWORD*)(entry + 0);
+      reg_set     = *(const WORD*)(entry + 4);
+      reg_index   = *(const WORD*)(entry + 6);
+
+      if (name_offset >= hdr_avail)
+         continue;
+
+      cname = (const char*)(hdr + name_offset);
+
+      /* D3DCompile with backwards compat may prefix names with '$' */
+      if (string_is_equal(cname, name)
+            || (cname[0] == '$' && string_is_equal(cname + 1, name)))
+      {
+         if (out_regset)
+            *out_regset = (int)reg_set;
+         if (out_count)
+            *out_count = (int)*(const WORD*)(entry + 8);
+         return (int)reg_index;
+      }
+   }
+   return CTAB_NOT_FOUND;
+}
+
 static int d3d9_hlsl_ctab_find_register(
       const DWORD *bytecode, size_t bytecode_dwords,
       const char *name, int *out_regset, int *out_count)
@@ -418,6 +440,20 @@ static int d3d9_hlsl_ctab_find_register(
       *out_count = 0;
    if (!bytecode || bytecode_dwords < 2 || !name || !*name)
       return CTAB_NOT_FOUND;
+
+#ifdef _XBOX360
+   /* The console's shaders are no token stream: a container, whose
+    * tenth word is the size of the table that follows it, in the
+    * console's own byte order */
+   if ((bytecode[0] & 0xFFFFFF00) == 0x102A1100)
+   {
+      if (bytecode_dwords < 10
+            || bytecode[9] > (bytecode_dwords - 10) * sizeof(DWORD))
+         return CTAB_NOT_FOUND;
+      return d3d9_hlsl_ctab_search((const uint8_t*)&bytecode[10],
+            bytecode[9], name, out_regset, out_count);
+   }
+#endif
 
    for (pos = 1; pos < bytecode_dwords; )
    {
@@ -441,51 +477,8 @@ static int d3d9_hlsl_ctab_find_register(
          {
             const uint8_t *ctab_start = (const uint8_t*)&bytecode[pos + 1];
             size_t ctab_total_bytes   = comment_bytes;
-            const uint8_t *hdr        = ctab_start + 4;
-            size_t hdr_avail          = ctab_total_bytes - 4;
-            DWORD num_constants;
-            DWORD const_info_offset;
-            DWORD ci;
-
-            if (hdr_avail < 28)
-               return CTAB_NOT_FOUND;
-
-            num_constants     = *(const DWORD*)(hdr + 12);
-            const_info_offset = *(const DWORD*)(hdr + 16);
-
-            for (ci = 0; ci < num_constants; ci++)
-            {
-               size_t entry_off = const_info_offset + ci * 20;
-               const uint8_t *entry;
-               DWORD name_offset;
-               WORD  reg_set, reg_index;
-               const char *cname;
-
-               if (entry_off + 20 > hdr_avail)
-                  break;
-
-               entry       = hdr + entry_off;
-               name_offset = *(const DWORD*)(entry + 0);
-               reg_set     = *(const WORD*)(entry + 4);
-               reg_index   = *(const WORD*)(entry + 6);
-
-               if (name_offset >= hdr_avail)
-                  continue;
-
-               cname = (const char*)(hdr + name_offset);
-
-               /* D3DCompile with backwards compat may prefix names with '$' */
-               if (string_is_equal(cname, name)
-                     || (cname[0] == '$' && string_is_equal(cname + 1, name)))
-               {
-                  if (out_regset)
-                     *out_regset = (int)reg_set;
-                  if (out_count)
-                     *out_count = (int)*(const WORD*)(entry + 8);
-                  return (int)reg_index;
-               }
-            }
-            return CTAB_NOT_FOUND;
+            return d3d9_hlsl_ctab_search(ctab_start + 4,
+                  ctab_total_bytes - 4, name, out_regset, out_count);
          }
 
          pos += 1 + comment_dwords;
@@ -638,20 +631,28 @@ static void hlsl_uniform_map_from_bytecode(
 
 typedef struct hlsl_pass_data
 {
-   DWORD *vs_bytecode;
-   DWORD *ps_bytecode;
+   const DWORD *vs_bytecode;
+   const DWORD *ps_bytecode;
    size_t vs_bytecode_dwords;
    size_t ps_bytecode_dwords;
    hlsl_uniform_map_t vs_map;
    hlsl_uniform_map_t ps_map;
+   /* A built-in program's bytecode is the catalog's, not this pass's */
+   bool bytecode_borrowed;
 } hlsl_pass_data_t;
 
 static void hlsl_pass_data_free(hlsl_pass_data_t *pd)
 {
-   if (pd->vs_bytecode) { free(pd->vs_bytecode); pd->vs_bytecode = NULL; }
-   if (pd->ps_bytecode) { free(pd->ps_bytecode); pd->ps_bytecode = NULL; }
+   if (!pd->bytecode_borrowed)
+   {
+      free((void*)pd->vs_bytecode);
+      free((void*)pd->ps_bytecode);
+   }
+   pd->vs_bytecode        = NULL;
+   pd->ps_bytecode        = NULL;
    pd->vs_bytecode_dwords = 0;
    pd->ps_bytecode_dwords = 0;
+   pd->bytecode_borrowed  = false;
 }
 
 /* BEGIN HLSL RENDERCHAIN */
@@ -726,6 +727,8 @@ static bool d3d9_hlsl_effect_drawable(const struct d3d9_hlsl_effect *fx)
 {
    return fx && fx->shader.vprg && fx->shader.fprg;
 }
+/* @prog is the program's source on the Xbox 360, which compiles it,
+ * and its name in the catalog of precompiled ones everywhere else */
 static bool d3d9_hlsl_load_program_ex(
       LPDIRECT3DDEVICE9 dev,
       struct shader_pass *pass,
@@ -1062,12 +1065,9 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
        * Row-major layout for mul(vector, matrix) in the stock HLSL vertex shader.
        * Translation goes in the 4th row (D3D convention). */
       {
-         static const float topdown_ortho[16] = {
-             2.0f,  0.0f, 0.0f, 0.0f,
-             0.0f, -2.0f, 0.0f, 0.0f,
-             0.0f,  0.0f, 1.0f, 0.0f,
-            -1.0f,  1.0f, 0.0f, 1.0f
-         };
+         float topdown_ortho[16];
+         d3d9_ortho_pixels(topdown_ortho, video_dims,
+               -1.0f, false);
          IDirect3DDevice9_SetVertexShaderConstantF(d3d->dev,
                0, topdown_ortho, 4);
       }
@@ -1152,12 +1152,9 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
     * Use bottom-up ortho: X [0,1]→[-1,1], Y [0,1]→[-1,1]. */
    {
       /* Row-major layout for mul(vector, matrix) in the stock HLSL vertex shader. */
-      static const float bottomup_ortho[16] = {
-          2.0f,  0.0f, 0.0f, 0.0f,
-          0.0f,  2.0f, 0.0f, 0.0f,
-          0.0f,  0.0f, 1.0f, 0.0f,
-         -1.0f, -1.0f, 0.0f, 1.0f
-      };
+      float bottomup_ortho[16];
+      d3d9_ortho_pixels(bottomup_ortho, video_dims,
+            1.0f, false);
       IDirect3DDevice9_SetVertexShaderConstantF(d3d->dev,
             0, bottomup_ortho, 4);
    }
@@ -1426,12 +1423,14 @@ static void gfx_display_d3d9_hlsl_scissor_end(void *data, unsigned video_dims)
    IDirect3DDevice9_SetScissorRect(d3d9->dev, &rect);
 }
 
+
 /*
  * FONT DRIVER
  */
 
 typedef struct
 {
+   d3d9_video_t                 *d3d;
    LPDIRECT3DTEXTURE9            texture;
    const font_renderer_driver_t *font_driver;
    void                         *font_data;
@@ -1462,7 +1461,10 @@ static void *d3d9_font_init(void *data,
       return NULL;
    }
 
+   font->d3d        = d3d;
    font->atlas      = font->font_driver->get_atlas(font->font_data);
+   /* The glyphs are drawn by now: the core waits for the upload alone */
+   d3d9_device_begin(d3d);
    /* The atlas may grow, up to the largest texture the device takes;
     * the draw remakes the texture when the atlas's size has changed */
    {
@@ -1503,6 +1505,8 @@ static void *d3d9_font_init(void *data,
       }
    }
 
+   d3d9_device_end(d3d);
+
    font->atlas->dirty = false;
    return font;
 }
@@ -1518,7 +1522,11 @@ static void d3d9_font_free(void *data, bool is_threaded)
       font->font_driver->free(font->font_data);
 
    if (font->texture)
-      IDirect3DTexture9_Release(font->texture);
+   {
+      d3d9_device_begin(font->d3d);
+      d3d9_tex_release(font->texture);
+      d3d9_device_end(font->d3d);
+   }
 
    free(font->scratch_verts);
    free(font);
@@ -1728,12 +1736,9 @@ static void d3d9_font_render_msg(
    /* Use top-down ortho: Y=0→top, Y=1→bottom, matching Ozone coords.
     * Row-major layout for mul(vector, matrix) in the stock HLSL vertex shader. */
    {
-      static const float topdown_ortho[16] = {
-          2.0f,  0.0f, 0.0f, 0.0f,
-          0.0f, -2.0f, 0.0f, 0.0f,
-          0.0f,  0.0f, 1.0f, 0.0f,
-         -1.0f,  1.0f, 0.0f, 1.0f
-      };
+      float topdown_ortho[16];
+      d3d9_ortho_pixels(topdown_ortho, d3d->vp.full_dims,
+            -1.0f, false);
       IDirect3DDevice9_SetVertexShaderConstantF(d3d->dev,
             0, topdown_ortho, 4);
    }
@@ -1757,7 +1762,7 @@ static void d3d9_font_render_msg(
       {
          respecified      = true;
          if (font->texture)
-            IDirect3DTexture9_Release(font->texture);
+            d3d9_tex_release(font->texture);
 
          font->tex_dims   = VIDEO_SCALE_PACK(font->atlas->width,
                font->atlas->height);
@@ -2070,47 +2075,118 @@ static bool d3d9_hlsl_load_program_from_file(
 
 static DWORD *d3d9_hlsl_dup_bytecode(D3DBlob blob, size_t *out_dwords);
 
+/* The shader model of the built-in programs @dev takes: 3, 2, or 0
+ * where it takes neither */
+static unsigned d3d9_hlsl_builtin_model(LPDIRECT3DDEVICE9 dev)
+{
+#ifdef _XBOX
+   /* The console's own programs, which are its compiler's */
+   (void)dev;
+   return 3;
+#else
+   D3DCAPS9 caps;
+   /* RETROARCH_D3D9_SM=2 keeps a shader model 2 device's programs, so
+    * they stay tested where 3 is there */
+   const char *want = getenv("RETROARCH_D3D9_SM");
+   memset(&caps, 0, sizeof(caps));
+   if (FAILED(IDirect3DDevice9_GetDeviceCaps(dev, &caps)))
+      return 0;
+   if (     caps.PixelShaderVersion  >= D3DPS_VERSION(3, 0)
+         && caps.VertexShaderVersion >= D3DVS_VERSION(3, 0)
+         && !(want && want[0] == '2'))
+      return 3;
+   if (     caps.PixelShaderVersion  >= D3DPS_VERSION(2, 0)
+         && caps.VertexShaderVersion >= D3DVS_VERSION(2, 0))
+      return 2;
+   return 0;
+#endif
+}
+
+/* A built-in program's bytecode for shader model @model, the
+ * catalog's own: NULL where it has none */
+static const DWORD *d3d9_hlsl_builtin_code(const char *program,
+      const char *entry, bool vertex, unsigned model, size_t *dwords)
+{
+   size_t bytes     = 0;
+   const void *code = NULL;
+#ifdef _XBOX
+   /* One set, whatever model a PC would draw the program with */
+   if (model)
+      code          = d3d_builtin_shader_data(program, entry,
+            vertex ? "xvs_3_0" : "xps_3_0", &bytes);
+#else
+   char profile[7];
+   profile[0]       = vertex ? 'v' : 'p';
+   profile[1]       = 's';
+   profile[2]       = '_';
+   profile[3]       = (char)('0' + model);
+   profile[4]       = '_';
+   profile[5]       = '0';
+   profile[6]       = '\0';
+   if (model)
+      code          = d3d_builtin_shader_data(program, entry, profile, &bytes);
+#endif
+   *dwords          = bytes / sizeof(DWORD);
+   return (const DWORD*)code;
+}
+
+/* A built-in pixel shader with nothing but @entry, and the register
+ * of its constant @name where it has one */
+static bool d3d9_hlsl_builtin_ps(LPDIRECT3DDEVICE9 dev, const char *program,
+      const char *entry, unsigned model, const char *name, int *reg,
+      LPDIRECT3DPIXELSHADER9 *ps)
+{
+   size_t dwords     = 0;
+   const DWORD *code = d3d9_hlsl_builtin_code(program, entry, false,
+         model, &dwords);
+   if (!code)
+      return false;
+   if (reg)
+      *reg = d3d9_hlsl_ctab_find_register(code, dwords, name, NULL, NULL);
+   return SUCCEEDED(IDirect3DDevice9_CreatePixelShader(dev, code, ps));
+}
+
 static bool d3d9_hlsl_load_program_ex(
       LPDIRECT3DDEVICE9 dev,
       struct shader_pass *pass,
       const char *prog,
       hlsl_pass_data_t *pd)
 {
-   D3DBlob code_f    = NULL;
-   D3DBlob code_v    = NULL;
-   size_t prog_len   = strlen(prog);
-
-   if (!d3d_compile(prog, prog_len, "stock", "main_fragment", "ps_3_0", &code_f))
-   {
-      RARCH_ERR("[D3D9 HLSL] Could not compile stock fragment shader.\n");
-      return false;
-   }
-   if (!d3d_compile(prog, prog_len, "stock", "main_vertex", "vs_3_0", &code_v))
-   {
-      RARCH_ERR("[D3D9 HLSL] Could not compile stock vertex shader.\n");
-      code_f->lpVtbl->Release(code_f);
-      return false;
-   }
+   size_t ps_dwords    = 0;
+   size_t vs_dwords    = 0;
+   unsigned model      = d3d9_hlsl_builtin_model(dev);
+   const DWORD *code_f = d3d9_hlsl_builtin_code(prog, "main_fragment",
+         false, model, &ps_dwords);
+   const DWORD *code_v = d3d9_hlsl_builtin_code(prog, "main_vertex",
+         true, model, &vs_dwords);
 
    pass->ftable = NULL;
    pass->vtable = NULL;
 
-   if (pd)
+   if (!code_f || !code_v)
    {
-      pd->ps_bytecode = d3d9_hlsl_dup_bytecode(code_f, &pd->ps_bytecode_dwords);
-      pd->vs_bytecode = d3d9_hlsl_dup_bytecode(code_v, &pd->vs_bytecode_dwords);
-      hlsl_uniform_map_from_bytecode(&pd->vs_map, pd->vs_bytecode, pd->vs_bytecode_dwords);
-      hlsl_uniform_map_from_bytecode(&pd->ps_map, pd->ps_bytecode, pd->ps_bytecode_dwords);
+      /* Below shader model 2 there are no programs, as before */
+      if (!model)
+         return true;
+      RARCH_ERR("[D3D9 HLSL] No built-in program \"%s\".\n", prog);
+      return false;
    }
 
-   IDirect3DDevice9_CreatePixelShader(dev,
-         (const DWORD*)code_f->lpVtbl->GetBufferPointer(code_f),
+   if (pd)
+   {
+      pd->ps_bytecode        = code_f;
+      pd->vs_bytecode        = code_v;
+      pd->ps_bytecode_dwords = ps_dwords;
+      pd->vs_bytecode_dwords = vs_dwords;
+      pd->bytecode_borrowed  = true;
+      hlsl_uniform_map_from_bytecode(&pd->vs_map, code_v, vs_dwords);
+      hlsl_uniform_map_from_bytecode(&pd->ps_map, code_f, ps_dwords);
+   }
+
+   IDirect3DDevice9_CreatePixelShader(dev, code_f,
          (LPDIRECT3DPIXELSHADER9*)&pass->fprg);
-   IDirect3DDevice9_CreateVertexShader(dev,
-         (const DWORD*)code_v->lpVtbl->GetBufferPointer(code_v),
+   IDirect3DDevice9_CreateVertexShader(dev, code_v,
          (LPDIRECT3DVERTEXSHADER9*)&pass->vprg);
-   code_f->lpVtbl->Release(code_f);
-   code_v->lpVtbl->Release(code_v);
 
    return true;
 }
@@ -2305,11 +2381,23 @@ static void d3d9_hlsl_renderchain_render_pass(
    unsigned i;
    const hlsl_pass_data_t *pd = NULL;
    int32_t filter;
+   float pass_mvp[16];
    /* The output's size: the viewport's, unless it is cut from it */
    unsigned vp_width          = out_dims ? VIDEO_SCALE_W(out_dims) : vp->Width;
    unsigned vp_height         = out_dims ? VIDEO_SCALE_H(out_dims) : vp->Height;
 
    IDirect3DDevice9_SetViewport(chain->chain.dev, vp);
+
+   /* Align texels and vertices, as the Cg driver does in its vertices:
+    * Direct3D 9 has a pixel's centre at its whole coordinate, so a quad
+    * put on the viewport's edges samples half a pixel off - the wrong
+    * neighbour with point sampling, a mix of two with bilinear. */
+   memcpy(pass_mvp, mvp_data, sizeof(pass_mvp));
+   if (vp->Width && vp->Height)
+   {
+      pass_mvp[12] -= 1.0f / (float)vp->Width;
+      pass_mvp[13] += 1.0f / (float)vp->Height;
+   }
 
    /* === Set vertices === */
    if (pass->last_dims != VIDEO_SCALE_PACK(width, height))
@@ -2387,7 +2475,7 @@ static void d3d9_hlsl_renderchain_render_pass(
 
    /* Upload MVP to c0 (stock shader) */
    IDirect3DDevice9_SetVertexShaderConstantF(chain->chain.dev,
-         0, mvp_data, 4);
+         0, pass_mvp, 4);
 
    IDirect3DDevice9_SetSamplerState(chain->chain.dev,
          0, D3DSAMP_MINFILTER, filter);
@@ -2405,7 +2493,7 @@ static void d3d9_hlsl_renderchain_render_pass(
    {
       if (pd->vs_map.mvp >= 0)
          IDirect3DDevice9_SetVertexShaderConstantF(chain->chain.dev,
-               pd->vs_map.mvp, mvp_data, 4);
+               pd->vs_map.mvp, pass_mvp, 4);
 
       {
          float video_size[2];
@@ -2619,6 +2707,7 @@ static void d3d9_hlsl_renderchain_render_pass(
                IDirect3DDevice9_SetSamplerState(chain->chain.dev,
                      ps_idx, D3DSAMP_ADDRESSV, D3DTADDRESS_BORDER);
                d3d9_note_bound_slot(&chain->chain.bound_tex, ps_idx);
+               chain->chain.prev.sampled = true;
             }
 
             {
@@ -2820,7 +2909,11 @@ static void *gfx_display_d3d9_hlsl_effect_install(void *data,
 {
    d3d9_video_t *d3d = (d3d9_video_t*)data;
    struct d3d9_hlsl_effect *fx;
-   if (     !d3d || !d3d->dev || !desc || !desc->hlsl_sm3
+   char prog[32];
+   prog[0]           = '\0';
+   if (desc && desc->d3d_program)
+      snprintf(prog, sizeof(prog), "d3d9_%s", desc->d3d_program);
+   if (     !d3d || !d3d->dev || !*prog
          || d3d9_hlsl_effect_count >= ARRAY_SIZE(d3d9_hlsl_effects))
       return NULL;
    fx = &d3d9_hlsl_effects[d3d9_hlsl_effect_count];
@@ -2828,12 +2921,11 @@ static void *gfx_display_d3d9_hlsl_effect_install(void *data,
    hlsl_uniform_map_init(&fx->data.vs_map);
    hlsl_uniform_map_init(&fx->data.ps_map);
    fx->flags          = desc->flags;
-   if (!d3d9_hlsl_load_program_ex(d3d->dev, &fx->shader, desc->hlsl_sm3,
-            &fx->data))
+   if (!d3d9_hlsl_load_program_ex(d3d->dev, &fx->shader, prog, &fx->data))
    {
       /* Drawn through the stock shader instead: no programs, and no
        * registers to set */
-      RARCH_WARN("[D3D9 HLSL] Could not compile a menu effect, it is drawn with the stock shader.\n");
+      RARCH_WARN("[D3D9 HLSL] Could not load a menu effect, it is drawn with the stock shader.\n");
       d3d9_hlsl_release_programs(&fx->shader);
       hlsl_pass_data_free(&fx->data);
       memset(&fx->shader, 0, sizeof(fx->shader));
@@ -2898,7 +2990,7 @@ static void hlsl_d3d9_renderchain_free(void *data)
       for (i = 0; i < chain->chain.lut_count; i++)
       {
          if (chain->chain.luts[i].tex)
-            IDirect3DTexture9_Release(chain->chain.luts[i].tex);
+            d3d9_tex_release(chain->chain.luts[i].tex);
       }
    }
 
@@ -2928,32 +3020,16 @@ static bool hlsl_d3d9_renderchain_init(
    chain->stock_data.vs_bytecode = NULL;
    chain->stock_data.ps_bytecode = NULL;
    if (!d3d9_hlsl_load_program_ex(chain->chain.dev, &chain->stock_shader,
-            stock_hlsl_program, &chain->stock_data))
+            "d3d9_stock", &chain->stock_data))
       return false;
 
+   /* Text's plastic takes derivatives, which shader model 2 lacks */
    {
-      char source[1536];
-      D3DBlob code = NULL;
-      size_t len = xmb_plastic_source(source, sizeof(source),
-            XMB_PLASTIC_SM3_PREFIX, "return plastic;}", false);
-      if (len && d3d_compile(source, len, NULL, "main", "ps_3_0", &code))
-         IDirect3DDevice9_CreatePixelShader(dev,
-               (const DWORD*)code->lpVtbl->GetBufferPointer(code),
-               &chain->plastic_shader);
-      if (code)
-         code->lpVtbl->Release(code);
-   }
-   {
-      char source[1536];
-      D3DBlob code = NULL;
-      size_t len = xmb_plastic_source(source, sizeof(source),
-            XMB_PLASTIC_SM3_PREFIX, "return plastic;}", true);
-      if (len && d3d_compile(source, len, NULL, "main", "ps_3_0", &code))
-         IDirect3DDevice9_CreatePixelShader(dev,
-               (const DWORD*)code->lpVtbl->GetBufferPointer(code),
-               &chain->font_plastic_shader);
-      if (code)
-         code->lpVtbl->Release(code);
+      unsigned model = d3d9_hlsl_builtin_model(dev);
+      d3d9_hlsl_builtin_ps(dev, "d3d9_plastic", "main", model, NULL, NULL,
+            &chain->plastic_shader);
+      d3d9_hlsl_builtin_ps(dev, "d3d9_font_plastic", "main", model, NULL,
+            NULL, &chain->font_plastic_shader);
    }
 
    IDirect3DDevice9_SetVertexShader(dev, (LPDIRECT3DVERTEXSHADER9)(&chain->stock_shader)->vprg);
@@ -3126,16 +3202,43 @@ static void d3d9_hlsl_renderchain_end(hlsl_renderchain_t *chain)
    chain->chain.prev.ptr = (chain->chain.prev.ptr + 1) & TEXTURESMASK;
 }
 
+/* What to upload of @frame: NULL for the cached frame redrawn, which
+ * its slot still holds and is drawn from again. Not where a pass reads
+ * the earlier frames, which a redraw moves on. */
+static const void *d3d9_hlsl_renderchain_keep_frame(d3d9_hlsl_renderchain_t *chain,
+      const void *frame, unsigned dims, unsigned pitch,
+      const video_frame_info_t *info)
+{
+   /* The driver's thread draws again what it holds: from this slot */
+   if (!frame)
+      return NULL;
+   if (     !chain->prev.sampled
+         && video_frame_held_is(&chain->prev.kept, frame, dims, pitch, info))
+   {
+      chain->prev.ptr     = (chain->prev.ptr - 1) & TEXTURESMASK;
+      return NULL;
+   }
+   video_frame_held_set(&chain->prev.kept, frame, dims, pitch, info);
+   return frame;
+}
+
 static void hlsl_d3d9_renderchain_render(
       d3d9_video_t *d3d,
       const void *frame,
       unsigned width, unsigned height,
-      unsigned pitch, unsigned rotation)
+      unsigned pitch, unsigned rotation, const video_frame_info_t *info)
 {
    unsigned last_dims;
    hlsl_renderchain_t *chain        = (hlsl_renderchain_t*)
       d3d->renderchain_data;
 
+#ifdef D3D9_HW_RENDER
+   if (chain->chain.hw_tex)
+      chain->chain.prev.kept.held_src = NULL;
+   else
+#endif
+   frame = d3d9_hlsl_renderchain_keep_frame(&chain->chain, frame,
+         VIDEO_SCALE_PACK(width, height), pitch, info);
    d3d9_hlsl_renderchain_run(d3d, chain, frame, width, height, pitch,
          &last_dims);
    d3d9_hlsl_renderchain_last(d3d, chain, last_dims, chain->chain.out_vp,
@@ -3292,47 +3395,56 @@ static char *d3d9_hlsl_read_file(const char *path, size_t *out_len)
  * Supports nesting up to 32 levels deep. */
 #define PREPROC_MAX_DEPTH 32
 
-typedef struct {
-   const char *names[64];
-   const char *values[64]; /* NULL = defined but no value (flag only) */
-   unsigned count;
+/* The names defined so far, each with its terminator, one after another */
+typedef struct
+{
+   char  *names;
+   size_t len;
+   size_t cap;
 } preproc_defines_t;
 
-static void preproc_defines_init(preproc_defines_t *d)
+static void preproc_defines_free(preproc_defines_t *d)
 {
-   unsigned i;
-   for (i = 0; i < d->count; i++)
-   {
-      free((void*)d->names[i]);
-      d->names[i] = NULL;
-      d->values[i] = NULL;
-   }
-   d->count = 0;
+   free(d->names);
+   d->names = NULL;
+   d->len   = 0;
+   d->cap   = 0;
 }
 
 static bool preproc_is_defined(const preproc_defines_t *d, const char *name, size_t name_len)
 {
-   unsigned i;
-   for (i = 0; i < d->count; i++)
-      if (strlen(d->names[i]) == name_len && strncmp(d->names[i], name, name_len) == 0)
+   size_t i = 0;
+   while (i < d->len)
+   {
+      size_t _len = strlen(d->names + i);
+      if (_len == name_len && memcmp(d->names + i, name, name_len) == 0)
          return true;
+      i += _len + 1;
+   }
    return false;
 }
 
-
-static void preproc_add_define(preproc_defines_t *d, const char *name, const char *value)
+static void preproc_add_define(preproc_defines_t *d, const char *name, size_t name_len)
 {
-   if (d->count < 64)
+   if (!name_len || preproc_is_defined(d, name, name_len))
+      return;
+   if (d->cap - d->len < name_len + 1)
    {
-      d->names[d->count]  = name;
-      d->values[d->count] = value;
-      d->count++;
+      size_t cap  = (d->cap + name_len + 1) * 2;
+      char *names = (char*)realloc(d->names, cap);
+      if (!names)
+         return;
+      d->names    = names;
+      d->cap      = cap;
    }
+   memcpy(d->names + d->len, name, name_len);
+   d->len            += name_len;
+   d->names[d->len++] = '\0';
 }
 
 static bool d3d9_hlsl_is_ident_char(char c);
 
-static preproc_defines_t s_defines = { {NULL}, {NULL}, 0 };
+static preproc_defines_t s_defines;
 
 static char *d3d9_hlsl_preprocess_includes(
       const char *source, const char *base_dir, unsigned depth)
@@ -3352,10 +3464,16 @@ static char *d3d9_hlsl_preprocess_includes(
    /* Reset defines at the top-level call (depth 0) so each shader
     * file gets a fresh set of preprocessor definitions. */
    if (depth == 0)
-      preproc_defines_init(&s_defines);
+      preproc_defines_free(&s_defines);
 
-   if (!out || depth > 16)
+   if (!out)
+      return NULL;
+   if (depth > 16)
+   {
+      RARCH_WARN("[D3D9 HLSL] Includes nested too deeply in \"%s\".\n", base_dir);
+      out[0] = '\0';
       return out;
+   }
 
    /* Initialize top-level as active */
    cond_active[0] = true;
@@ -3685,16 +3803,7 @@ static char *d3d9_hlsl_preprocess_includes(
 
             /* Mark as defined for #ifdef checks */
             if (*nm_end != '(')
-            {
-               size_t nlen = (size_t)(nm_end - nm);
-               char *name_copy = (char*)malloc(nlen + 1);
-               if (name_copy)
-               {
-                  memcpy(name_copy, nm, nlen);
-                  name_copy[nlen] = '\0';
-                  preproc_add_define(&s_defines, name_copy, NULL);
-               }
-            }
+               preproc_add_define(&s_defines, nm, (size_t)(nm_end - nm));
             /* Line is output below by the regular output path */
          }
 
@@ -3714,30 +3823,30 @@ static char *d3d9_hlsl_preprocess_includes(
                if (name_end && name_end < line_end)
                {
                   char inc_path[PATH_MAX_LENGTH];
-                  char inc_name[PATH_MAX_LENGTH];
                   size_t name_len_n = (size_t)(name_end - name_start);
+                  size_t dir_len;
                   char *inc_src;
 
-                  if (name_len_n >= sizeof(inc_name))
-                     name_len_n = sizeof(inc_name) - 1;
-                  memcpy(inc_name, name_start, name_len_n);
-                  inc_name[name_len_n] = '\0';
-
-                  fill_pathname_join(inc_path, base_dir, inc_name,
-                        sizeof(inc_path));
+                  /* path_basedir() left the separator on @base_dir */
+                  dir_len = strlcpy(inc_path, base_dir, sizeof(inc_path));
+                  if (dir_len >= sizeof(inc_path))
+                     dir_len    = sizeof(inc_path) - 1;
+                  if (name_len_n >= sizeof(inc_path) - dir_len)
+                     name_len_n = sizeof(inc_path) - dir_len - 1;
+                  memcpy(inc_path + dir_len, name_start, name_len_n);
+                  inc_path[dir_len + name_len_n] = '\0';
 
                   inc_src = d3d9_hlsl_read_file(inc_path, NULL);
                   if (!inc_src)
                      RARCH_WARN("[D3D9 HLSL] Could not open include: %s\n", inc_path);
                   if (inc_src)
                   {
-                     char inc_dir[PATH_MAX_LENGTH];
                      char *resolved_inc;
-                     strlcpy(inc_dir, inc_path, sizeof(inc_dir));
-                     path_basedir(inc_dir);
+                     /* Its own includes are found beside it */
+                     path_basedir(inc_path);
 
                      resolved_inc = d3d9_hlsl_preprocess_includes(
-                           inc_src, inc_dir, depth + 1);
+                           inc_src, inc_path, depth + 1);
                      free(inc_src);
 
                      if (resolved_inc)
@@ -3783,6 +3892,9 @@ static char *d3d9_hlsl_preprocess_includes(
 
       p = line_end;
    }
+
+   if (depth == 0)
+      preproc_defines_free(&s_defines);
 
    out[pos] = '\0';
    return out;
@@ -3951,7 +4063,8 @@ static char *d3d9_hlsl_add_struct_semantics(const char *source)
             while (d3d9_hlsl_is_ident_char(*nm_end)) nm_end++;
             nm_len = (size_t)(nm_end - nm);
 
-            if (nm_len == 0) { p++; continue; }
+            /* One without a name is copied as it is */
+            skip   = (nm_len == 0);
             for (i = 0; skip_names[i]; i++)
                if (strlen(skip_names[i]) == nm_len
                      && strncmp(nm, skip_names[i], nm_len) == 0)
@@ -4386,6 +4499,70 @@ static char *d3d9_hlsl_decompose_struct_samplers(const char *source)
    return out;
 }
 
+/* The next of a macro's comma-separated parameters from @vp: its text as
+ * @decl, borrowed from the source and without 'uniform' for a global. */
+static enum d3d9_hlsl_macro_param d3d9_hlsl_next_macro_param(
+      const char **vp, const char *end, bool is_vertex,
+      const char **decl, size_t *len)
+{
+   while (*vp < end)
+   {
+      const char *ds, *tk;
+      const char *start = *vp;
+      const char *stop;
+      bool has_colon    = false;
+      bool is_uniform   = false;
+
+      while (*vp < end && **vp != ',')
+      {
+         if (**vp == ':')
+            has_colon = true;
+         (*vp)++;
+      }
+      stop = *vp;
+      if (*vp < end)
+         (*vp)++; /* skip comma */
+
+      while (start < stop && (*start == ' ' || *start == '\t'))
+         start++;
+      while (stop > start && (stop[-1] == ' ' || stop[-1] == '\t'))
+         stop--;
+      if (stop <= start)
+         continue;
+
+      *decl = start;
+      *len  = (size_t)(stop - start);
+      if (has_colon)
+         return D3D9_HLSL_PARAM_KEEP;
+
+      ds = start;
+      if (strncmp(ds, "uniform", 7) == 0 && !d3d9_hlsl_is_ident_char(ds[7]))
+      {
+         is_uniform = true;
+         ds += 7;
+         while (*ds == ' ' || *ds == '\t')
+            ds++;
+      }
+
+      /* A type and a name; a single token may be another macro */
+      tk = ds;
+      while (tk < stop && d3d9_hlsl_is_ident_char(*tk))
+         tk++;
+      while (tk < stop && (*tk == ' ' || *tk == '\t'))
+         tk++;
+      /* A fragment shader's structs are its inputs, with semantics on
+       * their members */
+      if (     tk >= stop || !d3d9_hlsl_is_ident_char(*tk)
+            || (!is_uniform && !is_vertex))
+         return D3D9_HLSL_PARAM_KEEP;
+
+      *decl = ds;
+      *len  = (size_t)(stop - ds);
+      return is_uniform ? D3D9_HLSL_PARAM_UNIFORM : D3D9_HLSL_PARAM_STATIC;
+   }
+   return D3D9_HLSL_PARAM_END;
+}
+
 #ifdef _MSC_VER
 #pragma optimize("", off) /* Avoid MSVC ICE on complex function */
 #endif
@@ -4461,13 +4638,13 @@ static char *d3d9_hlsl_fixup_cg_source(const char *source)
                      const char *val_start = mname_end;
                      while (*val_start == ' ' || *val_start == '\t') val_start++;
 
-                     /* Collect params */
                      {
-                        const char *vp = val_start;
+                        const char *vp;
                         const char *val_end = eol;
-                        char globals_buf[2048];
-                        char kept_buf[2048];
-                        size_t gpos = 0, kpos = 0;
+                        const char *decl;
+                        size_t decl_len;
+                        bool first = true;
+                        enum d3d9_hlsl_macro_param kind;
 
                         /* Trim trailing whitespace/newline from value */
                         while (val_end > val_start
@@ -4475,141 +4652,52 @@ static char *d3d9_hlsl_fixup_cg_source(const char *source)
                                  || val_end[-1] == ' ' || val_end[-1] == '\t'))
                            val_end--;
 
-                        while (vp < val_end)
+                        /* The globals first, each unless the output
+                         * already declares it */
+                        for (vp = val_start; (kind = d3d9_hlsl_next_macro_param(
+                                    &vp, val_end, is_vertex, &decl, &decl_len))
+                              != D3D9_HLSL_PARAM_END; )
                         {
-                           const char *param_start = vp;
-                           const char *param_end;
-                           bool has_colon = false;
-
-                           /* Find end of this param */
-                           while (vp < val_end && *vp != ',')
-                           {
-                              if (*vp == ':') has_colon = true;
-                              vp++;
-                           }
-                           param_end = vp;
-                           if (vp < val_end) vp++; /* skip comma */
-
-                           /* Trim whitespace */
-                           while (param_start < param_end
-                                 && (*param_start == ' ' || *param_start == '\t'))
-                              param_start++;
-                           while (param_end > param_start
-                                 && (param_end[-1] == ' ' || param_end[-1] == '\t'))
-                              param_end--;
-
-                           if (param_end <= param_start)
+                           size_t line = pos;
+                           if (kind == D3D9_HLSL_PARAM_KEEP)
                               continue;
-
-                           if (has_colon)
-                           {
-                              /* Already has semantic — keep as-is */
-                              if (kpos > 0)
-                              { kept_buf[kpos++] = ','; kept_buf[kpos++] = ' '; }
-                              memcpy(kept_buf + kpos, param_start,
-                                    (size_t)(param_end - param_start));
-                              kpos += (size_t)(param_end - param_start);
-                           }
-                           else
-                           {
-                              /* No semantic. If 'uniform', extract as global.
-                               * Otherwise (struct param like 'in_vertex VIN'),
-                               * keep in #define but DO NOT add semantic —
-                               * just extract as a global uniform too. */
-                              const char *ds = param_start;
-                              bool is_uniform = false;
-                              if (strncmp(ds, "uniform", 7) == 0
-                                    && !d3d9_hlsl_is_ident_char(ds[7]))
-                              {
-                                 is_uniform = true;
-                                 ds += 7;
-                                 while (*ds == ' ' || *ds == '\t') ds++;
-                              }
-
-                              /* Check has two tokens (type + name) */
-                              {
-                                 const char *tk = ds;
-                                 while (tk < param_end && d3d9_hlsl_is_ident_char(*tk)) tk++;
-                                 while (tk < param_end && (*tk == ' ' || *tk == '\t')) tk++;
-                                 if (tk < param_end && d3d9_hlsl_is_ident_char(*tk))
-                                 {
-                                    if (is_uniform)
-                                    {
-                                       /* Uniform param — always extract as global */
-                                       gpos += snprintf(globals_buf + gpos,
-                                             sizeof(globals_buf) - gpos,
-                                             "uniform %.*s;\n",
-                                             (int)(param_end - ds), ds);
-                                    }
-                                    else if (is_vertex)
-                                    {
-                                       /* VS non-uniform struct param (in_vertex VIN)
-                                        * — extract as global since the struct has
-                                        * no meaningful semantics (just a dummy). */
-                                       gpos += snprintf(globals_buf + gpos,
-                                             sizeof(globals_buf) - gpos,
-                                             "static %.*s;\n",
-                                             (int)(param_end - ds), ds);
-                                    }
-                                    else
-                                    {
-                                       /* Non-uniform struct param (e.g. in_vertex VIN,
-                                        * out_vertex VOUT) — keep in #define as-is.
-                                        * These are vertex/rasterizer inputs with
-                                        * per-member semantics. */
-                                       if (kpos > 0)
-                                       { kept_buf[kpos++] = ','; kept_buf[kpos++] = ' '; }
-                                       memcpy(kept_buf + kpos, param_start,
-                                             (size_t)(param_end - param_start));
-                                       kpos += (size_t)(param_end - param_start);
-                                    }
-                                 }
-                                 else
-                                 {
-                                    /* Single token (macro?) — keep in #define */
-                                    if (kpos > 0)
-                                    { kept_buf[kpos++] = ','; kept_buf[kpos++] = ' '; }
-                                    memcpy(kept_buf + kpos, param_start,
-                                          (size_t)(param_end - param_start));
-                                    kpos += (size_t)(param_end - param_start);
-                                 }
-                              }
-                           }
+                           if (     !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       kind == D3D9_HLSL_PARAM_UNIFORM
+                                       ? "uniform " : "static ",
+                                       kind == D3D9_HLSL_PARAM_UNIFORM ? 8 : 7)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       decl, decl_len)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       ";\n", 2))
+                              goto fail;
+                           out[pos] = '\0';
+                           if (strstr(out, out + line) != out + line)
+                              pos = line;
                         }
-                        kept_buf[kpos] = '\0';
-                        globals_buf[gpos] = '\0';
 
-                        /* Output: globals first (with dedup), then rewritten #define */
-                        if (gpos > 0)
+                        /* then the #define with what it keeps */
+                        if (     !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                    "#define ", 8)
+                              || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                    mname, (size_t)(mname_end - mname))
+                              || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                    " ", 1))
+                           goto fail;
+                        for (vp = val_start; (kind = d3d9_hlsl_next_macro_param(
+                                    &vp, val_end, is_vertex, &decl, &decl_len))
+                              != D3D9_HLSL_PARAM_END; )
                         {
-                           /* Check each global line for duplicates before emitting */
-                           char *gl = globals_buf;
-                           while (*gl)
-                           {
-                              char *gl_end = strchr(gl, '\n');
-                              size_t gl_len;
-                              if (!gl_end) gl_end = gl + strlen(gl);
-                              else gl_end++;
-                              gl_len = (size_t)(gl_end - gl);
-
-                              /* Check if this declaration exists in output */
-                              out[pos] = '\0';
-                              if (!strstr(out, gl))
-                                 d3d9_hlsl_buf_append(&out, &pos, &cap, gl, gl_len);
-
-                              gl = gl_end;
-                           }
+                           if (kind != D3D9_HLSL_PARAM_KEEP)
+                              continue;
+                           if (     (!first && !d3d9_hlsl_buf_append(&out,
+                                       &pos, &cap, ", ", 2))
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       decl, decl_len))
+                              goto fail;
+                           first = false;
                         }
-
-                        {
-                           char def_line[2048];
-                           size_t dl = snprintf(def_line, sizeof(def_line),
-                                 "#define %.*s %s\n",
-                                 (int)(mname_end - mname), mname,
-                                 kept_buf);
-                           d3d9_hlsl_buf_append(&out, &pos, &cap,
-                                 def_line, dl);
-                        }
+                        if (!d3d9_hlsl_buf_append(&out, &pos, &cap, "\n", 1))
+                           goto fail;
                      }
 
                      p = eol;
@@ -4939,8 +5027,6 @@ static char *d3d9_hlsl_fixup_cg_source(const char *source)
                         size_t var_start;
                         char var_name[256];
                         size_t var_len;
-                        char replacement[4096];
-                        size_t rlen;
 
                         while (var_end > 0 && (out[var_end-1] == ' '
                                  || out[var_end-1] == '\t'))
@@ -4954,25 +5040,26 @@ static char *d3d9_hlsl_fixup_cg_source(const char *source)
                         var_len = var_end - var_start;
                         if (var_len > 0 && var_len < sizeof(var_name))
                         {
-                           size_t args_len = (size_t)(args_end - args_start);
-
                            memcpy(var_name, out + var_start, var_len);
-                           var_name[var_len] = '\0';
 
                            /* Build: { structname _sc = {args}; var = _sc; }
                             * But we need to replace the "var =" already in the output.
                             * Rewind output to var_start and write the replacement. */
-                           rlen = snprintf(replacement, sizeof(replacement),
-                                 "{ %.*s _sc = {%.*s}; %s = _sc; }",
-                                 (int)slen, struct_names[si],
-                                 (int)args_len, args_start,
-                                 var_name);
-
-                           /* Rewind output to var_start */
                            pos = var_start;
-
-                           if (!d3d9_hlsl_buf_append(&out, &pos, &cap,
-                                    replacement, rlen))
+                           if (     !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       "{ ", 2)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       struct_names[si], slen)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       " _sc = {", 8)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       args_start, (size_t)(args_end - args_start))
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       "}; ", 3)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       var_name, var_len)
+                                 || !d3d9_hlsl_buf_append(&out, &pos, &cap,
+                                       " = _sc; }", 9))
                               goto fail;
 
                            /* Skip past ')' in source, and the ';' if present */
@@ -5604,9 +5691,8 @@ static char *d3d9_hlsl_init_vs_output_members(const char *source)
    /* Struct member info */
    struct { const char *name; size_t len; } members[32];
    unsigned member_count = 0;
-   unsigned unassigned_count = 0;
-   char unassigned_buf[2048];
-   size_t upos = 0;
+   unsigned unassigned_count = 0; /* moved to the front of members */
+   size_t added = 0;
 
    if (!mv) return NULL;
 
@@ -5793,12 +5879,9 @@ static char *d3d9_hlsl_init_vs_output_members(const char *source)
          if (!found)
          {
             /* This member is not assigned — add initialization */
-            size_t added = snprintf(unassigned_buf + upos,
-                  sizeof(unassigned_buf) - upos,
-                  "OUT.%.*s = 0;\n",
-                  (int)members[i].len, members[i].name);
-            upos += added;
-            unassigned_count++;
+            members[unassigned_count++] = members[i];
+            added += STRLEN_CONST("OUT.") + members[i].len
+                   + STRLEN_CONST(" = 0;\n");
          }
       }
    }
@@ -5808,23 +5891,30 @@ static char *d3d9_hlsl_init_vs_output_members(const char *source)
    /* Step 6: insert initializations before 'return OUT;' */
    {
       const char *ret_stmt = strstr(func_body_start, "return ");
-      size_t src_len, pre_len, tail_len, new_len;
-      char *out;
+      size_t pre_len, tail_len;
+      unsigned i;
+      char *out, *o;
 
       if (!ret_stmt || ret_stmt >= func_body_end) return NULL;
 
-      src_len = strlen(source);
-      pre_len = (size_t)(ret_stmt - source);
-      tail_len = src_len - pre_len;
-      new_len = src_len + upos;
+      pre_len  = (size_t)(ret_stmt - source);
+      tail_len = strlen(ret_stmt);
 
-      out = (char*)malloc(new_len + 1);
-      if (!out) return NULL;
+      if (!(out = (char*)malloc(pre_len + added + tail_len + 1)))
+         return NULL;
 
       memcpy(out, source, pre_len);
-      memcpy(out + pre_len, unassigned_buf, upos);
-      memcpy(out + pre_len + upos, ret_stmt, tail_len);
-      out[new_len] = '\0';
+      o = out + pre_len;
+      for (i = 0; i < unassigned_count; i++)
+      {
+         memcpy(o, "OUT.", STRLEN_CONST("OUT."));
+         o += STRLEN_CONST("OUT.");
+         memcpy(o, members[i].name, members[i].len);
+         o += members[i].len;
+         memcpy(o, " = 0;\n", STRLEN_CONST(" = 0;\n"));
+         o += STRLEN_CONST(" = 0;\n");
+      }
+      memcpy(o, ret_stmt, tail_len + 1);
       return out;
    }
 }
@@ -5935,7 +6025,8 @@ static char *d3d9_hlsl_convert_macro_loops(const char *source)
                          * NAME(0) NAME(1) ... NAME(N) */
                         int max_seq           = -1;
                         const char *seq_start = NULL, *seq_end_ptr = NULL;
-                        const char *s         = source;
+                        /* The macro's calls come after it */
+                        const char *s         = body_end;
 
                         while (*s)
                         {
@@ -6159,6 +6250,153 @@ static char *d3d9_hlsl_convert_macro_loops(const char *source)
    return NULL; /* No changes */
 }
 
+/* Turns each '#define NAME <number>' that a '#pragma parameter NAME' goes
+ * with into 'uniform float NAME = <number>;'. Takes @resolved and returns
+ * it or what replaces it. */
+static char *d3d9_hlsl_parameters_to_uniforms(char *resolved)
+{
+   char *p = resolved;
+   while ((p = strstr(p, "#pragma parameter")) != NULL)
+   {
+      const char *pp = p + 17; /* skip "#pragma parameter" */
+      const char *name_start, *name_end;
+      size_t name_len;
+
+      /* Check that #pragma is at the start of a line (not commented out).
+       * Scan backwards to the start of the line and check for '//' */
+      {
+         const char *ls = p;
+         bool in_comment = false;
+         while (ls > resolved && ls[-1] != '\n')
+            ls--;
+         /* Check if there's a '//' between line start and #pragma */
+         {
+            const char *sc = ls;
+            while (sc < p)
+            {
+               if (sc[0] == '/' && sc[1] == '/')
+               { in_comment = true; break; }
+               if (*sc != ' ' && *sc != '\t')
+                  break;
+               sc++;
+            }
+         }
+         if (in_comment)
+         {
+            p++;
+            continue;
+         }
+      }
+
+      /* Skip whitespace to get parameter name */
+      while (*pp == ' ' || *pp == '\t') pp++;
+      name_start = pp;
+      while (d3d9_hlsl_is_ident_char(*pp)) pp++;
+      name_end = pp;
+      name_len = (size_t)(name_end - name_start);
+
+      if (name_len > 0 && name_len < 128)
+      {
+         char define_pattern[140];
+         char *def_loc;
+
+         /* Build pattern: "#define NAME " (with trailing space) */
+         snprintf(define_pattern, sizeof(define_pattern),
+               "#define %.*s ", (int)name_len, name_start);
+
+         /* Search for matching #define */
+         def_loc = strstr(resolved, define_pattern);
+         if (!def_loc)
+         {
+            /* Try with tab separator */
+            snprintf(define_pattern, sizeof(define_pattern),
+                  "#define %.*s\t", (int)name_len, name_start);
+            def_loc = strstr(resolved, define_pattern);
+         }
+
+         if (def_loc)
+         {
+            /* Found "#define NAME <value>".
+             * Extract the value (rest of line). */
+            const char *val_start;
+            const char *val_end;
+            const char *def_line_end;
+            size_t def_line_len, repl_len, old_len, tail_len;
+
+            /* Find end of #define line */
+            def_line_end = def_loc;
+            while (*def_line_end && *def_line_end != '\n'
+                  && *def_line_end != '\r')
+               def_line_end++;
+
+            def_line_len = (size_t)(def_line_end - def_loc);
+
+            /* Extract value: skip "#define NAME " to get value part */
+            val_start = def_loc + strlen(define_pattern);
+            /* Trim leading whitespace from value */
+            while (val_start < def_line_end
+                  && (*val_start == ' ' || *val_start == '\t'))
+               val_start++;
+            val_end = def_line_end;
+            /* Strip // comment from value */
+            {
+               const char *cmt = val_start;
+               while (cmt < val_end - 1)
+               {
+                  if (cmt[0] == '/' && cmt[1] == '/')
+                  { val_end = cmt; break; }
+                  cmt++;
+               }
+            }
+            /* Trim trailing whitespace */
+            while (val_end > val_start
+                  && (val_end[-1] == ' ' || val_end[-1] == '\t'))
+               val_end--;
+
+            if (val_end > val_start)
+            {
+               /* The line becomes "uniform float NAME = VALUE;" */
+               size_t val_len = (size_t)(val_end - val_start);
+               size_t def_off = (size_t)(def_loc - resolved);
+               char *new_buf;
+               repl_len       = STRLEN_CONST("uniform float ") + name_len
+                     + STRLEN_CONST(" = ") + val_len + 1;
+               old_len        = strlen(resolved);
+               tail_len       = old_len - def_off - def_line_len;
+
+               if ((new_buf = (char*)malloc(def_off + repl_len + tail_len + 1)))
+               {
+                  char *o = new_buf;
+                  memcpy(o, resolved, def_off);
+                  o += def_off;
+                  memcpy(o, "uniform float ", STRLEN_CONST("uniform float "));
+                  o += STRLEN_CONST("uniform float ");
+                  memcpy(o, name_start, name_len);
+                  o += name_len;
+                  memcpy(o, " = ", STRLEN_CONST(" = "));
+                  o += STRLEN_CONST(" = ");
+                  memcpy(o, val_start, val_len);
+                  o += val_len;
+                  *o++ = ';';
+                  memcpy(o, def_line_end, tail_len + 1);
+                  free(resolved);
+                  resolved = new_buf;
+                  /* Reset p to continue scanning in new buffer */
+                  p = resolved;
+                  continue;
+               }
+            }
+         }
+      }
+
+      /* Advance past this #pragma line */
+      while (*p && *p != '\n') p++;
+      if (*p) p++;
+   }
+
+   return resolved;
+}
+
 /* Load a shader from file AND populate pass_data with CTAB info.
  * Reads the shader source, preprocesses #include directives,
  * fixes Cg-isms, then compiles via d3d_compile. */
@@ -6214,163 +6452,7 @@ static bool d3d9_hlsl_load_program_from_file_ex(
     * '#define NAME <number>' and replace it with
     * 'uniform float NAME = <number>;'  so D3DCompile creates a real
     * uniform that appears in the CTAB and can be set at runtime. */
-   {
-      char *p = resolved;
-      while ((p = strstr(p, "#pragma parameter")) != NULL)
-      {
-         const char *pp = p + 17; /* skip "#pragma parameter" */
-         const char *name_start, *name_end;
-         size_t name_len;
-
-         /* Check that #pragma is at the start of a line (not commented out).
-          * Scan backwards to the start of the line and check for '//' */
-         {
-            const char *ls = p;
-            bool in_comment = false;
-            while (ls > resolved && ls[-1] != '\n')
-               ls--;
-            /* Check if there's a '//' between line start and #pragma */
-            {
-               const char *sc = ls;
-               while (sc < p)
-               {
-                  if (sc[0] == '/' && sc[1] == '/')
-                  { in_comment = true; break; }
-                  if (*sc != ' ' && *sc != '\t')
-                     break;
-                  sc++;
-               }
-            }
-            if (in_comment)
-            {
-               p++;
-               continue;
-            }
-         }
-
-         /* Skip whitespace to get parameter name */
-         while (*pp == ' ' || *pp == '\t') pp++;
-         name_start = pp;
-         while (d3d9_hlsl_is_ident_char(*pp)) pp++;
-         name_end = pp;
-         name_len = (size_t)(name_end - name_start);
-
-         if (name_len > 0 && name_len < 128)
-         {
-            char name_buf[128];
-            char define_pattern[140];
-            char *def_loc;
-
-            memcpy(name_buf, name_start, name_len);
-            name_buf[name_len] = '\0';
-
-            /* Build pattern: "#define NAME " (with trailing space) */
-            snprintf(define_pattern, sizeof(define_pattern),
-                  "#define %s ", name_buf);
-
-            /* Search for matching #define */
-            def_loc = strstr(resolved, define_pattern);
-            if (!def_loc)
-            {
-               /* Try with tab separator */
-               snprintf(define_pattern, sizeof(define_pattern),
-                     "#define %s\t", name_buf);
-               def_loc = strstr(resolved, define_pattern);
-            }
-
-            if (def_loc)
-            {
-               /* Found "#define NAME <value>".
-                * Extract the value (rest of line). */
-               const char *val_start;
-               const char *val_end;
-               const char *def_line_end;
-               char replacement[256];
-               size_t def_line_len, repl_len, old_len, tail_len;
-
-               /* Find end of #define line */
-               def_line_end = def_loc;
-               while (*def_line_end && *def_line_end != '\n'
-                     && *def_line_end != '\r')
-                  def_line_end++;
-
-               def_line_len = (size_t)(def_line_end - def_loc);
-
-               /* Extract value: skip "#define NAME " to get value part */
-               val_start = def_loc + strlen(define_pattern);
-               /* Trim leading whitespace from value */
-               while (val_start < def_line_end
-                     && (*val_start == ' ' || *val_start == '\t'))
-                  val_start++;
-               val_end = def_line_end;
-               /* Strip // comment from value */
-               {
-                  const char *cmt = val_start;
-                  while (cmt < val_end - 1)
-                  {
-                     if (cmt[0] == '/' && cmt[1] == '/')
-                     { val_end = cmt; break; }
-                     cmt++;
-                  }
-               }
-               /* Trim trailing whitespace */
-               while (val_end > val_start
-                     && (val_end[-1] == ' ' || val_end[-1] == '\t'))
-                  val_end--;
-
-               if (val_end > val_start)
-               {
-                  char val_buf[64];
-                  size_t val_len = (size_t)(val_end - val_start);
-                  if (val_len >= sizeof(val_buf))
-                     val_len = sizeof(val_buf) - 1;
-                  memcpy(val_buf, val_start, val_len);
-                  val_buf[val_len] = '\0';
-
-                  /* Build replacement: "uniform float NAME = VALUE;" */
-                  repl_len = snprintf(replacement, sizeof(replacement),
-                        "uniform float %s = %s;", name_buf, val_buf);
-
-                  /* Replace the #define line in-place */
-                  old_len = strlen(resolved);
-                  tail_len = old_len - (size_t)(def_loc - resolved) - def_line_len;
-
-                  if (repl_len <= def_line_len)
-                  {
-                     /* Replacement fits — copy in place + shift tail */
-                     memcpy(def_loc, replacement, repl_len);
-                     memmove(def_loc + repl_len,
-                           def_loc + def_line_len, tail_len + 1);
-                  }
-                  else
-                  {
-                     /* Replacement is longer — realloc */
-                     size_t new_len = old_len - def_line_len + repl_len;
-                     size_t def_off = (size_t)(def_loc - resolved);
-                     char *new_buf  = (char*)malloc(new_len + 1);
-                     if (new_buf)
-                     {
-                        memcpy(new_buf, resolved, def_off);
-                        memcpy(new_buf + def_off, replacement, repl_len);
-                        memcpy(new_buf + def_off + repl_len,
-                              resolved + def_off + def_line_len,
-                              tail_len + 1);
-                        free(resolved);
-                        resolved = new_buf;
-                        /* Reset p to continue scanning in new buffer */
-                        p = resolved;
-                        continue;
-                     }
-                  }
-               }
-            }
-         }
-
-         /* Advance past this #pragma line */
-         while (*p && *p != '\n') p++;
-         if (*p) p++;
-      }
-   }
+   resolved = d3d9_hlsl_parameters_to_uniforms(resolved);
 
    /* Add semantics to struct members that lack them.
     * Many Cg shaders define structs without HLSL semantics
@@ -6735,24 +6817,15 @@ static bool d3d9_hlsl_load_program_from_file_ex(
 /* END HLSL RENDERCHAIN */
 
 #ifdef D3D9_VIEWS
-/* Views pixel shader @i from @src, and its constant's register */
+/* Views pixel shader @i, the built-in @program, and its constant's
+ * register: shader model 2, which a device of either model draws
+ * transformed vertices with */
 static bool d3d9_hlsl_views_ps_make(d3d9_video_t *d3d, unsigned i,
-      const char *src)
+      const char *program)
 {
-   bool ok;
-   D3DBlob code = NULL;
-   if (!d3d_compile(src, strlen(src), "views", "main_fragment", "ps_2_0",
-            &code))
-      return false;
-   ok = SUCCEEDED(IDirect3DDevice9_CreatePixelShader(d3d->dev,
-            (const DWORD*)code->lpVtbl->GetBufferPointer(code),
-            (LPDIRECT3DPIXELSHADER9*)&d3d->views.ps[i]));
-   d3d->views.ps_reg[i] = d3d9_hlsl_ctab_find_register(
-         (const DWORD*)code->lpVtbl->GetBufferPointer(code),
-         code->lpVtbl->GetBufferSize(code) / sizeof(DWORD), "views_c",
-         NULL, NULL);
-   code->lpVtbl->Release(code);
-   return ok;
+   return d3d9_hlsl_builtin_ps(d3d->dev, program, "main_fragment", 2,
+         "views_c", &d3d->views.ps_reg[i],
+         (LPDIRECT3DPIXELSHADER9*)&d3d->views.ps[i]);
 }
 
 /* A chain of its own for a view @width x @height, a copy of the
@@ -6818,18 +6891,20 @@ static hlsl_renderchain_t *d3d9_hlsl_views_chain_new(d3d9_video_t *d3d,
    {
       hlsl_pass_data_t *pd       = &c->pass_data[i];
       const hlsl_pass_data_t *md = &main->pass_data[i];
+      DWORD *vs_copy             = NULL;
+      DWORD *ps_copy             = NULL;
       *pd             = *md;
-      pd->vs_bytecode = NULL;
-      pd->ps_bytecode = NULL;
       c->pass_data_count++;
-      if (md->vs_bytecode && (pd->vs_bytecode = (DWORD*)malloc(
+      if (md->vs_bytecode && (vs_copy = (DWORD*)malloc(
                   md->vs_bytecode_dwords * sizeof(DWORD))))
-         memcpy(pd->vs_bytecode, md->vs_bytecode,
+         memcpy(vs_copy, md->vs_bytecode,
                md->vs_bytecode_dwords * sizeof(DWORD));
-      if (md->ps_bytecode && (pd->ps_bytecode = (DWORD*)malloc(
+      if (md->ps_bytecode && (ps_copy = (DWORD*)malloc(
                   md->ps_bytecode_dwords * sizeof(DWORD))))
-         memcpy(pd->ps_bytecode, md->ps_bytecode,
+         memcpy(ps_copy, md->ps_bytecode,
                md->ps_bytecode_dwords * sizeof(DWORD));
+      pd->vs_bytecode = vs_copy;
+      pd->ps_bytecode = ps_copy;
       if (     (md->vs_bytecode && !pd->vs_bytecode)
             || (md->ps_bytecode && !pd->ps_bytecode))
          goto error;
@@ -6987,31 +7062,20 @@ static void d3d9_hlsl_views_draw_pass(d3d9_video_t *d3d,
 #define D3D9V_CHAINS_FREE(d, first) d3d9_hlsl_views_free_chains(d, first)
 #define D3D9V_PASS(p, d, c, r, cut, again) \
    d3d9_hlsl_views_draw_pass(p, d, c, r, cut, again)
-#define D3D9V_PS_MAKE(d, i, src)   d3d9_hlsl_views_ps_make(d, i, src)
+/* The catalog names each by the name of its source */
+#define D3D9V_PS_PRECOMPILED
+#define D3D9V_PS_MAKE(d, i, src)   d3d9_hlsl_views_ps_make(d, i, #src)
 #define D3D9V_PS_FREE(d, i)        IDirect3DPixelShader9_Release( \
       (LPDIRECT3DPIXELSHADER9)(d)->views.ps[i])
 #define D3D9V_PS_BIND(d, i)        IDirect3DDevice9_SetPixelShader((d)->dev, \
       (LPDIRECT3DPIXELSHADER9)(d)->views.ps[i])
 #include "../common/d3d9_views.h"
 
-#include "d3d_sm3_shaders/effects/bloom_sm3.hlsl.h"
-
 static bool d3d9_hlsl_bloom_ps_make(d3d9_video_t *d3d)
 {
-   bool ok;
-   D3DBlob code = NULL;
-   if (!d3d_compile(bloom_sm3_ps_source, strlen(bloom_sm3_ps_source), "bloom", "main_fragment", "ps_3_0",
-            &code))
-      return false;
-   ok = SUCCEEDED(IDirect3DDevice9_CreatePixelShader(d3d->dev,
-            (const DWORD*)code->lpVtbl->GetBufferPointer(code),
-            (LPDIRECT3DPIXELSHADER9*)&d3d->bloom.ps));
-   d3d->bloom.ps_reg = d3d9_hlsl_ctab_find_register(
-         (const DWORD*)code->lpVtbl->GetBufferPointer(code),
-         code->lpVtbl->GetBufferSize(code) / sizeof(DWORD), "p",
-         NULL, NULL);
-   code->lpVtbl->Release(code);
-   return ok;
+   return d3d9_hlsl_builtin_ps(d3d->dev, "d3d9_bloom", "main_fragment",
+         d3d9_hlsl_builtin_model(d3d->dev), "p", &d3d->bloom.ps_reg,
+         (LPDIRECT3DPIXELSHADER9*)&d3d->bloom.ps);
 }
 
 #define D3D9B_FN(name) d3d9_hlsl_##name
@@ -7239,298 +7303,14 @@ static uint32_t d3d9_hlsl_get_flags(void *data)
    return flags;
 }
 
-#ifdef D3D9_HW_RENDER
-/* --- libretro_d3d9.h ----------------------------------------------------
- * The core and the driver take turns on the device. Unthreaded they never
- * overlap and a turn is bookkeeping. Under the wrapper the turn is one
- * atomic word; a waiting frontend goes first, and a waiter parks on an
- * eventcount. Only frame and restore take the frontend's turn: the
- * wrapper's other commands run while the main thread waits. */
-
-#define D3D9_HW_TURN_CORE     1
-#define D3D9_HW_TURN_FRONTEND 2
-#define D3D9_HW_TURN_WAITING  4
-
-#ifdef HAVE_THREADS
-/* Until the turn word has none of @busy, or changed */
-static void d3d9_hlsl_hw_turn_park(d3d9_video_t *d3d, int busy)
-{
-   int key = retro_eventcount_prepare_wait(&d3d->hw.turn_ec);
-   if (retro_atomic_load_acquire_int(&d3d->hw.turn) & busy)
-      retro_eventcount_commit_wait(&d3d->hw.turn_ec, key);
-   else
-      retro_eventcount_cancel_wait(&d3d->hw.turn_ec);
-}
-#endif
-
-/* The frontend's turn; recursive on the frontend's thread */
-static void d3d9_hlsl_hw_enter(d3d9_video_t *d3d)
-{
-   if (!d3d->hw.enable)
-      return;
-   if (d3d->hw.fe_depth++)
-      return;
-#ifdef HAVE_THREADS
-   if (d3d->hw.shared)
-   {
-      for (;;)
-      {
-         int t = retro_atomic_load_acquire_int(&d3d->hw.turn);
-         if (!(t & (D3D9_HW_TURN_CORE | D3D9_HW_TURN_FRONTEND)))
-         {
-            if (retro_atomic_cas_int(&d3d->hw.turn, t,
-                     D3D9_HW_TURN_FRONTEND))
-               break;
-            continue;
-         }
-         /* Say so, then wait for the core to give it back */
-         if (     !(t & D3D9_HW_TURN_WAITING)
-               && !retro_atomic_cas_int(&d3d->hw.turn, t,
-                  t | D3D9_HW_TURN_WAITING))
-            continue;
-         d3d9_hlsl_hw_turn_park(d3d, D3D9_HW_TURN_CORE);
-      }
-   }
-#endif
-}
-
-static void d3d9_hlsl_hw_leave(d3d9_video_t *d3d)
-{
-   if (!d3d->hw.enable || --d3d->hw.fe_depth)
-      return;
-   /* On the way out: unthreaded, the core's callbacks may lock and
-    * unlock inside the frontend's turn */
-   d3d->hw.frontend_used = true;
-#ifdef HAVE_THREADS
-   if (d3d->hw.shared)
-   {
-      retro_atomic_store_release_int(&d3d->hw.turn, 0);
-      retro_eventcount_notify(&d3d->hw.turn_ec);
-   }
-#endif
-}
-
-static bool d3d9_hlsl_hw_lock_context(void *handle)
-{
-   bool used;
-   d3d9_video_t *d3d = (d3d9_video_t*)handle;
-#ifdef HAVE_THREADS
-   if (d3d->hw.shared)
-   {
-      /* Only the holder finds its own id: it clears it before release */
-      int self = (int)GetCurrentThreadId();
-      if (retro_atomic_load_relaxed_int(&d3d->hw.core_tid) == self)
-      {
-         d3d->hw.core_depth++;
-         return false;
-      }
-      while (!retro_atomic_cas_int(&d3d->hw.turn, 0, D3D9_HW_TURN_CORE))
-         d3d9_hlsl_hw_turn_park(d3d, ~0);
-      retro_atomic_store_relaxed_int(&d3d->hw.core_tid, self);
-   }
-#endif
-   d3d->hw.core_depth++;
-   used                  = d3d->hw.frontend_used;
-   d3d->hw.frontend_used = false;
-   return used;
-}
-
-static void d3d9_hlsl_hw_unlock_context(void *handle)
-{
-   d3d9_video_t *d3d = (d3d9_video_t*)handle;
-   if (!d3d->hw.core_depth || --d3d->hw.core_depth)
-      return;
-#ifdef HAVE_THREADS
-   if (d3d->hw.shared)
-   {
-      int t;
-      retro_atomic_store_relaxed_int(&d3d->hw.core_tid, 0);
-      /* The waiting bit stays: the frontend goes first */
-      do
-      {
-         t = retro_atomic_load_acquire_int(&d3d->hw.turn);
-      } while (!retro_atomic_cas_int(&d3d->hw.turn, t,
-               t & ~D3D9_HW_TURN_CORE));
-      if (t & D3D9_HW_TURN_WAITING)
-         retro_eventcount_notify(&d3d->hw.turn_ec);
-   }
-#endif
-}
-
-/* With the device held: the release may be the texture's last */
-static void d3d9_hlsl_hw_take_texture(d3d9_video_t *d3d,
-      LPDIRECT3DTEXTURE9 tex)
-{
-   D3DSURFACE_DESC desc;
-   if (tex == d3d->hw.tex)
-      return;
-   if (tex)
-      IDirect3DTexture9_AddRef(tex);
-   if (d3d->hw.tex)
-      IDirect3DTexture9_Release(d3d->hw.tex);
-   d3d->hw.tex      = tex;
-   d3d->hw.tex_dims = 0;
-   if (tex && SUCCEEDED(IDirect3DTexture9_GetLevelDesc(tex, 0, &desc)))
-      d3d->hw.tex_dims = VIDEO_SCALE_PACK(desc.Width, desc.Height);
-}
-
-static void d3d9_hlsl_hw_set_texture(void *handle, LPDIRECT3DTEXTURE9 tex)
-{
-   d3d9_hlsl_hw_take_texture((d3d9_video_t*)handle, tex);
-}
-
-/* No wrapper: the frame reads the texture inside video_refresh */
-static unsigned d3d9_hlsl_hw_get_sync_index(void *handle)
-{
-   (void)handle;
-   return 0;
-}
-
-static unsigned d3d9_hlsl_hw_get_sync_index_mask(void *handle)
-{
-   (void)handle;
-   return 1;
-}
-
-static void d3d9_hlsl_hw_wait_sync_index(void *handle)
-{
-   (void)handle;
-}
-
-/* A device without Ex loses the core's default pool on a reset */
-static bool d3d9_hlsl_hw_reset_costs(d3d9_video_t *d3d)
-{
-   return d3d->hw.enable && !d3d9_dev_is_ex(d3d->dev);
-}
-
-/* Once until d3d9_hlsl_hw_context_reset; never on the video thread */
-static void d3d9_hlsl_hw_context_destroy(d3d9_video_t *d3d)
-{
-   struct retro_hw_render_callback *hwr;
-   if (!d3d->hw.enable || d3d->hw.lost || d3d->hw.shared)
-      return;
-   d3d9_hlsl_hw_take_texture(d3d, NULL);
-   d3d->hw.lost = true;
-   hwr          = video_driver_get_hw_context();
-#ifdef HAVE_RUNAHEAD
-   /* Managed states may hold objects of the context about to go */
-   serialization_clear_history();
-#endif
-   if (hwr->context_destroy)
-      hwr->context_destroy();
-}
-
-static void d3d9_hlsl_hw_context_reset(d3d9_video_t *d3d)
-{
-   struct retro_hw_render_callback *hwr = video_driver_get_hw_context();
-   d3d->hw.iface.device  = d3d->dev;
-   d3d->hw.lost          = false;
-   d3d->hw.frontend_used = true;
-   if (hwr->context_reset)
-      hwr->context_reset();
-}
-
-/* The state the driver's drawing assumes, which the core may change */
-static void d3d9_hlsl_hw_state_record(d3d9_video_t *d3d)
-{
-   unsigned i;
-   LPDIRECT3DDEVICE9 dev = d3d->dev;
-   if (FAILED(IDirect3DDevice9_BeginStateBlock(dev)))
-      return;
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_BLENDOP, D3DBLENDOP_ADD);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_CLIPPLANEENABLE, 0);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_SCISSORTESTENABLE, TRUE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0xF);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_SRGBWRITEENABLE, FALSE);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF);
-   IDirect3DDevice9_SetRenderState(dev, D3DRS_WRAP0, 0);
-   IDirect3DDevice9_SetStreamSourceFreq(dev, 0, 1);
-   /* A frame of any size: no border to sample */
-   IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-   IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-   for (i = 0; i < 16; i++)
-   {
-      IDirect3DDevice9_SetSamplerState(dev, i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-      IDirect3DDevice9_SetSamplerState(dev, i, D3DSAMP_MAXMIPLEVEL, 0);
-      IDirect3DDevice9_SetSamplerState(dev, i, D3DSAMP_MIPMAPLODBIAS, 0);
-      IDirect3DDevice9_SetSamplerState(dev, i, D3DSAMP_SRGBTEXTURE, 0);
-   }
-   if (FAILED(IDirect3DDevice9_EndStateBlock(dev, &d3d->hw.state)))
-      d3d->hw.state = NULL;
-}
-
-static void d3d9_hlsl_hw_state_apply(d3d9_video_t *d3d)
-{
-   unsigned i;
-   LPDIRECT3DSURFACE9 back = NULL;
-   if (d3d->hw.state)
-      IDirect3DStateBlock9_Apply(d3d->hw.state);
-   /* Also sets the viewport and the scissor rect to the whole of it */
-   if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(d3d->dev, 0, 0,
-               D3DBACKBUFFER_TYPE_MONO, &back)))
-   {
-      IDirect3DDevice9_SetRenderTarget(d3d->dev, 0, back);
-      IDirect3DSurface9_Release(back);
-   }
-   for (i = 1; i < 4; i++)
-      IDirect3DDevice9_SetRenderTarget(d3d->dev, i, NULL);
-   IDirect3DDevice9_SetDepthStencilSurface(d3d->dev, NULL);
-}
-
-/* The wrapper's ring hands over the slot's texture by pointer; the frame
- * takes the driver's reference, holding the device */
-static bool d3d9_hlsl_hw_ring_install(void *data, const void *image,
-      const void *semaphores, unsigned num_semaphores,
-      unsigned src_queue_family, const void *cmd, unsigned num_cmd)
-{
-   d3d9_video_t *d3d = (d3d9_video_t*)data;
-   (void)semaphores; (void)num_semaphores; (void)src_queue_family;
-   (void)cmd; (void)num_cmd;
-   if (!d3d || !d3d->hw.enable || !image)
-      return false;
-   d3d->hw.ring_tex = (LPDIRECT3DTEXTURE9)image;
-   return true;
-}
-
-static void d3d9_hlsl_hw_init(d3d9_video_t *d3d, const video_info_t *info)
-{
-   d3d->hw.shared                    = false;
-#ifdef HAVE_THREADS
-   d3d->hw.shared                    = info->is_threaded
-      && retro_eventcount_init(&d3d->hw.turn_ec);
-   retro_atomic_int_init(&d3d->hw.turn, 0);
-   retro_atomic_int_init(&d3d->hw.core_tid, 0);
-#endif
-   d3d->hw.frontend_used             = true;
-   d3d9_hlsl_ensure_compiler();
-   d3d->hw.iface.interface_type      = RETRO_HW_RENDER_INTERFACE_D3D9;
-   d3d->hw.iface.interface_version   = RETRO_HW_RENDER_INTERFACE_D3D9_VERSION;
-   d3d->hw.iface.handle              = d3d;
-   d3d->hw.iface.device              = d3d->dev;
-   d3d->hw.iface.D3DCompile          = (retro_d3d9_compile_t)d3d9_pCompile;
-   d3d->hw.iface.lock_context        = d3d9_hlsl_hw_lock_context;
-   d3d->hw.iface.unlock_context      = d3d9_hlsl_hw_unlock_context;
-   d3d->hw.iface.set_texture         = d3d9_hlsl_hw_set_texture;
-   d3d->hw.iface.get_sync_index      = d3d9_hlsl_hw_get_sync_index;
-   d3d->hw.iface.get_sync_index_mask = d3d9_hlsl_hw_get_sync_index_mask;
-   d3d->hw.iface.wait_sync_index     = d3d9_hlsl_hw_wait_sync_index;
-   RARCH_LOG("[D3D9 HLSL] Hardware render interface version %u%s.\n",
-         d3d->hw.iface.interface_version,
-         d3d->hw.shared ? ", device shared with the video thread" : "");
-}
-#endif
-
 static void d3d9_hlsl_deinitialize(d3d9_video_t *d3d)
 {
+#ifndef _XBOX
+   d3d9_reads_settle(d3d);
+#endif
+   d3d9_read_surface_free(d3d);
+   d3d9_tex_unbind_all(d3d->dev);
+
 #ifdef D3D9_VIEWS
    /* The device objects over frame memory: made again on use */
    d3d9_frame_mem_device_lost(&d3d->sw_fb);
@@ -7969,6 +7749,25 @@ static void d3d9_hlsl_set_osd_msg(void *data,
    IDirect3DDevice9_EndScene(dev);
 }
 
+/* A device that will not reset is not replaced here. The menu's, the
+ * fonts' and the overlays' textures are made on it, and so is what a core
+ * has: they hold it, and none of them works on another. The frontend is
+ * asked to build the driver anew, which gives all of it back first. */
+static bool d3d9_hlsl_reset(d3d9_video_t *d3d, D3DPRESENT_PARAMETERS *d3dpp)
+{
+   if (!d3d9_reset(d3d->dev, d3dpp))
+   {
+#ifdef D3D9_HW_RENDER
+      if (d3d->hw.enable && d3d->hw.shared)
+         d3d->hw.reinit_asked = true;
+#endif
+      video_driver_modify_disp_flags(VIDEO_FLAG_GPU_DEVICE_LOST, 0);
+      return false;
+   }
+   d3d->present_interval = d3dpp->PresentationInterval;
+   return true;
+}
+
 static bool d3d9_hlsl_initialize(
       d3d9_video_t *d3d, const video_info_t *info)
 {
@@ -7988,28 +7787,8 @@ static bool d3d9_hlsl_initialize(
       D3DPRESENT_PARAMETERS d3dpp;
 
       d3d9_make_d3dpp(d3d, info, &d3dpp);
-      if (!d3d9_reset(d3d->dev, &d3dpp))
-      {
-#ifdef D3D9_HW_RENDER
-         /* A new device: under the wrapper, the main thread's to make */
-         if (d3d->hw.enable && d3d->hw.shared)
-         {
-            d3d->hw.reinit_asked = true;
-            video_driver_modify_disp_flags(VIDEO_FLAG_GPU_DEVICE_LOST, 0);
-            return false;
-         }
-         d3d9_hlsl_hw_context_destroy(d3d);
-#endif
-         d3d9_hlsl_deinitialize(d3d);
-         IDirect3D9_Release(d3d->d3d9);
-         d3d->d3d9 = NULL;
-
-         ret     = d3d9_hlsl_init_base(d3d, info);
-         if (ret)
-            RARCH_LOG("[D3D9 HLSL] Recovered from dead state.\n");
-      }
-      else
-         d3d->present_interval = d3dpp.PresentationInterval;
+      if (!d3d9_hlsl_reset(d3d, &d3dpp))
+         return false;
 
 #ifdef HAVE_MENU
       menu_driver_init(info->is_threaded);
@@ -8104,7 +7883,7 @@ static bool d3d9_hlsl_initialize(
 
 #ifdef D3D9_HW_RENDER
    if (d3d->hw.enable)
-      d3d9_hlsl_hw_state_record(d3d);
+      d3d9_hw_state_record(d3d);
 #endif
 
    return true;
@@ -8114,27 +7893,9 @@ static bool d3d9_hlsl_restore(d3d9_video_t *d3d)
 {
    bool ret = true;
 #ifdef D3D9_HW_RENDER
-   if (d3d->hw.enable && d3d->hw.shared)
-   {
-      if (d3d->hw.reinit_asked)
-         return false;
-      /* Only a new interval comes here (a lost device asks the main
-       * thread for a rebuild): the core could only be told on its own
-       * thread, and a rebuild starts at the configured interval again,
-       * so the device keeps the one it has. */
-      if (d3d->needs_restore && d3d9_hlsl_hw_reset_costs(d3d))
-      {
-         if (!d3d->hw.interval_kept)
-            RARCH_WARN("[D3D9 HLSL] Threaded video without Direct3D9Ex: "
-                  "V-Sync stays as the device was made.\n");
-         d3d->hw.interval_kept = true;
-         d3d->needs_restore    = false;
-         return true;
-      }
-   }
-   if (d3d->needs_restore && d3d9_hlsl_hw_reset_costs(d3d))
-      d3d9_hlsl_hw_context_destroy(d3d);
-   d3d9_hlsl_hw_enter(d3d);
+   enum d3d9_hw_restore how = d3d9_hw_restore_begin(d3d, "[D3D9 HLSL]");
+   if (how != D3D9_HW_RESTORE_GO)
+      return how == D3D9_HW_RESTORE_KEEP;
 #endif
 
    d3d9_hlsl_deinitialize(d3d);
@@ -8148,9 +7909,7 @@ static bool d3d9_hlsl_restore(d3d9_video_t *d3d)
       d3d->needs_restore = false;
 
 #ifdef D3D9_HW_RENDER
-   d3d9_hlsl_hw_leave(d3d);
-   if (ret && d3d->hw.lost)
-      d3d9_hlsl_hw_context_reset(d3d);
+   d3d9_hw_restore_end(d3d, ret);
 #endif
 
    return ret;
@@ -8347,7 +8106,11 @@ static void *d3d9_hlsl_init(const video_info_t *info)
 
 #ifdef D3D9_HW_RENDER
    if (d3d->hw.enable)
-      d3d9_hlsl_hw_init(d3d, info);
+   {
+      d3d9_hlsl_ensure_compiler();
+      d3d9_hw_init(d3d, info, (retro_d3d9_compile_t)d3d9_pCompile,
+            "[D3D9 HLSL]");
+   }
 #endif
 
    d3d->keep_aspect       = info->force_aspect;
@@ -8384,7 +8147,7 @@ static void d3d9_hlsl_free_overlays(d3d9_video_t *d3d)
    {
       if (     (LPDIRECT3DTEXTURE9)d3d->overlays[i].tex
             && !d3d->overlays_borrowed)
-         IDirect3DTexture9_Release((LPDIRECT3DTEXTURE9)d3d->overlays[i].tex);
+         d3d9_tex_release((LPDIRECT3DTEXTURE9)d3d->overlays[i].tex);
       d3d9_vertex_buffer_free(d3d->overlays[i].vert_buf, NULL);
    }
    free(d3d->overlays);
@@ -8702,6 +8465,23 @@ static void d3d9_hlsl_overlay_render(d3d9_video_t *d3d,
       IDirect3DDevice9_SetViewport(dev, (D3DVIEWPORT9*)&vp_full);
    }
 
+   /* Texels on pixels, as d3d9_ortho_pixels() has it. The menu's matrix
+    * may have been moved. Whatever is drawn next sets its own. */
+   {
+      float overlay_mvp[16];
+      unsigned vp_width  = overlay->fullscreen ? width  : d3d->out_vp.Width;
+      unsigned vp_height = overlay->fullscreen ? height : d3d->out_vp.Height;
+      memcpy(overlay_mvp, (overlay == d3d->menu)
+            ? (const void*)&d3d->mvp : (const void*)&d3d->mvp_transposed,
+            sizeof(overlay_mvp));
+      if (vp_width && vp_height)
+      {
+         overlay_mvp[12] -= 1.0f / (float)vp_width;
+         overlay_mvp[13] += 1.0f / (float)vp_height;
+      }
+      IDirect3DDevice9_SetVertexShaderConstantF(dev, 0, overlay_mvp, 4);
+   }
+
    filter_type = D3DTEXF_LINEAR;
 
    if (!force_linear)
@@ -8745,26 +8525,24 @@ static void d3d9_hlsl_free(void *data)
    if (d3d->menu)
    {
       if ((LPDIRECT3DTEXTURE9)d3d->menu->tex)
-         IDirect3DTexture9_Release((LPDIRECT3DTEXTURE9)d3d->menu->tex);
+         d3d9_tex_release((LPDIRECT3DTEXTURE9)d3d->menu->tex);
       d3d9_vertex_buffer_free(d3d->menu->vert_buf, NULL);
       free(d3d->menu);
    }
    d3d->menu          = NULL;
 
 #ifdef D3D9_HW_RENDER
-   d3d9_hlsl_hw_take_texture(d3d, NULL);
-   d3d->hw.ring_tex = NULL;
-#ifdef HAVE_THREADS
-   if (d3d->hw.shared)
-      retro_eventcount_free(&d3d->hw.turn_ec);
-#endif
+   d3d9_hw_free(d3d);
 #endif
    d3d9_hlsl_deinitialize(d3d);
+#ifndef _XBOX
+   d3d9_record_free(d3d);
+#endif
    d3d9_sw_fb_collect(&d3d->sw_fb);
 
    if (d3d9_hlsl_white_texture)
    {
-      IDirect3DTexture9_Release(d3d9_hlsl_white_texture);
+      d3d9_tex_release(d3d9_hlsl_white_texture);
       d3d9_hlsl_white_texture = NULL;
    }
 
@@ -8836,6 +8614,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
 #endif
    bool views_per_eye                  = false;
    bool redraw                         = false;
+   bool held                           = false;
 #ifdef D3D9_HW_RENDER
    bool hw_frame                       = false;
 #endif
@@ -8850,6 +8629,14 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
    bool views_ui                       = false;
 #endif
 
+   d3d->read_recording = video_info->gpu_recording;
+   if (!d3d->read_recording && d3d->read_surface)
+      d3d9_read_surface_free(d3d);
+#ifndef _XBOX
+   if (!d3d->read_recording && d3d->read_record)
+      d3d9_record_free(d3d);
+#endif
+
 #ifdef D3D9_VIEWS
    /* Without one, the views may be drawn again from their texture */
    redraw = !frame && d3d9_hlsl_views_redraw(d3d, video_info, dims);
@@ -8862,7 +8649,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
          && d3d->hw.enable)
       frame = RETRO_HW_FRAME_BUFFER_VALID;
 #endif
-   if (!frame && !redraw)
+   if (!frame && !redraw && !video_info->frame_repeat)
       return true;
 
 #ifdef D3D9_HW_RENDER
@@ -8900,6 +8687,20 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
          video_driver_modify_disp_flags(VIDEO_FLAG_GPU_DEVICE_LOST, 0);
          return false;
       }
+   }
+
+   /* No frame, but the last one asked for again: from the slot that
+    * holds it, if a reset left it any */
+   if (!frame && !redraw)
+   {
+      hlsl_renderchain_t *_chain = (hlsl_renderchain_t*)d3d->renderchain_data;
+      unsigned last = _chain ? _chain->chain.prev.last_dims[
+         (_chain->chain.prev.ptr - 1) & TEXTURESMASK] : 0;
+      if (!last)
+         return true;
+      frame_width  = VIDEO_SCALE_W(last);
+      frame_height = VIDEO_SCALE_H(last);
+      held         = true;
    }
 
 #ifdef D3D9_HW_RENDER
@@ -8993,9 +8794,15 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
    }
    d3d9_hlsl_views_publish(d3d);
    /* Nothing to draw the frame whole from */
-   if (!frame && !views)
+   if (!frame && !views && !held)
       return true;
 #endif
+
+   if (held)
+   {
+      hlsl_renderchain_t *_chain = (hlsl_renderchain_t*)d3d->renderchain_data;
+      _chain->chain.prev.ptr = (_chain->chain.prev.ptr - 1) & TEXTURESMASK;
+   }
 
    if (d3d->should_resize)
    {
@@ -9021,7 +8828,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
 
 #ifdef D3D9_HW_RENDER
    if (d3d->hw.enable)
-      d3d9_hlsl_hw_state_apply(d3d);
+      d3d9_hw_state_apply(d3d);
 #endif
 
    /* render_chain() only clears out viewport,
@@ -9051,6 +8858,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
       d.rects      = view_rects;
       d.pitch      = pitch;
       d.tex        = _chain->chain.prev.tex[_chain->chain.prev.ptr];
+      _chain->chain.prev.kept.held_src = NULL;
       d.tex_dims   = first->info.tex_dims;
       d.filter     = (DWORD)d3d_translate_filter(first->info.pass->filter);
       d.rotation   = d3d->dev_rotation;
@@ -9103,7 +8911,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
       {
          hlsl_d3d9_renderchain_render(
                d3d, frame, frame_width, frame_height,
-               pitch, d3d->dev_rotation);
+               pitch, d3d->dev_rotation, video_info);
          /* The core draws into it next */
          IDirect3DDevice9_SetTexture(d3d->dev, 0, NULL);
          _chain->chain.hw_tex = NULL;
@@ -9113,7 +8921,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
 #endif
    hlsl_d3d9_renderchain_render(
          d3d, frame, frame_width, frame_height,
-         pitch, d3d->dev_rotation);
+         pitch, d3d->dev_rotation, video_info);
 
    if (black_frame_insertion && !d3d->menu->enabled)
    {
@@ -9279,6 +9087,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
    video_driver_update_title(NULL);
 
 #ifndef _XBOX
+   d3d9_read_dest_take(d3d);
    {
       HRESULT hr = d3d9_present(d3d);
       if (hr == D3DERR_DEVICELOST)
@@ -9286,7 +9095,7 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
          RARCH_WARN("[D3D9 HLSL] Device lost detected on Present().\n");
 #ifdef D3D9_HW_RENDER
          /* Under the wrapper, the main thread's rebuild resets it */
-         if (d3d->hw.shared && d3d9_hlsl_hw_reset_costs(d3d))
+         if (d3d->hw.shared && d3d9_hw_reset_costs(d3d))
             d3d->hw.reinit_asked = true;
          else
 #endif
@@ -9312,17 +9121,10 @@ static bool d3d9_hlsl_frame(void *data, const void *frame,
    d3d9_video_t *d3d = (d3d9_video_t*)data;
    if (d3d->hw.enable)
    {
-      d3d9_hlsl_hw_enter(d3d);
-      if (d3d->hw.ring_tex)
-      {
-         d3d9_hlsl_hw_take_texture(d3d, d3d->hw.ring_tex);
-         d3d->hw.ring_tex = NULL;
-      }
-      ret = (d3d->hw.shared && d3d->hw.reinit_asked && d3d->needs_restore)
-         ? true
-         : d3d9_hlsl_frame_body(data, frame, dims, frame_count, pitch,
+      ret = !d3d9_hw_frame_begin(d3d)
+         || d3d9_hlsl_frame_body(data, frame, dims, frame_count, pitch,
                msg, video_info);
-      d3d9_hlsl_hw_leave(d3d);
+      d3d9_hw_leave(d3d);
       return ret;
    }
 #endif
@@ -9360,22 +9162,18 @@ static void d3d9_hlsl_set_menu_texture_enable(void *data,
    d3d->menu->fullscreen         = full_screen;
 }
 
-static void d3d9_hlsl_set_menu_texture_frame(void *data,
+static void d3d9_hlsl_set_menu_texture_frame_internal(d3d9_video_t *d3d,
       const void *frame, bool rgb32, unsigned dims,
       float alpha)
 {
    D3DLOCKED_RECT d3dlr;
-   d3d9_video_t *d3d = (d3d9_video_t*)data;
-
-   if (!d3d || !d3d->menu)
-      return;
 
    if (       (!d3d->menu->tex)
             || (d3d->menu->tex_dims != dims)
             || (d3d->menu_tex_rgb32 != rgb32))
    {
       if (d3d->menu->tex)
-         IDirect3DTexture9_Release((LPDIRECT3DTEXTURE9)d3d->menu->tex);
+         d3d9_tex_release((LPDIRECT3DTEXTURE9)d3d->menu->tex);
 
       d3d->menu->tex = NULL;
       /* RGUI sends 16bpp ARGB4444 (the d3d9 case in RGUI's pixel
@@ -9444,6 +9242,18 @@ static void d3d9_hlsl_set_menu_texture_frame(void *data,
    }
 
    d3d9_tex_unlock((LPDIRECT3DTEXTURE9)d3d->menu->tex, 0, true);
+}
+
+static void d3d9_hlsl_set_menu_texture_frame(void *data,
+      const void *frame, bool rgb32, unsigned dims,
+      float alpha)
+{
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   if (!d3d || !d3d->menu)
+      return;
+   d3d9_device_begin(d3d);
+   d3d9_hlsl_set_menu_texture_frame_internal(d3d, frame, rgb32, dims, alpha);
+   d3d9_device_end(d3d);
 }
 
 static void d3d9_hlsl_set_video_mode(void *data,
@@ -9517,7 +9327,9 @@ static uintptr_t d3d9_hlsl_video_texture_load_wrap_d3d(void *data)
    struct d3d9_texture_info *info = (struct d3d9_texture_info*)data;
    if (!info)
       return 0;
+   d3d9_device_begin((d3d9_video_t*)info->userdata);
    d3d9_hlsl_video_texture_load_d3d(info, &id);
+   d3d9_device_end((d3d9_video_t*)info->userdata);
    return id;
 }
 #endif
@@ -9538,19 +9350,31 @@ uintptr_t d3d9_hlsl_load_texture(void *video_data, void *data,
             d3d9_hlsl_video_texture_load_wrap_d3d);
 #endif
 
+   d3d9_device_begin((d3d9_video_t*)video_data);
    d3d9_hlsl_video_texture_load_d3d(&info, &id);
+   d3d9_device_end((d3d9_video_t*)video_data);
    return id;
 }
 
+static void d3d9_hlsl_unload_texture_internal(d3d9_video_t *d3d,
+      uintptr_t id)
+{
+   d3d9_device_begin(d3d);
+   d3d9_tex_release((LPDIRECT3DTEXTURE9)id);
+   d3d9_device_end(d3d);
+}
+
 #ifdef HAVE_THREADS
+struct d3d9_hlsl_unload_cmd
+{
+   d3d9_video_t *d3d;
+   uintptr_t     id;
+};
+
 static uintptr_t d3d9_hlsl_video_texture_unload_wrap_d3d(void *data)
 {
-   uintptr_t id = (uintptr_t)data;
-   if (id)
-   {
-      LPDIRECT3DTEXTURE9 texid = (LPDIRECT3DTEXTURE9)id;
-      IDirect3DTexture9_Release(texid);
-   }
+   struct d3d9_hlsl_unload_cmd *cmd = (struct d3d9_hlsl_unload_cmd*)data;
+   d3d9_hlsl_unload_texture_internal(cmd->d3d, cmd->id);
    return 0;
 }
 #endif
@@ -9588,6 +9412,7 @@ static bool d3d9_hlsl_update_texture_internal(uintptr_t id,
 #ifdef HAVE_THREADS
 struct d3d9_hlsl_update_cmd
 {
+   d3d9_video_t               *d3d;
    const struct texture_image *ti;
    uintptr_t                   id;
 };
@@ -9595,18 +9420,23 @@ struct d3d9_hlsl_update_cmd
 static uintptr_t d3d9_hlsl_update_texture_wrap(void *data)
 {
    struct d3d9_hlsl_update_cmd *cmd = (struct d3d9_hlsl_update_cmd*)data;
-   return d3d9_hlsl_update_texture_internal(cmd->id, cmd->ti) ? cmd->id : 0;
+   bool updated;
+   d3d9_device_begin(cmd->d3d);
+   updated = d3d9_hlsl_update_texture_internal(cmd->id, cmd->ti);
+   d3d9_device_end(cmd->d3d);
+   return updated ? cmd->id : 0;
 }
 #endif
 
 static enum video_texture_update d3d9_hlsl_update_texture(void *video_data,
       uintptr_t id, const struct texture_image *ti, bool threaded)
 {
-   (void)video_data;
+   bool updated;
 #ifdef HAVE_THREADS
    if (threaded)
    {
       struct d3d9_hlsl_update_cmd cmd;
+      cmd.d3d = (d3d9_video_t*)video_data;
       cmd.ti = ti;
       cmd.id = id;
       return (video_thread_texture_handle(&cmd,
@@ -9614,14 +9444,15 @@ static enum video_texture_update d3d9_hlsl_update_texture(void *video_data,
             ? VIDEO_TEXTURE_UPDATE_DONE : VIDEO_TEXTURE_UPDATE_REFUSED;
    }
 #endif
-   return (d3d9_hlsl_update_texture_internal(id, ti))
-      ? VIDEO_TEXTURE_UPDATE_DONE : VIDEO_TEXTURE_UPDATE_REFUSED;
+   d3d9_device_begin((d3d9_video_t*)video_data);
+   updated = d3d9_hlsl_update_texture_internal(id, ti);
+   d3d9_device_end((d3d9_video_t*)video_data);
+   return updated ? VIDEO_TEXTURE_UPDATE_DONE : VIDEO_TEXTURE_UPDATE_REFUSED;
 }
 
 static void d3d9_hlsl_unload_texture(void *data,
       bool threaded, uintptr_t id)
 {
-   LPDIRECT3DTEXTURE9 texid;
    if (!id)
       return;
 
@@ -9632,14 +9463,16 @@ static void d3d9_hlsl_unload_texture(void *data,
     * d3d9_hlsl_load_texture above. */
    if (threaded)
    {
-      video_thread_texture_handle((void*)id,
+      struct d3d9_hlsl_unload_cmd cmd;
+      cmd.d3d = (d3d9_video_t*)data;
+      cmd.id  = id;
+      video_thread_texture_handle(&cmd,
             d3d9_hlsl_video_texture_unload_wrap_d3d);
       return;
    }
 #endif
 
-   texid = (LPDIRECT3DTEXTURE9)id;
-   IDirect3DTexture9_Release(texid);
+   d3d9_hlsl_unload_texture_internal((d3d9_video_t*)data, id);
 }
 
 /* The next frame's texture, lent to the core to write its frame into */
@@ -9738,28 +9571,6 @@ static void d3d9_hlsl_frame_mem_free(void *data, uintptr_t id)
 }
 #endif
 
-#ifdef D3D9_HW_RENDER
-static bool d3d9_hlsl_get_hw_render_interface(void *data,
-      const struct retro_hw_render_interface **iface)
-{
-   d3d9_video_t *d3d = (d3d9_video_t*)data;
-   *iface            = (const struct retro_hw_render_interface*)
-      &d3d->hw.iface;
-   return d3d->hw.enable;
-}
-
-static void d3d9_hlsl_invalidate_hw_render_cache(void *data)
-{
-   d3d9_video_t *d3d = (d3d9_video_t*)data;
-   if (!d3d || !d3d->hw.enable)
-      return;
-   d3d9_hlsl_hw_enter(d3d);
-   d3d9_hlsl_hw_take_texture(d3d, NULL);
-   d3d->hw.ring_tex = NULL;
-   d3d9_hlsl_hw_leave(d3d);
-}
-#endif
-
 #ifdef HAVE_THREADS
 static void *d3d9_hlsl_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
 {
@@ -9774,6 +9585,32 @@ static void d3d9_hlsl_menu_mem_free(void *data, uintptr_t id)
       gfx_cpu_menu_memory_free(&d3d->menu_mem, id);
 }
 #endif
+#endif
+
+#ifndef _XBOX
+static bool d3d9_hlsl_read_viewport_internal(void *data, uint8_t *buffer,
+      bool is_idle, bool bgrx);
+
+/* On the wrapper's thread, of the frame it has just drawn */
+static bool d3d9_hlsl_record_read(void *data, uint8_t *buffer, bool bgrx,
+      bool *bottom_up)
+{
+   bool ret;
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   if (!d3d || !d3d->read_recording)
+      return false;
+   *bottom_up = !bgrx;
+#ifdef D3D9_HW_RENDER
+   /* Past the frame, so a hardware core may be on the device */
+   d3d9_hw_enter(d3d);
+#endif
+   ret = d3d9_hlsl_read_viewport_internal(d3d, buffer, true, bgrx);
+#ifdef D3D9_HW_RENDER
+   d3d9_hw_leave(d3d);
+#endif
+   return ret;
+}
+
 #endif
 
 static const video_poke_interface_t d3d9_hlsl_poke_interface = {
@@ -9803,7 +9640,7 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    d3d9_hlsl_get_current_shader,
    d3d9_hlsl_get_current_software_framebuffer,
 #ifdef D3D9_HW_RENDER
-   d3d9_hlsl_get_hw_render_interface,
+   d3d9_get_hw_render_interface,
 #else
    NULL, /* get_hw_render_interface */
 #endif
@@ -9813,11 +9650,11 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    NULL, /* set_hdr_scanlines */
    NULL, /* set_hdr_subpixel_layout */
    d3d9_supports_texture_format,
-   d3d9_load_texture_compressed,
+   d3d9_device_load_texture_compressed,
    NULL, /* present_last */
    d3d9_hlsl_get_last_present_time,
 #ifdef D3D9_HW_RENDER
-   d3d9_hlsl_hw_ring_install,
+   d3d9_hw_ring_install,
    hw_fence_issued_new, /* one device, one command stream */
    hw_fence_issued_free,
    hw_fence_issued_signal,
@@ -9865,7 +9702,11 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    NULL, /* get_device */
    NULL, /* import_texture */
    NULL, /* get_last_present_sync */
+#ifdef _XBOX
    NULL, /* record_read */
+#else
+   d3d9_hlsl_record_read,
+#endif
    NULL, /* import_movie_frame */
    NULL, /* get_menu_framebuffer */
 #ifdef HAVE_THREADS
@@ -9873,7 +9714,22 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
 #else
    NULL, /* menu_mem_alloc */
 #endif
-   0 /* menu_mem_pitch_align */
+   0, /* menu_mem_pitch_align */
+   false, /* texture_lend_per_write */
+   NULL, /* driver_pacing_set */
+   NULL, /* driver_pacing_wait */
+   NULL, /* driver_pacing_mark */
+   NULL, /* prepare_import_texture */
+   NULL, /* frame_mem_map */
+   NULL, /* present_immediate */
+   NULL, /* hw_context_destroyed */
+   NULL, /* get_last_present_frame */
+#ifdef _XBOX
+   NULL  /* read_viewport_begin */
+#else
+   d3d9_device_read_viewport_begin,
+   d3d9_load_menu_masks
+#endif
 };
 
 static void d3d9_hlsl_get_poke_interface(void *data,
@@ -10002,7 +9858,8 @@ static INLINE bool d3d9_hlsl_device_get_render_target_data(
 #endif
 }
 
-static bool d3d9_hlsl_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+static bool d3d9_hlsl_read_viewport_internal(void *data, uint8_t *buffer,
+      bool is_idle, bool bgrx)
 {
    D3DLOCKED_RECT rect;
    LPDIRECT3DSURFACE9 target = NULL;
@@ -10010,21 +9867,44 @@ static bool d3d9_hlsl_read_viewport(void *data, uint8_t *buffer, bool is_idle)
    bool ret                  = true;
    d3d9_video_t *d3d         = (d3d9_video_t*)data;
    LPDIRECT3DDEVICE9 d3dr    = d3d->dev;
+   bool recording            = d3d->read_recording;
    unsigned width            = VIDEO_SCALE_W(d3d->vp.full_dims);
    unsigned height           = VIDEO_SCALE_H(d3d->vp.full_dims);
+   unsigned w                = d3d->out_vp.Width;
+   unsigned h                = d3d->out_vp.Height;
+
+#ifndef _XBOX
+   if (recording && d3dr && d3d9_record_read(d3d, buffer, bgrx, &ret))
+      return ret;
+#endif
 
    /* The back buffer, not render target 0: a hardware core may have
     * left its own bound */
-   if (
-            !(d3dr &&
-               SUCCEEDED(IDirect3DDevice9_GetBackBuffer(d3dr, 0, 0,
-                     D3DBACKBUFFER_TYPE_MONO, (LPDIRECT3DSURFACE9*)&target)))
-         || !SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(d3dr,
-               width, height,
-               (D3DFORMAT)D3D9_XRGB8888_FORMAT, D3DPOOL_SYSTEMMEM,
-               (LPDIRECT3DSURFACE9*)&dest, NULL))
-         || !d3d9_hlsl_device_get_render_target_data(d3dr, target, dest)
-         )
+   if (!d3dr || !(dest = d3d9_read_surface_take(d3d,
+               (D3DFORMAT)D3D9_XRGB8888_FORMAT)))
+      return false;
+
+   /* A screenshot: the frame drawn again, without the menu, and copied
+    * before Present. Not for a recorder, which reads every frame. */
+   d3d->read_dest = dest;
+   if (!is_idle && !recording)
+   {
+      video_driver_cached_frame();
+      if (w != d3d->out_vp.Width || h != d3d->out_vp.Height
+            || width != VIDEO_SCALE_W(d3d->vp.full_dims)
+            || height != VIDEO_SCALE_H(d3d->vp.full_dims))
+      {
+         ret = false;
+         goto end;
+      }
+   }
+   d3dr           = d3d->dev;
+
+   if (     d3d->read_dest
+         && (  !(d3dr &&
+                  SUCCEEDED(IDirect3DDevice9_GetBackBuffer(d3dr, 0, 0,
+                        D3DBACKBUFFER_TYPE_MONO, (LPDIRECT3DSURFACE9*)&target)))
+            || !d3d9_hlsl_device_get_render_target_data(d3dr, target, dest)))
    {
       ret = false;
       goto end;
@@ -10036,38 +9916,41 @@ static bool d3d9_hlsl_read_viewport(void *data, uint8_t *buffer, bool is_idle)
       goto end;
    }
 
-   {
-      unsigned x, y;
-      /* The viewport's rows bottom up, kept inside the surface */
-      unsigned vp_x           = MIN(d3d->out_vp.X, width);
-      unsigned vp_y           = MIN(d3d->out_vp.Y, height);
-      unsigned vp_width       = MIN(d3d->out_vp.Width,  width  - vp_x);
-      unsigned vp_height      = MIN(d3d->out_vp.Height, height - vp_y);
-      unsigned pitchpix       = rect.Pitch / 4;
-      const uint32_t *pixels  = (const uint32_t*)rect.pBits;
-
-      pixels                 += vp_x;
-      pixels                 += (size_t)(vp_y + vp_height - 1) * pitchpix;
-
-      for (y = 0; y < vp_height; y++, pixels -= pitchpix)
-      {
-         for (x = 0; x < vp_width; x++)
-         {
-            uint32_t px = pixels[x];
-            *buffer++ = (px >>  0) & 0xff;
-            *buffer++ = (px >>  8) & 0xff;
-            *buffer++ = (px >> 16) & 0xff;
-         }
-      }
-
-      IDirect3DSurface9_UnlockRect(dest);
-   }
+   ret = d3d_read_locked_pixels(buffer, rect.pBits, rect.Pitch,
+         width, height, d3d->out_vp.X, d3d->out_vp.Y, w, h, true, bgrx);
+   IDirect3DSurface9_UnlockRect(dest);
 
 end:
+   d3d->read_dest = NULL;
    if (target)
       IDirect3DSurface9_Release(target);
-   if (dest)
+   if (ret && recording)
+   {
+      d3d->read_surface = dest;
+      d3d->read_dims    = d3d->vp.full_dims;
+   }
+   else
       IDirect3DSurface9_Release(dest);
+   return ret;
+}
+
+static bool d3d9_hlsl_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+{
+   bool ret;
+   d3d9_device_begin((d3d9_video_t*)data);
+   ret = d3d9_hlsl_read_viewport_internal(data, buffer, is_idle, false);
+   d3d9_device_end((d3d9_video_t*)data);
+   return ret;
+}
+
+static bool d3d9_hlsl_read_viewport_bgrx(void *data, uint8_t *buffer,
+      bool is_idle, bool *bottom_up)
+{
+   bool ret;
+   *bottom_up = false;
+   d3d9_device_begin((d3d9_video_t*)data);
+   ret = d3d9_hlsl_read_viewport_internal(data, buffer, is_idle, true);
+   d3d9_device_end((d3d9_video_t*)data);
    return ret;
 }
 
@@ -10129,12 +10012,16 @@ video_driver_t video_d3d9_hlsl = {
    d3d9_hlsl_gfx_widgets_enabled,
 #endif
 #ifdef D3D9_HW_RENDER
-   d3d9_hlsl_invalidate_hw_render_cache,
+   d3d9_invalidate_hw_render_cache,
 #else
    NULL, /* invalidate_hw_render_cache */
 #endif
    NULL, /* read_viewport_hdr */
-   &d3d9_hlsl_font
+   &d3d9_hlsl_font,
+#ifdef HAVE_OPENXR
+   NULL, /* set_vr_content_info */
+#endif
+   d3d9_hlsl_read_viewport_bgrx,
 };
 
 gfx_display_ctx_driver_t gfx_display_ctx_d3d9_hlsl = {

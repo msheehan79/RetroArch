@@ -73,7 +73,9 @@
 
 #define WA_BUCKET_BITS   12
 #define WA_BUCKETS       (1 << WA_BUCKET_BITS)
-#define WA_SLOTS         7
+#define WA_SLOTS         6   /* a bucket is a cache line */
+#define WA_MORE_SLOTS    7   /* and so is a block of more */
+#define WA_MORE_BLOCKS   256
 #define WA_COUNT_BITS    12
 #define WA_COUNT_MASK    ((1 << WA_COUNT_BITS) - 1)
 #define WA_EPOCH_ONE     (1 << WA_COUNT_BITS)
@@ -87,14 +89,26 @@
 #define WA_ARMED         2
 #define WA_CLAIMED       3
 
-/* A wait that found no free slot in a bucket naps for this long
- * instead of parking: the notifier would not find it */
+/* A wait that found no free slot, with no block of more left either,
+ * naps for this long instead of parking: the notifier would not find it */
 #define WA_OVERFLOW_NAP_US 200
 
 struct wa_bucket
 {
    retro_atomic_int_t word;
+   retro_atomic_int_t ran_out;         /* the last bounded wait here was not woken */
    retro_atomic_ptr_t slots[WA_SLOTS];
+   retro_atomic_ptr_t more;            /* struct wa_more */
+};
+
+/* More slots for a bucket that has had more waiters at once than slots:
+ * many threads on one address, usually.  Taken from wa_more_blocks, linked
+ * after the ones the bucket has, and its for good, so a notifier can walk
+ * them with nothing held. */
+struct wa_more
+{
+   retro_atomic_ptr_t slots[WA_MORE_SLOTS];
+   retro_atomic_ptr_t next;            /* struct wa_more */
 };
 
 struct wa_record
@@ -106,6 +120,8 @@ struct wa_record
 
 static struct wa_bucket   wa_buckets[WA_BUCKETS];
 static retro_atomic_ptr_t wa_chunks[WA_CHUNKS];
+static struct wa_more     wa_more_blocks[WA_MORE_BLOCKS];
+static retro_atomic_int_t wa_more_used;
 
 static struct wa_bucket *wa_bucket_of(const void *addr)
 {
@@ -192,6 +208,78 @@ static struct wa_record *wa_acquire(void)
    return NULL;
 }
 
+static retro_atomic_ptr_t *wa_slot_in(retro_atomic_ptr_t *slots,
+      unsigned count, struct wa_record *rec)
+{
+   unsigned s;
+
+   for (s = 0; s < count; s++)
+   {
+      if (     !retro_atomic_load_relaxed_ptr(&slots[s])
+            && retro_atomic_cas_ptr(&slots[s], NULL, rec))
+         return &slots[s];
+   }
+
+   return NULL;
+}
+
+/* A slot for the record where a notifier of the bucket's looks, or NULL
+ * when all are taken and there is no block of more left */
+static retro_atomic_ptr_t *wa_slot_take(struct wa_bucket *bucket,
+      struct wa_record *rec)
+{
+   retro_atomic_ptr_t *link  = &bucket->more;
+   retro_atomic_ptr_t *slot  = wa_slot_in(bucket->slots, WA_SLOTS, rec);
+   struct wa_more     *block = NULL;
+
+   while (!slot)
+   {
+      struct wa_more *more = (struct wa_more*)
+         retro_atomic_load_acquire_ptr(link);
+
+      if (!more)
+      {
+         if (!block)
+         {
+            int used = retro_atomic_load_relaxed_int(&wa_more_used);
+
+            do
+            {
+               if (used >= WA_MORE_BLOCKS)
+                  return NULL;
+               if (retro_atomic_cas_int(&wa_more_used, used, used + 1))
+                  break;
+               used = retro_atomic_load_relaxed_int(&wa_more_used);
+            } while (1);
+            block = &wa_more_blocks[used];
+         }
+
+         /* Another thread's came first: this one goes after it, and is
+          * linked even if a slot is found on the way, as below */
+         if (!retro_atomic_cas_ptr(link, NULL, block))
+            continue;
+         more  = block;
+         block = NULL;
+      }
+
+      slot = wa_slot_in(more->slots, WA_MORE_SLOTS, rec);
+      link = &more->next;
+   }
+
+   while (block)
+   {
+      struct wa_more *more = (struct wa_more*)
+         retro_atomic_load_acquire_ptr(link);
+
+      if (more)
+         link = &more->next;
+      else if (retro_atomic_cas_ptr(link, NULL, block))
+         block = NULL;
+   }
+
+   return slot;
+}
+
 bool retro_waitaddr_reserve(unsigned waiters)
 {
    unsigned c;
@@ -209,6 +297,37 @@ bool retro_waitaddr_reserve(unsigned waiters)
    return true;
 }
 
+/* The bounded sleep of a wait on @buckets. The eventcount looks at its
+ * word for a few microseconds before it sleeps, for a wake that is on its
+ * way: a handoff then takes one microsecond and not tens. Where the last
+ * bounded wait ran out that is nothing but CPU burnt, for each nap of a
+ * thread that looks at a word now and then, so it sleeps at once there,
+ * until a wait is woken again. A hint, shared by the addresses of a
+ * bucket: whichever way it is wrong, the wait is right. */
+static bool wa_sleep_bounded(struct wa_record *rec, int key,
+      struct wa_bucket **buckets, unsigned count, int64_t timeout_us)
+{
+   bool     notified;
+   unsigned i;
+   int      ran_out = 1;
+
+   for (i = 0; i < count && ran_out; i++)
+      ran_out = retro_atomic_load_relaxed_int(&buckets[i]->ran_out);
+
+   notified = ran_out
+      ? retro_eventcount_commit_wait_deadline(&rec->ec, key, timeout_us)
+      : retro_eventcount_commit_wait_timeout(&rec->ec, key, timeout_us);
+
+   /* Written only when it changes: the line is every waiter's */
+   if (ran_out != !notified)
+   {
+      for (i = 0; i < count; i++)
+         retro_atomic_store_relaxed_int(&buckets[i]->ran_out, !notified);
+   }
+
+   return notified;
+}
+
 bool retro_waitaddr_wait(const retro_waitaddr_t *list, unsigned count,
       int64_t timeout_us)
 {
@@ -216,7 +335,7 @@ bool retro_waitaddr_wait(const retro_waitaddr_t *list, unsigned count,
    retro_atomic_ptr_t *slots[RETRO_WAITADDR_MAX];
    int                 epochs[RETRO_WAITADDR_MAX];
    struct wa_record   *rec;
-   unsigned            i, s;
+   unsigned            i, j;
    int                 state, key;
    bool                changed  = false;
    bool                overflow = false;
@@ -251,16 +370,10 @@ bool retro_waitaddr_wait(const retro_waitaddr_t *list, unsigned count,
       buckets[i] = wa_bucket_of(list[i].addr);
       slots[i]   = NULL;
 
-      for (s = 0; s < WA_SLOTS; s++)
-      {
-         if (retro_atomic_cas_ptr(&buckets[i]->slots[s], NULL, rec))
-         {
-            slots[i] = &buckets[i]->slots[s];
-            break;
-         }
-      }
+      /* The same address twice is found in one slot */
+      for (j = 0; j < i && list[j].addr != list[i].addr; j++) { }
 
-      if (!slots[i])
+      if (j == i && !(slots[i] = wa_slot_take(buckets[i], rec)))
          overflow = true;
 
       epochs[i] = (int)((unsigned)retro_atomic_fetch_add_int(
@@ -298,16 +411,14 @@ bool retro_waitaddr_wait(const retro_waitaddr_t *list, unsigned count,
    {
       int64_t nap = WA_OVERFLOW_NAP_US;
       if (timeout_us >= 0 && timeout_us < nap)
-         notified = retro_eventcount_commit_wait_timeout(&rec->ec, key,
-               timeout_us);
+         notified = wa_sleep_bounded(rec, key, buckets, count, timeout_us);
       else
-         retro_eventcount_commit_wait_timeout(&rec->ec, key, nap);
+         wa_sleep_bounded(rec, key, buckets, count, nap);
    }
    else if (timeout_us < 0)
       retro_eventcount_commit_wait(&rec->ec, key);
    else
-      notified = retro_eventcount_commit_wait_timeout(&rec->ec, key,
-            timeout_us);
+      notified = wa_sleep_bounded(rec, key, buckets, count, timeout_us);
 
    for (i = 0; i < count; i++)
    {
@@ -322,20 +433,17 @@ bool retro_waitaddr_wait(const retro_waitaddr_t *list, unsigned count,
    return notified;
 }
 
-static void wa_notify(const void *addr, bool all)
+/* Wakes the records in the slots that wait on @addr; true once it woke one
+ * and only one was asked for */
+static bool wa_notify_slots(retro_atomic_ptr_t *slots, unsigned count,
+      const void *addr, bool all)
 {
-   struct wa_bucket *bucket = wa_bucket_of(addr);
    unsigned s;
 
-   /* The epoch bumped and the count read in one step */
-   if (!(retro_atomic_fetch_add_int(&bucket->word, WA_EPOCH_ONE)
-            & WA_COUNT_MASK))
-      return;
-
-   for (s = 0; s < WA_SLOTS; s++)
+   for (s = 0; s < count; s++)
    {
       struct wa_record *rec = (struct wa_record*)
-         retro_atomic_load_acquire_ptr(&bucket->slots[s]);
+         retro_atomic_load_acquire_ptr(&slots[s]);
       unsigned i;
       int state;
 
@@ -362,6 +470,30 @@ static void wa_notify(const void *addr, bool all)
       retro_eventcount_notify(&rec->ec);
 
       if (!all)
+         return true;
+   }
+
+   return false;
+}
+
+static void wa_notify(const void *addr, bool all)
+{
+   struct wa_bucket *bucket = wa_bucket_of(addr);
+   struct wa_more   *more;
+
+   /* The epoch bumped and the count read in one step */
+   if (!(retro_atomic_fetch_add_int(&bucket->word, WA_EPOCH_ONE)
+            & WA_COUNT_MASK))
+      return;
+
+   if (wa_notify_slots(bucket->slots, WA_SLOTS, addr, all))
+      return;
+
+   for (more = (struct wa_more*)retro_atomic_load_acquire_ptr(&bucket->more);
+         more;
+         more = (struct wa_more*)retro_atomic_load_acquire_ptr(&more->next))
+   {
+      if (wa_notify_slots(more->slots, WA_MORE_SLOTS, addr, all))
          return;
    }
 }
@@ -394,6 +526,8 @@ void retro_waitaddr_free_all(void)
    }
 
    memset(wa_buckets, 0, sizeof(wa_buckets));
+   memset(wa_more_blocks, 0, sizeof(wa_more_blocks));
+   retro_atomic_int_init(&wa_more_used, 0);
 }
 
 #endif
