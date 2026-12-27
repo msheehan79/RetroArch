@@ -119,6 +119,8 @@ typedef struct
    char cnonce[33];
    bool qop_auth;
    bool dav_verified;
+   /* It has no OPTIONS to say so with, as nginx's own WebDAV module */
+   bool dav_unsaid;
 } webdav_state_t;
 
 static webdav_state_t webdav_driver_st;
@@ -721,6 +723,8 @@ static void webdav_log_http_failure(const char *path,
     RARCH_WARN("%s\n", report);
     if (data->silent)
        cloud_sync_silent();
+    else if (data->status > 0)
+       cloud_sync_heard();
     /* The buffer returned by net_http_data() is sized exactly to
      * data->len -- net_http.c shrinks response->data with
      * realloc(p, response->len) on transition to P_DONE.  Writing a
@@ -879,15 +883,25 @@ static void webdav_stat_cb(retro_task_t *task, void *task_data, void *user_data,
             webdav_st->url);
    }
 
-   if (!success && data)
+   /* nginx's own WebDAV module takes PUT, DELETE, MKCOL and MOVE, all
+    * that is needed here, and answers OPTIONS 405 */
+   if (data && (data->status == 405 || data->status == 501))
+   {
+      RARCH_WARN("[webdav] %s has no OPTIONS (HTTP %d), so it may not be a WebDAV endpoint. Continuing anyway.\n",
+            webdav_st->url, data->status);
+      cloud_sync_heard();
+      webdav_st->dav_unsaid = true;
+      success               = true;
+   }
+   else if (!success && data)
        webdav_log_http_failure(webdav_st->url, data, err);
-
-   if (success && data)
+   else if (success)
    {
       bool dav              = false;
       bool allow_seen       = false;
       bool allow_dav_method = false;
 
+      cloud_sync_heard();
       webdav_check_options(data, &dav, &allow_seen, &allow_dav_method);
 
       /* A server that answers OPTIONS with neither the DAV header nor
@@ -949,9 +963,12 @@ static bool webdav_sync_begin(cloud_sync_complete_handler_t cb, void *user_data)
    strlcpy(webdav_st->url + _len, url, sizeof(webdav_st->url) - _len);
    fill_pathname_slash(webdav_st->url, sizeof(webdav_st->url));
 
+   task_http_watch(webdav_st->url);
+
    /* A new sync knows nothing about the server's collections yet. */
    webdav_dirs_free(webdav_st);
    webdav_st->dav_verified = false;
+   webdav_st->dav_unsaid   = false;
 
    /* URL/username/password may have changed, redo auth check */
    free(webdav_st->basic_auth_header);
@@ -1284,11 +1301,12 @@ static void webdav_mkdir_cb(retro_task_t *task, void *task_data,
     * only on a server that implements MKCOL at all.  A plain HTTP server
     * answers 405 because it has never heard of the method, and treating
     * that as success walks the whole sync through to a pile of failed
-    * PUTs. */
+    * PUTs. One that could not say which it is gets the benefit. */
    if (   !data
        || data->status < 200
        || (   data->status >= 400
-           && !(data->status == 405 && webdav_st->dav_verified)))
+           && !(data->status == 405
+              && (webdav_st->dav_verified || webdav_st->dav_unsaid))))
    {
       if (data)
          webdav_log_http_failure(webdav_mkdir_st->url, data, err);
@@ -1706,6 +1724,35 @@ static bool webdav_send_delete(webdav_cb_state_t *webdav_cb_st)
 
 static void webdav_do_backup(bool success, webdav_cb_state_t *webdav_cb_st);
 
+/* What was not moved away: whether it is there at all */
+static void webdav_gone_cb(retro_task_t *task, void *task_data,
+      void *user_data, const char *err)
+{
+   webdav_cb_state_t    *webdav_cb_st = (webdav_cb_state_t *)user_data;
+   http_transfer_data_t *data         = (http_transfer_data_t*)task_data;
+   bool                  success      = webdav_already_gone(data);
+
+   if (!webdav_cb_st)
+      return;
+   if (!success)
+      RARCH_WARN("[webdav] Failed: %s: HTTP 403, it could not be moved to the backups\n",
+            webdav_cb_st->path);
+   webdav_removed(webdav_cb_st, data, success);
+   webdav_cb_st->cb(webdav_cb_st->user_data, webdav_cb_st->path, success, NULL);
+   free(webdav_cb_st);
+}
+
+static bool webdav_ask_gone(webdav_cb_state_t *webdav_cb_st)
+{
+   bool  ret = false;
+   char *url = (char*)malloc(PATH_MAX_LENGTH);
+   if (url && webdav_url_for_path(url, PATH_MAX_LENGTH, webdav_cb_st->path, NULL))
+      ret = task_push_http_transfer_with_headers(url, true, "HEAD",
+            webdav_get_auth_header("HEAD", url), webdav_gone_cb, webdav_cb_st) != NULL;
+   free(url);
+   return ret;
+}
+
 static void webdav_backup_cb(retro_task_t *task, void *task_data,
       void *user_data, const char *err)
 {
@@ -1729,6 +1776,12 @@ static void webdav_backup_cb(retro_task_t *task, void *task_data,
       webdav_do_backup(true, webdav_cb_st);
       return;
    }
+
+   /* rclone, and what else has Go's WebDAV server in it, says this and not
+    * 404 of a file that is not there: one that another device removed, or
+    * this very request, its answer lost */
+   if (data && data->status == 403 && webdav_ask_gone(webdav_cb_st))
+      return;
 
    if (!success && data)
        webdav_log_http_failure(webdav_cb_st->path, data, err);
@@ -2104,7 +2157,8 @@ cloud_sync_driver_t cloud_sync_webdav = {
    webdav_update,
    webdav_delete,
    "webdav", /* ident */
-   CLOUD_SYNC_DRIVER_FLG_VERSIONS | CLOUD_SYNC_DRIVER_FLG_HASHES,
+   CLOUD_SYNC_DRIVER_FLG_VERSIONS | CLOUD_SYNC_DRIVER_FLG_HASHES
+      | CLOUD_SYNC_DRIVER_FLG_TELLS,
    NULL,
    webdav_list
 };

@@ -266,8 +266,9 @@ static void gfx_widget_generic_message_wait_cb(void *userdata)
    animation_entry.cb           = gfx_widget_generic_message_fade_out_cb;
    animation_entry.userdata     = NULL;
 
-   gfx_animation_push_widget(&animation_entry);
    state->status = GFX_WIDGET_GENERIC_MESSAGE_FADE_OUT;
+   if (!gfx_animation_push_widget(&animation_entry))
+      gfx_widget_generic_message_fade_out_cb(NULL);
 }
 
 static void gfx_widget_generic_message_slide_in_cb(void *userdata)
@@ -281,8 +282,9 @@ static void gfx_widget_generic_message_slide_in_cb(void *userdata)
    timer.cb       = gfx_widget_generic_message_wait_cb;
    timer.userdata = state;
 
-   gfx_animation_timer_start_widget(&state->timer, &timer);
    state->status = GFX_WIDGET_GENERIC_MESSAGE_WAIT;
+   if (!gfx_animation_timer_start_widget(&state->timer, &timer) && timer.duration)
+      gfx_widget_generic_message_wait_cb(state);
 }
 
 /* Widget interface */
@@ -360,8 +362,7 @@ void gfx_widget_set_generic_message(
    size_t len = 0;
    if (!msg || !*msg)
       return;
-   while (len < sizeof(generic_messages[0]) - 1 && msg[len])
-      len++;
+   len = widget_message_length(msg, sizeof(generic_messages[0]) - 1);
 
    widget_message_acquire(&generic_message_gate);
    old = generic_pending_fixed;
@@ -404,8 +405,7 @@ void gfx_widget_set_generic_message_fixed(const char *prefix,
    char *dst;
    if (!prefix || !*prefix)
       return;
-   while (name && len < PATH_MAX_LENGTH - 1 && name[len])
-      len++;
+   len = widget_message_length(name, PATH_MAX_LENGTH - 1);
    cmd = (struct generic_message_fixed_cmd*)malloc(sizeof(*cmd) + len + 1);
    if (!cmd)
       return;
@@ -433,8 +433,7 @@ void gfx_widget_set_generic_message_progress(const char *label)
 {
    size_t len = 0;
    char *dst;
-   while (label && len < sizeof(generic_labels[0]) - 1 && label[len])
-      len++;
+   len = widget_message_length(label, sizeof(generic_labels[0]) - 1);
 
    widget_message_acquire(&generic_message_gate);
    dst = generic_labels[p_w_generic_message_st.progress == generic_labels[0]];
@@ -608,8 +607,9 @@ static void gfx_widget_generic_message_iterate(void *user_data,
             animation_entry.cb           = gfx_widget_generic_message_slide_in_cb;
             animation_entry.userdata     = state;
 
-            gfx_animation_push_widget(&animation_entry);
             state->status = GFX_WIDGET_GENERIC_MESSAGE_SLIDE_IN;
+            if (!gfx_animation_push_widget(&animation_entry))
+               gfx_widget_generic_message_slide_in_cb(state);
             break;
          case GFX_WIDGET_GENERIC_MESSAGE_FADE_IN:
          case GFX_WIDGET_GENERIC_MESSAGE_FADE_OUT:
@@ -639,8 +639,9 @@ static void gfx_widget_generic_message_iterate(void *user_data,
                   animation_entry.cb           = gfx_widget_generic_message_slide_in_cb;
                   animation_entry.userdata     = state;
 
-                  gfx_animation_push_widget(&animation_entry);
                   state->status = GFX_WIDGET_GENERIC_MESSAGE_FADE_IN;
+                  if (!gfx_animation_push_widget(&animation_entry))
+                     gfx_widget_generic_message_slide_in_cb(state);
                }
             }
             break;

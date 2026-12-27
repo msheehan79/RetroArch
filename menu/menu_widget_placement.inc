@@ -1,0 +1,518 @@
+/* The menu and renderer share one atomic draft. Low byte: target and
+ * position. Volume packs height, rounding, focus and sample above it. */
+/* The picker borrows the menu-thread draft. Publish only the selected RGB
+ * to the renderer, so it never needs to follow the picker pointer. */
+static unsigned widget_panel_rgb;
+static retro_atomic_int_t widget_panel_swatch;
+static unsigned widget_system_rgb;
+static retro_atomic_int_t widget_system_swatch;
+
+static bool widget_palette_open(void)
+{
+   return color_grid.draft == &widget_panel_rgb || color_grid.draft == &widget_system_rgb;
+}
+
+#define WIDGET_TARGET_MASK 0x70
+#define VOLUME_HEIGHT(d) (((d) >> 8) & 255)
+#define VOLUME_ROUNDING(d) (((d) >> 16) & 255)
+#define WIDGET_FOCUS(d) (((d) >> 24) & 7)
+#define WIDGET_SAMPLE(d) (((d) >> 27) & 7)
+#define WIDGET_STYLE_DRAFT(p,h,r,f) ((p) | ((h) << 8) | ((r) << 16) | ((f) << 24))
+#define WIDGET_LOAD_BIT 64
+#define WIDGET_NOTIFICATION_BIT 32
+#define WIDGET_CORE_MESSAGE_BIT 16
+#define WIDGET_POSITION_MASK 15
+#include "menu_media_placement.inc"
+
+int menu_load_placement_open(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   settings_t *s = config_get_ptr();
+   unsigned pos = s->uints.widget_load_position;
+   widget_panel_rgb = s->uints.widget_load_title_color & 0xffffff;
+   widget_system_rgb = s->uints.widget_load_system_color & 0xffffff;
+   retro_atomic_store_release_int(&widget_panel_swatch, widget_panel_rgb);
+   retro_atomic_store_release_int(&widget_system_swatch, widget_system_rgb);
+   widget_latched = true;
+   retro_atomic_store_release_int(&widget_anchor, WIDGET_LOAD_BIT |
+         (pos >= 1 && pos <= 3 ? pos : 2));
+   return 0;
+}
+
+int menu_notification_placement_open(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   settings_t *s = config_get_ptr();
+   unsigned pos = s->uints.widget_notification_position;
+   widget_panel_rgb = s->uints.widget_notification_color & 0xffffff;
+   retro_atomic_store_release_int(&widget_panel_swatch, widget_panel_rgb);
+   widget_latched = true;
+   retro_atomic_store_release_int(&widget_anchor, WIDGET_NOTIFICATION_BIT | (1 << 27) |
+         (pos >= 6 && pos <= 8 ? pos : RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_LEFT));
+   return 0;
+}
+
+int menu_core_message_placement_open(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   settings_t *s = config_get_ptr();
+   unsigned pos = s->uints.widget_core_message_position;
+   widget_panel_rgb = s->uints.widget_core_message_color & 0xffffff;
+   retro_atomic_store_release_int(&widget_panel_swatch, widget_panel_rgb);
+   widget_latched = true;
+   retro_atomic_store_release_int(&widget_anchor, WIDGET_CORE_MESSAGE_BIT |
+         (pos >= 1 && pos <= 8 ? pos : RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_LEFT));
+   return 0;
+}
+
+int menu_widget_placement_open(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   settings_t *s = config_get_ptr();
+   unsigned pos = s->uints.widget_volume_position;
+   unsigned height = MAX(50u, MIN(150u, s->uints.widget_volume_height));
+   unsigned rounding = MIN(100u, s->uints.widget_volume_rounding);
+   widget_panel_rgb = ((s->uints.widget_volume_red & 255) << 16)
+              | ((s->uints.widget_volume_green & 255) << 8)
+              | (s->uints.widget_volume_blue & 255);
+   retro_atomic_store_release_int(&widget_panel_swatch, widget_panel_rgb);
+   widget_latched = true;
+   retro_atomic_store_release_int(&widget_anchor,
+         WIDGET_STYLE_DRAFT(pos >= 1 && pos <= 8 ? pos : 1, height, rounding, 0));
+   return 0;
+}
+
+bool menu_widget_placement_preview(video_frame_info_t *frame)
+{
+   int pos = retro_atomic_load_acquire_int(&widget_anchor);
+   if (!pos)
+      return false;
+   if ((pos & MEDIA_PLACEMENT_BIT) || widget_palette_open())
+      return true;
+   if (pos & WIDGET_LOAD_BIT)
+   {
+      frame->widget_load_title_color = widget_panel_rgb;
+      frame->widget_load_system_color = widget_system_rgb;
+      frame->widget_load_position = (uint8_t)(pos & WIDGET_POSITION_MASK);
+      frame->widget_preview_sample = (uint8_t)WIDGET_SAMPLE(pos);
+      frame->widget_load_placing = true;
+      return true;
+   }
+   if (pos & WIDGET_NOTIFICATION_BIT)
+   {
+      frame->widget_notification_color = widget_panel_rgb;
+      frame->widget_notification_position = (uint8_t)(pos & WIDGET_POSITION_MASK);
+      frame->widget_preview_sample = (uint8_t)WIDGET_SAMPLE(pos);
+      frame->widget_notification_placing = true;
+      return true;
+   }
+   if (pos & WIDGET_CORE_MESSAGE_BIT)
+   {
+      frame->widget_core_message_position = (uint8_t)(pos & WIDGET_POSITION_MASK);
+      frame->widget_core_message_color = widget_panel_rgb;
+      frame->widget_core_message_placing = true;
+      return true;
+   }
+   frame->widget_volume_color = widget_panel_rgb;
+   frame->widget_volume_position = (uint8_t)(pos & WIDGET_POSITION_MASK);
+   frame->widget_volume_height = (uint8_t)VOLUME_HEIGHT(pos);
+   frame->widget_volume_rounding = (uint8_t)VOLUME_ROUNDING(pos);
+   frame->widget_preview_sample = (uint8_t)WIDGET_SAMPLE(pos);
+   frame->widget_volume_placing = true;
+   return true;
+}
+
+/* Reset the draft only. Apply remains the sole configuration write. */
+static void widget_placement_reset(int target)
+{
+   int draft;
+   switch (target)
+   {
+      case WIDGET_LOAD_BIT:
+         draft = target | DEFAULT_WIDGET_LOAD_POSITION;
+         widget_panel_rgb = DEFAULT_WIDGET_LOAD_TITLE_COLOR;
+         widget_system_rgb = DEFAULT_WIDGET_LOAD_SYSTEM_COLOR;
+         retro_atomic_store_release_int(&widget_system_swatch, widget_system_rgb);
+         break;
+      case WIDGET_NOTIFICATION_BIT:
+         draft = target | DEFAULT_WIDGET_NOTIFICATION_POSITION | (1 << 27);
+         widget_panel_rgb = DEFAULT_WIDGET_NOTIFICATION_COLOR;
+         break;
+      case WIDGET_CORE_MESSAGE_BIT:
+         draft = target | DEFAULT_WIDGET_CORE_MESSAGE_POSITION;
+         widget_panel_rgb = DEFAULT_WIDGET_CORE_MESSAGE_COLOR;
+         break;
+      default:
+         draft = WIDGET_STYLE_DRAFT(DEFAULT_WIDGET_VOLUME_POSITION,
+               DEFAULT_WIDGET_VOLUME_HEIGHT, DEFAULT_WIDGET_VOLUME_ROUNDING, 0);
+         widget_panel_rgb = (DEFAULT_WIDGET_VOLUME_RED << 16)
+                          | (DEFAULT_WIDGET_VOLUME_GREEN << 8)
+                          | DEFAULT_WIDGET_VOLUME_BLUE;
+         break;
+   }
+   retro_atomic_store_release_int(&widget_panel_swatch, widget_panel_rgb);
+   retro_atomic_store_release_int(&widget_anchor, draft);
+}
+
+static int widget_panel_rows(int draft)
+{
+   if (draft & WIDGET_LOAD_BIT)
+      return 5;
+   if (draft & WIDGET_NOTIFICATION_BIT)
+      return 4;
+   return draft & WIDGET_CORE_MESSAGE_BIT ? 3 : 6;
+}
+
+static bool widget_panel_palette(int draft, int row, int rows)
+{
+   return (draft & WIDGET_LOAD_BIT) ? (row == 1 || row == 2) : row == rows - 2;
+}
+
+struct widget_style_panel
+{
+   int x, y, width, row;
+};
+
+static struct widget_style_panel widget_style_panel_layout(int w, int h, int bar, int draft)
+{
+   int pos = draft & WIDGET_POSITION_MASK;
+   int rows = widget_panel_rows(draft);
+   bool loading = (draft & WIDGET_LOAD_BIT) != 0;
+   struct widget_style_panel p;
+   p.row = MAX(1, MIN(bar, h / (loading ? 15 : 13)));
+   if (rows == 6 && (pos == RETRO_VIDEO_SCREEN_ANCHOR_LEFT ||
+         pos == RETRO_VIDEO_SCREEN_ANCHOR_RIGHT))
+      p.row = MAX(1, h / 18);
+   p.width = MIN(w, p.row * 7);
+   p.x = (w - p.width) / 2;
+   /* Keep the middle left/right samples clear of the controls. */
+   p.y = pos == RETRO_VIDEO_SCREEN_ANCHOR_LEFT || pos == RETRO_VIDEO_SCREEN_ANCHOR_RIGHT
+         ? bar : (h + bar - rows * p.row) / 2;
+   /* Reserve the lower half for up to four notification samples,
+    * including when the stack is horizontally centered. */
+   if (draft & WIDGET_NOTIFICATION_BIT)
+      p.y = bar + p.row;
+   /* The loading banner spans the viewport. Keep the controls on
+    * the opposite edge and below the centered sample. */
+   if (loading)
+      p.y = pos == 3 ? bar : h - rows * p.row;
+   return p;
+}
+
+static void widget_style_panel_draw(void *ctx, unsigned dims, menu_grid_rect_t rect,
+      menu_grid_label_t label, int draft, const char *position)
+{
+   int w = VIDEO_SCALE_W(dims), h = VIDEO_SCALE_H(dims);
+   int rows = widget_panel_rows(draft);
+   struct widget_style_panel p = widget_style_panel_layout(w, h, overlay_canvas_bar(h), draft);
+   int i;
+   for (i = 0; i < rows; i++)
+   {
+      int y = p.y + i * p.row;
+      int mid = y + p.row / 2;
+      int size = MAX(1, MIN(p.row / 3, p.width / 18));
+      bool palette = widget_panel_palette(draft, i, rows);
+      bool stack_preview = i == 1 && (draft & WIDGET_NOTIFICATION_BIT);
+      bool load_preview = i == 3 && (draft & WIDGET_LOAD_BIT);
+      bool preview = stack_preview || load_preview || (i == 3 && rows == 6);
+      bool numeric = i && !palette && !preview;
+      bool active = WIDGET_FOCUS(draft) == i;
+      uint32_t ink = active ? 0xff10212b : 0xffffffff;
+      const char *text;
+      rect(ctx, dims, p.x, y, p.width, p.row, active ? 0xff48d8cc : 0xff354f61);
+      if (i == rows - 1)
+      {
+         label(ctx, dims, w / 2, mid, size, msg_hash_to_str(MSG_RESET), ink);
+         continue;
+      }
+      text = !i ? position
+            : preview ? msg_hash_to_str(MSG_WIDGET_PREVIEW)
+            : draft & WIDGET_LOAD_BIT ? msg_hash_to_str(i == 1
+               ? MSG_WIDGET_TITLE_COLOR : MSG_WIDGET_SYSTEM_COLOR)
+            : palette ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PICKER_PALETTE)
+            : msg_hash_to_str(i == 1 ? MSG_OVERLAY_EDIT_HEIGHT : MSG_WIDGET_ROUNDING);
+      label(ctx, dims, p.x + p.width / 10, mid, size, numeric ? "-" : "<", ink);
+      label(ctx, dims, i ? p.x + p.width * 38 / 100 : w / 2, mid, size, text, ink);
+      if (palette)
+      {
+         int sw = MAX(1, p.width / 7);
+         int sh = MAX(1, p.row / 2);
+         int sx = p.x + p.width * 69 / 100 - sw / 2;
+         int sy = mid - sh / 2;
+         rect(ctx, dims, sx-1, sy-1, sw+2, sh+2, ink);
+         rect(ctx, dims, sx, sy, sw, sh, 0xff000000u |
+               (unsigned)retro_atomic_load_acquire_int((draft & WIDGET_LOAD_BIT) && i == 2
+                  ? &widget_system_swatch : &widget_panel_swatch));
+      }
+      else if (stack_preview)
+      {
+         static const char *const counts[] = { "1", "2", "3", "4" };
+         label(ctx, dims, p.x + p.width * 69 / 100, mid, size,
+               counts[WIDGET_SAMPLE(draft) & 3], ink);
+      }
+      else if (load_preview)
+      {
+         static const char *const levels[] = { NULL, "0%", "25%", "50%", "75%", "100%" };
+         const char *level = levels[WIDGET_SAMPLE(draft) % 6];
+         label(ctx, dims, p.x + p.width * 69 / 100, mid, size,
+               level ? level : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF), ink);
+      }
+      else if (preview)
+      {
+         const char *sample = gfx_volume_samples[WIDGET_SAMPLE(draft)].label;
+         label(ctx, dims, p.x + p.width * 69 / 100, mid, size,
+               sample ? sample : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUDIO_MUTE), ink);
+      }
+      else if (i)
+      {
+         int n = i == 1 ? VOLUME_HEIGHT(draft) : VOLUME_ROUNDING(draft);
+         char value[5];
+         char *start = value + 3;
+         value[4] = '\0';
+         value[3] = '%';
+         do
+         {
+            *--start = (char)('0' + n % 10);
+            n /= 10;
+         } while (n);
+         label(ctx, dims, p.x + p.width * 69 / 100, mid, size, start, ink);
+      }
+      label(ctx, dims, p.x + p.width * 9 / 10, mid, size, numeric ? "+" : ">", ink);
+   }
+}
+
+static void grid_gpu_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t argb);
+
+static bool widget_placement_draw(void *ctx, unsigned dims,
+      menu_grid_rect_t rect, menu_grid_label_t label)
+{
+   int draft = retro_atomic_load_acquire_int(&widget_anchor);
+   int pos = draft & WIDGET_POSITION_MASK;
+   enum msg_hash_enums name = draft & WIDGET_LOAD_BIT
+         ? (pos == 1 ? MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_TOP
+            : pos == 3 ? MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_BOTTOM
+            : MSG_WIDGET_CENTER)
+         : (enum msg_hash_enums)(MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_TOP_LEFT + pos - 1);
+   int w = VIDEO_SCALE_W(dims), h = VIDEO_SCALE_H(dims);
+   int bar = overlay_canvas_bar(h);
+   if ((!pos && !(draft & MEDIA_PLACEMENT_BIT)) || !w || h <= bar)
+      return false;
+   rect(ctx, dims, 0, bar, w, h-bar, 0xff10212b);
+   rect(ctx, dims, 0, 0, w, bar, 0xff354f61);
+   label(ctx, dims, w/8, bar/2, bar/3,
+         msg_hash_to_str(MSG_OVERLAY_EDIT_TRACE_CANCEL), 0xffffffff);
+   if (draft & MEDIA_PLACEMENT_BIT)
+   {
+      int edit = retro_atomic_load_acquire_int(&media_edit_view);
+      media_placement_draw(ctx, dims, rect, label, draft, rect == grid_gpu_rect);
+      name = (edit & MEDIA_EDIT_CLEAR) ? MSG_MEDIA_LAYOUT_SHOW :
+            (edit & MEDIA_EDIT_ACTIVE) ? MSG_MEDIA_LAYOUT_DRAG : MSG_EDIT_MEDIA_CONTROLS;
+   }
+   else
+   {
+      widget_style_panel_draw(ctx, dims, rect, label, draft, msg_hash_to_str(name));
+      name = draft & WIDGET_LOAD_BIT ? MSG_EDIT_LOAD_WIDGET
+        : draft & WIDGET_NOTIFICATION_BIT ? MSG_EDIT_NOTIFICATION_STACK
+        : draft & WIDGET_CORE_MESSAGE_BIT ? MSG_EDIT_CORE_MESSAGE : MSG_EDIT_VOLUME_WIDGET;
+   }
+   label(ctx, dims, w/2, bar/2, MIN(bar/3, MAX(1, w/24)), msg_hash_to_str(name), 0xff48d8cc);
+   label(ctx, dims, 7*w/8, bar/2, bar/3,
+         msg_hash_to_str(MSG_WIDGET_APPLY), 0xffffffff);
+   /* Let menu_grid_draw composite the palette over the completed canvas. */
+   return !widget_palette_open();
+}
+
+static void widget_placement_input(struct menu_state *menu_st,
+      enum menu_action action, unsigned dims, int64_t now)
+{
+   menu_input_pointer_hw_state_t *hw = &menu_st->input_pointer_hw_state;
+   int w = VIDEO_SCALE_W(dims), h = VIDEO_SCALE_H(dims);
+   int bar = overlay_canvas_bar(h);
+   int draft = retro_atomic_load_acquire_int(&widget_anchor);
+   int target = draft & WIDGET_TARGET_MASK;
+   int rows = widget_panel_rows(draft);
+   int focus = WIDGET_FOCUS(draft);
+   int height = VOLUME_HEIGHT(draft);
+   int rounding = VOLUME_ROUNDING(draft);
+   int sample = WIDGET_SAMPLE(draft);
+   int pos = draft & WIDGET_POSITION_MASK;
+   int cell = target == WIDGET_LOAD_BIT ? (pos - 1) * 3 : (pos <= 4 ? pos - 1 : pos);
+   int x = cell % 3, y = cell / 3;
+   bool down = menu_st->input_state.pointer.type != MENU_POINTER_DISABLED
+         && (hw->flags & MENU_INP_PTR_FLG_PRESS_SELECT);
+   static bool dragging;
+   if (draft & MEDIA_PLACEMENT_BIT)
+   {
+      media_placement_input(action, w, h, down, hw->pos, draft, now,
+            menu_st->input_state.pointer.type == MENU_POINTER_MOUSE,
+            menu_st->input_state.pointer.type == MENU_POINTER_MOUSE &&
+            (hw->flags & MENU_INP_PTR_FLG_PRESS_CANCEL) != 0,
+            (menu_st->legend_keys & (1u << RETRO_DEVICE_ID_JOYPAD_Y)) != 0);
+      return;
+   }
+   if (widget_palette_open())
+   {
+      bool system_color = color_grid.draft == &widget_system_rgb;
+      /* Ignore the release of the touch that opened the palette. */
+      if (widget_latched && down)
+         return;
+      widget_latched = false;
+      grid_input(menu_st, action, dims);
+      if (!color_grid.draft)
+      {
+         if (system_color)
+            retro_atomic_store_release_int(&widget_system_swatch, widget_system_rgb);
+         else
+            retro_atomic_store_release_int(&widget_panel_swatch, widget_panel_rgb);
+      }
+      return;
+   }
+   if (action == MENU_ACTION_START ||
+       (focus == rows - 1 && action == MENU_ACTION_OK && !down))
+   {
+      widget_placement_reset(target);
+      return;
+   }
+   if (!down)
+   {
+      widget_latched = false;
+      dragging = false;
+   }
+   if (down && !widget_latched && w && h > bar)
+   {
+      int px = VIDEO_POS_X(hw->pos), py = VIDEO_POS_Y(hw->pos);
+      if (!dragging)
+      {
+         struct widget_style_panel p = widget_style_panel_layout(w, h, bar, draft);
+         if (px >= p.x && px < p.x + p.width && py >= p.y && py < p.y + rows * p.row)
+         {
+            focus = (py - p.y) / p.row;
+            widget_latched = true;
+            if (focus == rows - 1)
+            {
+               widget_placement_reset(target);
+               return;
+            }
+            action = widget_panel_palette(draft, focus, rows)
+                  ? MENU_ACTION_RIGHT
+                  : px < p.x + p.width / 4 ? MENU_ACTION_LEFT
+                  : px >= p.x + 3 * p.width / 4 ? MENU_ACTION_RIGHT : MENU_ACTION_NOOP;
+         }
+      }
+      if (py < bar && !dragging)
+      {
+         if (px < w/4)
+            action = MENU_ACTION_CANCEL;
+         else if (px >= 3*w/4)
+            action = MENU_ACTION_OK;
+      }
+      else if (!widget_latched)
+      {
+         dragging = true;
+         x = MIN(2, MAX(0, px * 3 / w));
+         y = MIN(2, MAX(0, (py-bar) * 3 / (h-bar)));
+      }
+   }
+   if (action != MENU_ACTION_OK && action != MENU_ACTION_CANCEL)
+   {
+      if (dragging)
+      {
+         cell = y * 3 + x;
+         /* Compact rows always grow upward from the bottom edge. */
+         if (target == WIDGET_LOAD_BIT)
+            pos = y + 1;
+         else if (target == WIDGET_NOTIFICATION_BIT)
+            pos = RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_LEFT + x;
+         else if (cell != 4)
+            pos = cell < 4 ? cell + 1 : cell;
+         focus = 0;
+      }
+      else if (action == MENU_ACTION_UP || action == MENU_ACTION_DOWN)
+         focus = (focus + (action == MENU_ACTION_UP ? rows - 1 : 1)) % rows;
+      else if (action == MENU_ACTION_LEFT || action == MENU_ACTION_RIGHT)
+      {
+         int step = action == MENU_ACTION_LEFT ? -1 : 1;
+         if (focus == rows - 1)
+            return;
+         if (!focus && target == WIDGET_LOAD_BIT)
+            pos = (pos + step + 2) % 3 + 1;
+         else if (!focus && target == WIDGET_NOTIFICATION_BIT)
+            pos = RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_LEFT + (x + step + 3) % 3;
+         else if (!focus)
+            pos = (pos + step + 7) % 8 + 1;
+         else if (target == WIDGET_LOAD_BIT && focus == 3)
+            sample = (sample + step + 6) % 6;
+         else if (target == WIDGET_LOAD_BIT)
+            menu_grid_open(focus == 1 ? &widget_panel_rgb : &widget_system_rgb);
+         else if (focus == rows - 2)
+            menu_grid_open(&widget_panel_rgb);
+         else if (target == WIDGET_NOTIFICATION_BIT)
+            sample = (sample + step + 4) % 4;
+         else if (focus == 3)
+            sample = (sample + step + 8) % 8;
+         else if (focus == 1)
+            height = MAX(50, MIN(150, height + 10 * step));
+         else
+            rounding = MAX(0, MIN(100, rounding + 10 * step));
+      }
+      {
+         int next = target | WIDGET_STYLE_DRAFT(pos, height, rounding, focus) | (sample << 27);
+         if (draft != next)
+            retro_atomic_store_release_int(&widget_anchor, next);
+      }
+      return;
+   }
+   if (action == MENU_ACTION_OK)
+   {
+      settings_t *s = config_get_ptr();
+      unsigned *setting = target == WIDGET_LOAD_BIT
+            ? &s->uints.widget_load_position
+            : target == WIDGET_NOTIFICATION_BIT
+            ? &s->uints.widget_notification_position
+            : target == WIDGET_CORE_MESSAGE_BIT
+            ? &s->uints.widget_core_message_position
+            : &s->uints.widget_volume_position;
+      unsigned *color = target == WIDGET_LOAD_BIT
+            ? &s->uints.widget_load_title_color
+            : target == WIDGET_NOTIFICATION_BIT
+            ? &s->uints.widget_notification_color
+            : target == WIDGET_CORE_MESSAGE_BIT
+            ? &s->uints.widget_core_message_color : NULL;
+      if (target == WIDGET_LOAD_BIT && s->uints.widget_load_system_color != widget_system_rgb)
+      {
+         s->uints.widget_load_system_color = widget_system_rgb;
+         s->flags |= SETTINGS_FLG_MODIFIED;
+      }
+      if (color && *color != widget_panel_rgb)
+      {
+         *color = widget_panel_rgb;
+         s->flags |= SETTINGS_FLG_MODIFIED;
+      }
+      if (!target && (s->uints.widget_volume_red != (widget_panel_rgb >> 16) ||
+                      s->uints.widget_volume_green != ((widget_panel_rgb >> 8) & 255) ||
+                      s->uints.widget_volume_blue != (widget_panel_rgb & 255)))
+      {
+         s->uints.widget_volume_red = widget_panel_rgb >> 16;
+         s->uints.widget_volume_green = (widget_panel_rgb >> 8) & 255;
+         s->uints.widget_volume_blue = widget_panel_rgb & 255;
+         s->flags |= SETTINGS_FLG_MODIFIED;
+      }
+      if (!target && (s->uints.widget_volume_height != (unsigned)height ||
+                      s->uints.widget_volume_rounding != (unsigned)rounding))
+      {
+         s->uints.widget_volume_height = height;
+         s->uints.widget_volume_rounding = rounding;
+         s->flags |= SETTINGS_FLG_MODIFIED;
+      }
+      if (*setting != (unsigned)pos)
+      {
+         *setting = pos;
+         s->flags |= SETTINGS_FLG_MODIFIED;
+      }
+   }
+   retro_atomic_store_release_int(&widget_anchor, 0);
+   dragging = false;
+   color_grid.closing = true;
+   settings_redraw = true;
+}

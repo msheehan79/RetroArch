@@ -1248,7 +1248,9 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
    const char *title;
    sdl2_video_t *vid  = (sdl2_video_t*)data;
 #ifdef HAVE_MENU
-   bool menu_is_alive = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
+   /* Not in a screenshot, which switches it off */
+   bool menu_is_alive = vid->menu.active
+      && (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE);
 #endif
    bool views_per_eye = false;
 #ifdef SDL2_VIEWS
@@ -1373,6 +1375,11 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
 
    if (vid->menu.active)
    {
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+      if (vid->menu.tex)
+         SDL_SetTextureScaleMode(vid->menu.tex, video_info->menu_linear_filter
+               ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+#endif
 #ifdef SDL2_VIEWS
       /* Its viewport is the whole target while views draw. */
       if (views || views_ui)
@@ -2119,25 +2126,28 @@ static void gfx_display_sdl2_blend_end(void *data)
 static void gfx_display_sdl2_scissor_begin(void *data, unsigned video_dims,
       int x, int y, unsigned dims)
 {
-   unsigned video_height = VIDEO_SCALE_H(video_dims);
-   unsigned width        = VIDEO_SCALE_W(dims);
-   unsigned height       = VIDEO_SCALE_H(dims);
    SDL_Rect rect;
    sdl2_video_t *vid = (sdl2_video_t*)data;
    if (!vid)
       return;
 
-   /* gfx_display passes scissor rects in GL convention (origin
-    * bottom-left). SDL_RenderSetClipRect is top-left, so flip. */
+   /* From the top left, as SDL has it */
    rect.x = x;
-   rect.y = (int)video_height - y - (int)height;
-   rect.w = (int)width;
-   rect.h = (int)height;
+   rect.y = y;
+   rect.w = (int)VIDEO_SCALE_W(dims);
+   rect.h = (int)VIDEO_SCALE_H(dims);
 
    if (rect.x < 0) { rect.w += rect.x; rect.x = 0; }
    if (rect.y < 0) { rect.h += rect.y; rect.y = 0; }
+   /* Nothing shows through an empty one. SDL's renderers differ on
+    * those, so it is a pixel past the edge. */
    if (rect.w <= 0 || rect.h <= 0)
-      return;
+   {
+      rect.x = (int)VIDEO_SCALE_W(video_dims);
+      rect.y = (int)VIDEO_SCALE_H(video_dims);
+      rect.w = 1;
+      rect.h = 1;
+   }
 
    SDL_RenderSetClipRect(vid->renderer, &rect);
 }

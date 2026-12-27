@@ -528,6 +528,13 @@ enum vulkan_texture_support
    VULKAN_TEXTURE_SUPPORT_SCRGB  = 2
 };
 
+struct vk_frame_mem
+{
+   struct vk_texture tex;
+   int index;
+   bool menu;
+};
+
 typedef struct vk
 {
 #ifdef HAVE_PYROWAVE
@@ -1210,12 +1217,7 @@ typedef struct vk
     * CPU. index is the frame fence the last copy out of one was
     * submitted under, -2 while a menu copy is pending, -1 when retired. Frame-
     * recording thread only. */
-   struct vk_frame_mem
-   {
-      struct vk_texture tex;
-      int index;
-      bool menu;
-   } frame_mem[VK_FRAME_MEM_MAX];
+   struct vk_frame_mem frame_mem[VK_FRAME_MEM_MAX];
 
    struct
    {
@@ -8583,7 +8585,7 @@ static void vulkan_views_own_free(vk_t *vk)
       vk->views.chains.image[i] = NULL;
    }
    for (i = 0; i < vk->views.own.pending_count; i++)
-      vulkan_filter_chain_free_retired(vk->views.own.pending[i].chain);
+      vulkan_filter_chain_free_retired((vulkan_filter_chain_t*)vk->views.own.pending[i].chain);
    vk->views.own.pending_count = 0;
 #ifdef HAVE_OPENXR
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
@@ -8657,20 +8659,20 @@ static void vulkan_views_own_retarget(vk_t *vk,
    for (i = vk->views.own.pending_count; i-- > 0; )
    {
       video_views_own_pending_t *p = &vk->views.own.pending[i];
-      if (vulkan_views_own_writes_hdr(vk, p->chain))
+      if (vulkan_views_own_writes_hdr(vk, (vulkan_filter_chain_t*)p->chain))
       {
          vulkan_views_own_fail(vk, p->slot, p->gen);
          /* never drawn: nothing to wait for */
-         vulkan_filter_chain_free_retired(p->chain);
+         vulkan_filter_chain_free_retired((vulkan_filter_chain_t*)p->chain);
          *p = vk->views.own.pending[--vk->views.own.pending_count];
          continue;
       }
       /* the headset's follow its pick */
       if (p->xr)
          continue;
-      vulkan_filter_chain_update_swapchain_info(p->chain, info);
-      vulkan_views_hdr_semantics(vk, p->chain);
-      vulkan_views_warm_compose(vk, p->chain);
+      vulkan_filter_chain_update_swapchain_info((vulkan_filter_chain_t*)p->chain, info);
+      vulkan_views_hdr_semantics(vk, (vulkan_filter_chain_t*)p->chain);
+      vulkan_views_warm_compose(vk, (vulkan_filter_chain_t*)p->chain);
    }
 }
 
@@ -8821,7 +8823,7 @@ static void vulkan_views_build_chains(vk_t *vk)
       {
          vulkan_views_hdr_semantics(vk,
                (vulkan_filter_chain_t*)vk->views.chains.preset[i]);
-         vulkan_views_warm_compose(vk, vk->views.chains.preset[i]);
+         vulkan_views_warm_compose(vk, (vulkan_filter_chain_t*)vk->views.chains.preset[i]);
       }
    }
 #ifdef HAVE_OPENXR
@@ -9166,7 +9168,9 @@ static bool vulkan_init_filter_chain(vk_t *vk)
    const char     *shader_path = video_shader_get_current_shader_preset();
    enum rarch_shader_type type = video_shader_parse_type(shader_path);
 
-   if (!shader_path || !*shader_path)
+   /* One left for later is the frontend's to load, beside the frames */
+   if (     !shader_path || !*shader_path
+         || (vk->video.shader_later && type == RARCH_SHADER_SLANG))
    {
       RARCH_LOG("[Vulkan] Loading stock shader.\n");
 
@@ -10831,10 +10835,6 @@ static void *vulkan_init(const video_info_t *video)
       vulkan_hdr_buffers_init(vk, vk->video_dims);
 #endif
 
-#ifdef VK_RECORD_HOST
-   /* Only the threaded recording reader can return a host loan. */
-   vk->readback.host_checked = !video->is_threaded;
-#endif
    /* Not a frame yet, so the recording state is read here, on the
     * thread that writes it: video_thread_init() has not returned. */
 #ifdef HAVE_RECORD_VULKAN
@@ -11032,7 +11032,7 @@ built:
                &preset_info);
          vulkan_views_hdr_semantics(vk,
                (vulkan_filter_chain_t*)vk->views.chains.preset[v]);
-         vulkan_views_warm_compose(vk, vk->views.chains.preset[v]);
+         vulkan_views_warm_compose(vk, (vulkan_filter_chain_t*)vk->views.chains.preset[v]);
       }
       if (vk->views.chains.stock[v])
       {
@@ -11041,7 +11041,7 @@ built:
                &stock_info);
          vulkan_views_hdr_semantics(vk,
                (vulkan_filter_chain_t*)vk->views.chains.stock[v]);
-         vulkan_views_warm_compose(vk, vk->views.chains.stock[v]);
+         vulkan_views_warm_compose(vk, (vulkan_filter_chain_t*)vk->views.chains.stock[v]);
       }
    }
    for (v = 0; v < RETRO_VIDEO_SCREENS_MAX; v++)
@@ -11052,7 +11052,7 @@ built:
                &preset_info);
          vulkan_views_hdr_semantics(vk,
                (vulkan_filter_chain_t*)vk->views.chains.image[v]);
-         vulkan_views_warm_compose(vk, vk->views.chains.image[v]);
+         vulkan_views_warm_compose(vk, (vulkan_filter_chain_t*)vk->views.chains.image[v]);
       }
    vulkan_views_own_retarget(vk, &stock_info);
 #ifdef HAVE_OPENXR
@@ -11429,10 +11429,9 @@ static bool vulkan_shader_load_step(void *data,
          return true;
       }
       vulkan_deferred_build(deferred, ds, pass);
-      /* A screen preset's LUT files are read here, not in its finalize
-       * on the video thread */
-      if (     deferred->lent
-            && pass + 1 == deferred->total_passes
+      /* The LUT files are read here, not in the finalize on the video
+       * thread */
+      if (     pass + 1 == deferred->total_passes
             && !vulkan_filter_chain_read_luts(ds->new_chain))
          retro_atomic_store_release_int(&ds->failed, 1);
 
@@ -11852,7 +11851,9 @@ static void vulkan_readback(vk_t *vk, struct vk_image *readback_image,
                staging_format, true);
          bool want_host = vk->readback.host_alignment
             && staging_format == VK_FORMAT_B8G8R8A8_UNORM
-            && vk->context->swapchain_format == VK_FORMAT_B8G8R8A8_UNORM;
+            && (     vk->context->swapchain_format == VK_FORMAT_B8G8R8A8_UNORM
+                  || vk->context->swapchain_format == VK_FORMAT_R8G8B8A8_UNORM
+                  || vk->context->swapchain_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32);
          if (vk->readback.record[slot].host && !reusable)
             vulkan_record_destroy_slot(vk, slot);
          if (want_host && !vk->readback.record[slot].host)
@@ -16915,8 +16916,8 @@ static void vulkan_windows_free(vk_t *vk)
  * shown, touches off-screen, until a frame draws them */
 static void vulkan_windows_take(vk_t *vk)
 {
-   static const video_views_layout_t no_layout;
-   static const video_views_map_t no_map;
+   static const video_views_layout_t no_layout = {0};
+   static const video_views_map_t no_map = {0};
    unsigned w;
    const gfx_ctx_window_driver_t *ctx = vk->ctx_driver
       ? vk->ctx_driver->windows : NULL;
@@ -24293,8 +24294,8 @@ static bool vulkan_set_frame_format(void *data, bool rgb32,
 static bool vulkan_record_read(void *data, uint8_t *buffer, bool bgrx,
       bool *bottom_up);
 #ifdef VK_RECORD_HOST
-static bool vulkan_record_acquire(void *data, unsigned dims,
-      const uint8_t **pixels, struct record_video_lease *lease);
+static bool vulkan_record_acquire(void *data, unsigned dims, bool in_turn,
+      struct record_video_data *vid, struct record_video_lease *lease);
 #endif
 
 static bool vulkan_read_viewport_begin(void *data, video_readback_t *rb,
@@ -24595,42 +24596,72 @@ static int vulkan_record_latest(vk_t *vk)
 }
 
 #ifdef VK_RECORD_HOST
-static bool vulkan_record_acquire(void *data, unsigned dims,
-      const uint8_t **pixels, struct record_video_lease *lease)
+static bool vulkan_record_acquire(void *data, unsigned dims, bool in_turn,
+      struct record_video_data *vid, struct record_video_lease *lease)
 {
    vk_t *vk = (vk_t*)data;
    struct vk_record_host *host;
+   VkFormat format;
    int slot;
    if (vk->vp.dims != dims)
       return false;
-   *pixels = NULL;
+   vid->data = NULL;
    if (vk->context->flags & VK_CTX_FLAG_INVALID_SWAPCHAIN)
       return true;
    if (     !(vk->flags & VK_FLAG_READBACK_STREAMED)
          || vk->readback.record_dims != dims)
    {
+      if (in_turn)
+         return false;
       vulkan_init_readback(vk, true, (vk->flags & VK_FLAG_GPU_RECORDING) != 0);
       return true;
    }
    if (!vk->readback.host_alignment)
       return false;
-   vk->readback.ring.shown = false;
-   slot = vulkan_record_latest(vk);
-   if (slot < 0)
-      return true;
+   if (in_turn)
+   {
+      unsigned i;
+      unsigned lent = 0;
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
+         if (     vk->readback.record[i].host
+               && retro_atomic_load_acquire_int(
+                     &vk->readback.record[i].host->refs) != 1)
+            lent++;
+      if (lent >= RECORD_RING_LENT)
+         return false;
+      if ((slot = record_ring_next(&vk->readback.ring)) < 0)
+         return true;
+      if (!vulkan_record_there(vk, slot,
+               vk->readback.ring.behind >= RECORD_RING_FULL))
+         return true;
+   }
+   else
+   {
+      vk->readback.ring.shown = false;
+      if ((slot = vulkan_record_latest(vk)) < 0)
+         return true;
+   }
+   format = vk->readback.record[slot].format;
    if (!(host = vk->readback.record[slot].host)
          || vk->readback.record[slot].dims != dims
          || vk->readback.record[slot].staging.dims != dims
-         || vk->readback.record[slot].format != VK_FORMAT_B8G8R8A8_UNORM)
+         || (     format != VK_FORMAT_B8G8R8A8_UNORM
+               && format != VK_FORMAT_R8G8B8A8_UNORM
+               && format != VK_FORMAT_A8B8G8R8_UNORM_PACK32))
       return false;
 
-   record_ring_skip(&vk->readback.ring, slot);
+   if (in_turn)
+      record_ring_read(&vk->readback.ring, slot);
+   else
+      record_ring_skip(&vk->readback.ring, slot);
    retro_atomic_fetch_add_int(&host->refs, 1);
    lease->owner = host;
    lease->slot  = 0;
    lease->done  = vulkan_record_host_drop;
    GFX_INSTR_INC(GFX_INSTR_RECORD_HOST_LEND);
-   *pixels = host->pixels;
+   vid->data    = host->pixels;
+   vid->pitch   = (int)VIDEO_SCALE_W(dims) * 4;
+   vid->rgba    = format != VK_FORMAT_B8G8R8A8_UNORM;
    return true;
 }
 #endif
@@ -25306,6 +25337,18 @@ static void vulkan_overlay_free(vk_t *vk)
    memset(&vk->overlay, 0, sizeof(vk->overlay));
 }
 
+static void vulkan_overlay_set_tint(void *data, unsigned image, uint32_t rgb)
+{
+   vk_t *vk = (vk_t*)data;
+   struct vk_vertex *pv;
+   unsigned i;
+   if (!vk || !vk->overlay.vertex || image >= vk->overlay.count)
+      return;
+   pv = &vk->overlay.vertex[image * 4];
+   for (i = 0; i < 4; i++)
+      pv[i].color = rgba16_with_tint(pv[i].color, rgb);
+}
+
 static void vulkan_overlay_set_alpha(void *data,
       unsigned image, float mod)
 {
@@ -25321,7 +25364,7 @@ static void vulkan_overlay_set_alpha(void *data,
       return;
 
    pv    = &vk->overlay.vertex[image * 4];
-   color    = rgba16_white(mod);
+   color = rgba16_with_alpha(pv[0].color, mod);
    for (i = 0; i < 4; i++)
       pv[i].color = color;
 }
@@ -25674,6 +25717,7 @@ static const video_overlay_interface_t vulkan_overlay_interface = {
    vulkan_overlay_set_alpha,
    NULL,
    vulkan_overlay_vertex_rotate,
+   vulkan_overlay_set_tint,
 };
 
 static void vulkan_get_overlay_interface(void *data,
@@ -25750,7 +25794,9 @@ video_driver_t video_vulkan = {
    vulkan_read_viewport_bgrx,
    true, /* max_geometry_in_place */
    true, /* views_images */
-   1u << RARCH_SHADER_SLANG /* screen_presets */
+   1u << RARCH_SHADER_SLANG, /* screen_presets */
+   0,    /* unpadded_tail_alignment */
+   true  /* shader_loads_away */
 };
 
 #include "../common/hdr_viewer_colour.h"

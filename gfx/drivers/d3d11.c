@@ -27,6 +27,7 @@
 #define D3D11_NO_HELPERS
 #endif
 
+#include <compat/win32_guid.h>
 #include <string.h>
 #include <malloc.h>
 #include <limits.h>
@@ -582,6 +583,12 @@ enum d3d11_window_hdr_flags
 #endif
 #endif
 
+struct d3d11_effect
+{
+   d3d11_shader_t shader;
+   unsigned flags;
+};
+
 typedef struct
 {
    unsigned              cur_mon_id;
@@ -856,11 +863,7 @@ typedef struct
     * alive for as long as queued work uses it. */
    /* The menu effects tried so far, one bit each */
    /* The menu effects, made when installed */
-   struct d3d11_effect
-   {
-      d3d11_shader_t shader;
-      unsigned flags;
-   } effects[16];
+   struct d3d11_effect effects[16];
    unsigned              effect_count;
    d3d11_shader_t        mesh_shader;
    d3d11_shader_t        music_shader;
@@ -3654,6 +3657,16 @@ static void d3d11_overlay_tex_geom(
    sprite->coords.h = h;
 }
 
+static void d3d11_overlay_set_tint(void* data, unsigned index, uint32_t rgb)
+{
+   d3d11_sprite_t* sprite = d3d11_overlay_sprite((d3d11_video_t*)data, index);
+   if (!sprite)
+      return;
+   sprite->colors[0] = DXGI_COLOR_RGBA(rgb >> 16, (rgb >> 8) & 255, rgb & 255,
+         sprite->colors[0] >> 24);
+   sprite->colors[1] = sprite->colors[2] = sprite->colors[3] = sprite->colors[0];
+}
+
 static void d3d11_overlay_set_alpha(void* data, unsigned index, float mod)
 {
    d3d11_sprite_t* sprite = d3d11_overlay_sprite((d3d11_video_t*)data, index);
@@ -3661,7 +3674,7 @@ static void d3d11_overlay_set_alpha(void* data, unsigned index, float mod)
    if (!sprite)
       return;
 
-   sprite->colors[0] = DXGI_COLOR_RGBA(0xFF, 0xFF, 0xFF, VIDEO_ALPHA_BYTE(mod));
+   sprite->colors[0] = (sprite->colors[0] & 0xffffffu) | ((uint32_t)VIDEO_ALPHA_BYTE(mod) << 24);
    sprite->colors[1] = sprite->colors[0];
    sprite->colors[2] = sprite->colors[0];
    sprite->colors[3] = sprite->colors[0];
@@ -3779,6 +3792,7 @@ static void d3d11_get_overlay_interface(
       d3d11_overlay_enable,      d3d11_overlay_load,        d3d11_overlay_load_textures,
       d3d11_overlay_tex_geom,    d3d11_overlay_vertex_geom, d3d11_overlay_full_screen,
       d3d11_overlay_set_alpha, NULL, d3d11_overlay_vertex_rotate,
+      d3d11_overlay_set_tint,
    };
 
    *iface = &overlay_interface;
@@ -4295,7 +4309,8 @@ static unsigned d3d11_hdr_output_mode(const d3d11_video_t *video)
 }
 
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
-static bool d3d11_load_luts(d3d11_video_t *d3d11);
+static bool d3d11_load_luts(d3d11_video_t *d3d11,
+      const struct texture_image *decoded);
 #endif
 
 static bool d3d11_shader_load_begin(void *data,
@@ -4639,9 +4654,10 @@ static void d3d11_deferred_install(d3d11_deferred_state_t *ds,
    }
 }
 
-/* The LUTs a screen's passes read, decoded into @ds for its finalize to
+/* The LUTs the passes made for @c read, decoded into @ds for its finalize to
  * upload; false if one can't be */
-static bool d3d11_own_luts_load(d3d11_deferred_state_t *ds)
+static bool d3d11_deferred_luts_read(d3d11_deferred_state_t *ds,
+      const d3d11_chain_t *c)
 {
    unsigned i;
    uint8_t read[GFX_MAX_TEXTURES];
@@ -4649,8 +4665,8 @@ static bool d3d11_own_luts_load(d3d11_deferred_state_t *ds)
    memset(read, 0, sizeof(read));
    for (i = 0; i < preset->passes; i++)
       slang_semantics_luts_read(&ds->passes[i].semantics,
-            &ds->tpl->luts[0].view, &ds->tpl->luts[0].size_data,
-            sizeof(*ds->tpl->luts), preset->luts, read);
+            &c->luts[0].view, &c->luts[0].size_data,
+            sizeof(*c->luts), preset->luts, read);
    for (i = 0; i < preset->luts; i++)
    {
       ds->luts[i].supports_rgba = true;
@@ -4824,10 +4840,11 @@ static bool d3d11_shader_load_step(void *data,
             ds->shader_preset->pass[i].source.string.fragment = NULL;
          }
          d3d11_deferred_build(d3d11, ds, i);
-         /* a screen's LUTs read here, off the video thread, once every
-          * pass has said which it reads */
-         if (     ds->tpl && i == ds->shader_preset->passes - 1
-               && !d3d11_own_luts_load(ds))
+         /* the LUTs read here, off the video thread, once every pass has
+          * said which it reads */
+         if (     i == ds->shader_preset->passes - 1
+               && !d3d11_deferred_luts_read(ds,
+                  ds->tpl ? ds->tpl : &d3d11->chain))
          {
             d3d11_deferred_state_free(ds);
             deferred->state       = SHADER_LOAD_FAILED;
@@ -4892,7 +4909,7 @@ static bool d3d11_shader_load_step(void *data,
    d3d11_sensor_readers_sync(&d3d11->chain, &d3d11->sensor_readers);
 
    /* The LUTs the installed passes read */
-   if (!d3d11_load_luts(d3d11))
+   if (!d3d11_load_luts(d3d11, ds->luts))
    {
       d3d11_free_shader_preset(d3d11);
       d3d11->views.shader_active = false;
@@ -4947,8 +4964,10 @@ static void d3d11_lut_upload(d3d11_video_t *d3d11, d3d11_chain_t *c,
 }
 
 /* The preset's LUTs some pass samples or takes the size of, loaded
- * once every pass is processed; one no pass reads is never decoded. */
-static bool d3d11_load_luts(d3d11_video_t *d3d11)
+ * once every pass is processed; one no pass reads is never decoded.
+ * @decoded: those a deferred load has read already, or NULL. */
+static bool d3d11_load_luts(d3d11_video_t *d3d11,
+      const struct texture_image *decoded)
 {
    unsigned i;
    uint8_t read[GFX_MAX_TEXTURES];
@@ -4963,6 +4982,11 @@ static bool d3d11_load_luts(d3d11_video_t *d3d11)
       struct texture_image image;
       if (!read[i])
          continue;
+      if (decoded && decoded[i].pixels)
+      {
+         d3d11_lut_upload(d3d11, &d3d11->chain, i, &decoded[i]);
+         continue;
+      }
       memset(&image, 0, sizeof(image));
       image.supports_rgba        = true;
 
@@ -5259,7 +5283,7 @@ static bool d3d11_gfx_set_shader(void* data, enum rarch_shader_type type, const 
       d3d11_hdr_apply_preset(d3d11);
 #endif /* HAVE_DXGI_HDR */
 
-   if (!d3d11_load_luts(d3d11))
+   if (!d3d11_load_luts(d3d11, NULL))
       goto error;
 
    d3d11->flags |= D3D11_ST_FLAG_INIT_HISTORY | D3D11_ST_FLAG_RESIZE_RTS;
@@ -7245,7 +7269,7 @@ static void d3d11_hw_v2_protect_context(d3d11_video_t *d3d11)
    d3d11_mt_t *mt = NULL;
    d3d11->hw_v2.present_unlocked = false;
    if (     FAILED(d3d11->context->lpVtbl->QueryInterface(d3d11->context,
-               &iid_mt, (void**)&mt))
+               RETRO_GUID_REF(iid_mt), (void**)&mt))
          || !mt)
       return;
    mt->lpVtbl->SetMultithreadProtected(mt, TRUE);
@@ -10938,8 +10962,8 @@ static bool d3d11_window_fit(d3d11_video_t *d3d11, struct d3d11_window *win)
  * want them */
 static void d3d11_windows_take(d3d11_video_t *d3d11)
 {
-   static const video_views_layout_t no_layout;
-   static const video_views_map_t no_map;
+   static const video_views_layout_t no_layout = {0};
+   static const video_views_map_t no_map = {0};
    unsigned w;
    for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
    {
@@ -11551,7 +11575,7 @@ static bool d3d11_gfx_frame_body(
    {
       static D3D11ShaderResourceView const none[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {NULL};
       context->lpVtbl->PSSetShaderResources(context, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, none);
-      pyrowave_view = record_pyrowave_receiver_d3d11_frame(video_info->recording_gpu,
+      pyrowave_view = (D3D11ShaderResourceView)record_pyrowave_receiver_d3d11_frame(video_info->recording_gpu,
             &dims, !(d3d11->flags & D3D11_ST_FLAG_FRAME_DUPE_LOCK), video_info);
       frame = pyrowave_view ? RETRO_HW_FRAME_BUFFER_VALID : NULL;
       width = VIDEO_SCALE_W(dims); height = VIDEO_SCALE_H(dims);
@@ -13636,7 +13660,7 @@ static int d3d11_import_tex(d3d11_video_t *d3d11, d3d11_import_t *imp,
       }
    if (!tex && (imp->num_tex >= D3D11_IMPORT_TEXTURES
          || FAILED(d3d11->device5->lpVtbl->OpenSharedResource1(d3d11->device5,
-               (HANDLE)(uintptr_t)handle, &d3d11_iid_texture2d, (void**)&tex))))
+               (HANDLE)(uintptr_t)handle, RETRO_GUID_REF(d3d11_iid_texture2d), (void**)&tex))))
       return -1;
    tex->lpVtbl->GetDesc(tex, &desc);
    if (desc.Format != (packed ? DXGI_FORMAT_R16G16B16A16_FLOAT : pixfmt == IMAGE_PIXFMT_P010
@@ -13698,7 +13722,7 @@ static ID3D11Fence *d3d11_import_fence(d3d11_video_t *d3d11,
          return imp->fence[i];
    if (     imp->num_fences >= D3D11_IMPORT_FENCES
          || FAILED(d3d11->device5->lpVtbl->OpenSharedFence(d3d11->device5,
-               (HANDLE)(uintptr_t)handle, &d3d11_iid_fence, (void**)&f))
+               (HANDLE)(uintptr_t)handle, RETRO_GUID_REF(d3d11_iid_fence), (void**)&f))
          || !f)
       return NULL;
    imp->fence[imp->num_fences]        = f;
@@ -13957,14 +13981,14 @@ static void d3d11_frame_import_init(d3d11_video_t *d3d11)
 
    if (     d3d11->supportedFeatureLevel < D3D_FEATURE_LEVEL_11_0
          || FAILED(d3d11->device->lpVtbl->QueryInterface(d3d11->device,
-               &d3d11_iid_device5, (void**)&d3d11->device5)))
+               RETRO_GUID_REF(d3d11_iid_device5), (void**)&d3d11->device5)))
    {
       d3d11->device5 = NULL;
       return;
    }
    opt4.ExtendedNV12SharedTextureSupported = FALSE;
    if (     FAILED(d3d11->context->lpVtbl->QueryInterface(d3d11->context,
-               &d3d11_iid_context4, (void**)&d3d11->context4))
+               RETRO_GUID_REF(d3d11_iid_context4), (void**)&d3d11->context4))
          || FAILED(d3d11->device->lpVtbl->CheckFeatureSupport(d3d11->device,
                D3D11_FEATURE_D3D11_OPTIONS4, &opt4, sizeof(opt4)))
          || !opt4.ExtendedNV12SharedTextureSupported
@@ -14807,7 +14831,7 @@ static bool d3d11_load_menu_masks(void *data, const struct texture_image *images
 {
    d3d11_video_t *video = (d3d11_video_t*)data;
    D3D11_TEXTURE2D_DESC desc = {0};
-   D3D11_SHADER_RESOURCE_VIEW_DESC view = {0};
+   D3D11_SHADER_RESOURCE_VIEW_DESC view = { DXGI_FORMAT_UNKNOWN };
    D3D11Texture2D array = NULL;
    D3D11ShaderResourceView all = NULL;
    UINT support = 0;
@@ -15075,9 +15099,13 @@ video_driver_t video_d3d11 = {
    true, /* max_geometry_in_place */
    true, /* views_images */
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
-   1u << RARCH_SHADER_SLANG /* screen_presets */
+   1u << RARCH_SHADER_SLANG, /* screen_presets */
+   0,    /* unpadded_tail_alignment */
+   true  /* shader_loads_away */
 #else
-   0    /* screen_presets */
+   0,    /* screen_presets */
+   0,    /* unpadded_tail_alignment */
+   false /* shader_loads_away */
 #endif
 };
 

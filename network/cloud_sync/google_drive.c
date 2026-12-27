@@ -76,6 +76,7 @@ static const char *gdrive_client_secret(void)
  * callback wakes it on an outcome. */
 #define GDRIVE_OAUTH_PENDING_PARK_USEC 1000000
 #define GDRIVE_DEVICE_URL    "https://oauth2.googleapis.com/device/code"
+#define GDRIVE_HOSTS         "googleapis.com"
 #define GDRIVE_API_BASE      "https://www.googleapis.com/drive/v3"
 #define GDRIVE_UPLOAD_BASE   "https://www.googleapis.com/upload/drive/v3"
 #define GDPFX "[Google Drive] "
@@ -325,6 +326,8 @@ static void gdrive_log_http_failure(const char *context,
          data ? data->status : -1);
    if (data && data->silent)
       cloud_sync_silent();
+   else if (data && data->status > 0)
+      cloud_sync_heard();
    if (data)
       for (h = net_http_header_next(data->headers, NULL); h;
             h = net_http_header_next(data->headers, h))
@@ -1665,6 +1668,9 @@ static void gdrive_device_code_cb(retro_task_t *task, void *task_data,
    ctx->interval  = interval;
    ctx->max_polls = expires_in / interval;
 
+   /* From here on it is for the user, once, on the task's thread */
+   cloud_sync_heard();
+
    snprintf(title, sizeof(title),
          "Google Drive: go to %s and enter code %s",
          verification_url, user_code);
@@ -1744,6 +1750,7 @@ static void gdrive_begin_refresh_cb(retro_task_t *task, void *task_data,
    if (gdrive_token_taken(data))
    {
       RARCH_LOG(GDPFX "Access token obtained via refresh\n");
+      cloud_sync_heard();
       ctx->resent = false;
       gdrive_find_folder(ctx);
       return;
@@ -1779,6 +1786,7 @@ static bool gdrive_sync_begin(cloud_sync_complete_handler_t cb,
 {
    settings_t *settings = config_get_ptr();
 
+   task_http_watch(GDRIVE_HOSTS);
    if (*settings->arrays.google_drive_refresh_token)
    {
       /* Have a refresh token - use it to get an access token */
@@ -3360,7 +3368,8 @@ cloud_sync_driver_t cloud_sync_google_drive = {
    gdrive_update,
    gdrive_delete,
    "google_drive",
-   CLOUD_SYNC_DRIVER_FLG_VERSIONS | CLOUD_SYNC_DRIVER_FLG_HASHES,
+   CLOUD_SYNC_DRIVER_FLG_VERSIONS | CLOUD_SYNC_DRIVER_FLG_HASHES
+      | CLOUD_SYNC_DRIVER_FLG_TELLS,
    NULL,
    gdrive_list
 };

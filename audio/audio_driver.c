@@ -20,6 +20,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <retro_math.h>
 #include <string.h>
 #include <memalign.h>
 
@@ -3549,13 +3550,14 @@ static void audio_driver_sink_log_refused(audio_driver_state_t *audio_st,
       return;
    audio_st->sink_warned |= flag;
    if (fabs(dev_ppm) <= band && fabs(src_ppm) > band)
-      why = "That is the source's clock, not the device's: with audio sync off the core is paced by the frame timer or the display, and rate control absorbs the difference. A bias is for crystals";
+      why = "The source rate is outside the expected range";
    else if (fabs(src_ppm) <= band && fabs(dev_ppm) > band)
-      why = "That is too far off for a crystal, so the driver is most likely not counting device time";
+      why = "The device rate is outside the expected range";
    else
-      why = "That is too far apart to be two crystals, so the driver and the frontend are most likely not counting the same thing";
-   RARCH_WARN("[Audio] Sink rate: the device takes %+.0f ppm of %u and the source produces %+.0f ppm, a ratio of %+.0f ppm. %s. Not biasing resampling (driver \"%s\"); the rates are still shown.\n",
-         dev_ppm, rate, src_ppm, ratio_ppm, why, audio_driver_get_ident());
+      why = "The source and device rates differ too much for clock drift alone";
+   RARCH_WARN("[Audio] Sink rate: %s. Skipping resampling adjustment for this measurement. "
+         "Driver \"%s\", expected %u Hz, device %+.0f ppm, source %+.0f ppm, device/source ratio %+.0f ppm.\n",
+         why, audio_driver_get_ident(), rate, dev_ppm, src_ppm, ratio_ppm);
 }
 
 /* Closes the window that has just ended. */
@@ -6917,7 +6919,7 @@ static INLINE void audio_driver_pause_track(audio_driver_state_t *audio_st,
 static void audio_driver_resume_topup(audio_driver_state_t *audio_st, size_t frames)
 {
    const audio_driver_t *audio = audio_st->current_audio;
-   static const float zeros[1024 * 2];
+   static const float zeros[1024 * 2] = {0};
    size_t fb = audio_driver_dev_frame_bytes(audio_st);
    size_t room;
    size_t limit;
@@ -7664,7 +7666,7 @@ static void audio_driver_flush_view(audio_driver_state_t *audio_st,
       audio_driver_front_make(audio_st, data, frames, view);
       {
          ssize_t  w    = audio->write_raw(audio_st->context_audio_data,
-               data, frames, input_rate, rate_adjust, audio_volume_gain);
+               (const int16_t*)data, frames, input_rate, rate_adjust, audio_volume_gain);
          /* The sink estimate, which this path was not feeding at all:
           * offered went uncounted and sink_update() was never called,
           * so on any driver taking the fast path the estimator sat
@@ -11346,7 +11348,7 @@ static size_t audio_driver_pipe_prime_wait_frames(
 static void audio_driver_pipe_prime_pad(audio_driver_state_t *audio_st,
       size_t frames)
 {
-   static const float pad_zeros[1024 * 2];
+   static const float pad_zeros[1024 * 2] = {0};
    const audio_driver_t *audio = audio_st->current_audio;
    size_t frame_bytes, bytes, room;
    if (     !frames || !audio || !audio->write || !audio->write_avail

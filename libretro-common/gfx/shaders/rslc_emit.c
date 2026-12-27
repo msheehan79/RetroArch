@@ -4629,7 +4629,8 @@ static void pr_io_decl(struct rslc_pr *p, const struct rslc_var *v, bool is_in)
       }
       pr_s(p, ") ");
    }
-   if (!(fragment && !is_in))
+   /* an attribute is not interpolated, and says nothing of it */
+   if (is_in ? p->c->stage != RSLC_STAGE_VERTEX : !fragment)
    {
       if (v->interp == RSLC_INTERP_FLAT || pr_type_is_integer(v->type))
          pr_s(p, "flat ");   /* integer varyings must be flat in both stages */
@@ -4846,7 +4847,8 @@ static bool pr_glsl(struct rslc_pr *p, struct rslc_result *result)
          pr_nl(p);
          break;
       }
-   if (pr->early_fragment_tests && c->opts->early_z_depth_unchanged
+   if (     ((pr->early_fragment_tests && c->opts->early_z_depth_unchanged)
+            || pr->depth_mode != RSLC_DEPTH_ANY)
          && (p->es || p->version < 420))
    {
       pr_s(p, p->es ? "#extension GL_EXT_conservative_depth : require"
@@ -4934,6 +4936,12 @@ static bool pr_glsl(struct rslc_pr *p, struct rslc_result *result)
       else
 #endif
       pr_s(p, "layout(early_fragment_tests) in;");
+      pr_nl(p);
+   }
+   else if (pr->depth_mode != RSLC_DEPTH_ANY)
+   {
+      pr_s(p, pr->depth_mode == RSLC_DEPTH_GREATER ? "layout(depth_greater) out float gl_FragDepth;"
+            : "layout(depth_less) out float gl_FragDepth;");
       pr_nl(p);
    }
 #ifdef RSLC_EXTENDED
@@ -5209,7 +5217,10 @@ static void pr_hlsl_semantic(struct rslc_pr *p, const struct rslc_var *v, bool i
       {
          case RSLC_BI_POSITION:
          case RSLC_BI_FRAGCOORD:     pr_s(p, "SV_Position"); return;
-         case RSLC_BI_FRAGDEPTH:     pr_s(p, "SV_Depth"); return;
+         case RSLC_BI_FRAGDEPTH:
+            pr_s(p, p->version < 50 || p->c->prog.depth_mode == RSLC_DEPTH_ANY ? "SV_Depth"
+                  : p->c->prog.depth_mode == RSLC_DEPTH_GREATER ? "SV_DepthGreaterEqual" : "SV_DepthLessEqual");
+            return;
          case RSLC_BI_VERTEXINDEX:   pr_s(p, "SV_VertexID"); return;
          case RSLC_BI_INSTANCEINDEX: pr_s(p, "SV_InstanceID"); return;
          case RSLC_BI_FRONTFACING:   pr_s(p, "SV_IsFrontFace"); return;
@@ -6231,7 +6242,10 @@ static void pr_msl_io_leaf(struct rslc_pr *p, const struct rslc_var *v,
       {
          case RSLC_BI_POSITION:  pr_s(p, "position"); break;
          case RSLC_BI_POINTSIZE: pr_s(p, "point_size"); break;
-         case RSLC_BI_FRAGDEPTH: pr_s(p, "depth(any)"); break;
+         case RSLC_BI_FRAGDEPTH:
+            pr_s(p, p->c->prog.depth_mode == RSLC_DEPTH_ANY ? "depth(any)"
+                  : p->c->prog.depth_mode == RSLC_DEPTH_GREATER ? "depth(greater)" : "depth(less)");
+            break;
          default: break;
       }
    }
@@ -7008,7 +7022,7 @@ static bool rslc_rm_supported(const struct rslc_rm *r, const struct rslc_node *n
 {
    const struct rslc_remap *rm   = r->rm;
    const struct rslc_type  *vec4 = rslc_type_basic(r->c, RSLC_TY_VEC,
-         sampler->base, 4, 1);
+         (enum rslc_base)sampler->base, 4, 1);
    bool lin_ok = rm->colour || !rm->linear
       || rm->wrap == RSLC_REMAP_WRAP_EDGE || rm->wrap == RSLC_REMAP_WRAP_BORDER;
    if (rm->planar)

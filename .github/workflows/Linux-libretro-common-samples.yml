@@ -231,6 +231,9 @@ jobs:
             # MP4 writing, read back with rmp4; a step below has FFmpeg
             # decode the files.
             rmp4_mux_test
+            # The start code search the video formats share, against its
+            # definition on every short string.
+            start_code_test
             # MPEG-2 video through rmpeg1_video, on its own fixtures; the
             # step below runs it again over FFmpeg's and the conformance
             # streams.
@@ -382,6 +385,8 @@ jobs:
             rchd_flac_test
             # rchd over MAME 0.139's images, and its diffs
             rchd_write_test
+            # rchd's CD codecs a slice at a time
+            rchd_slice_test
             rvz_test
             ciso_test
             xdvdfs_test

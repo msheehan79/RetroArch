@@ -99,6 +99,7 @@ unsigned *msg_hash_get_uint(enum msg_hash_action type)
 { static unsigned v; (void)type; return &v; }
 
 /* --- font metrics --- */
+unsigned leaderboard_measures;
 unsigned status_measures;
 unsigned superseded_measures;
 size_t last_measured_draw_len;
@@ -109,6 +110,8 @@ int font_driver_get_message_width(void *font_data, const char *msg,
    (void)font_data;
    if (!msg)
       return 0;
+   if (!strcmp(msg, "RA ...") || !strcmp(msg, "! RA !"))
+      leaderboard_measures++;
    if (!strcmp(msg, "Older"))
       superseded_measures++;
    if (msg == paused_label || !strcmp(msg, "Pause"))
@@ -176,6 +179,10 @@ unsigned gfx_display_output_dims(const gfx_display_t *p_disp,
       unsigned video_dims)
 { (void)p_disp; return video_dims; }
 float video_driver_ui_display_aspect(void) { return 0.0f; }
+#ifdef TEST_VOLUME_WIDGET
+void test_volume_quad(int x, int y, unsigned w, unsigned h, const float *color);
+#endif
+
 void gfx_display_draw_quad(gfx_display_t *p_disp, void *data,
       unsigned video_dims,
       int x, int y, unsigned dims,
@@ -187,6 +194,9 @@ void gfx_display_draw_quad(gfx_display_t *p_disp, void *data,
    unsigned h            = VIDEO_SCALE_H(dims);
    unsigned width        = VIDEO_SCALE_W(ref_dims);
    unsigned height       = VIDEO_SCALE_H(ref_dims);
+#ifdef TEST_VOLUME_WIDGET
+   test_volume_quad(x, y, w, h, color);
+#endif
  (void)p_disp; (void)data; (void)video_width; (void)video_height;
   (void)x; (void)y; (void)w; (void)h; (void)width; (void)height;
   (void)color; (void)texture; }
@@ -206,6 +216,7 @@ const char *text_record_text(int i) { return s_rec_text[i]; }
 float text_record_x(int i) { return s_rec_x[i]; }
 float text_record_y(int i) { return s_rec_y[i]; }
 
+uint32_t last_measured_color;
 void gfx_display_draw_text_len(
       const font_data_t *font, const char *text, size_t len,
       float x, float y, unsigned dims,
@@ -215,6 +226,7 @@ void gfx_display_draw_text_len(
 {
    measured_draws++;
    last_measured_draw_len = len;
+   last_measured_color = color;
    if (text == paused_label)
       borrowed_pause_draws++;
    if (len != strlen(text))
@@ -334,13 +346,25 @@ bool gfx_surface_submit_buffer(gfx_surface_t *s,
   return false; }
 void gfx_surface_free(gfx_surface_t *s) { (void)s; }
 
+bool stub_stack_font;
 font_data_t *gfx_display_font_file(gfx_display_t *p_disp, const char *fontpath,
       float font_size, bool is_threaded)
-{ (void)p_disp; (void)fontpath; (void)font_size; (void)is_threaded;
-  return NULL; }
+{
+   static font_data_t font;
+   (void)p_disp; (void)fontpath; (void)is_threaded;
+   if (!stub_stack_font)
+      return NULL;
+   font.metrics.height = font_size;
+   font.metrics.ascender = font_size * 0.8f;
+   font.metrics.descender = -font_size * 0.2f;
+   return &font;
+}
 
 /* --- animation --- */
 bool stub_finish_animation;
+bool stub_reject_animation;
+unsigned stub_animation_attempts;
+gfx_animation_ctx_entry_t stub_stack_move;
 #ifdef TEST_PROGRESS_WIDGET
 gfx_timer_ctx_entry_t *stub_capture_timer;
 gfx_animation_ctx_entry_t *stub_capture_fade;
@@ -354,6 +378,14 @@ bool gfx_animation_push_widget(gfx_animation_ctx_entry_t *entry)
       stub_capture_fade->userdata = entry->userdata;
    }
 #endif
+   stub_animation_attempts++;
+   if (stub_reject_animation)
+      return false;
+   if (stub_stack_font && entry->cb)
+   {
+      stub_stack_move.cb = entry->cb;
+      stub_stack_move.userdata = entry->userdata;
+   }
    if (stub_finish_animation)
       *entry->subject = entry->target_value;
    return true;
@@ -362,7 +394,8 @@ uintptr_t stub_last_killed_animation_tag;
 bool gfx_animation_kill_widget_by_tag(uintptr_t *tag)
 { stub_last_killed_animation_tag = *tag; return true; }
 unsigned stub_timer_starts;
-void gfx_animation_timer_start_widget(float *timer,
+bool stub_reject_timer;
+bool gfx_animation_timer_start_widget(float *timer,
       gfx_timer_ctx_entry_t *timer_entry)
 {
 #ifdef TEST_PROGRESS_WIDGET
@@ -374,6 +407,7 @@ void gfx_animation_timer_start_widget(float *timer,
    stub_timer_starts++;
    if (timer)
       *timer = 0.0f;
+   return !stub_reject_timer;
 }
 void gfx_animation_widgets_own(bool worker) { (void)worker; }
 void gfx_animation_update_widgets(retro_time_t current_time,
@@ -409,7 +443,38 @@ void video_coord_array_free(video_coord_array_t *ca) { (void)ca; }
 /* --- the individual widgets --- */
 #define STUB_WIDGET(name) const gfx_widget_t name = { 0 }
 
+#ifndef TEST_SCREENSHOT_WIDGET
 STUB_WIDGET(gfx_widget_screenshot);
+#else
+unsigned stub_shot_submits, stub_shot_tickers;
+gfx_surface_t *stub_shot_next;
+static gfx_surface_t shot_surfaces[2];
+gfx_surface_t *gfx_surface_new_still(enum texture_filter_type filter)
+{
+   (void)filter;
+   stub_shot_next = &shot_surfaces[stub_shot_submits % 2];
+   memset(stub_shot_next, 0, sizeof(*stub_shot_next));
+   return stub_shot_next;
+}
+bool gfx_surface_submit_path_capped(gfx_surface_t *s, const char *path,
+      bool rgba, unsigned cap)
+{
+   (void)rgba; (void)cap;
+   stub_shot_submits++;
+   s->decoding = !strcmp(path, "delayed");
+   return true;
+}
+enum texture_filter_type gfx_display_texture_filter_latched(void)
+{ return gfx_display_texture_filter(); }
+gfx_animation_t *anim_widgets_get_ptr(void)
+{ static gfx_animation_t anim; return &anim; }
+bool gfx_animation_ticker_widget(gfx_animation_ctx_ticker_t *ticker)
+{
+   stub_shot_tickers++;
+   strlcpy(ticker->s, ticker->str, ticker->s_len);
+   return true;
+}
+#endif
 #ifndef TEST_VOLUME_WIDGET
 STUB_WIDGET(gfx_widget_volume);
 #endif
@@ -424,8 +489,26 @@ STUB_WIDGET(gfx_widget_progress_message);
 #endif
 STUB_WIDGET(gfx_widget_load_content_animation);
 STUB_WIDGET(gfx_widget_camera_pip);
+#ifdef TEST_ACHIEVEMENT_WIDGET
+gfx_surface_t *rcheevos_get_badge_texture(const char *badge, bool locked, bool download)
+{
+   (void)badge; (void)locked; (void)download;
+   return NULL;
+}
+#else
 STUB_WIDGET(gfx_widget_achievement_popup);
+#endif
+#ifdef TEST_ACHIEVEMENT_WIDGET
+bool stub_badge_pending;
+gfx_surface_t *rcheevos_get_badge_texture_ex(const char *badge, bool locked,
+      bool download, bool *pending)
+{
+   *pending = stub_badge_pending;
+   return rcheevos_get_badge_texture(badge, locked, download);
+}
+#else
 STUB_WIDGET(gfx_widget_leaderboard_display);
+#endif
 STUB_WIDGET(gfx_widget_netplay_chat);
 STUB_WIDGET(gfx_widget_netplay_ping);
 

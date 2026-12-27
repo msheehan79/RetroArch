@@ -280,6 +280,12 @@ typedef struct d3d10_chain
    unsigned             sensor_readers;
 } d3d10_chain_t;
 
+struct d3d10_effect
+{
+   d3d10_shader_t shader;
+   unsigned flags;
+};
+
 typedef struct
 {
    unsigned              cur_mon_id;
@@ -341,11 +347,7 @@ typedef struct
     * alive for as long as queued work uses it. */
    /* The menu effects tried so far, one bit each */
    /* The menu effects, made when installed */
-   struct d3d10_effect
-   {
-      d3d10_shader_t shader;
-      unsigned flags;
-   } effects[16];
+   struct d3d10_effect effects[16];
    unsigned              effect_count;
    d3d10_shader_t        mesh_shader;
    d3d10_shader_t        music_shader;
@@ -2750,6 +2752,16 @@ static void d3d10_overlay_tex_geom(void* data,
    sprite->coords.h = h;
 }
 
+static void d3d10_overlay_set_tint(void* data, unsigned index, uint32_t rgb)
+{
+   d3d10_sprite_t* sprite = d3d10_overlay_sprite((d3d10_video_t*)data, index);
+   if (!sprite)
+      return;
+   sprite->colors[0] = DXGI_COLOR_RGBA(rgb >> 16, (rgb >> 8) & 255, rgb & 255,
+         sprite->colors[0] >> 24);
+   sprite->colors[1] = sprite->colors[2] = sprite->colors[3] = sprite->colors[0];
+}
+
 static void d3d10_overlay_set_alpha(void* data, unsigned index, float mod)
 {
    d3d10_sprite_t* sprite = d3d10_overlay_sprite((d3d10_video_t*)data, index);
@@ -2757,7 +2769,7 @@ static void d3d10_overlay_set_alpha(void* data, unsigned index, float mod)
    if (!sprite)
       return;
 
-   sprite->colors[0] = DXGI_COLOR_RGBA(0xFF, 0xFF, 0xFF, VIDEO_ALPHA_BYTE(mod));
+   sprite->colors[0] = (sprite->colors[0] & 0xffffffu) | ((uint32_t)VIDEO_ALPHA_BYTE(mod) << 24);
    sprite->colors[1] = sprite->colors[0];
    sprite->colors[2] = sprite->colors[0];
    sprite->colors[3] = sprite->colors[0];
@@ -2923,6 +2935,7 @@ static void d3d10_get_overlay_interface(void* data, const video_overlay_interfac
       d3d10_overlay_enable,      d3d10_overlay_load,        d3d10_overlay_load_textures,
       d3d10_overlay_tex_geom,
       d3d10_overlay_vertex_geom, d3d10_overlay_full_screen, d3d10_overlay_set_alpha,
+      NULL, NULL, d3d10_overlay_set_tint,
    };
 
    *iface = &overlay_interface;
@@ -3096,6 +3109,7 @@ static void d3d10_chain_free(d3d10_chain_t *c, bool shared)
    c->shader_preset = NULL;
 }
 
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
 /* Own chain @c let go by a holder: freed with the last, then a clone's
  * template let go too */
 static void d3d10_own_unref(d3d10_chain_t *c)
@@ -3112,7 +3126,6 @@ static void d3d10_own_unref(d3d10_chain_t *c)
    d3d10_own_unref(tpl);
 }
 
-#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
 /* A template for lent preset @preset's passes, which only reads it,
  * held once */
 static d3d10_chain_t *d3d10_own_template(const struct video_shader *preset)
@@ -3299,6 +3312,7 @@ static bool d3d10_shader_load_begin(void *data,
 #endif
 }
 
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
 static void d3d10_deferred_state_free(
       d3d10_deferred_state_t *ds,
       unsigned passes_built)
@@ -3344,7 +3358,6 @@ static void d3d10_deferred_state_free(
    free(ds);
 }
 
-#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
 /* The built passes of @ds into @c */
 static void d3d10_deferred_install(d3d10_deferred_state_t *ds,
       d3d10_chain_t *c, unsigned passes)
@@ -7276,7 +7289,7 @@ static bool d3d10_load_menu_masks(void *data, const struct texture_image *images
 {
    d3d10_video_t *video = (d3d10_video_t*)data;
    D3D10_TEXTURE2D_DESC desc = {0};
-   D3D10_SHADER_RESOURCE_VIEW_DESC view = {0};
+   D3D10_SHADER_RESOURCE_VIEW_DESC view = { DXGI_FORMAT_UNKNOWN };
    D3D10Texture2D array = NULL;
    D3D10ShaderResourceView all = NULL;
    UINT support = 0;

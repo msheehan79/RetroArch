@@ -197,6 +197,23 @@ struct gl3_window
 #include "../common/media_history.h"
 #include "../common/gl_media_pool.h"
 
+#if defined(HAVE_SHADERPIPELINE) && defined(HAVE_GLSL)
+struct gl3_glsl_effect
+{
+   gl_glsl_effect_t glsl;
+   unsigned flags;
+};
+#endif
+
+#ifdef HAVE_SHADERPIPELINE
+struct gl3_effect
+{
+   GLuint prog;
+   struct gl3_buffer_locations loc;
+   unsigned flags;
+};
+#endif
+
 typedef struct gl3
 {
    gl_media_pool_t *media_pool;
@@ -430,12 +447,7 @@ typedef struct gl3
        * cross-compiled when installed */
       GLuint ribbon_ubo;
       float effect_params[4];
-      struct gl3_effect
-      {
-         GLuint prog;
-         struct gl3_buffer_locations loc;
-         unsigned flags;
-      } effects[16];
+      struct gl3_effect effects[16];
       unsigned effect_count;
 #endif /* HAVE_SHADERPIPELINE */
       struct gl3_buffer_locations alpha_blend_loc;
@@ -554,11 +566,7 @@ typedef struct gl3
    /* The menu effects made from their GLSL, in the dialect of the
     * context, where they cannot be cross-compiled from SPIR-V: without
     * slang, or when that fails */
-   struct gl3_glsl_effect
-   {
-      gl_glsl_effect_t glsl;
-      unsigned flags;
-   } glsl_effects[16];
+   struct gl3_glsl_effect glsl_effects[16];
    unsigned glsl_effect_count;
 #endif
    GLuint hw_render_texture;
@@ -3002,7 +3010,8 @@ static void gl3_destroy_resources(gl3_t *gl)
       gl->scrgb.ui_tex = 0;
    }
 #ifdef HAVE_SHADERPIPELINE
-   glDeleteBuffers(1, &gl->pipelines.ribbon_ubo);
+   if (gl->pipelines.ribbon_ubo)
+      glDeleteBuffers(1, &gl->pipelines.ribbon_ubo);
    gl->pipelines.ribbon_ubo = 0;
    {
       unsigned e;
@@ -3215,6 +3224,12 @@ static const gfx_ctx_driver_t *gl3_get_context(gl3_t *gl)
          (gl->flags & GL3_FLAG_USE_SHARED_CONTEXT) ? true : false,
          &ctx_data);
 
+   if (!gfx_ctx)
+   {
+      gl->flags &= ~GL3_FLAG_USE_SHARED_CONTEXT;
+      return NULL;
+   }
+
    if (ctx_data)
       gl->ctx_data = ctx_data;
 
@@ -3222,8 +3237,7 @@ static const gfx_ctx_driver_t *gl3_get_context(gl3_t *gl)
     * no shared context asked of it: a hardware core is handed this
     * one - by the ring between the threads under the wrapper, as the
     * driver's own unthreaded. */
-   if (     gfx_ctx
-         && (gl->flags & GL3_FLAG_USE_SHARED_CONTEXT)
+   if (     (gl->flags & GL3_FLAG_USE_SHARED_CONTEXT)
          && gfx_ctx->get_flags
          && BIT32_GET(gfx_ctx->get_flags(ctx_data), GFX_CTX_FLAGS_NO_SHARED_CONTEXT))
    {
@@ -4523,7 +4537,12 @@ static void *gl3_init(const video_info_t *video)
    if (     !gl->ctx_driver->set_video_mode
          || !gl->ctx_driver->set_video_mode(gl->ctx_data, win_dims,
             (video->fullscreen || force_fullscreen)))
+   {
+      /* A context driver that failed has let its contexts go, and the
+       * clean-up must not ask it for the core's */
+      gl->flags &= ~GL3_FLAG_USE_SHARED_CONTEXT;
       goto error;
+   }
 
    /* A context driver that makes its contexts with the window says
     * only now that it could not share */
@@ -4938,6 +4957,22 @@ static void gl3_overlay_full_screen(void *data, bool enable)
    }
 }
 
+static void gl3_overlay_set_tint(void *data, unsigned image, uint32_t rgb)
+{
+   gl3_t *gl = (gl3_t*)data;
+   unsigned i;
+   uint16_t *color;
+   if (!gl || !gl->overlay_color_coord || image >= gl->overlays)
+      return;
+   color = &gl->overlay_color_coord[image * 16];
+   for (i = 0; i < 16; i += 4)
+   {
+      color[i]     = (rgb >> 16) * 257u;
+      color[i + 1] = ((rgb >> 8) & 255) * 257u;
+      color[i + 2] = (rgb & 255) * 257u;
+   }
+}
+
 static void gl3_overlay_set_alpha(void *data, unsigned image, float mod)
 {
    uint16_t *color = NULL;
@@ -4967,6 +5002,7 @@ static const video_overlay_interface_t gl3_overlay_interface = {
    gl3_overlay_set_alpha,
    NULL,
    gl3_overlay_vertex_rotate,
+   gl3_overlay_set_tint,
 };
 
 static void gl3_get_overlay_interface(void *data,
@@ -6485,8 +6521,8 @@ static bool gl3_window_ready(const gl3_t *gl,
  * want them */
 static void gl3_windows_take(gl3_t *gl)
 {
-   static const video_views_layout_t no_layout;
-   static const video_views_map_t no_map;
+   static const video_views_layout_t no_layout = {0};
+   static const video_views_map_t no_map = {0};
    unsigned w;
    const gfx_ctx_window_driver_t *ctx = gl->ctx_driver
       ? gl->ctx_driver->windows : NULL;

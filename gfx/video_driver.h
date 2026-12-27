@@ -482,6 +482,11 @@ typedef struct video_info
    bool force_aspect;
 
    bool font_enable;
+
+   /* A driver whose shader_loads_away is set starts with its stock
+    * picture: the frontend loads the preset beside the frames, so
+    * neither init() nor a frame waits on it. */
+   bool shader_later;
 } video_info_t;
 
 /* What the menu drivers read from the settings while they draw. The
@@ -711,6 +716,7 @@ typedef struct video_frame_info
 #ifdef WIIU
    bool video_wiiu_prefer_drc;
 #endif
+   uint8_t remote_pad_bar;
    bool widgets_active;
    /* The widgets are off and their pass draws only the camera's
     * picture-in-picture (widgets_active is set for it) */
@@ -746,6 +752,23 @@ typedef struct video_frame_info
    bool font_enable;
    bool hdr_support;
    bool menu_linear_filter;
+   bool widget_volume_preview;
+   bool widget_volume_placing;
+   bool widget_load_placing;
+   uint8_t widget_load_position;
+   bool widget_notification_placing;
+   uint8_t widget_notification_position;
+   bool widget_core_message_placing;
+   uint8_t widget_core_message_position;
+   uint8_t widget_volume_position;
+   uint8_t widget_volume_height;
+   uint8_t widget_volume_rounding;
+   uint8_t widget_preview_sample;
+   uint32_t widget_load_title_color;
+   uint32_t widget_load_system_color;
+   uint32_t widget_notification_color;
+   uint32_t widget_core_message_color;
+   uint32_t widget_volume_color;
    /* Read by gfx_widgets_worker_step(), which the threaded wrapper runs
     * on the video thread. The two paths point at the settings for a
     * caller on the main thread, and at the frame's own copies for one
@@ -1258,6 +1281,7 @@ typedef struct video_readback
    bool holds_driver;
 } video_readback_t;
 
+struct record_video_data;
 struct record_video_lease;
 typedef struct video_poke_interface
 {
@@ -1632,12 +1656,15 @@ typedef struct video_poke_interface
    bool (*load_menu_masks)(void *data, const struct texture_image *images,
          unsigned count, enum texture_filter_type filter, uintptr_t *ids);
 
-   /* Optional threaded recording. False requests record_read. True
-    * with NULL pixels means nothing ready. Otherwise lend packed
-    * top-down BGRX with 64 bytes of padding after the frame. The
-    * owner and release callback must outlive the driver. */
-   bool (*record_acquire)(void *data, unsigned dims,
-         const uint8_t **pixels, struct record_video_lease *lease);
+   /* Optional. The frame to record next where it lies: the newest on the
+    * wrapper's thread, with @in_turn each once and in order, as
+    * read_viewport has them without the wrapper. False requests
+    * record_read, or read_viewport. True
+    * with NULL data means nothing ready. Otherwise lend the frame, 32
+    * bits a pixel, by its data, pitch and rgba, with 64 bytes readable
+    * after it. The owner and release callback must outlive the driver. */
+   bool (*record_acquire)(void *data, unsigned dims, bool in_turn,
+         struct record_video_data *vid, struct record_video_lease *lease);
 } video_poke_interface_t;
 
 /* dims is the frame's size, VIDEO_SCALE_PACK'd; msg is for showing a
@@ -1845,6 +1872,9 @@ typedef struct video_driver
     * Zero requires packing; otherwise this is the required power-of-two
     * byte alignment of the source address and pitch. */
    unsigned char unpadded_tail_alignment;
+   /* shader_load_step() leaves a preset's compiling to other threads,
+    * and init() leaves the preset to it when the info says so */
+   bool shader_loads_away;
 } video_driver_t;
 
 #ifdef HAVE_OPENXR
@@ -2800,9 +2830,10 @@ void video_driver_cached_frame(void);
  * out-parameters are populated; false if no frame is cached yet
  * (post-init / post-content-unload / after a driver reinit
  * invalidation).  has_cpu_pixels is set to false for HW-render
- * frames (no CPU-side pixel buffer; use cached_frame_replay
- * if you need them on the display) and true for SW-rendered
- * frames where cached_frame_read would yield pixels.
+ * frames, and for a software frame whose memory the driver lent the
+ * core and has taken back (no CPU-side pixel buffer; read_viewport
+ * has the picture, cached_frame_replay shows it again), and true
+ * where cached_frame_read would yield pixels.
  *
  * Safe to call from any thread.
  */

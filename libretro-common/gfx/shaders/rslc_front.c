@@ -1879,6 +1879,7 @@ struct rslc_quals
    uint32_t cs_local_id[3];   /* local_size_*_id plus one; 0 when unsaid */
    uint32_t spec_id;          /* constant_id plus one; 0 when unsaid */
    bool     early_fragment_tests;
+   uint8_t  depth_mode;       /* RSLC_DEPTH_* */
    uint8_t  gs_prim;          /* RSLC_GS_* named in the layout */
    uint32_t index;
    uint32_t input_att;        /* input_attachment_index; RSLC_UNSET if absent */
@@ -2136,7 +2137,7 @@ static const struct rslc_type *rslc_ty_mat(struct rslc_parser *p, unsigned cols,
 static const struct rslc_type *rslc_ty_scalar_of(struct rslc_parser *p,
       const struct rslc_type *t)
 {
-   return rslc_type_basic(p->c, RSLC_TY_SCALAR, t->base, 1, 1);
+   return rslc_type_basic(p->c, RSLC_TY_SCALAR, (enum rslc_base)t->base, 1, 1);
 }
 
 /* Implicit conversion rank: int -> uint -> float.  Returns true when
@@ -2887,7 +2888,7 @@ static bool rslc_p_eval_builtin(struct rslc_parser *p, const struct rslc_node *n
          for (i = 0; i < nc; i++)
          {
             double dd;
-            out->v[i] = rslc_fold_scalar(a[0].type->base, op, a[0].v[i], a[1].v[i],
+            out->v[i] = rslc_fold_scalar((enum rslc_base)a[0].type->base, op, a[0].v[i], a[1].v[i],
                   a[0].d[i], a[1].d[i], &dd, &ok);
          }
          return ok;
@@ -3036,7 +3037,7 @@ static bool rslc_p_eval(struct rslc_parser *p, uint32_t e, struct rslc_cval *out
          nc = na > nb ? na : nb;
          out->type = n->type;
          for (i = 0; i < nc; i++)
-            out->v[i] = rslc_fold_scalar(a.type->base, n->aux,
+            out->v[i] = rslc_fold_scalar((enum rslc_base)a.type->base, n->aux,
                   a.v[na == 1 ? 0 : i], b.v[nb == 1 ? 0 : i],
                   a.d[na == 1 ? 0 : i], b.d[nb == 1 ? 0 : i], &out->d[i], &ok);
          return ok;
@@ -4424,7 +4425,7 @@ static uint32_t rslc_p_postfix_ops(struct rslc_parser *p, uint32_t e)
                }
                aux = (uint16_t)(aux | (k << (2 + 2 * i)));
             }
-            e = rslc_p_mk(p, RSLC_OP_SWIZZLE, rslc_ty_vecn(p, bt->base, cnt), e, 0, 0, aux,
+            e = rslc_p_mk(p, RSLC_OP_SWIZZLE, rslc_ty_vecn(p, (enum rslc_base)bt->base, cnt), e, 0, 0, aux,
                   line, n->prec);
             continue;
          }
@@ -4587,8 +4588,8 @@ static const struct rslc_type *rslc_p_binary_type(struct rslc_parser *p, uint16_
          ? RSLC_BASE_DOUBLE
          : (ta->base == RSLC_BASE_FLOAT || tb->base == RSLC_BASE_FLOAT)
          ? RSLC_BASE_FLOAT : RSLC_BASE_UINT;
-      ca = rslc_type_basic(p->c, ta->kind, base, ta->rows, ta->cols);
-      cb = rslc_type_basic(p->c, tb->kind, base, tb->rows, tb->cols);
+      ca = rslc_type_basic(p->c, (enum rslc_tkind)ta->kind, base, ta->rows, ta->cols);
+      cb = rslc_type_basic(p->c, (enum rslc_tkind)tb->kind, base, tb->rows, tb->cols);
       if (!rslc_ty_converts(ta, ca) || !rslc_ty_converts(tb, cb))
       {
          rslc_err(p->c, "operand types do not convert", NULL, line);
@@ -4894,6 +4895,10 @@ static bool rslc_p_layout(struct rslc_parser *p, struct rslc_quals *q)
       else if (len == 5 && !memcmp(s, "index", 5))    slot = &q->index;
       else if (len == 20 && !memcmp(s, "early_fragment_tests", 20))
          q->early_fragment_tests = true;
+      else if (len == 13 && !memcmp(s, "depth_greater", 13))
+         q->depth_mode = RSLC_DEPTH_GREATER;
+      else if (len == 10 && !memcmp(s, "depth_less", 10))
+         q->depth_mode = RSLC_DEPTH_LESS;
       else if (len == 6 && !memcmp(s, "points", 6))   q->gs_prim = RSLC_GS_POINTS;
       else if (len == 5 && !memcmp(s, "lines", 5))    q->gs_prim = RSLC_GS_LINES;
       else if (len == 15 && !memcmp(s, "lines_adjacency", 15))
@@ -6706,6 +6711,22 @@ static uint32_t rslc_p_declaration(struct rslc_parser *p, bool global)
       if (!strcmp(bname->str, "gl_PerVertex"))
          return rslc_p_pervertex_redecl(p) ? 1 : 0;
       return rslc_p_ioblock_decl(p, &q, bname, line) ? 1 : 0;
+   }
+   /* layout(depth_less) out float gl_FragDepth;  Nothing but that promise is
+    * declared: the variable is there already. */
+   if (q.depth_mode)
+   {
+      struct rslc_sym *type, *name;
+      if (!global || !q.is_out || p->c->stage != RSLC_STAGE_FRAGMENT)
+         return rslc_p_fail(p, "depth_less and depth_greater belong on 'out float gl_FragDepth'", NULL) ? 1 : 0;
+      type = rslc_tok_sym(p->c, P_TOK(p));
+      name = rslc_tok_sym(p->c, P_PEEK(p, 1));
+      if (!type || !name || strcmp(type->str, "float") || strcmp(name->str, "gl_FragDepth"))
+         return rslc_p_fail(p, "depth_less and depth_greater belong on 'out float gl_FragDepth'", NULL) ? 1 : 0;
+      p->c->prog.depth_mode = q.depth_mode;
+      rslc_p_next(p);
+      rslc_p_next(p);
+      return rslc_p_expect(p, RSLC_P_SEMI, "';'") ? 1 : 0;
    }
    /* layout(early_fragment_tests) in;  layout(local_size_x = 8) in;
     * layout(triangles) in;  layout(triangle_strip, max_vertices = 4) out; */

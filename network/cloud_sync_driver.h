@@ -110,6 +110,11 @@ typedef struct cloud_sync_driver
 /* The driver leaves cloud_sync_version_t::md5 on a read and an update, and
  * is handed the version for that and for @have alone when it keeps none. */
 #define CLOUD_SYNC_DRIVER_FLG_HASHES   (1 << 2)
+/* The driver tells of a server gone silent, and calls back on the thread
+ * that called it: cloud_sync_silent(). Its calls may be made again, and
+ * one to begin that has to ask the user something says that the server was
+ * heard before it does: then it is not, and may call back on another. */
+#define CLOUD_SYNC_DRIVER_FLG_TELLS    (1 << 3)
 
 /* Whether @name is one a driver gives the copy it keeps of a file,
  * beside it: <name>-<yymmdd-hhmmss>, or that and -2 to
@@ -173,9 +178,29 @@ typedef struct
 
 cloud_sync_driver_state_t *cloud_sync_state_get_ptr(void);
 
-/* For a driver that doesn't block: a call of its own failed for having
- * waited all there is to wait (http_transfer_data_t::silent). */
+/* For a driver that tells (CLOUD_SYNC_DRIVER_FLG_TELLS), before it calls
+ * back: a call failed for having waited all there is to wait
+ * (http_transfer_data_t::silent), or it failed by the server's word. */
 void cloud_sync_silent(void);
+void cloud_sync_heard(void);
+
+/* For a driver that blocks, in between two tries of its own: waits @ms.
+ * False when RetroArch is closing, and nobody waits for the call. */
+bool cloud_sync_wait(unsigned ms);
+
+/* What there is to tell the user about the server */
+enum cloud_sync_server
+{
+   CLOUD_SYNC_SERVER_OK = 0,
+   CLOUD_SYNC_SERVER_WAITS,   /* it is gone, and the sync waits for it */
+   CLOUD_SYNC_SERVER_LOST     /* it did not come back, or never was there */
+};
+
+/* As it is, or was as the last sync ended. */
+enum cloud_sync_server cloud_sync_server_status(void);
+
+/* For a driver that blocks; for others it follows from what they tell. */
+void cloud_sync_server_is(enum cloud_sync_server status);
 
 extern cloud_sync_driver_t cloud_sync_webdav;
 #ifdef HAVE_SSL

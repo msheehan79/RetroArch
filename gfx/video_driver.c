@@ -824,7 +824,8 @@ video_driver_t video_null = {
    false, /* max_geometry_in_place */
    false, /* views_images */
    0, /* screen_presets */
-   1  /* unpadded_tail_alignment: frame() consumes metadata only */
+   1, /* unpadded_tail_alignment: frame() consumes metadata only */
+   false /* shader_loads_away */
 };
 
 /* GL Core needs a shader even for the stock pass. Keep the driver
@@ -4332,6 +4333,7 @@ static void recording_dump_frame(
    ffemu_data.dims     = dims;
    ffemu_data.pitch    = (int)pitch;
    ffemu_data.is_dupe  = false;
+   ffemu_data.rgba    = false;
 
    if (video_st->record_gpu_size)
    {
@@ -4344,8 +4346,7 @@ static void recording_dump_frame(
       if (video_st->thread_wrapper_active)
          taken = video_thread_record_take(video_st->data,
                record_st->gpu_dims, record_st->gpu_bgrx,
-               record_st->driver->push_video_lend != NULL, &gpu_frame,
-               &bottom_up);
+               record_st->driver->push_video_lend != NULL, &ffemu_data);
       if (taken == -1)
          return;
       if (!taken)
@@ -4397,6 +4398,31 @@ static void recording_dump_frame(
           * it might take 3-4 times before this returns true. */
          performance_counter_init(record_perf_readback, "record_readback");
          performance_counter_start_plus(perf, record_perf_readback);
+         /* Read by the encoder where the driver has it */
+         if (     !read_to && record_st->gpu_bgrx
+               && record_st->driver->push_video_lend
+#ifdef HAVE_THREADS
+               && !video_st->thread_wrapper_active
+#endif
+               && video_st->poke && video_st->poke->record_acquire)
+         {
+            struct record_video_lease lease;
+            if (video_st->poke->record_acquire(video_st->data, vp.dims, true,
+                     &ffemu_data, &lease))
+            {
+               performance_counter_stop_plus(perf, record_perf_readback);
+               if (!ffemu_data.data)
+                  return;
+               ffemu_data.dims = vp.dims;
+               if (!record_st->driver->push_video_lend(record_st->data,
+                        &ffemu_data, &lease))
+               {
+                  record_st->driver->push_video(record_st->data, &ffemu_data);
+                  lease.done(lease.owner, lease.slot);
+               }
+               return;
+            }
+         }
          if (!read_to && record_st->gpu_bgrx && vid->read_viewport_bgrx
                && record_st->driver->push_video_readback
                && record_st->driver->push_video_readback(record_st->data,
@@ -4439,18 +4465,18 @@ static void recording_dump_frame(
          if (!ok)
             return;
 
+         ffemu_data.dims   = record_st->gpu_dims;
+         ffemu_data.pitch  = (int)(VIDEO_SCALE_W(ffemu_data.dims)
+               * (record_st->gpu_bgrx ? 4 : 3));
+         ffemu_data.data   = gpu_frame;
+         if (bottom_up)
+         {
+            ffemu_data.data  = gpu_frame
+               + (VIDEO_SCALE_H(ffemu_data.dims) - 1) * ffemu_data.pitch;
+            ffemu_data.pitch = -ffemu_data.pitch;
+         }
       }
 
-      ffemu_data.dims   = record_st->gpu_dims;
-      ffemu_data.pitch  = (int)(VIDEO_SCALE_W(ffemu_data.dims)
-            * (record_st->gpu_bgrx ? 4 : 3));
-      ffemu_data.data   = gpu_frame;
-      if (bottom_up)
-      {
-         ffemu_data.data  = gpu_frame
-            + (VIDEO_SCALE_H(ffemu_data.dims) - 1) * ffemu_data.pitch;
-         ffemu_data.pitch = -ffemu_data.pitch;
-      }
 #ifdef HAVE_THREADS
       if (taken == 1 && record_st->driver->push_video_lend)
       {
@@ -7719,7 +7745,7 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
       uint32_t flags, bool redraw, const video_views_map_t *core,
       retro_time_t now, const video_views_redraw_t *rd)
 {
-   static const video_windows_route_t route_none;
+   static const video_windows_route_t route_none = {0};
    const video_windows_route_t *route;
    unsigned i;
    unsigned forced            = video_st->windows_forced_attached
@@ -8143,7 +8169,7 @@ static VIDEO_NOINLINE const video_views_redraw_t *video_driver_views_redraw(
 static const video_views_redraw_t *video_driver_worker_views(
       video_driver_state_t *video_st, unsigned *dims)
 {
-   static const video_views_redraw_t empty;
+   static const video_views_redraw_t empty = {0};
    const video_views_redraw_t *rd = video_thread_retained_views(dims);
    if (rd)
       return rd;
@@ -10881,13 +10907,15 @@ bool video_driver_cached_frame_info(
    unsigned    d;
    size_t      p;
 
+   /* A driver that took back the memory it lent the core leaves the
+    * size with no pixels: still a frame, which it alone has */
    if (     frame_cache_snapshot(&data, &d, &p, NULL)
-         && data)
+         && (data || (VIDEO_SCALE_W(d) && VIDEO_SCALE_H(d))))
    {
       if (dims)           *dims           = d;
       if (pitch)          *pitch          = p;
       if (has_cpu_pixels) *has_cpu_pixels =
-         (data != RETRO_HW_FRAME_BUFFER_VALID);
+         (data && data != RETRO_HW_FRAME_BUFFER_VALID);
       return true;
    }
 
@@ -11480,6 +11508,11 @@ static void video_driver_build_info_base(video_frame_info_t *video_info)
    video_info->widgets_active              = false;
 #endif
    /* Answered at the frame call, by whichever thread draws it */
+   video_info->remote_pad_bar = 0;
+#if defined(HAVE_REMOTE_RETROPAD) && defined(HAVE_GFX_WIDGETS) && defined(HAVE_OVERLAY)
+   if (input_remote_pad_active() && p_dispwidget->active)
+      video_info->remote_pad_bar = input_remote_pad_bar();
+#endif
    video_info->widgets_visible             = false;
    video_info->frame_not_consumed          = false;
 #ifdef HAVE_MENU
@@ -11651,6 +11684,8 @@ static void video_driver_build_info_base(video_frame_info_t *video_info)
 
 #ifdef HAVE_MENU
    video_info->menu_st_flags               = menu_st->flags;
+   if (input_remote_pad_active())
+      video_info->menu_st_flags &= ~MENU_ST_FLAG_ALIVE;
    video_info->overlay_behind_menu         = settings->bools.input_overlay_behind_menu;
    video_info->libretro_running            = (runloop_st->current_core.flags & RETRO_CORE_FLAG_GAME_LOADED) ? true : false;
    if (menu_st->flags & MENU_ST_FLAG_ALIVE)
@@ -11832,6 +11867,41 @@ static void video_driver_build_info_base(video_frame_info_t *video_info)
    video_info->input_poll_time               = input_driver_get_poll_time();
    video_info->disp_userdata                 = disp_get_ptr();
    video_info->widget_display_aspect         = video_driver_ui_display_aspect();
+#ifdef HAVE_GFX_WIDGETS
+   video_info->widget_volume_preview = false;
+   video_info->widget_volume_placing = false;
+   video_info->widget_load_placing = false;
+   video_info->widget_notification_placing = false;
+   video_info->widget_core_message_placing = false;
+   if (video_info->widgets_active)
+   {
+      unsigned anchor = settings->uints.widget_core_message_position;
+      unsigned stack_pos = settings->uints.widget_notification_position;
+      unsigned load_pos = settings->uints.widget_load_position;
+      video_info->widget_load_position = (uint8_t)(load_pos >= 1 && load_pos <= 3 ? load_pos : 2);
+      video_info->widget_notification_position = (uint8_t)(stack_pos >= 6 && stack_pos <= 8
+            ? stack_pos : RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_LEFT);
+      video_info->widget_load_title_color = settings->uints.widget_load_title_color & 0xffffff;
+      video_info->widget_load_system_color = settings->uints.widget_load_system_color & 0xffffff;
+      video_info->widget_notification_color = settings->uints.widget_notification_color & 0xffffff;
+      video_info->widget_core_message_color = settings->uints.widget_core_message_color & 0xffffff;
+      video_info->widget_core_message_position = (uint8_t)(anchor >= 1 && anchor <= 8
+            ? anchor : RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_LEFT);
+      video_info->widget_volume_position        = settings->uints.widget_volume_position
+            <= RETRO_VIDEO_SCREEN_ANCHOR_BOTTOM_RIGHT
+            ? (uint8_t)settings->uints.widget_volume_position : 0;
+      video_info->widget_volume_height         = (uint8_t)MAX(50u, MIN(settings->uints.widget_volume_height, 150u));
+      video_info->widget_volume_rounding       = (uint8_t)MIN(settings->uints.widget_volume_rounding, 100u);
+      video_info->widget_volume_color          = ((settings->uints.widget_volume_red & 255) << 16)
+            | ((settings->uints.widget_volume_green & 255) << 8)
+            | (settings->uints.widget_volume_blue & 255);
+#ifdef HAVE_MENU
+      if (menu_st->flags & MENU_ST_FLAG_ALIVE)
+         video_info->widget_volume_preview =
+               menu_volume_preview(video_info);
+#endif
+   }
+#endif
 #if defined(HAVE_GFX_WIDGETS) && defined(HAVE_THREADS)
    /* The worker lays the widgets out at this, with the dims and the
     * fullscreen state the main thread would have */
@@ -12861,6 +12931,7 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
 {
    video_info_t video;
    bool defer_unthreaded_init = false;
+   bool shader_loads_away     = false;
    unsigned scale, width, height;
 #ifdef HAVE_VIDEO_FILTER
    bool frame_rgb32;
@@ -13069,6 +13140,13 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
    video.source_fp16                 =
          (video_driver_pix_fmt == RETRO_PIXEL_FORMAT_SCRGB_RGBA16F);
    video.parent                      = 0;
+#ifdef HAVE_SLANG
+   /* With no task thread the frames would do the compiling. */
+   video.shader_later                = task_queue_is_threaded()
+         && settings->bools.video_shader_deferred_loading;
+#else
+   video.shader_later                = false;
+#endif
 
    if (video.fullscreen)
       video_driver_modify_disp_flags(VIDEO_FLAG_STARTED_FULLSCREEN, 0);
@@ -13226,6 +13304,7 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
 #endif
       video_st->max_geometry_capacity = 0;
       video_st->max_geometry_format = video_st->pix_fmt;
+      shader_loads_away             = driver->shader_loads_away;
       video_st->views_images        = driver->views_images;
       video_st->screen_presets      = driver->screen_presets;
       video_driver_views_refresh_hdr(video_st, settings);
@@ -13284,13 +13363,19 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
     * shaders during init and we must not reload them here
     * (which would tear down and rebuild the filter chain). */
    if (     video_st->current_video->set_shader
-         && !video_st->current_video_context.get_flags)
+         && (  !video_st->current_video_context.get_flags
+            || (video.shader_later && shader_loads_away)))
    {
       const char *shader_preset   = video_shader_get_current_shader_preset();
       if (shader_preset && *shader_preset)
       {
          enum rarch_shader_type type = video_shader_parse_type(shader_preset);
-         video_st->current_video->set_shader(
+         if (     video.shader_later && shader_loads_away
+               && type == RARCH_SHADER_SLANG)
+            video_shader_apply_shader(settings, type, shader_preset, false);
+         /* a driver with a context tried any other in its init() */
+         else if (!video_st->current_video_context.get_flags)
+            video_st->current_video->set_shader(
                video_st->data, type, shader_preset);
       }
    }

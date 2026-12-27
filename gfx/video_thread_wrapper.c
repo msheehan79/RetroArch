@@ -680,7 +680,8 @@ static bool video_thread_spare_take(thread_video_t *thr, int take)
 
 /* Main thread: slot @s's buffer, moved as the spare is; false when it
  * is read by a frame in flight and there is none to move to */
-static bool video_thread_slot_writable(thread_video_t *thr, unsigned s, int take)
+static VIDEO_NOINLINE bool video_thread_slot_writable(thread_video_t *thr,
+      unsigned s, int take)
 {
    int i = video_thread_mem_writable_for(thr, thr->frame.slot[s].mem, take);
    if (i < 0)
@@ -1815,6 +1816,14 @@ static bool video_thread_handle_packet(
          video_thread_reply(thr, pkt);
          break;
 
+      case CMD_OVERLAY_TINT:
+         if (thr->driver_data && thr->overlay && thr->overlay->set_tint
+               && pkt->data.tint.index < thr->overlay_count)
+            thr->overlay->set_tint(thr->driver_data, pkt->data.tint.index,
+                  pkt->data.tint.rgb);
+         video_thread_reply(thr, pkt);
+         break;
+
       case CMD_OVERLAY_VERTEX_GEOM:
          if (     thr->driver_data && thr->overlay
                && thr->overlay->vertex_geom
@@ -2835,9 +2844,10 @@ typedef struct video_thread_rec
    /* The wrapper's slot travels with the recorder lease. Only the
     * worker reuses a returned slot, or the last holder retires it. */
    struct record_video_lease loan[VIDEO_THREAD_REC_BUFS + VIDEO_THREAD_REC_LENDS];
-   const uint8_t *pixels[VIDEO_THREAD_REC_BUFS + VIDEO_THREAD_REC_LENDS];
-   bool (*acquire)(void *data, unsigned dims, const uint8_t **pixels,
-         struct record_video_lease *lease);
+   /* Each slot's frame, written with it by the video thread */
+   struct record_video_data vid[VIDEO_THREAD_REC_BUFS + VIDEO_THREAD_REC_LENDS];
+   bool (*acquire)(void *data, unsigned dims, bool in_turn,
+         struct record_video_data *vid, struct record_video_lease *lease);
    bool (*read)(void *data, uint8_t *buffer, bool bgrx, bool *bottom_up);
    record_fit_t fit;                /* the video thread's */
    /* The buffer holding the newest frame read back, with
@@ -2856,8 +2866,6 @@ typedef struct video_thread_rec
    bool taken;                     /* the main thread has taken one */
    bool bgrx;                      /* B,G,R,X rows, else BGR24 */
    bool lend;
-   /* Each buffer's row order, written with it by the video thread */
-   bool bottom_up[VIDEO_THREAD_REC_BUFS + VIDEO_THREAD_REC_LENDS];
 } video_thread_rec_t;
 
 #ifdef VIDEO_THREAD_HAS_REC
@@ -2867,15 +2875,16 @@ static void video_thread_rec_read(thread_video_t *thr,
       video_thread_rec_t *rec, const struct video_viewport *vp)
 {
    uint8_t *out    = rec->buf[rec->back];
-   bool *bottom_up = &rec->bottom_up[rec->back];
-   unsigned slot = rec->back;
+   bool bottom_up  = false;
+   unsigned slot   = rec->back;
+   struct record_video_data *vid = &rec->vid[slot];
    struct record_video_lease *loan = &rec->loan[slot];
    if (     rec->acquire && vp->dims == rec->dims
-         && rec->acquire(thr->driver_data, rec->dims, &rec->pixels[slot], loan))
+         && rec->acquire(thr->driver_data, rec->dims, false, vid,
+            loan))
    {
-      if (!rec->pixels[slot])
+      if (!vid->data)
          return;
-      *bottom_up = false;
       goto publish;
    }
    if (!out)
@@ -2886,19 +2895,28 @@ static void video_thread_rec_read(thread_video_t *thr,
          return;
       rec->buf[slot] = out;
    }
-   rec->pixels[slot] = out;
    if (vp->dims != rec->dims)
    {
       uint8_t *source = record_fit_source(&rec->fit, vp->dims, rec->dims,
             rec->bgrx);
       if (     !source
-            || !rec->read(thr->driver_data, source, rec->bgrx, bottom_up))
+            || !rec->read(thr->driver_data, source, rec->bgrx, &bottom_up))
          return;
       record_fit_scale(&rec->fit, out);
    }
-   else if (!rec->read(thr->driver_data, out, rec->bgrx, bottom_up))
+   else if (!rec->read(thr->driver_data, out, rec->bgrx, &bottom_up))
       return;
+   vid->data    = out;
+   vid->pitch   = (int)VIDEO_SCALE_W(rec->dims) * (rec->bgrx ? 4 : 3);
+   vid->rgba    = false;
+   if (bottom_up)
+   {
+      vid->data  = out + (size_t)(VIDEO_SCALE_H(rec->dims) - 1) * vid->pitch;
+      vid->pitch = -vid->pitch;
+   }
 publish:
+   vid->dims    = rec->dims;
+   vid->is_dupe = false;
    rec->back = (unsigned)retro_atomic_exchange_int(&rec->ready,
          (int)(rec->back | VIDEO_THREAD_REC_FRESH)) & 7u;
    /* The exchange returned an unconsumed frame or a slot the main
@@ -3074,7 +3092,7 @@ bool video_thread_record_lend(void *data, struct record_video_lease *lease)
 }
 
 int video_thread_record_take(void *data, unsigned dims, bool bgrx,
-      bool lend, const uint8_t **frame, bool *bottom_up)
+      bool lend, struct record_video_data *vid)
 {
 #ifdef VIDEO_THREAD_HAS_REC
    thread_video_t     *thr = (thread_video_t*)data;
@@ -3132,16 +3150,14 @@ int video_thread_record_take(void *data, unsigned dims, bool bgrx,
    rec->front = (unsigned)retro_atomic_exchange_int(&rec->ready,
          (int)rec->front) & 7u;
    rec->taken = true;
-   *frame     = rec->pixels[rec->front];
-   *bottom_up = rec->bottom_up[rec->front];
+   *vid       = rec->vid[rec->front];
    return 1;
 #else
    (void)data;
    (void)dims;
    (void)bgrx;
    (void)lend;
-   (void)frame;
-   (void)bottom_up;
+   (void)vid;
    return -2;
 #endif
 }
@@ -5462,7 +5478,7 @@ static bool video_thread_frame(void *data, const void *frame_,
 #ifdef HAVE_OZONE
          if (video_info->menu.ozone_color_theme)
             thr->frame.slot[slot].video_info.menu.ozone_color_theme =
-                  memcpy(thr->frame.slot[slot].menu_ozone_color_theme,
+                  (const char*)memcpy(thr->frame.slot[slot].menu_ozone_color_theme,
                         video_info->menu.ozone_color_theme,
                         sizeof(thr->frame.slot[slot].menu_ozone_color_theme));
 #endif
@@ -5615,6 +5631,7 @@ static void video_thread_set_nonblock_state(void *data, bool state,
 static bool video_thread_init(thread_video_t *thr,
       const video_info_t info)
 {
+   unsigned copy;
    thread_packet_t pkt;
 
    thr->video_st            = video_state_get_ptr();
@@ -5700,6 +5717,12 @@ static bool video_thread_init(thread_video_t *thr,
    retro_atomic_int_init(&thr->display_pacing_pub, 0);
    retro_atomic_int_init(&thr->content_period_us, 0);
    retro_atomic_int_init(&thr->margin_extra_us, 0);
+   /* The swap count outlives the driver. What a reader finds before the
+    * first publish carries it on, rather than dropping to 0 over every
+    * restart. */
+   for (copy = 0; copy < 2; copy++)
+      video_thread_stat_put64(thr->stats[copy], VIDEO_THREAD_STAT_SWAPS_LO,
+            thr->video_st->swap_count);
    thr->last_time            = cpu_features_get_time_usec();
 
    if (!(thr->thread = video_thread_host_run(thr)))
@@ -6350,6 +6373,27 @@ static void thread_overlay_set_alpha(void *data, unsigned idx, float mod)
    }
 }
 
+/* Keep tint changes ordered with page loads and geometry. No per-page
+ * tint array is needed for overlays that never animate their colors. */
+static void thread_overlay_set_tint(void *data, unsigned idx, uint32_t rgb)
+{
+   thread_video_t *thr = (thread_video_t*)data;
+   thread_packet_t fallback, *pkt;
+   int head, tail;
+   if (!thr)
+      return;
+   pkt = video_thread_defer_begin(thr, &head, &tail);
+   if (!pkt)
+      pkt = &fallback;
+   pkt->type = CMD_OVERLAY_TINT;
+   pkt->data.tint.index = idx;
+   pkt->data.tint.rgb = rgb;
+   if (pkt == &fallback)
+      video_thread_send_and_wait_user_to_thread(thr, pkt);
+   else
+      video_thread_defer_commit(thr, head, tail);
+}
+
 static void thread_overlay_secondary_display(void *data, bool secondary)
 {
    ((thread_video_t*)data)->overlay_secondary_main = secondary;
@@ -6365,6 +6409,7 @@ static const video_overlay_interface_t thread_overlay = {
    thread_overlay_set_alpha,
    thread_overlay_secondary_display,
    thread_overlay_vertex_rotate,
+   thread_overlay_set_tint,
 };
 
 static void video_thread_get_overlay_interface(void *data,

@@ -76,6 +76,11 @@
 #include "../gfx_menu_mask.h"
 #include "../video_frame_held.h"
 #include "../common/record_ring.h"
+#include "../../record/record_driver.h"
+#include <retro_atomic.h>
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_LOCK_FREE)
+#define D3D12_RECORD_LEND
+#endif
 #include "../common/win32_common.h"
 #include "../../performance_counters.h"
 #include "../../menu/menu_driver.h"
@@ -98,7 +103,6 @@
 #include "../common/d3dcompiler_common.h"
 #include "../common/d3d_builtin.h"
 #include <queues/task_queue.h>
-#include <retro_atomic.h>
 /* slang_process.h is self-contained - it only defines types and
  * constants used by pass state.  The actual slang_process() call
  * sites remain guarded with HAVE_SLANG and a compiler that prints
@@ -460,6 +464,15 @@ typedef struct ALIGN(16)
    float ribbon[50][4];
 } d3d12_uniform_t;
 
+struct d3d12_pass_desc_cache
+{
+   /* Own the resource so its COM address cannot be recycled. */
+   D3D12Resource srv_resource[SLANG_NUM_BINDINGS];
+   DXGI_FORMAT   srv_format[SLANG_NUM_BINDINGS];
+   UINT          srv_mip_levels[SLANG_NUM_BINDINGS];
+   UINT          srv_mapping[SLANG_NUM_BINDINGS];
+};
+
 typedef struct d3d12_pass
 {
    D3D12PipelineState              pipe;
@@ -514,14 +527,7 @@ typedef struct d3d12_pass
    /* Descriptor cache: avoids recreating SRVs and samplers every
     * frame when the underlying resources have not changed; a cache of
     * the views each texture table holds. */
-   struct d3d12_pass_desc_cache
-   {
-      /* Own the resource so its COM address cannot be recycled. */
-      D3D12Resource srv_resource[SLANG_NUM_BINDINGS];
-      DXGI_FORMAT   srv_format[SLANG_NUM_BINDINGS];
-      UINT          srv_mip_levels[SLANG_NUM_BINDINGS];
-      UINT          srv_mapping[SLANG_NUM_BINDINGS];
-   } desc_cache[D3D12_FRAMES];
+   struct d3d12_pass_desc_cache desc_cache[D3D12_FRAMES];
    bool                            samplers_valid;
 } d3d12_pass_t;
 
@@ -677,6 +683,17 @@ typedef struct d3d12_frame_srv
    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
 } d3d12_frame_srv_t;
+
+struct d3d12_effect
+{
+   D3DBlob vs;
+   D3DBlob ps;
+   D3D12PipelineState pipe;
+   D3D12PipelineState glow;
+   unsigned flags;
+   bool tried;
+   bool glow_tried;
+};
 
 typedef struct
 {
@@ -1157,16 +1174,7 @@ typedef struct
     * pipes, for the target format and for the glow's RGBA16F */
    D3D12_GRAPHICS_PIPELINE_STATE_DESC effect_desc;
    bool                            effect_desc_valid;
-   struct d3d12_effect
-   {
-      D3DBlob vs;
-      D3DBlob ps;
-      D3D12PipelineState pipe;
-      D3D12PipelineState glow;
-      unsigned flags;
-      bool tried;
-      bool glow_tried;
-   }                               effects[16];
+   struct d3d12_effect                               effects[16];
    unsigned                        effect_count;
    /* The target format the effect pipes in pipes[] were made for; they
     * are made again for another (the HDR UI layer is FP16) */
@@ -1241,6 +1249,10 @@ typedef struct
    {
       record_ring_t ring;
       D3D12Resource readback[RECORD_RING_SLOTS];
+#ifdef D3D12_RECORD_LEND
+      /* For whether each of those is lent */
+      struct d3d12_record_loan *loan[RECORD_RING_SLOTS];
+#endif
       UINT64        fence[RECORD_RING_SLOTS];
       unsigned      dims;
       DXGI_FORMAT   format;
@@ -2389,7 +2401,7 @@ static void d3d12_init_texture_ex(D3D12Device device, d3d12_texture_t* texture,
 
    for (i = 1; i < texture->desc.MipLevels + texture->media_compute; i++)
    {
-      D3D12_UNORDERED_ACCESS_VIEW_DESC desc = { 0 };
+      D3D12_UNORDERED_ACCESS_VIEW_DESC desc = { DXGI_FORMAT_UNKNOWN };
 
       desc.Format                    = texture->desc.Format;
       desc.ViewDimension             = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -4512,6 +4524,16 @@ static void d3d12_overlay_tex_geom(void* data, unsigned index, float u, float v,
    sprite->coords.h = h;
 }
 
+static void d3d12_overlay_set_tint(void* data, unsigned index, uint32_t rgb)
+{
+   d3d12_sprite_t* sprite = d3d12_overlay_sprite((d3d12_video_t*)data, index);
+   if (!sprite)
+      return;
+   sprite->colors[0] = DXGI_COLOR_RGBA(rgb >> 16, (rgb >> 8) & 255, rgb & 255,
+         sprite->colors[0] >> 24);
+   sprite->colors[1] = sprite->colors[2] = sprite->colors[3] = sprite->colors[0];
+}
+
 static void d3d12_overlay_set_alpha(void* data, unsigned index, float mod)
 {
    d3d12_sprite_t* sprite = d3d12_overlay_sprite((d3d12_video_t*)data, index);
@@ -4519,7 +4541,7 @@ static void d3d12_overlay_set_alpha(void* data, unsigned index, float mod)
    if (!sprite)
       return;
 
-   sprite->colors[0] = DXGI_COLOR_RGBA(0xFF, 0xFF, 0xFF, VIDEO_ALPHA_BYTE(mod));
+   sprite->colors[0] = (sprite->colors[0] & 0xffffffu) | ((uint32_t)VIDEO_ALPHA_BYTE(mod) << 24);
    sprite->colors[1] = sprite->colors[0];
    sprite->colors[2] = sprite->colors[0];
    sprite->colors[3] = sprite->colors[0];
@@ -4640,6 +4662,7 @@ static void d3d12_get_overlay_interface(void* data, const video_overlay_interfac
       d3d12_overlay_enable,      d3d12_overlay_load,        d3d12_overlay_load_textures,
       d3d12_overlay_tex_geom,    d3d12_overlay_vertex_geom, d3d12_overlay_full_screen,
       d3d12_overlay_set_alpha, NULL, d3d12_overlay_vertex_rotate,
+      d3d12_overlay_set_tint,
    };
 
    *iface = &overlay_interface;
@@ -5336,8 +5359,10 @@ static void d3d12_lut_upload(d3d12_video_t *d3d12, d3d12_filter_chain_t *c,
 
 /* The preset's LUTs some pass samples or takes the size of, loaded
  * once every pass is processed; one no pass reads is never decoded.
- * Each is uploaded by the next frame's command list. */
-static bool d3d12_load_luts(d3d12_video_t *d3d12)
+ * Each is uploaded by the next frame's command list.
+ * @decoded: those a deferred load has read already, or NULL. */
+static bool d3d12_load_luts(d3d12_video_t *d3d12,
+      const struct texture_image *decoded)
 {
    unsigned i;
    uint8_t read[GFX_MAX_TEXTURES];
@@ -5352,6 +5377,11 @@ static bool d3d12_load_luts(d3d12_video_t *d3d12)
       struct texture_image image;
       if (!read[i])
          continue;
+      if (decoded && decoded[i].pixels)
+      {
+         d3d12_lut_upload(d3d12, &d3d12->filter, i, &decoded[i]);
+         continue;
+      }
       memset(&image, 0, sizeof(image));
       image.supports_rgba        = true;
 
@@ -5766,9 +5796,10 @@ static void d3d12_deferred_install(d3d12_deferred_state_t *ds,
    }
 }
 
-/* The LUTs a screen's passes read, decoded into @ds for its finalize to
+/* The LUTs the passes made for @c read, decoded into @ds for its finalize to
  * upload; false if one can't be */
-static bool d3d12_own_luts_load(d3d12_deferred_state_t *ds)
+static bool d3d12_deferred_luts_read(d3d12_deferred_state_t *ds,
+      const d3d12_filter_chain_t *c)
 {
    unsigned i;
    uint8_t read[GFX_MAX_TEXTURES];
@@ -5776,8 +5807,8 @@ static bool d3d12_own_luts_load(d3d12_deferred_state_t *ds)
    memset(read, 0, sizeof(read));
    for (i = 0; i < preset->passes; i++)
       slang_semantics_luts_read(&ds->passes[i].semantics,
-            &ds->tpl->luts[0], &ds->tpl->luts[0].size_data,
-            sizeof(*ds->tpl->luts), preset->luts, read);
+            &c->luts[0], &c->luts[0].size_data,
+            sizeof(*c->luts), preset->luts, read);
    for (i = 0; i < preset->luts; i++)
    {
       ds->luts[i].supports_rgba = true;
@@ -5953,10 +5984,10 @@ static bool d3d12_shader_load_step(void *data,
          }
          ds->passes[i].last = i + 1 == deferred->total_passes;
          d3d12_deferred_build(d3d12, ds, i);
-         /* a screen's LUTs read here, off the video thread, once every
-          * pass has said which it reads */
-         if (     ds->tpl && ds->passes[i].last
-               && !d3d12_own_luts_load(ds))
+         /* the LUTs read here, off the video thread, once every pass has
+          * said which it reads */
+         if (     ds->passes[i].last
+               && !d3d12_deferred_luts_read(ds, c))
          {
             d3d12_deferred_state_free(d3d12, ds);
             deferred->state       = SHADER_LOAD_FAILED;
@@ -6062,7 +6093,7 @@ static bool d3d12_shader_load_step(void *data,
    }
 
    /* The LUTs the installed passes read */
-   if (!d3d12_load_luts(d3d12))
+   if (!d3d12_load_luts(d3d12, ds->luts))
    {
       d3d12_free_shader_preset(d3d12);
       d3d12_deferred_state_free(d3d12, ds);
@@ -6335,7 +6366,7 @@ static bool d3d12_gfx_set_shader(void* data, enum rarch_shader_type type, const 
       d3d12_hdr_apply_preset(d3d12);
 #endif /* HAVE_DXGI_HDR */
 
-   if (!d3d12_load_luts(d3d12))
+   if (!d3d12_load_luts(d3d12, NULL))
       goto error;
 
    d3d12->flags |= D3D12_ST_FLAG_INIT_HISTORY | D3D12_ST_FLAG_RESIZE_RTS;
@@ -8051,7 +8082,7 @@ static bool d3d12_pyrowave_attach(void *data, void *codec, bool source)
    if (!source)
    for (i = 0; i < countof(d3d12->pyrowave_views); i++)
    {
-      ID3D12Resource *resource = record_pyrowave_d3d12_texture(codec, i);
+      ID3D12Resource *resource = record_pyrowave_d3d12_texture((const record_pyrowave_d3d12_t*)codec, i);
       D3D12_GPU_DESCRIPTOR_HANDLE gpu;
       unsigned k;
       if (!resource) break;
@@ -9057,6 +9088,37 @@ static void d3d12_record_reclaim(d3d12_video_t *d3d12)
    d3d12->record.retired_count = n;
 }
 
+#ifdef D3D12_RECORD_LEND
+/* Held by the ring's slot and by whoever has the frame in it, which may
+ * be the encoder's thread when the driver is long gone: a lent buffer
+ * has a reference to itself, and it to the device. */
+struct d3d12_record_loan
+{
+   retro_atomic_int_t holds;
+   D3D12Resource readback;
+};
+
+static void d3d12_record_loan_drop(struct d3d12_record_loan *loan)
+{
+   if (retro_atomic_fetch_sub_int(&loan->holds, 1) == 1)
+      free(loan);
+}
+
+static void d3d12_record_loan_done(void *owner, unsigned slot)
+{
+   D3D12_RANGE none;
+   struct d3d12_record_loan *loan = (struct d3d12_record_loan*)owner;
+   D3D12Resource readback         = loan->readback;
+   (void)slot;
+   none.Begin = 0;
+   none.End   = 0;
+   readback->lpVtbl->Unmap(readback, 0, &none);
+   /* The slot's next frame may be written once it is seen free */
+   d3d12_record_loan_drop(loan);
+   Release(readback);
+}
+#endif
+
 /* Takes the ring out of use. Its buffers are not released here: the
  * copies into them were recorded into command lists the queue may not
  * have executed yet, and D3D12 requires a resource to outlive every
@@ -9106,6 +9168,11 @@ static void d3d12_record_free(d3d12_video_t *d3d12)
 
    for (i = 0; i < RECORD_RING_SLOTS; i++)
    {
+#ifdef D3D12_RECORD_LEND
+      if (d3d12->record.loan[i])
+         d3d12_record_loan_drop(d3d12->record.loan[i]);
+      d3d12->record.loan[i]     = NULL;
+#endif
       d3d12->record.readback[i] = NULL;
       d3d12->record.fence[i]    = 0;
    }
@@ -9141,7 +9208,8 @@ static bool d3d12_record_buffer(d3d12_video_t *d3d12, D3D12Resource *buffer)
    heap_props.VisibleNodeMask      = 1;
    buf_desc.Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER;
    buf_desc.Alignment          = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-   buf_desc.Width              = d3d12->record.total_bytes;
+   /* An encoder may read a little past the last row */
+   buf_desc.Width              = d3d12->record.total_bytes + 64;
    buf_desc.Height             = 1;
    buf_desc.DepthOrArraySize   = 1;
    buf_desc.MipLevels          = 1;
@@ -9193,6 +9261,7 @@ static bool d3d12_record_capture(d3d12_video_t *d3d12,
    DXGI_SWAP_CHAIN_DESC1 sc;
    D3D12Resource back_buffer = d3d12->chain.renderTargets[d3d12->chain.frame_index];
    unsigned i, dims;
+   unsigned busy = 0;
    unsigned made = 0;
    int slot      = -1;
    bool shot     = d3d12->record.shot && !d3d12->record.shot_readback;
@@ -9237,12 +9306,31 @@ static bool d3d12_record_capture(d3d12_video_t *d3d12,
    {
       /* The buffers are made as a recording comes to need them */
       for (i = 0; i < RECORD_RING_SLOTS; i++)
+      {
+#ifdef D3D12_RECORD_LEND
+         if (     d3d12->record.loan[i]
+               && retro_atomic_load_acquire_int(
+                     &d3d12->record.loan[i]->holds) != 1)
+            busy |= 1u << i;
+#endif
          if (d3d12->record.readback[i])
             made |= 1u << i;
-      if (     (slot = record_ring_slot(&d3d12->record.ring, 0, made)) >= 0
-            && !d3d12->record.readback[slot]
-            && !d3d12_record_buffer(d3d12, &d3d12->record.readback[slot]))
-         slot = -1;
+      }
+      if (     (slot = record_ring_slot(&d3d12->record.ring, busy, made)) >= 0
+            && !d3d12->record.readback[slot])
+      {
+         if (!d3d12_record_buffer(d3d12, &d3d12->record.readback[slot]))
+            slot = -1;
+#ifdef D3D12_RECORD_LEND
+         /* Without one it is read the other way */
+         else if ((d3d12->record.loan[slot] = (struct d3d12_record_loan*)
+                  malloc(sizeof(struct d3d12_record_loan))))
+         {
+            retro_atomic_int_init(&d3d12->record.loan[slot]->holds, 1);
+            d3d12->record.loan[slot]->readback = d3d12->record.readback[slot];
+         }
+#endif
+      }
       if (slot >= 0)
          d3d12->record.enable = true;
    }
@@ -12848,8 +12936,8 @@ static enum d3d12_window_fit d3d12_window_fit(d3d12_video_t *d3d12,
  * want them */
 static void d3d12_windows_take(d3d12_video_t *d3d12)
 {
-   static const video_views_layout_t no_layout;
-   static const video_views_map_t no_map;
+   static const video_views_layout_t no_layout = {0};
+   static const video_views_map_t no_map = {0};
    unsigned w;
    for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
    {
@@ -13664,7 +13752,7 @@ recording_resize_deferred:;
    if (video_info->recording_pyrowave_receive)
    {
       unsigned dims = 0;
-      pyrowave_image = record_pyrowave_receiver_d3d12_frame(video_info->recording_gpu, cmd,
+      pyrowave_image = (ID3D12Resource*)record_pyrowave_receiver_d3d12_frame(video_info->recording_gpu, cmd,
             d3d12->queue.fence, d3d12->queue.fenceValue + 1, &dims,
             video_info->recording_gpu_capture && !(d3d12->flags & D3D12_ST_FLAG_FRAME_DUPE_LOCK), video_info);
       /* Each new decoder image uses the existing native-input path.
@@ -15433,7 +15521,7 @@ static void d3d12_gfx_viewport_info(void* data, struct video_viewport* vp)
 static void d3d12_menu_mapping(D3D12Device device,
       d3d12_texture_t *texture, bool rgb32)
 {
-   D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+   D3D12_SHADER_RESOURCE_VIEW_DESC desc = { DXGI_FORMAT_UNKNOWN };
 
    if (rgb32 || !texture->handle
          || texture->desc.Format != DXGI_FORMAT_B4G4R4A4_UNORM)
@@ -17685,25 +17773,104 @@ static bool d3d12_set_frame_format(void *data, bool rgb32,
 }
 
 /* On the wrapper's thread: the newest of the frames it has drawn that is
- * there. What it does not take in time is as good as never shown. */
+ * there, or -1. What it does not take in time is as good as never shown. */
+static int d3d12_record_latest(d3d12_video_t *d3d12)
+{
+   int slot;
+   unsigned not_there  = 0;
+   record_ring_t *ring = &d3d12->record.ring;
+   ring->shown         = false;
+   while (     (slot = record_ring_newest(ring, not_there)) >= 0
+            && !d3d12_record_there(d3d12, slot))
+      not_there       |= 1u << slot;
+   return slot;
+}
+
+#ifdef D3D12_RECORD_LEND
+/* That frame where it lies. Not one the viewport reaches out of, whose
+ * margins are to be black, nor one in HDR. */
+static bool d3d12_record_acquire(void *data, unsigned dims, bool in_turn,
+      struct record_video_data *vid, struct record_video_lease *lease)
+{
+   int slot;
+   D3D12_RANGE range;
+   D3D12Resource readback;
+   uint8_t *mapped      = NULL;
+   d3d12_video_t *d3d12 = (d3d12_video_t*)data;
+   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprint
+                        = &d3d12->record.footprint;
+   int x                = VIDEO_POS_X(d3d12->vp.pos);
+   int y                = VIDEO_POS_Y(d3d12->vp.pos);
+
+   vid->data            = NULL;
+   if (!d3d12->record.enable || !d3d12->record.streaming)
+      return !in_turn;
+   if (     d3d12->vp.dims != dims || x < 0 || y < 0
+         || x + VIDEO_SCALE_W(dims) > VIDEO_SCALE_W(d3d12->record.dims)
+         || y + VIDEO_SCALE_H(dims) > VIDEO_SCALE_H(d3d12->record.dims)
+         || (     d3d12->record.format != DXGI_FORMAT_R8G8B8A8_UNORM
+               && d3d12->record.format != DXGI_FORMAT_B8G8R8A8_UNORM))
+      return false;
+   if (in_turn)
+   {
+      unsigned i;
+      unsigned lent = 0;
+      for (i = 0; i < RECORD_RING_SLOTS; i++)
+         if (     d3d12->record.loan[i]
+               && retro_atomic_load_acquire_int(
+                     &d3d12->record.loan[i]->holds) != 1)
+            lent++;
+      if (lent >= RECORD_RING_LENT)
+         return false;
+      if ((slot = record_ring_next(&d3d12->record.ring)) < 0)
+         return true;
+      if (!d3d12_record_there(d3d12, slot))
+      {
+         if (d3d12->record.ring.behind < RECORD_RING_FULL)
+            return true;
+         d3d12_fence_wait(d3d12, d3d12->record.fence[slot]);
+         if (!d3d12_record_there(d3d12, slot))
+            return false;
+      }
+   }
+   else if ((slot = d3d12_record_latest(d3d12)) < 0)
+      return true;
+   if (!d3d12->record.loan[slot])
+      return false;
+   readback             = d3d12->record.readback[slot];
+   range.Begin          = 0;
+   range.End            = (SIZE_T)d3d12->record.total_bytes;
+   if (FAILED(readback->lpVtbl->Map(readback, 0, &range, (void**)&mapped)))
+      return false;
+   if (in_turn)
+      record_ring_read(&d3d12->record.ring, slot);
+   else
+      record_ring_skip(&d3d12->record.ring, slot);
+   AddRef(readback);
+   retro_atomic_fetch_add_int(&d3d12->record.loan[slot]->holds, 1);
+   lease->done          = d3d12_record_loan_done;
+   lease->owner         = d3d12->record.loan[slot];
+   lease->slot          = 0;
+   vid->pitch           = (int)footprint->Footprint.RowPitch;
+   vid->rgba            = d3d12->record.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+   vid->data            = mapped + (size_t)footprint->Offset
+      + (size_t)y * footprint->Footprint.RowPitch + (size_t)x * 4;
+   GFX_INSTR_INC(GFX_INSTR_RECORD_HOST_LEND);
+   return true;
+}
+#endif
+
 static bool d3d12_record_read(void *data, uint8_t *buffer, bool bgrx,
       bool *bottom_up)
 {
    int slot;
-   record_ring_t *ring;
-   unsigned not_there   = 0;
    d3d12_video_t *d3d12 = (d3d12_video_t*)data;
    if (!d3d12 || !d3d12->record.enable || !d3d12->record.streaming)
       return false;
    *bottom_up           = !bgrx;
-   ring                 = &d3d12->record.ring;
-   ring->shown          = false;
-   while (     (slot = record_ring_newest(ring, not_there)) >= 0
-            && !d3d12_record_there(d3d12, slot))
-      not_there        |= 1u << slot;
-   if (slot < 0)
+   if ((slot = d3d12_record_latest(d3d12)) < 0)
       return false;
-   record_ring_skip(ring, slot);
+   record_ring_skip(&d3d12->record.ring, slot);
    return d3d12_record_fetch(d3d12, slot, buffer, bgrx);
 }
 
@@ -17913,7 +18080,12 @@ static const video_poke_interface_t d3d12_poke_interface = {
    NULL, /* hw_context_destroyed */
    NULL, /* get_last_present_frame */
    d3d12_gfx_read_viewport_begin,
-   d3d12_load_menu_masks
+   d3d12_load_menu_masks,
+#ifdef D3D12_RECORD_LEND
+   d3d12_record_acquire
+#else
+   NULL /* record_acquire */
+#endif
 };
 
 static void d3d12_gfx_get_poke_interface(void* data, const video_poke_interface_t** iface)
@@ -17976,9 +18148,13 @@ video_driver_t video_d3d12 = {
    true, /* max_geometry_in_place */
    false, /* views_images */
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
-   1u << RARCH_SHADER_SLANG /* screen_presets */
+   1u << RARCH_SHADER_SLANG, /* screen_presets */
+   0,    /* unpadded_tail_alignment */
+   true  /* shader_loads_away */
 #else
-   0    /* screen_presets */
+   0,    /* screen_presets */
+   0,    /* unpadded_tail_alignment */
+   false /* shader_loads_away */
 #endif
 };
 
