@@ -153,6 +153,9 @@ GENERIC_DEFERRED_PUSH(deferred_main_menu_list,                      DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_music_list,                          DISPLAYLIST_MUSIC_LIST)
 GENERIC_DEFERRED_PUSH(deferred_user_binds_list,                     DISPLAYLIST_USER_BINDS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_input_port_controllers_list,      DISPLAYLIST_INPUT_PORT_CONTROLLERS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_port_analog_list,      DISPLAYLIST_INPUT_PORT_ANALOG_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_port_options_list,      DISPLAYLIST_INPUT_PORT_OPTIONS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_port_peripherals_list,      DISPLAYLIST_INPUT_PORT_PERIPHERALS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_accounts_list,                  DISPLAYLIST_ACCOUNTS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_driver_settings_list,           DISPLAYLIST_DRIVER_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_core_settings_list,             DISPLAYLIST_CORE_SETTINGS_LIST)
@@ -173,6 +176,7 @@ GENERIC_DEFERRED_PUSH(deferred_push_video_screen_settings_list,     DISPLAYLIST_
 #endif
 #ifdef HAVE_VIDEO_WINDOWS
 GENERIC_DEFERRED_PUSH(deferred_push_video_hdr_display_settings_list, DISPLAYLIST_VIDEO_HDR_DISPLAY_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_video_layout_display_settings_list, DISPLAYLIST_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST)
 #endif
 GENERIC_DEFERRED_PUSH(deferred_push_video_screen_shader_list,       DISPLAYLIST_VIDEO_SCREEN_SHADER_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_video_headset_settings_list,    DISPLAYLIST_VIDEO_HEADSET_SETTINGS_LIST)
@@ -246,6 +250,10 @@ GENERIC_DEFERRED_PUSH(deferred_push_input_menu_settings_list,            DISPLAY
 GENERIC_DEFERRED_PUSH(deferred_push_input_turbo_fire_settings_list,      DISPLAYLIST_INPUT_TURBO_FIRE_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_input_haptic_feedback_settings_list, DISPLAYLIST_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_input_sensor_settings_list,         DISPLAYLIST_INPUT_SENSOR_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_port_setup_settings_list,         DISPLAYLIST_INPUT_PORT_SETUP_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_mapping_settings_list,         DISPLAYLIST_INPUT_MAPPING_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_peripheral_settings_list,         DISPLAYLIST_INPUT_PERIPHERAL_SETTINGS_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_input_behavior_settings_list,         DISPLAYLIST_INPUT_BEHAVIOR_SETTINGS_LIST)
 #ifdef HAVE_NETWORKING
 GENERIC_DEFERRED_PUSH(deferred_push_netplay_request_devices_list,       DISPLAYLIST_NETPLAY_REQUEST_DEVICES_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_remote_pad_menu, DISPLAYLIST_REMOTE_PAD_MENU)
@@ -833,6 +841,10 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_INPUT_TURBO_FIRE_SETTINGS_LIST, deferred_push_input_turbo_fire_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST, deferred_push_input_haptic_feedback_settings_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_SENSOR_SETTINGS_LIST, deferred_push_input_sensor_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_SETUP_SETTINGS_LIST, deferred_push_input_port_setup_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_MAPPING_SETTINGS_LIST, deferred_push_input_mapping_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_PERIPHERAL_SETTINGS_LIST, deferred_push_input_peripheral_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_BEHAVIOR_SETTINGS_LIST, deferred_push_input_behavior_settings_list},
 #ifdef HAVE_NETWORKING
       {MENU_ENUM_LABEL_DEFERRED_NETPLAY_REQUEST_DEVICES_LIST, deferred_push_netplay_request_devices_list},
       {MSG_REMOTE_PAD_MENU, deferred_push_remote_pad_menu},
@@ -870,6 +882,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
 #endif
 #ifdef HAVE_VIDEO_WINDOWS
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST, deferred_push_video_hdr_display_settings_list},
+      {MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST, deferred_push_video_layout_display_settings_list},
 #endif
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SHADER_LIST, deferred_push_video_screen_shader_list},
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST, deferred_push_video_headset_settings_list},
@@ -903,6 +916,9 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_SHADER_OPTIONS, deferred_push_shader_options},
       {MENU_ENUM_LABEL_DEFERRED_USER_BINDS_LIST, deferred_user_binds_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST, deferred_push_input_port_controllers_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_ANALOG_LIST, deferred_push_input_port_analog_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_OPTIONS_LIST, deferred_push_input_port_options_list},
+      {MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_PERIPHERALS_LIST, deferred_push_input_port_peripherals_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_RETROPAD_BINDS_LIST, deferred_push_input_retropad_binds_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_CONTROLLERS_LIST, deferred_push_input_controllers_list},
       {MENU_ENUM_LABEL_DEFERRED_INPUT_HEADSET_CONTROLS_LIST, deferred_push_input_headset_controls_list},
@@ -1021,6 +1037,9 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_MAIN_MENU, deferred_main_menu_list },
          { MENU_ENUM_LABEL_DEFERRED_USER_BINDS_LIST, deferred_user_binds_list },
          { MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST, deferred_push_input_port_controllers_list },
+         { MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_ANALOG_LIST, deferred_push_input_port_analog_list },
+         { MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_OPTIONS_LIST, deferred_push_input_port_options_list },
+         { MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_PERIPHERALS_LIST, deferred_push_input_port_peripherals_list },
          { MENU_ENUM_LABEL_DEFERRED_ACCOUNTS_LIST, deferred_push_accounts_list },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST, deferred_push_playlist_settings_list },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_LIST, deferred_push_playlist_manager_list },
@@ -1115,6 +1134,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
 #endif
 #ifdef HAVE_VIDEO_WINDOWS
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST, deferred_push_video_hdr_display_settings_list },
+         { MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST, deferred_push_video_layout_display_settings_list },
 #endif
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SHADER_LIST, deferred_push_video_screen_shader_list },
          { MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST, deferred_push_video_headset_settings_list },

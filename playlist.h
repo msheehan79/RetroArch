@@ -123,7 +123,8 @@ enum playlist_thumbnail_name_flags
 typedef struct content_playlist playlist_t;
 
 /* Holds all parameters required to uniquely
- * identify a playlist content path */
+ * identify a playlist content path. Internally owned and immutable
+ * after construction, including its strings. */
 typedef struct
 {
    char *real_path;
@@ -168,7 +169,8 @@ struct playlist_entry
    uint32_t attr;               /* slot:16  | status:3  | thumbs:5  */
 };
 
-#define PLAYLIST_ENTRY_SLOT(e)         ((e)->attr & 0xffffu)
+/* Signed: -1, no slot, is what the runtime has for most content */
+#define PLAYLIST_ENTRY_SLOT(e)         ((int)(int16_t)((e)->attr & 0xffffu))
 #define PLAYLIST_RUNTIME_STATUS(e) \
    ((enum playlist_runtime_status)(((e)->attr >> 16) & 0x7u))
 #define PLAYLIST_THUMBNAIL_FLAGS(e)    ((int)(((e)->attr >> 19) & 0x1fu))
@@ -549,7 +551,7 @@ void playlist_dedup_free(playlist_dedup_t *dedup);
  * playlist_push_unchecked() of the entry whose path (the same string,
  * by pointer) was given to the last playlist_dedup_check_add() on
  * @dedup, found absent and recorded: the path is not resolved again,
- * the record's path ID is copied. New strings use bounded playlist
+ * the record's path ID is retained. New strings use bounded playlist
  * blocks while entries fit within capacity and its store has no retained
  * readers. These strings live
  * until the playlist and its retained readers release the store.
@@ -563,6 +565,14 @@ char *playlist_get_conf_path(playlist_t *playlist);
 uint32_t playlist_get_size(playlist_t *playlist);
 
 void playlist_write_file(playlist_t *playlist);
+
+/* playlist_write_file() as RetroArch is left, one list of several: not
+ * when the share it is on has just not answered. */
+void playlist_write_last(playlist_t *playlist);
+
+/* Whether the file has all that was changed. It has not when the write
+ * failed, the disk being full, say; the next one takes it along. */
+bool playlist_is_saved(const playlist_t *playlist);
 
 /* playlist_write_file() a batch of entries at a time, for a task that
  * must not hold a frame for a large playlist. playlist_write_begin()

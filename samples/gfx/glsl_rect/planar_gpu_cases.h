@@ -99,6 +99,96 @@ static void test_planar_dependencies(void)
       free_glsl(glsl);free(original);free(first);free(late);
    }
 }
+/* The programs that read a movie's planes come a pass a draw, RGB until
+ * then */
+static void test_planar_steps(void)
+{
+   char *late=fusion_input(fusion_shader,"OrigTexture");
+   const char *src[3];
+   struct gl_planar_sample sample;
+   glsl_shader_data_t *glsl;
+   GLint current=0;
+   unsigned i;
+   GLuint tex=make_texture(1,1,NULL);
+   src[0]=fusion_shader;src[1]=late;src[2]=late;
+   memset(&sample,0,sizeof(sample));
+   for(i=0;i<3;i++)sample.planes[i]=tex;
+   glsl=make_glsl(src,3);
+   glsl->shader->flags |= SHDR_FLAG_MODERN;
+   glsl->shader->feedback_pass=-1;glsl->shader->pass[0].wrap=RARCH_WRAP_EDGE;
+   glsl_media_used=0;
+   glUseProgram(glsl->prg[1].id);
+   for(i=1;i<3;i++)
+   {
+      CHECK(!gl_glsl_set_media_planar(glsl,&sample) && !glsl->planar_active
+            && glsl->planar && glsl->planar->made==i,"one planar program a draw");
+      glGetIntegerv(GL_CURRENT_PROGRAM,&current);
+      CHECK((GLuint)current==glsl->prg[1].id,"the program in use stays");
+   }
+   CHECK(gl_glsl_set_media_planar(glsl,&sample) && glsl->planar_active
+         && glsl->planar->made==3,"the last one's draw has them all");
+   CHECK(gl_glsl_set_media_planar(glsl,NULL) && glsl_media_used==GLSL_MEDIA_PLANES,"a movie was drawn");
+   free_glsl(glsl);
+   /* freed half made, and one that can't, asked for once */
+   src[1]=shader_prev;
+   for(i=2;i<4;i++)
+   {
+      src[2]=late;
+      glsl=make_glsl(src,i==2?1:2);
+      glsl->shader->flags |= SHDR_FLAG_MODERN;
+      glsl->shader->feedback_pass=-1;glsl->shader->pass[0].wrap=RARCH_WRAP_EDGE;
+      if(i==2)glsl->shader->pass[0].mipmap=true;
+      CHECK(!gl_glsl_set_media_planar(glsl,&sample) && !glsl->planar && glsl->planar_tried
+            && !gl_glsl_set_media_planar(glsl,&sample) && !glsl->planar,"a preset that can't keeps RGB");
+      free_glsl(glsl);
+   }
+   glsl_media_used=0;
+   glUseProgram(0);glDeleteTextures(1,&tex);free(late);
+}
+/* Planes are read where that is less work than the conversion */
+static void test_planar_pays(void)
+{
+   static const char once[]="FragColor=read_frame(Texture,uv);}";
+   static const struct {unsigned reads,linear,source,shown,pays;} at[]={
+      {1,0,640,640,1},{1,1,640,640,0},{1,1,1280,640,1},{1,0,640,1920,0},
+      {3,0,640,640,0},{3,0,1280,640,1},{3,1,1280,640,0},{3,1,3840,640,1}};
+   unsigned i;
+   char *single;
+   {
+      const char *from=strstr(fusion_shader,"vec2 d=vec2(.6)");
+      const char *end=strstr(from,"\n#endif");
+      single=(char*)malloc(strlen(fusion_shader)+sizeof(once));
+      memcpy(single,fusion_shader,(size_t)(from-fusion_shader));
+      strcpy(single+(from-fusion_shader),once);strcat(single,end);
+   }
+   for(i=0;i<sizeof(at)/sizeof(at[0]);i++)
+   {
+      const char *src=at[i].reads==1?single:fusion_shader;
+      glsl_shader_data_t *glsl=make_glsl(&src,1);
+      unsigned source=VIDEO_SCALE_PACK(at[i].source,at[i].source*9/16);
+      unsigned shown=VIDEO_SCALE_PACK(at[i].shown,at[i].shown*9/16);
+      glsl->shader->flags |= SHDR_FLAG_MODERN;
+      glsl->shader->feedback_pass=-1;glsl->shader->pass[0].wrap=RARCH_WRAP_EDGE;
+      glsl->shader->pass[0].filter=at[i].linear?RARCH_FILTER_LINEAR:RARCH_FILTER_NEAREST;
+      glsl_media_dims[0]=0;
+      CHECK(gl_glsl_media_planar_pays(glsl,source,shown)==(at[i].pays!=0)
+            && glsl->planar_reads[0]==at[i].reads
+            && glsl_media_dims[0]==(at[i].pays?source:0),"a movie's planes are read where that is less work");
+      if(i==1)
+      {
+         /* a pass that shrinks it reads it less often */
+         glsl->shader->pass[0].fbo.flags=FBO_SCALE_FLAG_VALID;
+         glsl->shader->pass[0].fbo.type_x=glsl->shader->pass[0].fbo.type_y=RARCH_SCALE_INPUT;
+         glsl->shader->pass[0].fbo.scale_x=glsl->shader->pass[0].fbo.scale_y=.5f;
+         glsl->shader->passes=2;glsl->planar_counted=true;glsl->planar_reads[1]=0;
+         CHECK(gl_glsl_media_planar_pays(glsl,source,shown),"the size of each pass counts");
+         glsl->shader->passes=1;
+      }
+      CHECK(!glsl->planar,"asking compiles nothing");
+      free_glsl(glsl);
+   }
+   free(single);
+}
 static char *fusion_lookup_shader(void)
 {
    static const char declaration[]="uniform sampler2D LookupA,LookupB;";

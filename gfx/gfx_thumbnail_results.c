@@ -50,10 +50,12 @@ struct gfx_thumbnail_results
 {
    gfx_thumb_result_t *recs;
    gfx_thumb_results_block_t *blocks;
-   gfx_thumb_result_t *scratch; /* Owned merge buffer only. */
+   void *scratch; /* Owned merge buffer only. */
    gfx_thumbnail_match_sort_t sort;
    size_t count;
    size_t capacity;
+   size_t cursor; /* Next reference to fill, then next cycle to start */
+   size_t hole;   /* Record to replace in the current cycle */
    bool inline_notes;
    bool sorted;
    bool sorting; /* Includes the ordered scan before scratch is needed. */
@@ -220,20 +222,18 @@ static const char *gfx_thumb_results_intern(gfx_thumbnail_results_t *t,
    {
       size_t size = (bytes > GFX_THUMB_RESULTS_BLOCK)
          ? bytes : GFX_THUMB_RESULTS_BLOCK;
-      if (!(b = (gfx_thumb_results_block_t*)malloc(sizeof(*b))))
+      if (size > (size_t)-1 - sizeof(*b)
+            || !(b = (gfx_thumb_results_block_t*)malloc(sizeof(*b) + size)))
          return NULL;
-      if (!(b->data = (char*)malloc(size)))
-      {
-         free(b);
-         return NULL;
-      }
+      b->data   = (char*)(b + 1);
       b->size   = size;
       b->used   = 0;
       b->next   = t->blocks;
       t->blocks = b;
    }
    out = b->data + b->used;
-   memcpy(out, s, bytes);
+   memcpy(out, s, bytes - 1);
+   out[bytes - 1] = '\0';
    b->used += bytes;
    return out;
 }
@@ -305,7 +305,6 @@ void gfx_thumbnail_results_free(gfx_thumbnail_results_t *t)
    while ((b = t->blocks) && (!t->inline_notes || b != &((gfx_thumb_notes_t*)t)->block))
    {
       t->blocks = b->next;
-      free(b->data);
       free(b);
    }
    if (!t->inline_notes || t->recs != ((gfx_thumb_notes_t*)t)->records)
@@ -335,6 +334,14 @@ size_t gfx_thumbnail_results_add(gfx_thumbnail_results_t *t,
       const char *content_path, const char *label,
       const char *crc32, const char *system)
 {
+   return gfx_thumbnail_results_add_prefixes(t, content_path, (size_t)-1,
+         label, (size_t)-1, crc32, system);
+}
+
+size_t gfx_thumbnail_results_add_prefixes(gfx_thumbnail_results_t *t,
+      const char *content_path, size_t path_len, const char *label,
+      size_t label_len, const char *crc32, const char *system)
+{
    unsigned i;
    gfx_thumb_result_t *rec;
    const gfx_thumb_result_t *prev;
@@ -346,8 +353,8 @@ size_t gfx_thumbnail_results_add(gfx_thumbnail_results_t *t,
       return (size_t)-1;
    rec  = &t->recs[t->count];
    prev = t->count ? rec - 1 : NULL;
-   if (     !(rec->key[0] = gfx_thumb_results_intern(t, content_path, (size_t)-1))
-         || !(rec->key[1] = gfx_thumb_results_intern(t, label, (size_t)-1))
+   if (     !(rec->key[0] = gfx_thumb_results_intern(t, content_path, path_len))
+         || !(rec->key[1] = gfx_thumb_results_intern(t, label, label_len))
          || !(rec->key[2] = gfx_thumb_results_reuse(t, crc32 ? crc32 : "",
                prev ? prev->key[2] : NULL, (size_t)-1))
          || !(rec->key[3] = gfx_thumb_results_reuse(t, system,
@@ -422,6 +429,116 @@ bool gfx_thumbnail_results_set_len(gfx_thumbnail_results_t *t, size_t rec,
    return (names[type] = gfx_thumb_results_intern(t, name, len)) != NULL;
 }
 
+/* Keep the first comparison key beside the record pointer so a merge
+ * rarely needs to visit the scattered records. */
+typedef struct gfx_thumb_result_ref
+{
+   const char *path;
+   gfx_thumb_result_t *rec;
+} gfx_thumb_result_ref_t;
+
+static int gfx_thumb_results_cmp_ref(const void *a, const void *b)
+{
+   const gfx_thumb_result_ref_t *x = (const gfx_thumb_result_ref_t*)a;
+   const gfx_thumb_result_ref_t *y = (const gfx_thumb_result_ref_t*)b;
+   int r = strcmp(x->path, y->path);
+   if (r)
+      return r;
+   r = strcmp(x->rec->key[1], y->rec->key[1]);
+   return r ? r : strcmp(x->rec->key[3], y->rec->key[3]);
+}
+
+/* Equal paths send the indirect comparator back to scattered labels
+ * and systems. On large tables check the first 64 paths once, within
+ * half a step (at most 2016 comparisons), before committing to refs. */
+static bool gfx_thumb_results_repeated_paths(const gfx_thumb_result_t *recs)
+{
+   unsigned i, j;
+   for (i = 1; i < 64; i++)
+      for (j = 0; j < i; j++)
+         if (!strcmp(recs[i].key[0], recs[j].key[0]))
+            return true;
+   return false;
+}
+
+/* The ordered scan found an inversion. Borrow as many of the two
+ * reference arrays as fit after the last record. */
+static bool gfx_thumb_results_prepare_refs(gfx_thumbnail_results_t *t)
+{
+   gfx_thumbnail_match_sort_t *s = &t->sort;
+   size_t bytes = t->count * sizeof(gfx_thumb_result_ref_t);
+   size_t spare = (t->capacity - t->count) * sizeof(*t->recs);
+   size_t need = spare >= 2 * bytes ? 0 : (spare >= bytes ? bytes : 2 * bytes);
+   gfx_thumb_result_ref_t *refs;
+   size_t i = t->cursor;
+   size_t budget = GFX_THUMBNAIL_MATCH_SORT_STEP;
+   size_t end;
+   if (!i && t->count >= 32768)
+      budget /= 2; /* The other half checked for repeated paths. */
+   end = t->count - i > budget ? i + budget : t->count;
+   if (need && !t->scratch && !(t->scratch = malloc(need)))
+      return false;
+   refs = spare >= bytes
+         ? (gfx_thumb_result_ref_t*)(void*)(t->recs + t->count)
+         : (gfx_thumb_result_ref_t*)t->scratch;
+   for (; i < end; i++)
+   {
+      refs[i].path = t->recs[i].key[0];
+      refs[i].rec  = t->recs + i;
+   }
+   t->cursor = i;
+   if (i == t->count)
+   {
+      /* Resume at the same inversion, before any merge has run. */
+      t->cursor = 0;
+      s->base = s->src = (char*)refs;
+      s->dst  = need == bytes ? (char*)t->scratch : (char*)(refs + i);
+      s->size = sizeof(*refs);
+      s->cmp  = gfx_thumb_results_cmp_ref;
+   }
+   return true;
+}
+
+/* Follow the sorted references in cycles. The idle merge destination
+ * holds one displaced record across steps, even for a table-wide cycle. */
+static bool gfx_thumb_results_permute(gfx_thumbnail_results_t *t)
+{
+   gfx_thumb_result_ref_t *refs = (gfx_thumb_result_ref_t*)(void*)t->sort.base;
+   gfx_thumb_result_t *saved = (gfx_thumb_result_t*)(void*)t->sort.dst;
+   size_t left = GFX_THUMBNAIL_MATCH_SORT_STEP;
+   size_t i = t->cursor;
+   size_t hole = t->hole;
+   while (i < t->count && left)
+   {
+      gfx_thumb_result_t *src = refs[hole].rec;
+      left--;
+      if (hole == i)
+      {
+         if (!src || src == t->recs + i)
+         {
+            hole = ++i;
+            continue;
+         }
+         *saved = t->recs[i];
+      }
+      refs[hole].rec = NULL;
+      if (src == t->recs + i)
+      {
+         t->recs[hole] = *saved;
+         hole = ++i;
+      }
+      else
+      {
+         t->recs[hole] = *src;
+         hole = src - t->recs;
+      }
+      t->sort.moved++;
+   }
+   t->cursor = i;
+   t->hole = hole;
+   return i < t->count;
+}
+
 bool gfx_thumbnail_results_sort_step(gfx_thumbnail_results_t *t)
 {
    if (!t || t->sorted)
@@ -434,22 +551,41 @@ bool gfx_thumbnail_results_sort_step(gfx_thumbnail_results_t *t)
           * to the sorter when both ranges fit without overlap. */
          gfx_thumb_result_t *tail = t->count <= t->capacity - t->count
                ? t->recs + t->count : NULL;
+         gfx_thumb_results_block_t *b = t->blocks;
+         /* The normal block ends on a pointer boundary. String writes
+          * resume only after sorting, so leave the used count alone. */
+         if (!tail && b && b->size == GFX_THUMB_RESULTS_BLOCK
+               && t->count <= (b->size - b->used) / sizeof(*tail))
+            tail = (gfx_thumb_result_t*)(void*)(b->data + b->size
+                  - t->count * sizeof(*tail));
          gfx_thumbnail_match_sort_begin(&t->sort, t->recs, tail,
                t->count, sizeof(*t->recs), gfx_thumb_results_cmp_rec);
          t->sorting = true;
       }
       if (t->sort.width == 1 && !t->sort.dst)
       {
-         if (!(t->scratch = (gfx_thumb_result_t*)malloc(
-               t->count * sizeof(*t->scratch))))
+         if (t->count >= 1024 && (t->cursor || t->count < 32768
+                  || !gfx_thumb_results_repeated_paths(t->recs)))
+         {
+            if (gfx_thumb_results_prepare_refs(t))
+               return true;
+         }
+         else
+            t->scratch = malloc(t->count * sizeof(*t->recs));
+         if (!t->scratch)
          {
             /* No moves yet. Keep linear lookup available on failure. */
             t->sorting = false;
             return false;
          }
          t->sort.dst = (char*)t->scratch;
+         if (t->count >= 32768)
+            return true;
       }
       if (gfx_thumbnail_match_sort_step(&t->sort))
+         return true;
+      if (t->sort.cmp == gfx_thumb_results_cmp_ref
+            && gfx_thumb_results_permute(t))
          return true;
       t->sorting = false;
    }

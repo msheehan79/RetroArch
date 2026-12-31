@@ -259,6 +259,8 @@ static void release_tracked_images(void)
 
 unsigned input_config_translate_str_to_bind_id(const char *str)
 {
+   if (!strcmp(str, "osk_toggle"))
+      return RARCH_OSK;
    if (!strcmp(str, "overlay_next"))
       return RARCH_OVERLAY_NEXT;
    if (!strcmp(str, "a"))
@@ -329,7 +331,7 @@ void RARCH_DBG(const char *fmt, ...) { }
 
 static char fixture_dir[256];
 
-static bool check_grip;
+static bool check_grip, grip_off;
 static bool check_stick;
 static bool check_capsule;
 static bool check_rim;
@@ -356,10 +358,10 @@ static bool write_fixture(const char *path, unsigned overlays,
    if (check_rim)
       fputs("overlay_format_version = 2\noverlay0_desc1_press_depth = 15\n", f);
    if (check_stick)
-      fputs("overlay_format_version = 2\noverlay0_desc0_group = stick\noverlay0_desc1_group = stick\n"
+      fprintf(f, "overlay_format_version = 2\noverlay0_desc0_group = stick\noverlay0_desc1_group = stick\n"
             "overlay0_desc1_movable = true\noverlay0_desc1_stick_floating = true\n"
             "overlay0_desc1_stick_deadzone = 15\noverlay0_desc1_stick_sensitivity = 150\n"
-            "overlay0_desc1_grip_button = 1\noverlay0_desc1_stick_reactive = true\noverlay0_desc1_stick_haptics = true\noverlay0_desc1_stick_spring = 50\noverlay0_desc1_stick_damping = 75\noverlay0_desc1_stick_gate = 2\noverlay0_desc1_stick_travel = 75\noverlay0_desc1_saturate_pct = 1.75\n", f);
+            "overlay0_desc1_grip_button = %d\noverlay0_desc1_stick_reactive = true\noverlay0_desc1_stick_haptics = true\noverlay0_desc1_stick_spring = 50\noverlay0_desc1_stick_damping = 75\noverlay0_desc1_stick_gate = 2\noverlay0_desc1_stick_travel = 75\noverlay0_desc1_saturate_pct = 1.75\n", grip_off ? OVERLAY_GRIP_OFF : OVERLAY_GRIP_SHOULDER);
    if (check_capsule)
       fputs("overlay_format_version = 2\noverlay0_aspect_ratio = 1\n"
             "overlay0_desc0_visual_scale_x = 3\noverlay0_desc1_visual_scale_y = 3\n"
@@ -480,7 +482,23 @@ static void overlay_cb(retro_task_t *task, void *task_data,
    if (!data)
       return;
 
-   if (overlay_builtin_find(data->overlay_path))
+   if (!strcmp(data->overlay_path, OVERLAY_V2_OSK_PATH))
+   {
+      CHECK(data->size == 2 && (data->flags & OVERLAY_LOADER_IS_OSK)
+            && data->image_count == 90, "keyboard pages %u flags %u images %u",
+            (unsigned)data->size, (unsigned)data->flags, (unsigned)data->image_count);
+      for (i = 0; i < data->size; i++)
+      {
+         struct overlay *ol = data->overlays + i;
+         struct overlay_desc *d = ol->descs;
+         CHECK(ol->size == 56 && (ol->flags & OVERLAY_HAS_SHAPES)
+               && d[51].type == OVERLAY_TYPE_KEYBOARD && d[51].retro_key_idx == RETROK_SPACE
+               && BIT256_GET(d[48].button_mask, RARCH_OVERLAY_NEXT)
+               && d[48].next_index == 1 - i && BIT256_GET(d[55].button_mask, RARCH_OSK),
+               "keyboard controls missing");
+      }
+   }
+   else if (overlay_builtin_find(data->overlay_path))
    {
       bool neo = !strcmp(data->overlay_path, OVERLAY_V2_BUILTIN_PATH);
       unsigned sticks = overlay_builtin_find(data->overlay_path)->sticks;
@@ -658,6 +676,9 @@ static void overlay_cb(retro_task_t *task, void *task_data,
                   && ol->descs[n-3].reach_right == 1.75f
                   && ol->descs[n-1].reach_up == 1.75f, "invalid stick layout");
          }
+   }
+   if (overlay_builtin_find(data->overlay_path) || !strcmp(data->overlay_path, OVERLAY_V2_OSK_PATH))
+   {
       for (i = 0; i < data->image_count; i++)
       {
          struct texture_image *img = (struct texture_image*)
@@ -698,9 +719,16 @@ static void overlay_cb(retro_task_t *task, void *task_data,
       struct overlay_desc *d = data->overlays[0].descs;
       if (check_grip)
       {
-         CHECK(d[1].stick.grip_button == OVERLAY_GRIP_SHOULDER, "loaded grip binding");
+         CHECK(d[1].stick.grip_button == (grip_off ? OVERLAY_GRIP_OFF : OVERLAY_GRIP_SHOULDER), "loaded grip binding");
          CHECK(d[1].shaft && d[1].grip && d[1].image_index == d[0].image_index+2,
                "shaft inserted behind moving grip");
+         if (grip_off)
+            CHECK(d[1].image_index + 1 == data->overlays[0].load_images_size,
+                  "no indicator for movement-only grip");
+         else
+            CHECK(d[1].image_index + 1 < data->overlays[0].load_images_size &&
+               data->overlays[0].load_images[d[1].image_index + 1].pixels,
+               "indicator loaded above moving grip");
          CHECK(overlay_grip_hit(0.007f, -0.051f, 0.1f, 0.1f) &&
                !overlay_grip_hit(0, 0, 0.1f, 0.1f), "grip trigger pickup");
       }
@@ -712,6 +740,11 @@ static void overlay_cb(retro_task_t *task, void *task_data,
             d[1].stick.floating && d[1].floating_ring &&
             (d[0].flags & OVERLAY_DESC_MOVABLE) && (d[1].flags & OVERLAY_DESC_MOVABLE),
             "floating stick settings and grouped ring");
+      /* The mock decoder owns the background. The stick layers are
+       * rendered directly and may share pixels across image slots. */
+      for (i = 0; i < data->image_count; i++)
+         if (data->image_list[i].image != data->overlays[0].load_images)
+            free(data->image_list[i].image->pixels);
    }
    if (check_capsule && data->size == 1)
    {
@@ -1428,7 +1461,18 @@ static void lane_preferred_gamepad(void)
    static const char *const cases[][4] = {
       { "Nintendo - Game Boy Color.lpl", sega, "md", "builtin:game-boy" },
       { "Sony - PlayStation", NULL, "bin", "builtin:playstation" },
-      { NULL, "Sony - PlayStation 2", "bin", OVERLAY_V2_BUILTIN_PATH },
+      { NULL, "Atari - 8-bit", "bin", "builtin:computer" },
+      { NULL, "Atari - Jaguar", "bin", "builtin:jaguar" },
+      { NULL, "Casio - Loopy", "bin", "builtin:loopy" },
+      { NULL, "Cave Story", "bin", "builtin:cave-story" },
+      { NULL, "Hartung - Game Master", "bin", "builtin:game-master" },
+      { NULL, "Sega - SG-1000", "bin", "builtin:sg1000" },
+      { NULL, "Vircon32", "bin", "builtin:vircon32" },
+      { NULL, "Nintendo - Wii", "bin", "builtin:wii" },
+      { NULL, "Sony - PlayStation 2", "bin", "builtin:playstation" },
+      { NULL, "Nintendo - Wii U", "bin", "builtin:dual-analog" },
+      { NULL, "retropad", "bin", "builtin:neo-retropad" },
+      { NULL, "Nintendo - GameCube|Nintendo - Wii", "wbfs", "builtin:wii" },
       { NULL, gb, "zip", "builtin:game-boy" },
       { NULL, snes, NULL, "builtin:snes" },
       { "Custom.lpl", sega, "MD", "builtin:genesis" },
@@ -1478,6 +1522,28 @@ static void lane_preferred_gamepad(void)
       CHECK(path && overlay_builtin_find(path) && !strcmp(path, cases[i][3]),
             "incorrect automatic gamepad");
    }
+   {
+      char archive[320], member[384];
+      FILE *file;
+      snprintf(archive, sizeof(archive), "%s/overlays.zip", fixture_dir);
+      snprintf(member, sizeof(member), "%s#gamepads/neo-retropad/neo-retropad.cfg", archive);
+      CHECK(!strcmp(overlay_builtin_resolve(member, false), OVERLAY_V2_BUILTIN_PATH),
+            "missing legacy gamepad archive");
+      /* Resolution only probes the container. Member reads belong to the loader. */
+      file = fopen(archive, "wb");
+      CHECK(file != NULL, "archive fixture unavailable");
+      if (file)
+      {
+         fclose(file);
+         CHECK(overlay_builtin_resolve(member, false) == member,
+               "installed archive was replaced");
+         remove(archive);
+      }
+   }
+   CHECK(!strcmp(overlay_builtin_resolve("missing\\keyboards\\US-101\\US-101.cfg", true),
+            OVERLAY_V2_OSK_PATH), "missing legacy keyboard");
+   CHECK(!strcmp(overlay_builtin_resolve("custom.zip#keyboard.cfg", true),
+            "custom.zip#keyboard.cfg"), "custom keyboard replaced");
    CHECK(!overlay_builtin_preferred("custom.cfg", NULL, gb, "gb"),
          "file preset lost named overlay lookup");
    CHECK(!strcmp(overlay_builtin_preferred("builtin:dual-analog", NULL, gb, "gb"),
@@ -1613,6 +1679,8 @@ static void lane_shape_style(void)
 }
 
 bool overlay_editor_test(const char *dir);
+bool overlay_editor_round_trip(const char *dir);
+bool overlay_editor_include(const char *dir);
 
 int main(void)
 {
@@ -1674,6 +1742,9 @@ int main(void)
    CHECK(loaded_descs == 2, "stick page missing");
    check_grip = true;
    run_load(1, 2, 0);
+   grip_off = true;
+   run_load(1, 2, 0);
+   grip_off = false;
    check_grip = false;
    check_stick = false;
    check_capsule = true;
@@ -1697,7 +1768,7 @@ int main(void)
    CHECK(loaded_overlays == 12 && loaded_descs == 304 && !images_loaded,
          "built-in controls incomplete or required external images");
    {
-      static const unsigned expected[] = {304, 20, 28, 28, 28, 28, 20, 44, 44, 24, 20, 18, 20, 18, 20, 36, 32, 30, 32, 40, 30, 40, 34, 22, 20, 28, 34, 22, 24, 28, 26, 24, 28, 32, 34, 32, 30, 34, 34, 26, 30, 28, 24, 28, 30, 38};
+      static const unsigned expected[] = {304, 20, 28, 28, 28, 28, 20, 44, 44, 24, 20, 18, 20, 18, 20, 36, 32, 30, 32, 40, 30, 40, 34, 22, 20, 28, 34, 22, 24, 28, 26, 24, 28, 32, 34, 32, 30, 34, 34, 26, 30, 28, 24, 28, 30, 38, 48, 46, 24, 28, 20, 20, 26, 44};
       unsigned pad;
       CHECK(ARRAY_SIZE(expected) == ARRAY_SIZE(overlay_builtin_pads), "missing built-in counts");
       for (pad = 1; pad < ARRAY_SIZE(overlay_builtin_pads) && pad < ARRAY_SIZE(expected); pad++)
@@ -1710,9 +1781,19 @@ int main(void)
             task_queue_check();
          task_queue_deinit();
          CHECK(loaded_overlays == 2 && loaded_descs == expected[pad]
-               && !images_loaded, "gamepad pages incomplete or required external images");
+               && !images_loaded, "%s pages incomplete or required external images",
+               overlay_builtin_pads[pad].path);
       }
    }
+   loaded_overlays = loaded_descs = images_loaded = 0;
+   task_queue_init(false, NULL);
+   CHECK(task_push_overlay_load_default(overlay_cb, OVERLAY_V2_OSK_PATH,
+            OVERLAY_LOADER_IS_OSK, NULL), "built-in keyboard unavailable");
+   while (queue_busy())
+      task_queue_check();
+   task_queue_deinit();
+   CHECK(loaded_overlays == 2 && loaded_descs == 112 && !images_loaded,
+         "keyboard incomplete or required external images");
    editor_lane = true;
    {
       uint8_t state = 0;
@@ -1865,6 +1946,8 @@ int main(void)
             "blocking input resets held fader");
    }
    CHECK(overlay_editor_test(fixture_dir), "editor round trip");
+   CHECK(overlay_editor_round_trip(fixture_dir), "every value after a save");
+   CHECK(overlay_editor_include(fixture_dir), "a preset with an include after a save");
    editor_lane = false;
    sample_fixture_remove(fixture_dir);
 

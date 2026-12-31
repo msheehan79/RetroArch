@@ -49,6 +49,71 @@
 #include "../../../libretro-db/libretrodb.h"
 #include "../../../libretro-db/rmsgpack_dom.h"
 
+static size_t sort_block_bytes;
+static bool count_sort_blocks;
+static bool fail_sort_block;
+static unsigned sort_block_allocations;
+static const char *index_path_watch;
+static unsigned index_path_allocations;
+static unsigned index_finish_fail_at;
+static bool count_crc_payloads;
+static unsigned crc_payload_allocations;
+static bool track_field_strings;
+static unsigned field_string_copies;
+static bool count_result_headers;
+static unsigned result_header_allocations;
+static bool deny_result_items;
+static bool count_result_items;
+static unsigned result_item_allocations;
+void *__real_malloc(size_t size);
+void *__real_calloc(size_t count, size_t size);
+
+void *__wrap_malloc(size_t size)
+{
+   if (index_finish_fail_at && !--index_finish_fail_at)
+      return NULL;
+   if (count_sort_blocks && size == sort_block_bytes)
+   {
+      sort_block_allocations++;
+      if (fail_sort_block)
+      {
+         fail_sort_block = false;
+         return NULL;
+      }
+   }
+   if (count_crc_payloads && size == 5)
+      crc_payload_allocations++;
+   if (count_result_headers && size == sizeof(database_info_list_t))
+      result_header_allocations++;
+   return __real_malloc(size);
+}
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+   if (deny_result_items && size == sizeof(database_info_t))
+      return NULL;
+   if (count_result_items && size == sizeof(database_info_t))
+      result_item_allocations++;
+   if (count_result_headers && count * size == sizeof(database_info_list_t))
+      result_header_allocations++;
+   return __real_calloc(count, size);
+}
+
+char *__real_strdup(const char *text);
+
+char *__wrap_strdup(const char *text)
+{
+   if (index_path_watch && !strcmp(text, index_path_watch))
+      index_path_allocations++;
+   if (track_field_strings && (!strncmp(text, "Transfer", 8)
+         || !strcmp(text, "Every Field")
+         || !strcmp(text, "SER-0") || !strcmp(text, "Europe")
+         || !strcmp(text, "every.bin") || !strcmp(text, "Action")
+         || !strcmp(text, "Last Name") || !strcmp(text, "LAST-SERIAL")))
+      field_string_copies++;
+   return __real_strdup(text);
+}
+
 /* The scanner objects this links against expect these; lifted from
  * main.c in this directory, which provides the same set. */
 
@@ -669,7 +734,14 @@ static void check_index_job(const char *dir)
          DATABASE_INFO_INDEX_CRC | DATABASE_INFO_INDEX_SERIAL);
    while (job && !database_info_index_job_step(job, 7, 5))
       steps++;
+   index_path_allocations = 0;
+   index_path_watch = path;
    database_info_index_job_finish(job, &ci, &si, &has_serial);
+   index_path_watch = NULL;
+   sprintf(detail, "%u separate path allocations for two completed indexes",
+         index_path_allocations);
+   check(ci && si && index_path_allocations == 0,
+         "index paths share their result allocations", detail);
    index_new(path, 0, &ci1, &si1, NULL);
    printf("  info  index job steps for %d records: %u\n", JOB_RECORDS,
          steps);
@@ -734,6 +806,51 @@ static void check_index_job(const char *dir)
          break;
    }
    check(ok, "index job freed part way", "in the walk and in both sorts");
+   job = database_info_index_job_new(path, 0,
+         DATABASE_INFO_INDEX_CRC | DATABASE_INFO_INDEX_SERIAL);
+   if (job)
+   {
+      database_info_index_job_step(job, 4000, 0);
+      database_info_index_job_step(job, 7, (size_t)-1);
+   }
+   /* The serial table has half as many rows and a smaller capacity. */
+   sort_block_bytes = 2048 * 8;
+   count_sort_blocks = true;
+   fail_sort_block = true;
+   while (job && !database_info_index_job_step(job, 7, 5))
+      ;
+   count_sort_blocks = false;
+   fail_sort_block = false;
+   database_info_index_job_finish(job, &ci, &si, NULL);
+   check(ci && !si && database_info_crc_index_count(ci) == JOB_RECORDS,
+         "sort resize failure preserves completed indexes",
+         "CRC succeeds, smaller serial scratch allocation fails");
+   database_info_crc_index_free(ci);
+   database_info_serial_index_free(si);
+   for (i = 1; i <= 2; i++)
+   {
+      bool failed;
+      job = database_info_index_job_new(path, 0,
+            DATABASE_INFO_INDEX_CRC | DATABASE_INFO_INDEX_SERIAL);
+      while (job && !database_info_index_job_step(job, 4096, 65536))
+         ;
+      index_finish_fail_at = (unsigned)i;
+      database_info_index_job_finish(job, &ci, &si, NULL);
+      failed = index_finish_fail_at == 0;
+      index_finish_fail_at = 0;
+      got[0] = '\0';
+      if (ci)
+         crc_lookup(ci, path, many_crc(2), got, sizeof(got));
+      else if (si)
+         serial_lookup(si, path, "Many-0002", got, sizeof(got));
+      sprintf(detail, "%s allocation fails, peer remains usable after job free",
+            i == 1 ? "CRC" : "serial");
+      check(failed && (i == 1 ? !ci && si : ci && !si)
+            && !strcmp(got, "Many 0002"),
+            "combined index allocation failure stays independent", detail);
+      database_info_crc_index_free(ci);
+      database_info_serial_index_free(si);
+   }
    free(path);
 }
 
@@ -1323,7 +1440,7 @@ static int write_db_fields(const char *path)
    buf_t body;
    int   i;
    memset(&body, 0, sizeof(body));
-   for (i = 0; i < 6; i++)
+   for (i = 0; i < 8; i++)
    {
       uint8_t crc[4];
       uint32_t c = 0xF1E1D000u + (uint32_t)i;
@@ -1379,6 +1496,26 @@ static int write_db_fields(const char *path)
                bbyte(&body, 2); bbyte(&body, 3); bbyte(&body, 4);
             bfixstr(&body, "sha1");     bbin(&body, "\1\2\3", 3);
             break;
+         case 6: /* indexed extraction keeps the last nonempty value */
+            bfixmap(&body, 9);
+            bfixstr(&body, "crc");      bbin(&body, crc, 4);
+            bfixstr(&body, "name");     bfixstr(&body, "First Name");
+            bfixstr(&body, "name");     bfixstr(&body, "Last Name");
+            bfixstr(&body, "name");     bfixstr(&body, "");
+            bfixstr(&body, "serial");   bbin(&body, "FIRST-SERIAL", 12);
+            bfixstr(&body, "serial");   bbin(&body, "LAST-SERIAL", 11);
+            bfixstr(&body, "region");   bfixstr(&body, "Europe");
+            bfixstr(&body, "region");   bfixstr(&body, "Asia");
+            bfixstr(&body, "genre");    bfixstr(&body, "Action");
+            break;
+         case 7: /* C strings still stop at the first embedded NUL */
+            bfixmap(&body, 4);
+            bfixstr(&body, "crc");      bbin(&body, crc, 4);
+            bfixstr(&body, "name");     bbyte(&body, 0xac);
+               bput(&body, "Label\0unused", 12);
+            bfixstr(&body, "serial");   bbin(&body, "EMBED\0tail", 10);
+            bfixstr(&body, "region");   bbin(&body, "Region\0tail", 11);
+            break;
          default: /* the crc alone */
             bfixmap(&body, 1);
             bfixstr(&body, "crc");      bbin(&body, crc, 4);
@@ -1399,6 +1536,214 @@ static void fields_line(const database_info_t *r, char *out, size_t len)
          r->analog_supported, r->rumble_supported, r->coop_supported);
 }
 
+/* Equal-capacity tables share a spare block, across odd and even passes. */
+static void sort_storage_test(const char *dir, unsigned records)
+{
+   buf_t body;
+   char path[1024], detail[96];
+   database_info_index_job_t *job;
+   database_info_crc_index_t *ci = NULL;
+   database_info_serial_index_t *si = NULL;
+   unsigned i, correct = 0, steps = 0;
+   bool ok, has_serial = false;
+   memset(&body, 0, sizeof(body));
+   for (i = 0; i < records; i++)
+   {
+      uint32_t key = many_crc((int)i);
+      uint8_t crc[4];
+      char serial[16];
+      crc[0] = (uint8_t)(key >> 24); crc[1] = (uint8_t)(key >> 16);
+      crc[2] = (uint8_t)(key >> 8); crc[3] = (uint8_t)key;
+      sprintf(serial, "Sort-%04u", i);
+      bfixmap(&body, 5);
+      bfixstr(&body, "name"); bfixstr(&body, serial);
+      bfixstr(&body, "serial"); bbin(&body, serial, (uint8_t)strlen(serial));
+      bfixstr(&body, "crc"); bbin(&body, crc, 4);
+      bfixstr(&body, "size"); buint16(&body, (uint16_t)(1000 + i));
+      bfixstr(&body, "rom_name"); bfixstr(&body, "game.zip");
+   }
+   sprintf(path, "%s/sort_storage_%u.rdb", dir, records);
+   ok = write_rdb(path, &body) != 0;
+   job = ok ? database_info_index_job_new(path, 0,
+         DATABASE_INFO_INDEX_CRC | DATABASE_INFO_INDEX_SERIAL
+         | DATABASE_INFO_INDEX_ARCHIVE_SIZES) : NULL;
+   ok = job && !database_info_index_job_step(job, 4000, 0);
+   sort_block_bytes = records <= 2048 ? 2048 * 8 : 4096 * 8;
+   sort_block_allocations = 0;
+   count_sort_blocks = true;
+   while (job && !database_info_index_job_step(job, 7, 5))
+      steps++;
+   count_sort_blocks = false;
+   database_info_index_job_finish(job, &ci, &si, &has_serial);
+   sprintf(detail, "3 tables, %u scratch allocations, %u small steps",
+         sort_block_allocations, steps);
+   check(ok && ci && si && has_serial && sort_block_allocations == 1,
+         "index sorts reuse equal-capacity storage", detail);
+   for (i = 0; ci && si && i < records; i++)
+   {
+      char serial[16], got[64], want[16];
+      sprintf(serial, "Sort-%04u", i);
+      serial_lookup(si, path, serial, got, sizeof(got));
+      if (!strcmp(serial, got))
+         correct++;
+      sprintf(want, "Sort-%04u", i % 100 == 99 ? i - 1 : i);
+      crc_lookup(ci, path, many_crc((int)i), got, sizeof(got));
+      if (!strcmp(want, got))
+         correct++;
+   }
+   check(correct == records * 2 && database_info_crc_index_may_hold_archive(ci,
+            "zip", 1000) && database_info_crc_index_may_hold_archive(ci,
+            "zip", 999 + records) && !database_info_crc_index_may_hold_archive(ci,
+            "zip", 999),
+         "reused sort buffers keep every table", "all CRCs, serials and archive sizes");
+   database_info_crc_index_free(ci);
+   database_info_serial_index_free(si);
+   /* Each phase boundary and each suspended sort owns a distinct spare. */
+   for (i = 0; i < 6; i++)
+   {
+      unsigned phase;
+      job = database_info_index_job_new(path, 0,
+            DATABASE_INFO_INDEX_CRC | DATABASE_INFO_INDEX_SERIAL
+            | DATABASE_INFO_INDEX_ARCHIVE_SIZES);
+      if (!job)
+      {
+         ok = false;
+         continue;
+      }
+      database_info_index_job_step(job, 4000, 0);
+      for (phase = 0; phase < i / 2; phase++)
+         database_info_index_job_step(job, 7, (size_t)-1);
+      if (i % 2)
+         database_info_index_job_step(job, 7, 5);
+      database_info_index_job_free(job);
+   }
+   check(ok, "reused sort storage cancels in every phase",
+         "between and within CRC, serial and archive sorts");
+   job = database_info_index_job_new(path, 0,
+         DATABASE_INFO_INDEX_CRC | DATABASE_INFO_INDEX_SERIAL
+         | DATABASE_INFO_INDEX_ARCHIVE_SIZES);
+   if (job)
+      database_info_index_job_step(job, 4000, 0);
+   count_sort_blocks = true;
+   fail_sort_block = true;
+   while (job && !database_info_index_job_step(job, 7, 5))
+      ;
+   count_sort_blocks = false;
+   fail_sort_block = false;
+   database_info_index_job_finish(job, &ci, &si, NULL);
+   check(!ci && si && database_info_serial_index_count(si) == records,
+         "failed sort storage leaves independent indexes usable", "CRC allocation fails, serial succeeds");
+   database_info_crc_index_free(ci);
+   database_info_serial_index_free(si);
+}
+
+static void crc_payload_test(const char *dir)
+{
+   buf_t body;
+   char path[1024], detail[96];
+   database_info_crc_index_t *idx;
+   database_info_list_t result;
+   database_info_t row;
+   uint8_t bytes[300];
+   unsigned i, correct = 0;
+   static const uint32_t want[] = { 0x7f, 0x1234, 0x89abcdefu,
+      0, 0, 0, 0xF1A00006u, 0xF1A00007u, 0x7f, 0 };
+   memset(&body, 0, sizeof(body));
+   memset(bytes, 0xab, sizeof(bytes));
+   for (i = 0; i < 10; i++)
+   {
+      uint32_t key = 0xF1A00000u + i;
+      uint8_t crc[4];
+      crc[0] = (uint8_t)(key >> 24); crc[1] = (uint8_t)(key >> 16);
+      crc[2] = (uint8_t)(key >> 8); crc[3] = (uint8_t)key;
+      bfixmap(&body, i == 8 ? 3 : 2);
+      bfixstr(&body, "crc"); bbin(&body, crc, 4);
+      bfixstr(&body, "crc");
+      switch (i)
+      {
+         case 0: bbin(&body, "\177", 1); break;
+         case 1: bbin(&body, "\022\064", 2); break;
+         case 2: bbin(&body, "\211\253\315\357", 4); break;
+         case 3: bbin(&body, "", 0); break;
+         case 4: bbin(&body, bytes, 3); break;
+         case 5: bbin(&body, bytes, 5); break;
+         case 6: bfixstr(&body, "wrong type"); break;
+         case 7:
+            bfixmap(&body, 1); bfixstr(&body, "nested"); buint8(&body, 1);
+            break;
+         case 8:
+            bbin(&body, "\177", 1);
+            bfixstr(&body, "crc"); buint8(&body, 1);
+            break;
+         default:
+            bbyte(&body, 0xc5); bbyte(&body, 1); bbyte(&body, 44);
+            bput(&body, bytes, sizeof(bytes));
+            break;
+      }
+   }
+   sprintf(path, "%s/crc_payload.rdb", dir);
+   idx = write_rdb(path, &body) ? crc_index_new(path, 0) : NULL;
+   if (idx)
+   {
+      for (i = 0; i < 10; i++)
+      {
+         if (database_info_list_lookup_crc_buffered(&result, idx, path,
+                  0xF1A00000u + i, 0, DB_EXTRACT_CRC, &row, 1))
+         {
+            if (result.count == 1 && row.crc32 == want[i])
+               correct++;
+            database_info_list_free_buffered(&result, &row);
+         }
+      }
+      crc_payload_allocations = 0;
+      count_crc_payloads = true;
+      for (i = 0; i < 1000; i++)
+         if (database_info_list_lookup_crc_buffered(&result, idx, path,
+                  0xF1A00002u, 0, DB_EXTRACT_CRC, &row, 1))
+         {
+            if (result.count == 1 && row.crc32 == want[2])
+               correct++;
+            database_info_list_free_buffered(&result, &row);
+         }
+      count_crc_payloads = false;
+      database_info_crc_index_free(idx);
+   }
+   check(correct == 1010, "CRC payload types and duplicate fields",
+         "1/2/4 bytes, invalid lengths, nonbinary and nested values");
+   sprintf(detail, "1000 lookups, %u temporary CRC allocations", crc_payload_allocations);
+   check(correct == 1010 && !crc_payload_allocations,
+         "indexed CRC payloads use caller storage", detail);
+}
+
+static void hex_encoding_test(void)
+{
+   uint8_t input[256];
+   char output[515], expected[513];
+   char *allocated;
+   unsigned i;
+   for (i = 0; i < 256; i++)
+   {
+      input[i] = (uint8_t)i;
+      sprintf(expected + i * 2, "%02X", i);
+   }
+   memset(output, '!', sizeof(output));
+   bin_to_hex(input, sizeof(input), output + 1);
+   check(output[0] == '!' && output[514] == '!'
+         && !strcmp(output + 1, expected),
+         "caller-owned hex encoding", "all 256 bytes and buffer guards");
+   allocated = bin_to_hex_alloc(input, sizeof(input));
+   check(allocated && !strcmp(allocated, expected),
+         "allocated hex encoding", "identical uppercase output");
+   free(allocated);
+   bin_to_hex(NULL, 0, output);
+   allocated = bin_to_hex_alloc(NULL, 0);
+   check(!output[0] && allocated && !allocated[0],
+         "empty hex encoding", "NUL terminated in both forms");
+   free(allocated);
+   check(!bin_to_hex_alloc(input, (size_t)-1 / 2 + 1),
+         "hex allocation overflow", "rejected before reading input");
+}
+
 int main(int argc, char **argv)
 {
    const char *dir = (argc > 1) ? argv[1] : "/tmp";
@@ -1409,6 +1754,11 @@ int main(int argc, char **argv)
 
    setvbuf(stdout, NULL, _IONBF, 0);
    printf("database index pairing test (dir: %s)\n\n", dir);
+
+   hex_encoding_test();
+   crc_payload_test(dir);
+   sort_storage_test(dir, 1500);
+   sort_storage_test(dir, 3000);
 
    sprintf(path_a, "%s/index_pair_a.rdb", dir);
    sprintf(path_b, "%s/index_pair_b.rdb", dir);
@@ -1450,6 +1800,193 @@ int main(int argc, char **argv)
             && !strcmp(result.list[0].name, "Alpha 005"),
             "caller-owned CRC hit", "Alpha 005");
       database_info_list_free(&result);
+   }
+
+   {
+      database_info_list_t result;
+      bool ok = database_info_list_lookup_serial(&result, sia, path_a,
+            "Alpha-012", DB_EXTRACT_SCAN_FIELDS);
+      check(ok && result.count == 1 && result.list[0].name
+            && !strcmp(result.list[0].name, "Alpha 012"),
+            "caller-owned serial hit", "Alpha 012");
+      database_info_list_free(&result);
+      check(database_info_list_lookup_serial(&result, sia, path_a,
+               "not-in-database", DB_EXTRACT_SCAN_FIELDS)
+            && !result.list && !result.count,
+            "caller-owned serial miss", "empty result");
+      check(!database_info_list_lookup_serial(&result, sia, path_b,
+               "Alpha-012", DB_EXTRACT_SCAN_FIELDS)
+            && !result.list && !result.count,
+            "caller-owned serial mismatch", "query fallback");
+      check(!database_info_list_lookup_serial(&result, NULL, path_a,
+               "Alpha-012", DB_EXTRACT_SCAN_FIELDS)
+            && !result.list && !result.count,
+            "caller-owned serial missing index", "query fallback");
+      deny_result_items = true;
+      ok = database_info_list_lookup_serial(&result, sia, path_a,
+            "Alpha-012", DB_EXTRACT_SCAN_FIELDS);
+      deny_result_items = false;
+      check(!ok && !result.list && !result.count,
+            "caller-owned serial allocation failure", "query fallback");
+   }
+   {
+      unsigned i, correct = 0, legacy_allocations, caller_allocations;
+      char detail[96];
+      result_header_allocations = 0;
+      count_result_headers = true;
+      for (i = 0; i < 1000; i++)
+      {
+         database_info_list_t *crc = database_info_list_new_crc(cia, path_a,
+               0x77777777u, 0, DB_EXTRACT_SCAN_FIELDS);
+         database_info_list_t *ser = database_info_list_new_serial(sia, path_a,
+               "not-in-database", DB_EXTRACT_SCAN_FIELDS);
+         if (crc && ser && !crc->count && !ser->count)
+            correct++;
+         if (crc) { database_info_list_free(crc); free(crc); }
+         if (ser) { database_info_list_free(ser); free(ser); }
+      }
+      count_result_headers = false;
+      legacy_allocations = result_header_allocations;
+      result_header_allocations = 0;
+      count_result_headers = true;
+      for (i = 0; i < 1000; i++)
+      {
+         database_info_list_t crc, ser;
+         bool crc_ok = database_info_list_lookup_crc(&crc, cia, path_a,
+               0x77777777u, 0, DB_EXTRACT_SCAN_FIELDS);
+         bool ser_ok = database_info_list_lookup_serial(&ser, sia, path_a,
+               "not-in-database", DB_EXTRACT_SCAN_FIELDS);
+         if (crc_ok && ser_ok && !crc.count && !ser.count)
+            correct++;
+         database_info_list_free(&crc);
+         database_info_list_free(&ser);
+      }
+      count_result_headers = false;
+      caller_allocations = result_header_allocations;
+      snprintf(detail, sizeof(detail), "%u results, %u owned vs %u caller-owned allocations",
+            correct, legacy_allocations, caller_allocations);
+      check(correct == 2000 && legacy_allocations == 2000 && caller_allocations == 0,
+            "lookup containers allocate only when requested", detail);
+   }
+
+   {
+      struct
+      {
+         uint32_t before;
+         database_info_t row;
+         uint32_t after;
+      } guarded;
+      database_info_list_t result;
+      bool ok;
+      memset(&guarded, 0xa5, sizeof(guarded));
+      deny_result_items = true;
+      ok = database_info_list_lookup_crc_buffered(&result, cia, path_a,
+            0x1005, 0, DB_EXTRACT_SCAN_FIELDS, &guarded.row, 1);
+      deny_result_items = false;
+      check(ok && result.count == 1 && result.list == &guarded.row
+            && result.list[0].name && !strcmp(result.list[0].name, "Alpha 005"),
+            "buffered CRC hit without row allocation", "caller storage");
+      database_info_list_free_buffered(&result, &guarded.row);
+      deny_result_items = true;
+      ok = database_info_list_lookup_serial_buffered(&result, sia, path_a,
+            "Alpha-012", DB_EXTRACT_SCAN_FIELDS, &guarded.row, 1);
+      deny_result_items = false;
+      check(ok && result.count == 1 && result.list == &guarded.row
+            && result.list[0].serial && !strcmp(result.list[0].serial, "Alpha-012"),
+            "buffered serial hit without row allocation", "caller storage");
+      database_info_list_free_buffered(&result, &guarded.row);
+      ok = database_info_list_lookup_crc_buffered(&result, cia, path_a,
+            0x1005, 0x1006, DB_EXTRACT_SCAN_FIELDS, &guarded.row, 1);
+      check(ok && result.count == 2 && result.list != &guarded.row
+            && result.list[0].name && !strcmp(result.list[0].name, "Alpha 005")
+            && result.list[1].name && !strcmp(result.list[1].name, "Alpha 006"),
+            "buffered CRC grows to owned rows", "both records in file order");
+      database_info_list_free_buffered(&result, &guarded.row);
+      deny_result_items = true;
+      ok = database_info_list_lookup_crc_buffered(&result, cia, path_a,
+            0x1005, 0x1006, DB_EXTRACT_SCAN_FIELDS, &guarded.row, 1);
+      deny_result_items = false;
+      check(!ok && !result.list && !result.count,
+            "buffered CRC allocation failure", "query fallback, unused buffer");
+      check(guarded.before == (uint32_t)0xa5a5a5a5
+            && guarded.after == (uint32_t)0xa5a5a5a5,
+            "buffered lookup stays within capacity", "row guards unchanged");
+   }
+   {
+      unsigned i, correct = 0, owned, buffered;
+      char detail[96];
+      result_item_allocations = 0;
+      count_result_items = true;
+      for (i = 0; i < 1000; i++)
+      {
+         database_info_list_t crc, ser;
+         bool a = database_info_list_lookup_crc(&crc, cia, path_a,
+               0x1005, 0, DB_EXTRACT_SCAN_FIELDS);
+         bool b = database_info_list_lookup_serial(&ser, sia, path_a,
+               "Alpha-012", DB_EXTRACT_SCAN_FIELDS);
+         if (a && b && crc.count == 1 && ser.count == 1)
+            correct++;
+         database_info_list_free(&crc);
+         database_info_list_free(&ser);
+      }
+      count_result_items = false;
+      owned = result_item_allocations;
+      result_item_allocations = 0;
+      count_result_items = true;
+      for (i = 0; i < 1000; i++)
+      {
+         database_info_list_t crc, ser;
+         database_info_t crc_row, ser_row;
+         bool a = database_info_list_lookup_crc_buffered(&crc, cia, path_a,
+               0x1005, 0, DB_EXTRACT_SCAN_FIELDS, &crc_row, 1);
+         bool b = database_info_list_lookup_serial_buffered(&ser, sia, path_a,
+               "Alpha-012", DB_EXTRACT_SCAN_FIELDS, &ser_row, 1);
+         if (a && b && crc.count == 1 && ser.count == 1
+               && crc.list == &crc_row && ser.list == &ser_row)
+            correct++;
+         database_info_list_free_buffered(&crc, &crc_row);
+         database_info_list_free_buffered(&ser, &ser_row);
+      }
+      count_result_items = false;
+      buffered = result_item_allocations;
+      snprintf(detail, sizeof(detail), "%u results, %u owned vs %u buffered allocations",
+            correct, owned, buffered);
+      check(correct == 2000 && owned == 2000 && buffered == 0,
+            "single hits use caller-owned records", detail);
+   }
+   {
+      char path[1024];
+      buf_t body;
+      database_info_serial_index_t *idx;
+      unsigned i;
+      memset(&body, 0, sizeof(body));
+      for (i = 0; i < 2; i++)
+      {
+         bfixmap(&body, 2);
+         bfixstr(&body, "name"); bfixstr(&body, i ? "Second" : "First");
+         bfixstr(&body, "serial"); bbin(&body, "SHARED", 6);
+      }
+      sprintf(path, "%s/buffered_serial.rdb", dir);
+      idx = write_rdb(path, &body) ? serial_index_new(path, 0) : NULL;
+      check(idx != NULL, "buffered serial fixture", "two records share one serial");
+      if (idx)
+      {
+         database_info_list_t result;
+         database_info_t rows[2];
+         bool ok = database_info_list_lookup_serial_buffered(&result, idx, path,
+               "SHARED", DB_EXTRACT_SCAN_FIELDS, rows, 1);
+         check(ok && result.count == 2 && result.list != rows,
+               "buffered serial grows to owned rows", "no truncation");
+         database_info_list_free_buffered(&result, rows);
+         ok = database_info_list_lookup_serial_buffered(&result, idx, path,
+               "SHARED", DB_EXTRACT_SCAN_FIELDS, rows, 2);
+         check(ok && result.count == 2 && result.list == rows
+               && rows[0].name && !strcmp(rows[0].name, "First")
+               && rows[1].name && !strcmp(rows[1].name, "Second"),
+               "buffered serial uses full caller capacity", "file order");
+         database_info_list_free_buffered(&result, rows);
+      }
+      database_info_serial_index_free(idx);
    }
 
    /* Correct pairing resolves. */
@@ -1934,13 +2471,19 @@ int main(int argc, char **argv)
       sprintf(fpath, "%s/fields.rdb", dir);
       if (write_db_fields(fpath) && (fidx = crc_index_new(fpath, 0)))
       {
+         field_string_copies = 0;
+         track_field_strings = true;
          for (m = 0; m < sizeof(masks) / sizeof(*masks); m++)
-            for (i = 0; i < 6; i++)
+            for (i = 0; i < 8; i++)
             {
                char q[64], a[512], b[512];
-               database_info_list_t *x = database_info_list_new_crc(fidx,
-                     fpath, 0xF1E1D000u + i, 0, masks[m]);
+               database_info_list_t *x;
                database_info_list_t *y;
+               /* The query reader keeps first duplicates, checked below. */
+               if (i == 6)
+                  continue;
+               x = database_info_list_new_crc(fidx,
+                     fpath, 0xF1E1D000u + i, 0, masks[m]);
                snprintf(q, sizeof(q), "{'crc':b'%08X'}", 0xF1E1D000u + i);
                y = database_info_list_new_filtered(fpath, q, masks[m]);
                a[0] = b[0] = '\0';
@@ -1957,14 +2500,86 @@ int main(int argc, char **argv)
                if (x) { database_info_list_free(x); free(x); }
                if (y) { database_info_list_free(y); free(y); }
             }
+         {
+            database_info_list_t *all = database_info_list_new(fpath, "{}");
+            check(all && all->count == 8 && all->list[6].name
+                  && !strcmp(all->list[6].name, "First Name")
+                  && all->list[6].serial && !strcmp(all->list[6].serial, "FIRST-SERIAL")
+                  && all->list[7].name && !strcmp(all->list[7].name, "Label")
+                  && all->list[7].serial && !strcmp(all->list[7].serial, "EMBED"),
+                  "transferred strings outlive records", "repeated keys and embedded NULs");
+            if (all) { database_info_list_free(all); free(all); }
+            all = database_info_list_new_crc(fidx, fpath, 0xF1E1D006u, 0,
+                  DB_EXTRACT_SCAN_FIELDS);
+            check(all && all->count == 1 && all->list[0].name
+                  && !strcmp(all->list[0].name, "Last Name")
+                  && all->list[0].serial && !strcmp(all->list[0].serial, "LAST-SERIAL"),
+                  "indexed duplicate fields retain reader order", "last nonempty value");
+            if (all) { database_info_list_free(all); free(all); }
+         }
+         track_field_strings = false;
+         check(field_string_copies == 0, "record text buffers transfer without strdup",
+               "filtered, indexed and full reads");
          database_info_crc_index_free(fidx);
       }
       {
          char detail[64];
          snprintf(detail, sizeof(detail), "%u of %u", same, total);
-         check(total == 24 && same == total, "crc lookup fills as the query",
+         check(total == 28 && same == total, "crc lookup fills as the query",
                detail);
       }
+   }
+
+   {
+      char path[1024], detail[96];
+      database_info_crc_index_t *ci = NULL;
+      database_info_serial_index_t *si = NULL;
+      unsigned i, correct = 0;
+      sprintf(path, "%s/transfer.rdb", dir);
+      if (write_db(path, "Transfer", 0x7A000000u, 1000))
+      {
+         ci = crc_index_new(path, 0);
+         si = serial_index_new(path, 0);
+      }
+      field_string_copies = 0;
+      track_field_strings = true;
+      if (ci && si)
+      {
+         for (i = 0; i < 1000; i++)
+         {
+            char name[64], serial[64];
+            database_info_list_t *crc, *ser;
+            sprintf(name, "Transfer %03u", i);
+            sprintf(serial, "Transfer-%03u", i);
+            crc = database_info_list_new_crc(ci, path, 0x7A000000u + i,
+                  0, DB_EXTRACT_SCAN_FIELDS);
+            ser = database_info_list_new_serial(si, path, serial,
+                  DB_EXTRACT_SCAN_FIELDS);
+            if (crc && ser && crc->count == 1 && ser->count == 1
+                  && crc->list[0].name && ser->list[0].name
+                  && !strcmp(crc->list[0].name, name) && !strcmp(ser->list[0].name, name)
+                  && crc->list[0].serial && ser->list[0].serial
+                  && !strcmp(crc->list[0].serial, serial)
+                  && !strcmp(ser->list[0].serial, serial))
+               correct++;
+            if (crc) { database_info_list_free(crc); free(crc); }
+            if (ser) { database_info_list_free(ser); free(ser); }
+         }
+         {
+            database_info_list_t *all = database_info_list_new_filtered(path,
+                  "{}", DB_EXTRACT_SCAN_FIELDS);
+            if (all && all->count == 1000)
+               correct++;
+            if (all) { database_info_list_free(all); free(all); }
+         }
+      }
+      track_field_strings = false;
+      snprintf(detail, sizeof(detail), "%u results, %u text copies", correct,
+            field_string_copies);
+      check(correct == 1001 && field_string_copies == 0,
+            "1000 records transfer text in each read path", detail);
+      database_info_crc_index_free(ci);
+      database_info_serial_index_free(si);
    }
 
    database_info_crc_index_free(cia);

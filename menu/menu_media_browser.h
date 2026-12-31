@@ -10,6 +10,13 @@ void menu_icon_layout(unsigned pixels);
 unsigned menu_icon_limit(size_t count);
 void menu_icon_reduce(struct texture_image *image, unsigned limit);
 struct gfx_surface;
+#ifdef HAVE_RQR
+#define MENU_QR_ICON_COUNT (MENU_SETTING_QR_UNDO - MENU_SETTING_QR_SHARE + 1)
+void menu_qr_icons_load(struct gfx_surface **icons);
+#else
+#define MENU_QR_ICON_COUNT 0
+#endif
+
 /* A NULL batch uses the single-image path. Each canvas is writable until
  * submit, and all handles are ready when the batch ends. */
 typedef struct menu_icon_batch menu_icon_batch_t;
@@ -91,6 +98,8 @@ void menu_tile_icons_free(menu_tile_icon_set_t *icons);
 #endif
 
 bool menu_browser_archive_label(const char *label);
+size_t menu_tile_fit(const font_data_t *font, const char *text,
+      size_t n, int space, float scale);
 void menu_tiles_list_header(int x, int y, int width, int height,
       int bar_width, int bar_margin);
 bool menu_tiles_draw_path(const font_data_t *font, video_frame_info_t *info,
@@ -118,6 +127,7 @@ bool menu_tiles_scroll(int rows);
 /* Main-thread displacement from the top of the grid in UI pixels. */
 int64_t menu_tiles_scroll_position(void);
 void menu_tiles_pinch(uint32_t first, uint32_t second, unsigned dims);
+bool menu_tiles_right_click(unsigned pos, unsigned dims);
 bool menu_tiles_pointer(int x, int y, unsigned dims, bool down,
       enum menu_input_pointer_gesture gesture, int *result);
 void menu_tiles_reset(void);

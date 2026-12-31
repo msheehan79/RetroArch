@@ -443,6 +443,14 @@ static void slang_buffer_free(struct slang_buffer *buf);
 /* An immutable LUT texture with its staging buffer (freed after
  * upload) and its semantic id.  Zero-initialized = empty;
  * slang_static_texture_free() is safe on any state. */
+/* What the chains that share a LUT's image hold of it together */
+struct slang_lut_shared
+{
+   unsigned refs;
+   struct slang_buffer buffer;  /* staged, for whichever draws first to
+                                   record; none once one has */
+};
+
 struct slang_static_texture
 {
    VkDevice device;
@@ -453,6 +461,8 @@ struct slang_static_texture
    char *id;
    Texture texture;
    unsigned staged_dims;  /* a staged upload's size */
+   struct slang_lut_shared *shared; /* NULL while the image is this
+                                       chain's alone */
    struct texture_image read;  /* a lent chain's, read on its load's thread */
 };
 
@@ -496,6 +506,19 @@ static bool slang_static_texture_init(struct slang_static_texture *tex,
 static void slang_static_texture_free(struct slang_static_texture *tex)
 {
    slang_buffer_free(&tex->buffer);
+   if (tex->shared && --tex->shared->refs)
+   {
+      /* another chain's still */
+      tex->view   = VK_NULL_HANDLE;
+      tex->image  = VK_NULL_HANDLE;
+      tex->memory = VK_NULL_HANDLE;
+   }
+   else if (tex->shared)
+   {
+      slang_buffer_free(&tex->shared->buffer);
+      free(tex->shared);
+   }
+   tex->shared = NULL;
    if (tex->view != VK_NULL_HANDLE)
       vkDestroyImageView(tex->device, tex->view, NULL);
    if (tex->image != VK_NULL_HANDLE)
@@ -699,6 +722,9 @@ struct slang_framebuffer
    /* The target's size, in VIDEO_SCALE_PACK's layout. */
    unsigned size_dims;
    VkFormat format;
+   /* How it is read in swizzle_format, and as it lies in any other */
+   VkFormat swizzle_format;
+   VkComponentMapping swizzle;
    unsigned max_levels;
    const VkPhysicalDeviceMemoryProperties *memory_properties;
    VkDevice device;
@@ -732,8 +758,8 @@ static void slang_framebuffer_free(struct slang_framebuffer *fb);
 static struct slang_framebuffer *slang_framebuffer_new(VkDevice device,
       const VkPhysicalDeviceMemoryProperties *mem_props,
       unsigned max_width, unsigned max_height,
-      VkFormat format, unsigned max_levels, bool clear,
-      FramebufferMemoryPool *mem_pool);
+      VkFormat format, const VkComponentMapping *swizzle,
+      unsigned max_levels, bool clear, FramebufferMemoryPool *mem_pool);
 /* Frees *fb if set and nulls it. */
 static void slang_framebuffer_delete(struct slang_framebuffer **fb);
 static void slang_framebuffer_release(struct slang_framebuffer *fb,
@@ -820,6 +846,9 @@ struct CommonResources
     * them there. */
    bool frame_rect;
    bool viewer_colour;
+   /* what a pass read again for its remap expands its includes through:
+    * the preset's, while its passes are compiled; NULL otherwise */
+   void *include_cache;
    bool frame_planar;
    float viewer_colour_rows[12];
    bool frame_linear;
@@ -883,9 +912,14 @@ struct slang_pass
     * serves. */
    bool frame_tried;
    bool colour_tried;
+   bool frame_counted;
+   uint8_t frame_reads; /* the fragment stage's, once frame_counted */
+   bool colour_missing; /* ... and these can't convert the viewer's */
    bool frame_copy;
 
    VkPipeline pipeline;
+   unsigned *pipeline_refs; /* the passes that hold it, once it is shared:
+                               NULL while it is this one's alone */
    VkPipelineLayout pipeline_layout;
    VkDescriptorSetLayout set_layout;
    VkDescriptorPool pool;
@@ -975,6 +1009,7 @@ static struct slang_pass *slang_pass_new(VkDevice device,
 
 static void slang_pass_free(struct slang_pass *pass);
 static void slang_pass_clear_vk(struct slang_pass *pass);
+static void slang_pass_drop_pipeline(struct slang_pass *pass);
 static unsigned slang_pass_get_output_size(struct slang_pass *pass,
       unsigned original_dims, unsigned source_dims);
 
@@ -988,6 +1023,8 @@ static void slang_pass_set_blob(struct slang_pass *pass,
       VkShaderStageFlags stage, struct slang_blob *blob);
 static bool slang_pass_build_layout(struct slang_pass *pass);
 static bool slang_pass_init_pipeline(struct slang_pass *pass);
+static bool slang_pass_share_pipeline(struct slang_pass *pass,
+      const struct vulkan_filter_chain *from);
 static bool slang_pass_init_feedback(struct slang_pass *pass);
 static void slang_pass_build_commands(struct slang_pass *pass,
       struct deferred_disposes *disposer,
@@ -1055,6 +1092,7 @@ struct vulkan_filter_chain
    unsigned num_deferred;
    CommonResources common;
    VkFormat original_format;
+   VkComponentMapping original_swizzle;
 
    vulkan_filter_chain_texture input_texture;
    vulkan_filter_chain_texture history_input;
@@ -1097,6 +1135,8 @@ struct vulkan_filter_chain
 
    /* What the LUTs upload through, once the passes say which they read */
    struct vulkan_filter_chain_create_info lut_info;
+   /* create_info's, until the chain is finalized */
+   struct vulkan_filter_chain *beside;
 };
 
 static void slang_chain_release_history_leases(struct vulkan_filter_chain *chain,
@@ -1157,7 +1197,8 @@ static bool slang_chain_check_last_pass(struct vulkan_filter_chain *chain,
 }
 
 static bool slang_chain_compile_full_pass(struct vulkan_filter_chain *chain,
-      unsigned pass_idx, enum glslang_filter_chain_filter default_filter);
+      unsigned pass_idx, enum glslang_filter_chain_filter default_filter,
+      void *include_cache);
 static bool slang_chain_finalize(struct vulkan_filter_chain *chain);
 static bool slang_chain_update_swapchain_info(
       struct vulkan_filter_chain *chain,
@@ -1710,6 +1751,57 @@ static bool slang_chain_stage_luts(vulkan_filter_chain *chain,
    return true;
 }
 
+/* The LUTs @read marks that the chain has not loaded and the one it was
+ * given to share with has, from the same file and sampled the same: its
+ * images, held by both. An upload no frame has recorded yet is shared
+ * too, and is the first one's to draw. */
+static void slang_chain_share_luts(vulkan_filter_chain *chain,
+      const uint8_t *read)
+{
+   size_t i, j;
+   struct vulkan_filter_chain *from  = chain->beside;
+   const struct video_shader *shader = chain->common.shader_preset;
+   const struct video_shader *its    = from ? from->common.shader_preset : NULL;
+   if (!its)
+      return;
+   for (i = 0; i < chain->common.num_luts; i++)
+   {
+      struct slang_static_texture *lut = &chain->common.luts[i];
+      if (!read[i] || lut->image != VK_NULL_HANDLE)
+         continue;
+      for (j = 0; j < from->common.num_luts && j < its->luts; j++)
+      {
+         struct slang_static_texture *have = &from->common.luts[j];
+         if (     have->image == VK_NULL_HANDLE
+               || its->lut[j].filter != shader->lut[i].filter
+               || its->lut[j].wrap   != shader->lut[i].wrap
+               || its->lut[j].mipmap != shader->lut[i].mipmap
+               || strcmp(its->lut[j].path, shader->lut[i].path))
+            continue;
+         if (!have->shared)
+         {
+            if (!(have->shared = (struct slang_lut_shared*)malloc(
+                        sizeof(*have->shared))))
+               return;
+            have->shared->refs   = 1;
+            have->shared->buffer = have->buffer;
+            memset(&have->buffer, 0, sizeof(have->buffer));
+         }
+         have->shared->refs++;
+         if (have->shared->buffer.buffer != VK_NULL_HANDLE)
+            chain->luts_unrecorded = true;
+         lut->shared       = have->shared;
+         lut->staged_dims  = have->staged_dims;
+         lut->device  = have->device;
+         lut->image   = have->image;
+         lut->view    = have->view;
+         lut->memory  = have->memory;
+         lut->texture = have->texture;
+         break;
+      }
+   }
+}
+
 /* Loads the LUTs some pass reads and that are not loaded yet; one no
  * pass reads is never decoded or uploaded. */
 static bool slang_chain_load_luts(vulkan_filter_chain *chain)
@@ -1730,14 +1822,15 @@ static bool slang_chain_load_luts(vulkan_filter_chain *chain)
    for (i = 0; i < chain->pass_count; i++)
       slang_reflection_luts_read(&chain->passes[i]->reflection, read,
             (unsigned)chain->common.num_luts);
+   slang_chain_share_luts(chain, read);
    for (i = 0; i < chain->common.num_luts; i++)
       if (read[i] && chain->common.luts[i].image == VK_NULL_HANDLE)
          any = true;
    if (!any)
       return true;
-   /* This chain is created by a viewer draw. Until it can borrow the
-    * existing chain's immutable LUTs, keep those presets on RGB rather
-    * than submitting a second upload and waiting for it here. */
+   /* This chain is created by a viewer draw. A preset with a LUT it can
+    * not share stays on RGB rather than submitting a second upload and
+    * waiting for it here. */
    if (chain->common.frame_planar)
       return false;
    if (chain->luts_read)
@@ -1852,20 +1945,22 @@ static void slang_chain_record_luts(vulkan_filter_chain *chain,
    {
       struct deferred_fb_dispose call;
       struct slang_static_texture *lut = &chain->common.luts[i];
+      struct slang_buffer *staged      = lut->shared
+         ? &lut->shared->buffer : &lut->buffer;
       unsigned width  = VIDEO_SCALE_W(lut->staged_dims);
       unsigned height = VIDEO_SCALE_H(lut->staged_dims);
-      if (lut->buffer.buffer == VK_NULL_HANDLE)
+      if (staged->buffer == VK_NULL_HANDLE)
          continue;
-      slang_lut_record(cmd, lut->image, lut->buffer.buffer, width, height,
+      slang_lut_record(cmd, lut->image, staged->buffer, width, height,
             shader->lut[i].mipmap ? glslang_num_miplevels(width, height) : 1,
             shader->lut[i].mipmap);
       memset(&call, 0, sizeof(call));
-      call.device = lut->buffer.device;
-      call.buffer = lut->buffer.buffer;
-      call.memory = lut->buffer.memory;
+      call.device = staged->device;
+      call.buffer = staged->buffer;
+      call.memory = staged->memory;
       /* refused, it goes with the chain */
       if (deferred_disposes_push(disposer, &call))
-         memset(&lut->buffer, 0, sizeof(lut->buffer));
+         memset(staged, 0, sizeof(*staged));
    }
 }
 
@@ -1884,7 +1979,9 @@ static struct vulkan_filter_chain *slang_chain_new(
    chain->gpu               = info->gpu;
    chain->memory_properties = *info->memory_properties;
    chain->cache             = info->pipeline_cache;
+   chain->beside            = info->beside;
    chain->original_format   = info->original_format;
+   chain->original_swizzle  = info->original_swizzle;
    chain->queue_lock_handle = info->queue_lock_handle;
    chain->wait_submissions  = info->wait_submissions;
    common_resources_init(&chain->common, info->device,
@@ -1994,8 +2091,10 @@ static void slang_chain_notify_sync_index(struct vulkan_filter_chain *chain,
       slang_pass_notify_sync_index(chain->passes[i], index);
 }
 
-/* Compatible render passes retain pipelines, history and feedback. Sync
- * resources grow as needed; viewport-dependent framebuffers resize on draw.
+/* Another target remakes the final pass's pipeline alone: the other
+ * passes draw into their own framebuffers. Pipelines, history and feedback
+ * are kept; sync resources grow as needed; viewport-dependent framebuffers
+ * resize on draw.
  * RETROARCH_VULKAN_REBUILD_ALL=1 forces a full rebuild for comparison. */
 static bool slang_chain_update_swapchain_info(struct vulkan_filter_chain *chain,
       const vulkan_filter_chain_swapchain_info info)
@@ -2011,10 +2110,11 @@ static bool slang_chain_update_swapchain_info(struct vulkan_filter_chain *chain,
 
    if (     !rebuild_all
          && chain->pass_count
-         && chain->alias_initialized
-         && chain->swapchain_info.render_pass == info.render_pass
-         && chain->swapchain_info.format      == info.format)
+         && chain->alias_initialized)
    {
+      bool target_changed =
+            chain->swapchain_info.render_pass != info.render_pass
+         || chain->swapchain_info.format      != info.format;
       for (i = 0; i < chain->pass_count; i++)
          if (chain->passes[i]->pipeline == VK_NULL_HANDLE)
             break;
@@ -2046,8 +2146,20 @@ static bool slang_chain_update_swapchain_info(struct vulkan_filter_chain *chain,
             for (i = 0; i < chain->pass_count; i++)
                chain->passes[i]->sync_index = 0;
          }
+         if (target_changed)
+         {
+            struct slang_pass *last = chain->passes[chain->pass_count - 1];
+            slang_chain_flush(chain);
+            slang_pass_drop_pipeline(last);
+            last->swapchain_render_pass = info.render_pass;
+            if (!slang_pass_init_pipeline(last))
+               goto rebuild;
+         }
          chain->swapchain_info = info;
-         if (count_changed)
+         if (target_changed)
+            RARCH_DBG("[Vulkan] Shader chain kept: its final pass draws into"
+                  " another target.\n");
+         else if (count_changed)
             RARCH_DBG("[Vulkan] Shader chain kept: the swapchain image count changed.\n");
          else
             RARCH_DBG("[Vulkan] Shader chain kept: the swapchain changed in"
@@ -2601,7 +2713,7 @@ static bool slang_chain_init_history(struct vulkan_filter_chain *chain)
                chain->device, &chain->memory_properties,
                VIDEO_SCALE_W(chain->max_input_size_dims),
                VIDEO_SCALE_H(chain->max_input_size_dims),
-               chain->original_format,
+               chain->original_format, &chain->original_swizzle,
                1, false, &chain->common.framebuffer_pool)))
          return false;
       chain->num_history++;
@@ -2918,7 +3030,8 @@ static void slang_chain_build_run(void *data)
       unsigned i = (unsigned)retro_atomic_fetch_add_int(&b->next, 1);
       if (i >= b->chain->pass_count)
          break;
-      if (!slang_pass_init_pipeline(b->chain->passes[i]))
+      if (b->chain->passes[i]->pipeline == VK_NULL_HANDLE
+            && !slang_pass_init_pipeline(b->chain->passes[i]))
          retro_atomic_store_release_int(&b->failed, 1);
    }
 }
@@ -2930,15 +3043,25 @@ static void slang_chain_build_run(void *data)
 static bool slang_chain_build_pipelines(struct vulkan_filter_chain *chain)
 {
    unsigned i;
+   unsigned left = chain->pass_count;
 #ifdef SLANG_BUILD_THREADS
    struct slang_chain_build b;
    sthread_t *threads[SLANG_BUILD_THREADS - 1];
    unsigned started = 0;
-   unsigned wanted  = chain->pass_count > 1
-      ? cpu_features_get_core_amount() : 1;
-
-   if (wanted > chain->pass_count)
-      wanted = chain->pass_count;
+   unsigned wanted;
+#endif
+   /* those of the chain beside first: the rest are built */
+   if (chain->beside)
+      for (i = 0; i < chain->pass_count; i++)
+         if (slang_pass_share_pipeline(chain->passes[i],
+                  chain->beside))
+            left--;
+   if (!left)
+      return true;
+#ifdef SLANG_BUILD_THREADS
+   wanted = left > 1 ? cpu_features_get_core_amount() : 1;
+   if (wanted > left)
+      wanted = left;
    if (wanted > SLANG_BUILD_THREADS)
       wanted = SLANG_BUILD_THREADS;
 
@@ -2956,7 +3079,8 @@ static bool slang_chain_build_pipelines(struct vulkan_filter_chain *chain)
    return !retro_atomic_load_acquire_int(&b.failed);
 #else
    for (i = 0; i < chain->pass_count; i++)
-      if (!slang_pass_init_pipeline(chain->passes[i]))
+      if (chain->passes[i]->pipeline == VK_NULL_HANDLE
+            && !slang_pass_init_pipeline(chain->passes[i]))
          return false;
    return true;
 #endif
@@ -3041,7 +3165,7 @@ static bool slang_chain_init_single_pass(struct vulkan_filter_chain *chain,
 
 static bool slang_chain_compile_full_pass(struct vulkan_filter_chain *chain,
       unsigned pass_idx,
-      glslang_filter_chain_filter default_filter)
+      glslang_filter_chain_filter default_filter, void *include_cache)
 {
    size_t j;
    const struct video_shader_pass *pass;
@@ -3065,12 +3189,17 @@ static bool slang_chain_compile_full_pass(struct vulkan_filter_chain *chain,
    if (pass_idx >= shader->passes)
       return slang_chain_init_single_pass(chain, pass_idx);
 
+   /* the passes list their own from here, in the order the parse did */
+   if (!pass_idx && !chain->common.preset_lent)
+      shader->num_parameters = 0;
+
    pass      = &shader->pass[pass_idx];
    next_pass = pass_idx + 1 < shader->passes
       ? &shader->pass[pass_idx + 1] : NULL;
 
    /* ---- SPIRV cross-compile (CPU) ---- */
-   if (!glslang_compile_shader(pass->source.path, &output))
+   if (!glslang_compile_shader_cached(pass->source.path, &output,
+            include_cache))
    {
       RARCH_ERR("[Vulkan] Failed to compile shader: \"%s\".\n",
             pass->source.path);
@@ -3250,6 +3379,8 @@ static bool slang_chain_compile_full_pass(struct vulkan_filter_chain *chain,
       }
       else
       {
+         output.meta.rt_format = glslang_preset_format(
+               shader, pass_idx, output.meta.rt_format);
          p_info.rt_format = glslang_format_to_vk(output.meta.rt_format);
          RARCH_LOG("[Vulkan] Using render target format %s for pass output #%u.\n",
                glslang_format_to_string(output.meta.rt_format), pass_idx);
@@ -3257,13 +3388,7 @@ static bool slang_chain_compile_full_pass(struct vulkan_filter_chain *chain,
    }
    else
    {
-      if (pass->fbo.flags & FBO_SCALE_FLAG_SRGB_FBO)
-         output.meta.rt_format = SLANG_FORMAT_R8G8B8A8_SRGB;
-      else if (pass->fbo.flags & FBO_SCALE_FLAG_FP_FBO)
-         output.meta.rt_format = SLANG_FORMAT_R16G16B16A16_SFLOAT;
-      else if (pass->fbo.flags & FBO_SCALE_FLAG_RGB10_FBO)
-         output.meta.rt_format = SLANG_FORMAT_A2B10G10R10_UNORM_PACK32;
-      output.meta.rt_format = glslang_hdr_output_format(
+      output.meta.rt_format = glslang_preset_format(
             shader, pass_idx, output.meta.rt_format);
 
       p_info.rt_format = glslang_format_to_vk(output.meta.rt_format);
@@ -3357,6 +3482,7 @@ static bool slang_chain_finalize(struct vulkan_filter_chain *chain)
     * it, once the clear has actually been recorded. */
    if (!slang_chain_load_luts(chain))
       return false;
+   chain->beside = NULL;
    if (!slang_chain_init_ubo(chain))
       return false;
    if (!slang_chain_init_history(chain))
@@ -3660,6 +3786,8 @@ static void slang_pass_set_blob(struct slang_pass *pass,
 {
    pass->frame_tried = false;
    pass->colour_tried = false;
+   pass->colour_missing = false;
+   pass->frame_counted = false;
    switch (stage)
    {
       case VK_SHADER_STAGE_VERTEX_BIT:
@@ -3802,13 +3930,25 @@ static void slang_pass_free_again(struct slang_pass *pass)
    pass->again_failed = false;
 }
 
+/* The pass's own pipeline let go, and with its last holder destroyed */
+static void slang_pass_drop_pipeline(struct slang_pass *pass)
+{
+   if (pass->pipeline_refs && --*pass->pipeline_refs)
+      pass->pipeline = VK_NULL_HANDLE; /* another chain's still */
+   else
+      free(pass->pipeline_refs);
+   if (pass->pipeline != VK_NULL_HANDLE)
+      vkDestroyPipeline(pass->device, pass->pipeline, NULL);
+   pass->pipeline      = VK_NULL_HANDLE;
+   pass->pipeline_refs = NULL;
+}
+
 static void slang_pass_clear_vk(struct slang_pass *pass)
 {
    slang_pass_free_again(pass);
    if (pass->pool != VK_NULL_HANDLE)
       vkDestroyDescriptorPool(pass->device, pass->pool, NULL);
-   if (pass->pipeline != VK_NULL_HANDLE)
-      vkDestroyPipeline(pass->device, pass->pipeline, NULL);
+   slang_pass_drop_pipeline(pass);
    slang_pass_free_targets(pass);
    if (pass->set_layout != VK_NULL_HANDLE)
       vkDestroyDescriptorSetLayout(pass->device, pass->set_layout, NULL);
@@ -3816,7 +3956,6 @@ static void slang_pass_clear_vk(struct slang_pass *pass)
       vkDestroyPipelineLayout(pass->device, pass->pipeline_layout, NULL);
 
    pass->pool            = VK_NULL_HANDLE;
-   pass->pipeline        = VK_NULL_HANDLE;
    pass->set_layout      = VK_NULL_HANDLE;
    pass->pipeline_layout = VK_NULL_HANDLE;
 }
@@ -4176,6 +4315,56 @@ static bool slang_pass_make_pipeline(struct slang_pass *pass,
    return true;
 }
 
+/* The pipeline of a pass of @from, a chain of the same preset on this
+ * thread, that has the same two stages and draws into the same format,
+ * a final pass into the same render pass:
+ * then it is this pass's too, held by both. Its set layout comes from
+ * the stages and the preset's names, so that is the same as well. False
+ * when there is none. */
+static bool slang_pass_share_pipeline_of(struct slang_pass *pass,
+      const struct vulkan_filter_chain *from, unsigned first, unsigned end)
+{
+   unsigned i;
+   if (     !from || !(pass->final_pass || pass->framebuffer)
+         || !pass->vertex_blob || !pass->fragment_blob)
+      return false;
+   if (end > from->pass_count)
+      end = from->pass_count;
+   for (i = first; i < end; i++)
+   {
+      struct slang_pass *have = from->passes[i];
+      if (     have->final_pass      != pass->final_pass
+            || have->pipeline        == VK_NULL_HANDLE
+            || have->vertex_blob     != pass->vertex_blob
+            || have->fragment_blob   != pass->fragment_blob
+            || (pass->final_pass
+               ? have->swapchain_render_pass != pass->swapchain_render_pass
+               : !have->framebuffer || have->framebuffer->format
+                  != pass->framebuffer->format))
+         continue;
+      if (!have->pipeline_refs)
+      {
+         if (!(have->pipeline_refs = (unsigned*)malloc(
+                     sizeof(*have->pipeline_refs))))
+            return false;
+         *have->pipeline_refs = 1;
+      }
+      ++*have->pipeline_refs;
+      slang_pass_free_targets(pass);
+      pass->pipeline_refs = have->pipeline_refs;
+      pass->pipeline      = have->pipeline;
+      return true;
+   }
+   return false;
+}
+
+static bool slang_pass_share_pipeline(struct slang_pass *pass,
+      const struct vulkan_filter_chain *from)
+{
+   return from && slang_pass_share_pipeline_of(pass, from, 0,
+         from->pass_count);
+}
+
 /* The pass's own pipeline, against the swapchain's render pass for the
  * final pass; the pipelines made for other targets go with the one they
  * were made beside */
@@ -4383,7 +4572,7 @@ static bool slang_pass_init_feedback(struct slang_pass *pass)
    pass->fb_feedback = slang_framebuffer_new(pass->device, pass->memory_properties,
          VIDEO_SCALE_W(pass->current_framebuffer_size_dims),
          VIDEO_SCALE_H(pass->current_framebuffer_size_dims),
-         pass->pass_info.rt_format, pass->pass_info.max_levels,
+         pass->pass_info.rt_format, NULL, pass->pass_info.max_levels,
          pass->framebuffer && pass->framebuffer->clear,
          pass->common ? &pass->common->framebuffer_pool : NULL);
    return pass->fb_feedback != NULL;
@@ -4417,7 +4606,8 @@ static void slang_pass_read_frame_in_place(struct slang_pass *pass)
                pass->vertex_shader, pass->num_vertex_shader,
                pass->fragment_shader, pass->num_fragment_shader,
                pass->pass_number == 0, pass->common->frame_linear,
-               pass->common->frame_wrap, NULL, &res, &vb, &fb, NULL, NULL))
+               pass->common->frame_wrap, NULL,
+               pass->common->include_cache, &res, &vb, &fb, NULL, NULL))
    {
       pass->frame_copy = res == SLANG_RECT_UNSUPPORTED;
       if (vb)
@@ -4454,7 +4644,8 @@ static bool slang_pass_planar_in_place(struct slang_pass *pass)
             pass->vertex_shader, pass->num_vertex_shader,
             pass->fragment_shader, pass->num_fragment_shader,
             pass->pass_number == 0, pass->common->frame_linear,
-            NULL, &result, &vb, &fb, NULL, NULL)) return false;
+            NULL, pass->common->include_cache,
+            &result, &vb, &fb, NULL, NULL)) return false;
    if (result == SLANG_RECT_UNSUPPORTED) return false;
    if (vb) slang_pass_set_blob(pass, VK_SHADER_STAGE_VERTEX_BIT, vb);
    if (fb) slang_pass_set_blob(pass, VK_SHADER_STAGE_FRAGMENT_BIT, fb);
@@ -4478,7 +4669,8 @@ static bool slang_pass_colour_in_place(struct slang_pass *pass)
    if (!slang_compile_colour(preset->pass[pass->pass_number].source.path,
             pass->vertex_shader, pass->num_vertex_shader,
             pass->fragment_shader, pass->num_fragment_shader,
-            pass->pass_number == 0, NULL, &result, &vb, &fb, NULL, NULL))
+            pass->pass_number == 0, NULL, pass->common->include_cache,
+            &result, &vb, &fb, NULL, NULL))
       return false;
    if (result == SLANG_RECT_UNSUPPORTED) return false;
    if (vb) slang_pass_set_blob(pass, VK_SHADER_STAGE_VERTEX_BIT, vb);
@@ -4532,7 +4724,8 @@ static bool slang_pass_build_layout(struct slang_pass *pass)
    else
    {
       if (pass->common->frame_rect) slang_pass_read_frame_in_place(pass);
-      if (pass->common->viewer_colour && !slang_pass_colour_in_place(pass)) return false;
+      if (pass->common->viewer_colour && !slang_pass_colour_in_place(pass))
+         pass->colour_tried = pass->colour_missing = true;
    }
 
    slang_framebuffer_delete(&pass->framebuffer);
@@ -4543,7 +4736,7 @@ static bool slang_pass_build_layout(struct slang_pass *pass)
       if (!(pass->framebuffer = slang_framebuffer_new(pass->device, pass->memory_properties,
                VIDEO_SCALE_W(pass->current_framebuffer_size_dims),
                VIDEO_SCALE_H(pass->current_framebuffer_size_dims),
-               pass->pass_info.rt_format, pass->pass_info.max_levels,
+               pass->pass_info.rt_format, NULL, pass->pass_info.max_levels,
                spirv_can_discard(pass->fragment_shader, pass->num_fragment_shader),
                &pass->common->framebuffer_pool)))
          return false;
@@ -5432,8 +5625,8 @@ static void slang_pass_build_commands(struct slang_pass *pass,
 static struct slang_framebuffer *slang_framebuffer_new(VkDevice device,
       const VkPhysicalDeviceMemoryProperties *mem_props,
       unsigned max_width, unsigned max_height,
-      VkFormat format, unsigned max_levels, bool clear,
-      FramebufferMemoryPool *mem_pool)
+      VkFormat format, const VkComponentMapping *swizzle,
+      unsigned max_levels, bool clear, FramebufferMemoryPool *mem_pool)
 {
    struct slang_framebuffer *fb = (struct slang_framebuffer*)
       calloc(1, sizeof(*fb));
@@ -5446,6 +5639,11 @@ static struct slang_framebuffer *slang_framebuffer_new(VkDevice device,
    fb->device            = device;
    fb->mem_pool          = mem_pool;
    fb->clear             = clear;
+   if (swizzle)
+   {
+      fb->swizzle_format = format;
+      fb->swizzle        = *swizzle;
+   }
 
    RARCH_LOG("[Vulkan] Creating framebuffer %ux%u (max %u level(s)).\n",
          max_width, max_height, max_levels);
@@ -5574,10 +5772,10 @@ static bool slang_framebuffer_build(struct slang_framebuffer *fb)
    view_info.image                           = new_image;
    view_info.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
    view_info.format                          = fb->format;
-   view_info.components.r                    = VK_COMPONENT_SWIZZLE_R;
-   view_info.components.g                    = VK_COMPONENT_SWIZZLE_G;
-   view_info.components.b                    = VK_COMPONENT_SWIZZLE_B;
-   view_info.components.a                    = VK_COMPONENT_SWIZZLE_A;
+   if (fb->format == fb->swizzle_format)
+      view_info.components                   = fb->swizzle;
+   else /* 0 is VK_COMPONENT_SWIZZLE_IDENTITY */
+      memset(&view_info.components, 0, sizeof(view_info.components));
    view_info.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
    view_info.subresourceRange.baseMipLevel   = 0;
    view_info.subresourceRange.levelCount     = new_levels;
@@ -5586,6 +5784,8 @@ static bool slang_framebuffer_build(struct slang_framebuffer *fb)
 
    if (vkCreateImageView(fb->device, &view_info, NULL, &new_view) != VK_SUCCESS)
       goto error;
+   /* An attachment is as it lies */
+   memset(&view_info.components, 0, sizeof(view_info.components));
    view_info.subresourceRange.levelCount     = 1;
    if (vkCreateImageView(fb->device, &view_info, NULL, &new_fb_view) != VK_SUCCESS)
       goto error;
@@ -5892,6 +6092,8 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_from_preset(
    glslang_output output;
    struct vulkan_filter_chain_create_info tmpinfo;
    void *include_cache = NULL;
+   void *own           = NULL;
+   void **files        = info->files ? info->files : &own;
    vulkan_filter_chain *chain = NULL;
    struct video_shader *shader = (struct video_shader*)
       calloc(1, sizeof(*shader));
@@ -5901,15 +6103,18 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_from_preset(
    if (!shader)
       return NULL;
 
-    if (!video_shader_load_preset_into_shader(path, shader))
+    if (!video_shader_load_preset_beside(path, shader, info->beside
+             ? info->beside->common.shader_preset : NULL, files))
+    {
+        video_shader_files_free(own);
         goto error;
+    }
 
-   /* One include cache for every pass of this preset.  The passes share
-    * helper .inc files, so without this each pass re-reads them: a
-    * 24-pass preset over 8 shared helpers issues 216 reads for 32
-    * distinct files.  It is freed on every exit from here, including
-    * the error paths below. */
-   include_cache      = glslang_include_cache_new();
+   /* Every pass is compiled from what the parse read, each file once.
+    * This reference is freed on every exit from here, including the
+    * error paths below. */
+   include_cache      = glslang_include_cache_ref(*files);
+   glslang_include_cache_free(own);
 
    glslang_last_pass_init(shader, include_cache, &last_pass);
    last_pass_is_fbo = last_pass.needs_target || last_pass.inspect_feedback;
@@ -6110,6 +6315,8 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_from_preset(
          }
          else
          {
+            output.meta.rt_format = glslang_preset_format(
+                  shader, i, output.meta.rt_format);
             pass_info.rt_format    = glslang_format_to_vk(
                   output.meta.rt_format);
             RARCH_LOG("[Vulkan] Using render target format %s for pass output #%u.\n",
@@ -6118,15 +6325,7 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_from_preset(
       }
       else
       {
-         /* Preset overrides shader.
-          * Kinda ugly ... */
-         if (pass->fbo.flags & FBO_SCALE_FLAG_SRGB_FBO)
-            output.meta.rt_format = SLANG_FORMAT_R8G8B8A8_SRGB;
-         else if (pass->fbo.flags & FBO_SCALE_FLAG_FP_FBO)
-            output.meta.rt_format = SLANG_FORMAT_R16G16B16A16_SFLOAT;
-         else if (pass->fbo.flags & FBO_SCALE_FLAG_RGB10_FBO)
-            output.meta.rt_format = SLANG_FORMAT_A2B10G10R10_UNORM_PACK32;
-         output.meta.rt_format = glslang_hdr_output_format(
+         output.meta.rt_format = glslang_preset_format(
                shader, i, output.meta.rt_format);
 
          pass_info.rt_format      = glslang_format_to_vk(output.meta.rt_format);
@@ -6199,9 +6398,7 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_from_preset(
       slang_chain_set_pass_info(chain, i, pass_info);
       glslang_output_free(&output);
    }
-   glslang_include_cache_free(include_cache);
-   include_cache = NULL;
-   }   /* include cache scope: freed just above, and on any error exit */
+   }
 
    if (last_pass_is_fbo)
    {
@@ -6238,8 +6435,13 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_from_preset(
    slang_chain_set_shader_preset(chain, shader);
    shader = NULL; /* owned by the chain now */
 
+   chain->common.include_cache = include_cache;
    if (!slang_chain_init(chain))
       goto error;
+   chain->common.include_cache = NULL;
+   chain->beside               = NULL;
+   glslang_include_cache_free(include_cache);
+   include_cache = NULL;
 
    glslang_output_free(&output);
    return chain;
@@ -6258,6 +6460,7 @@ error:
 static vulkan_filter_chain_t *slang_chain_create_deferred(
       const struct vulkan_filter_chain_create_info *info,
       struct video_shader *shader, bool lent,
+      const struct glslang_last_pass *its_last,
       glslang_filter_chain_filter filter,
       unsigned *out_num_passes)
 {
@@ -6267,7 +6470,10 @@ static vulkan_filter_chain_t *slang_chain_create_deferred(
    struct vulkan_filter_chain_create_info tmpinfo;
    vulkan_filter_chain *chain = NULL;
 
-   glslang_last_pass_init(shader, NULL, &last_pass);
+   if (its_last)
+      last_pass = *its_last;
+   else
+      glslang_last_pass_init(shader, NULL, &last_pass);
    last_pass_is_fbo = last_pass.needs_target || last_pass.inspect_feedback;
    tmpinfo            = *info;
    tmpinfo.num_passes = shader->passes + (last_pass_is_fbo ? 1 : 0);
@@ -6298,8 +6504,6 @@ static vulkan_filter_chain_t *slang_chain_create_deferred(
    chain->last_pass = last_pass;
 
    /* Refilled by the passes' reflection; a lent list is matched */
-   if (!lent)
-      shader->num_parameters = 0;
 
    /* Set pass names from preset aliases only */
    for (i = 0; i < shader->passes; i++)
@@ -6358,41 +6562,80 @@ static vulkan_filter_chain_t *slang_chain_create_deferred(
 
 vulkan_filter_chain_t *vulkan_filter_chain_create_deferred(
       const struct vulkan_filter_chain_create_info *info,
-      const char *path,
+      struct video_shader *shader,
+      const struct glslang_last_pass *last_pass,
       glslang_filter_chain_filter filter,
       unsigned *out_num_passes)
 {
-   struct video_shader *shader = (struct video_shader*)
-      calloc(1, sizeof(*shader));
-
    if (!shader)
       return NULL;
-
-   if (!video_shader_load_preset_into_shader(path, shader))
-   {
-      free(shader);
-      return NULL;
-   }
-   return slang_chain_create_deferred(info, shader, false, filter,
+   return slang_chain_create_deferred(info, shader, false, last_pass, filter,
          out_num_passes);
 }
 
 vulkan_filter_chain_t *vulkan_filter_chain_create_deferred_lent(
       const struct vulkan_filter_chain_create_info *info,
       const struct video_shader *lent,
+      const struct glslang_last_pass *last_pass,
       glslang_filter_chain_filter filter,
       unsigned *out_num_passes)
 {
    return slang_chain_create_deferred(info, (struct video_shader*)lent,
-         true, filter, out_num_passes);
+         true, last_pass, filter, out_num_passes);
+}
+
+vulkan_filter_chain_t *vulkan_filter_chain_create_deferred_beside(
+      const vulkan_filter_chain_t *from,
+      const struct vulkan_filter_chain_create_info *info,
+      const struct glslang_last_pass *last_pass,
+      glslang_filter_chain_filter filter,
+      unsigned *out_num_passes)
+{
+   struct video_shader *shader = (struct video_shader*)malloc(sizeof(*shader));
+   if (!shader)
+      return NULL;
+   video_shader_copy(shader, from->common.shader_preset);
+   return slang_chain_create_deferred(info, shader, false,
+         last_pass ? last_pass : &from->last_pass, filter, out_num_passes);
+}
+
+bool vulkan_filter_chain_share_pass(vulkan_filter_chain_t *chain,
+      unsigned pass_index, const vulkan_filter_chain_t *from, bool any)
+{
+   struct slang_pass *pass = chain->passes[pass_index];
+   return !pass || slang_pass_share_pipeline_of(pass, from,
+         any ? 0 : pass_index, any ? from->pass_count : pass_index + 1);
+}
+
+void vulkan_filter_chain_set_beside(vulkan_filter_chain_t *chain,
+      vulkan_filter_chain_t *from)
+{
+   chain->beside = from;
 }
 
 bool vulkan_filter_chain_prepare_pass(
       vulkan_filter_chain_t *chain,
       unsigned pass_index,
-      glslang_filter_chain_filter filter)
+      glslang_filter_chain_filter filter,
+      void *include_cache)
 {
-   return slang_chain_compile_full_pass(chain, pass_index, filter);
+   bool ok;
+   chain->common.include_cache = include_cache;
+   ok = slang_chain_compile_full_pass(chain, pass_index, filter,
+         include_cache);
+   chain->common.include_cache = NULL;
+   return ok;
+}
+
+void vulkan_filter_chain_retarget_unbuilt(
+      vulkan_filter_chain_t *chain,
+      unsigned pass_index,
+      const struct vulkan_filter_chain_swapchain_info *info)
+{
+   if (pass_index + 1 != chain->pass_count)
+      return;
+   chain->passes[pass_index]->swapchain_render_pass = info->render_pass;
+   chain->swapchain_info                            = *info;
 }
 
 bool vulkan_filter_chain_build_pipeline(
@@ -6403,7 +6646,8 @@ bool vulkan_filter_chain_build_pipeline(
     * pass and count it out meanwhile, and a pruned copy builds
     * nothing.  @pass_index is one the deferred chain scheduled. */
    struct slang_pass *pass = chain->passes[pass_index];
-   return !pass || slang_pass_init_pipeline(pass);
+   return !pass || slang_pass_share_pipeline(pass, chain->beside)
+         || slang_pass_init_pipeline(pass);
 }
 
 bool vulkan_filter_chain_read_luts(vulkan_filter_chain_t *chain)
@@ -6418,6 +6662,7 @@ bool vulkan_filter_chain_read_luts(vulkan_filter_chain_t *chain)
    for (i = 0; i < chain->pass_count; i++)
       slang_reflection_luts_read(&chain->passes[i]->reflection, read,
             (unsigned)chain->common.num_luts);
+   slang_chain_share_luts(chain, read);
    for (i = 0; i < chain->common.num_luts; i++)
    {
       struct slang_static_texture *lut = &chain->common.luts[i];
@@ -6525,6 +6770,92 @@ void vulkan_filter_chain_set_passthrough(
       vulkan_filter_chain_t *chain, unsigned passthrough)
 {
    chain->common.passthrough = passthrough ? 1 : 0;
+}
+
+/* As measured: a read of the planes beyond one of an RGB image, to what the
+ * conversion costs for each of the movie's pixels; a linear one takes four */
+#define SLANG_PLANES_COST_NEAREST 0.65f
+#define SLANG_PLANES_COST_LINEAR  2.2f
+
+bool vulkan_filter_chain_planes_pay(vulkan_filter_chain_t *chain,
+      unsigned source_dims, unsigned dims)
+{
+   unsigned i;
+   float cost = 0.0f;
+   float sw   = (float)VIDEO_SCALE_W(source_dims);
+   float sh   = (float)VIDEO_SCALE_H(source_dims);
+   float w    = sw, h = sh;
+   const struct video_shader *preset = chain->common.shader_preset;
+   /* what slang_pass_planar_in_place() asks */
+   if (     !preset || preset->pass[0].mipmap
+         || chain->common.frame_wrap != SLANG_RECT_WRAP_EDGE)
+      return false;
+   for (i = 0; i < chain->pass_count; i++)
+   {
+      struct slang_pass *pass                   = chain->passes[i];
+      const vulkan_filter_chain_pass_info *info = &chain->pass_info[i];
+      if (i + 1 == chain->pass_count)
+      {
+         w = (float)VIDEO_SCALE_W(dims);
+         h = (float)VIDEO_SCALE_H(dims);
+      }
+      else
+      {
+         switch (info->scale_type_x)
+         {
+            case GLSLANG_FILTER_CHAIN_SCALE_ORIGINAL:
+               w = sw * info->scale_x;
+               break;
+            case GLSLANG_FILTER_CHAIN_SCALE_VIEWPORT:
+               w = VIDEO_SCALE_W(dims) * info->scale_x;
+               break;
+            case GLSLANG_FILTER_CHAIN_SCALE_ABSOLUTE:
+               w = info->scale_x;
+               break;
+            default:
+               w *= info->scale_x;
+               break;
+         }
+         switch (info->scale_type_y)
+         {
+            case GLSLANG_FILTER_CHAIN_SCALE_ORIGINAL:
+               h = sh * info->scale_y;
+               break;
+            case GLSLANG_FILTER_CHAIN_SCALE_VIEWPORT:
+               h = VIDEO_SCALE_H(dims) * info->scale_y;
+               break;
+            case GLSLANG_FILTER_CHAIN_SCALE_ABSOLUTE:
+               h = info->scale_y;
+               break;
+            default:
+               h *= info->scale_y;
+               break;
+         }
+      }
+      if (i >= preset->passes)
+         continue;
+      if (!pass->frame_counted)
+      {
+         pass->frame_reads   = (uint8_t)slang_stage_frame_reads(
+               pass->fragment_shader, pass->num_fragment_shader, i == 0);
+         pass->frame_counted = true;
+      }
+      cost += w * h * pass->frame_reads;
+   }
+   cost *= chain->common.frame_linear
+      ? SLANG_PLANES_COST_LINEAR : SLANG_PLANES_COST_NEAREST;
+   return cost <= sw * sh;
+}
+
+bool vulkan_filter_chain_converts_viewer(const vulkan_filter_chain_t *chain)
+{
+   unsigned i;
+   if (!chain->common.viewer_colour)
+      return false;
+   for (i = 0; i < chain->pass_count; i++)
+      if (chain->passes[i]->colour_missing)
+         return false;
+   return true;
 }
 
 void vulkan_filter_chain_set_viewer_colour(

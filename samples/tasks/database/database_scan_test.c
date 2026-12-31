@@ -206,6 +206,8 @@ settings_t *config_get_ptr(void)
 static bool invalid_content_pushed = false;
 /* How often a refused scan or chain said why. */
 static unsigned busy_pushed = 0;
+/* While set, the folder walks break off part-way. */
+static bool dir_walk_cut;
 /* Set when a message equal to push_watch is pushed. */
 static const char *push_watch;
 static bool        push_seen;
@@ -308,6 +310,30 @@ int retro_vfs_file_close_smb(libretro_vfs_implementation_file *stream)
    return -1;
 }
 
+int retro_vfs_file_remove_smb(const char *path)
+{
+   (void)path;
+   return -1;
+}
+
+int retro_vfs_file_rename_smb(const char *old_path, const char *new_path)
+{
+   (void)old_path; (void)new_path;
+   return -1;
+}
+
+int retro_vfs_mkdir_smb(const char *path)
+{
+   (void)path;
+   return -1;
+}
+
+int retro_vfs_rmdir_smb(const char *path)
+{
+   (void)path;
+   return -1;
+}
+
 int retro_vfs_file_error_smb(libretro_vfs_implementation_file *stream)
 {
    (void)stream;
@@ -355,11 +381,12 @@ static retro_atomic_int_t smb_stat_count;
 static char              *smb_stat_log;
 static const char *const *smb_stat_valid;
 
-int retro_vfs_stat_smb(const char *path, int64_t *size)
+int retro_vfs_stat_smb(const char *path, int64_t *size, int64_t *mtime)
 {
    const char *const *v;
    size_t n = strlen(path);
 
+   (void)mtime;
    if (size)
       *size = 0;
    retro_atomic_fetch_add_int(&smb_stat_count, 1);
@@ -378,6 +405,17 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
    if (n > 4 && !strcmp(path + n - 4, ".bin"))
       return RETRO_VFS_STAT_IS_VALID;
    return RETRO_VFS_STAT_IS_VALID | RETRO_VFS_STAT_IS_DIRECTORY;
+}
+
+bool retro_vfs_quiet_smb(int waits)
+{
+   (void)waits;
+   return false;
+}
+
+int retro_vfs_presence_smb(const char *path)
+{
+   return retro_vfs_stat_smb(path, NULL, NULL) ? 1 : -1;
 }
 
 /* What smb_url_check() and smb_url_failure() answer, and how often
@@ -506,6 +544,51 @@ int __wrap_libretrodb_open(const char *path, libretrodb_t *db, bool write)
 #endif
 
 /* The readers a scan on the threaded queue pushes on this host. */
+/* Count allocations of the archive iterator and extraction userdata
+ * together, while a directory-read fixture runs. */
+static retro_atomic_int_t walk_alloc_watch;
+static retro_atomic_int_t walk_allocations;
+static retro_atomic_int_t walk_alloc_fail;
+static retro_atomic_int_t fp_alloc_watch;
+static retro_atomic_int_t fp_allocations;
+static retro_atomic_int_t fp_name_allocations;
+static size_t fp_name_sort_size;
+static size_t fp_split_sort_size;
+static retro_atomic_int_t fp_split_allocations;
+static size_t fp_payload_size;
+static size_t fp_sort_size;
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size)
+{
+   if (retro_atomic_load_acquire_int(&fp_alloc_watch))
+   {
+      if (size == fp_payload_size || size == fp_sort_size)
+         retro_atomic_fetch_add_int(&fp_allocations, 1);
+      if (size == fp_name_sort_size)
+         retro_atomic_fetch_add_int(&fp_name_allocations, 1);
+      if (size == fp_split_sort_size)
+         retro_atomic_fetch_add_int(&fp_split_allocations, 1);
+   }
+   return __real_malloc(size);
+}
+struct walk_allocation_shape
+{
+   file_archive_transfer_t state;
+   struct archive_extract_userdata userdata;
+};
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size)
+{
+   if (retro_atomic_load_acquire_int(&walk_alloc_watch)
+         && count == 1 && size == sizeof(struct walk_allocation_shape))
+   {
+      retro_atomic_fetch_add_int(&walk_allocations, 1);
+      if (retro_atomic_exchange_int(&walk_alloc_fail, 0))
+         return NULL;
+   }
+   return __real_calloc(count, size);
+}
+
 static unsigned readers_expected(void)
 {
 #if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_LOCK_FREE)
@@ -840,6 +923,25 @@ bool __wrap_database_info_list_lookup_crc(database_info_list_t *list,
    return ok;
 }
 
+bool __real_database_info_list_lookup_crc_buffered(database_info_list_t *list,
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields,
+      database_info_t *buffer, size_t capacity);
+bool __wrap_database_info_list_lookup_crc_buffered(database_info_list_t *list,
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields,
+      database_info_t *buffer, size_t capacity)
+{
+   bool ok;
+   watch_crc_lookup(crc);
+   ok = __real_database_info_list_lookup_crc_buffered(list, idx, rdb_path,
+         crc, archive_crc, fields, buffer, capacity);
+   if (   step_watch && rdb_path && strstr(rdb_path, step_watch)
+       && ok && list->count)
+      step_count(&step_reads);
+   return ok;
+}
+
 database_info_list_t *__real_database_info_list_new_crc(
       database_info_crc_index_t *idx, const char *rdb_path,
       uint32_t crc, uint32_t archive_crc, unsigned fields);
@@ -963,12 +1065,16 @@ bool __wrap_database_info_index_job_step(database_info_index_job_t *job,
    return done;
 }
 
+/* Let both files in a regular scan fit in one slice. */
+static bool slice_title_watch;
+static unsigned slice_titles;
+
 bool __real_task_nbio_slice_within_budget(void *ud, size_t avail,
       size_t len);
 bool __wrap_task_nbio_slice_within_budget(void *ud, size_t avail,
       size_t len)
 {
-   if (walk_job)
+   if (walk_job || slice_title_watch)
       return true;
    if ((setfp_stall || setfp_yield_n) && setfp_stepped)
    {
@@ -1093,21 +1199,35 @@ int __wrap_file_archive_parse_file_iterate(file_archive_transfer_t *state,
    return ret;
 }
 
-/* Linked with --wrap: the serial query fails, as on a failed
- * allocation, for the serial hex_fail names, set only between scans. */
+/* Fail the fallback query itself, after its serial has been encoded. */
 static const char        *hex_fail;
 static retro_atomic_int_t hex_fails;
+static retro_atomic_int_t serial_hex_allocations;
 
 char *__real_bin_to_hex_alloc(const uint8_t *data, size_t len);
 char *__wrap_bin_to_hex_alloc(const uint8_t *data, size_t len)
 {
-   if (   hex_fail && len == strlen(hex_fail)
-       && !memcmp(data, hex_fail, len))
-   {
-      retro_atomic_fetch_add_int(&hex_fails, 1);
-      return NULL;
-   }
+   if (hex_fail && len == strlen(hex_fail) && !memcmp(data, hex_fail, len))
+      retro_atomic_fetch_add_int(&serial_hex_allocations, 1);
    return __real_bin_to_hex_alloc(data, len);
+}
+
+database_info_list_t *__real_database_info_list_new_filtered(
+      const char *path, const char *query, unsigned fields);
+database_info_list_t *__wrap_database_info_list_new_filtered(
+      const char *path, const char *query, unsigned fields)
+{
+   if (hex_fail && query)
+   {
+      char encoded[128];
+      bin_to_hex((const uint8_t*)hex_fail, strlen(hex_fail), encoded);
+      if (strstr(query, encoded))
+      {
+         retro_atomic_fetch_add_int(&hex_fails, 1);
+         return NULL;
+      }
+   }
+   return __real_database_info_list_new_filtered(path, query, fields);
 }
 
 size_t __real_fill_pathname_join_delim(char *s, const char *dir,
@@ -1129,9 +1249,29 @@ static unsigned  order_last[2];
 static unsigned *wa_last;
 static unsigned  wa_count;
 
+/* Sample the reader count as the scanner starts its second set.
+ * It can check the same archive again after a miss. */
+static bool tzu_watch;
+static int tzu_first;
+static int tzu_slow_in;
+
 bool __real_rm3u_is_m3u(const char *path);
 bool __wrap_rm3u_is_m3u(const char *path)
 {
+   if (   path && strstr(path, "tz_unsized")
+         && retro_atomic_load_acquire_size(&scan_tick_tid) == (size_t)current_tid()
+         && tzu_watch && tzu_slow_in < 0
+         && !path_contains_compressed_file(path))
+   {
+      unsigned index;
+      if (sscanf(path_basename(path), "tzu%u", &index) == 1)
+      {
+         if (tzu_first < 0)
+            tzu_first = (int)index;
+         else if (tzu_first != (int)index)
+            tzu_slow_in = retro_atomic_load_acquire_int(&slow_in);
+      }
+   }
    if (path && strstr(path, "reader_order"))
    {
       if (strstr(path, "o_a.rd"))
@@ -2387,7 +2527,12 @@ static void ciso_lane(const char *root, const char *pl_dir,
 {
    static const db_rec_t gc_recs[] = {
       { "Cube The Game", "DL-DOL-GALE-USA", 0x3C150001u, 2 * CISO_BLOCK },
-      { "Gap The Game",  "DL-DOL-GAPE-USA", 0x3C150003u, 2 * CISO_BLOCK }
+      { "Gap The Game",  "DL-DOL-GAPE-USA", 0x3C150003u, 2 * CISO_BLOCK },
+      { "Region K Game", "DL-DOL-GNEK-KOR", 0x3C150004u, 2 * CISO_BLOCK },
+      { "Region W Game", "DL-DOL-GTEW-KOR", 0x3C150005u, 2 * CISO_BLOCK },
+      { "Region U Game", "DL-DOL-GAFU-AUS", 0x3C150006u, 2 * CISO_BLOCK },
+      { "Region M Game", "DL-DOL-GAZM-SWE", 0x3C150007u, 2 * CISO_BLOCK },
+      { "Region Z Game", "DL-DOL-GHLZ-EUT", 0x3C150008u, 2 * CISO_BLOCK }
    };
    static const db_rec_t wii_recs[] = {
       { "Wii The Game",  "RMCE01",          0x3C150002u, 2 * CISO_BLOCK }
@@ -2396,6 +2541,7 @@ static void ciso_lane(const char *root, const char *pl_dir,
    char *ciso_in = (char*)malloc(512);
    char *p       = (char*)malloc(1024);
    bool  started;
+   unsigned i;
 
    if (!ciso_db || !ciso_in || !p)
    {
@@ -2424,6 +2570,14 @@ static void ciso_lane(const char *root, const char *pl_dir,
    sprintf(p, "%s/52_gap.ciso", ciso_in);
    if (!write_ciso(p, 1, "GAPE01", "\xc2\x33\x9f\x3d", 0x1c))
    { check(0, "fixture", "could not write image"); goto end; }
+   for (i = 2; i < ARRAY_SIZE(gc_recs); i++)
+   {
+      char id[7];
+      sprintf(id, "%.4s01", gc_recs[i].serial + 7);
+      sprintf(p, "%s/%u_region.ciso", ciso_in, 51 + i);
+      if (!write_ciso(p, 0, id, "\xc2\x33\x9f\x3d", 0x1c))
+      { check(0, "fixture", "could not write image"); goto end; }
+   }
 
    strlcpy(config_get_ptr()->paths.path_content_database, ciso_db,
          sizeof(config_get_ptr()->paths.path_content_database));
@@ -2444,6 +2598,9 @@ static void ciso_lane(const char *root, const char *pl_dir,
          "GameCube CISO matches by serial", "50_cube.ciso");
    check(!file_contains(p, "52_gap.ciso"),
          "CISO read as its disc image", "52_gap.ciso unmatched");
+   for (i = 2; i < ARRAY_SIZE(gc_recs); i++)
+      check(file_contains(p, gc_recs[i].name),
+            "GameCube region matches by serial", gc_recs[i].serial);
    sprintf(p, "%s/Test Wii.lpl", pl_dir);
    check(   file_contains(p, "51_wii.ciso")
          && file_contains(p, "Wii The Game"),
@@ -2566,7 +2723,7 @@ static void xbox_lane(const char *root, const char *pl_dir,
       { "Whole The Game", "EA-013", 0x3B0E0003u, 0xF0000000u }
    };
    static const char *const xbox_regions[] = {
-      "Japan", "USA, Europe", NULL, NULL
+      "Japan", "USA / Europe", NULL, NULL
    };
    char *xbox_db = (char*)malloc(512);
    char *xbox_in = (char*)malloc(512);
@@ -4180,8 +4337,9 @@ static void use_db(const char *db_dir)
          sizeof(config_get_ptr()->paths.path_content_database));
 }
 
-/* A scan with no database to look in, or a DAT it cannot load, says
- * it failed. */
+/* A scan with no database to look in, a DAT it cannot load, or an
+ * overwriting one of a folder it cannot read to the end, says it
+ * failed. */
 static void failed_lane(const char *root, const char *pl_dir,
       const char *db_dir, uint32_t crc_a, uint32_t sz_a)
 {
@@ -4203,6 +4361,9 @@ static void failed_lane(const char *root, const char *pl_dir,
    sprintf(res_pl, "%s/scan_failed_pl",   root);
    path_mkdir(dir);
    path_mkdir(res_pl);
+   /* An earlier run's: the last scan here is to add its entry. */
+   sprintf(p, "%s/scan_failed.lpl", res_pl);
+   filestream_delete(p);
 
    sprintf(p, "%s/01_alpha.bin", dir);
    if (!write_content(p, crc_a, sz_a))
@@ -4242,6 +4403,21 @@ static void failed_lane(const char *root, const char *pl_dir,
          manual_content_scan_get_dat_file_path_size());
    run_scan(dir);
    check_result("a DAT that does not load fails the scan", 0, 0, 0, 0, true);
+
+   manual_content_scan_set_menu_scan_use_db(
+         MANUAL_CONTENT_SCAN_USE_DB_STRICT);
+   *manual_content_scan_get_overwrite_playlist_ptr() = true;
+   dir_walk_cut           = true;
+   invalid_content_pushed = false;
+   run_scan(dir);
+   check_result("a folder read only part-way fails an overwriting scan",
+         0, 0, 0, 0, true);
+   check(invalid_content_pushed, "and is told",
+         invalid_content_pushed ? "told" : "not told");
+   *manual_content_scan_get_overwrite_playlist_ptr() = false;
+   run_scan(dir);
+   dir_walk_cut           = false;
+   check_result("any other scan adds what was read", 1, 0, 0, 0, false);
 
    manual_content_scan_get_dat_file_path_ptr()[0] = '\0';
    manual_content_scan_set_menu_scan_use_db(
@@ -6413,18 +6589,11 @@ fixture:
 #define TZU_ZIPS    24
 #define TZU_SLOW_MS 500
 
-/* Linked with --wrap: the scan titles each entry as it begins it, one
- * at a time, so as it begins the second the first one's verdict is in.
- * While title_watch is set, title_slow_in keeps slow_in then. */
-static bool title_watch;
-static int  title_entries;
-static int  title_slow_in;
-
 void __real_task_set_title(retro_task_t *task, char *title);
 void __wrap_task_set_title(retro_task_t *task, char *title)
 {
-   if (title_watch && title && strstr(title, ".zip") && ++title_entries == 2)
-      title_slow_in = retro_atomic_load_acquire_int(&slow_in);
+   if (slice_title_watch && title && strstr(title, ".bin"))
+      slice_titles++;
    __real_task_set_title(task, title);
 }
 
@@ -6488,17 +6657,17 @@ static void tz_unsized_lane(const char *root)
    retro_atomic_store_release_int(&reader_begun, 0);
    begun_size    = TZ_ZIP_LEN;
    slow_reset(TZ_ZIP_LEN, TZU_SLOW_MS);
-   title_entries = 0;
-   title_slow_in = -1;
-   title_watch   = true;
+   tzu_first     = -1;
+   tzu_slow_in   = -1;
+   tzu_watch     = true;
    started       = run_scan(dir) && scan_completed;
-   title_watch   = false;
+   tzu_watch     = false;
    slow_size     = 0;
    begun_size    = 0;
    rdr           = retro_atomic_load_acquire_int(&reader_begun);
    scan          = retro_atomic_load_acquire_int(&reads_begun) - rdr;
-   after         = title_slow_in < 0 ? -1
-      : retro_atomic_load_acquire_int(&slow_in) - title_slow_in;
+   after         = tzu_slow_in < 0 ? -1
+      : retro_atomic_load_acquire_int(&slow_in) - tzu_slow_in;
    sprintf(detail, "scan %d, readers %d of %u, %d after the ruling "
          "(%u readers)", scan, rdr, TZU_ZIPS, after, n);
    check(   started && scan == 0 && after >= 0 && after <= (int)n,
@@ -10294,7 +10463,7 @@ static void no_claim_lane(const char *root, const char *pl_dir,
    unsigned       n          = (threaded && readers_expected())
       ? reader_window() + WA_EXTRA : 3;
    unsigned       k;
-   int            reads;
+   int            reads, allocations;
    bool           started;
    const char    *q = threaded ? "(threaded)" : "(regular)";
 
@@ -10336,7 +10505,11 @@ static void no_claim_lane(const char *root, const char *pl_dir,
    retro_atomic_store_release_int(&watch_scan, 0);
    retro_atomic_store_release_int(&watch_reader, 0);
    watch_size = zip_bytes(e, 2);
+   retro_atomic_store_release_int(&walk_allocations, 0);
+   retro_atomic_store_release_int(&walk_alloc_watch, 1);
    started    = run_scan(dir) && scan_completed;
+   retro_atomic_store_release_int(&walk_alloc_watch, 0);
+   allocations = retro_atomic_load_acquire_int(&walk_allocations);
    watch_size = 0;
    reads      = retro_atomic_load_acquire_int(&watch_scan)
       + retro_atomic_load_acquire_int(&watch_reader);
@@ -10349,6 +10522,24 @@ static void no_claim_lane(const char *root, const char *pl_dir,
    sprintf(what, "no core opens zips: none read whole %s", q);
    sprintf(detail, "%d read steps", reads);
    check(started && reads == 0, what, detail);
+   sprintf(what, "archive walk storage reused %s", q);
+   sprintf(detail, "%u archives, %d walk allocations", n, allocations);
+   check(started && allocations > 0 && allocations <=
+         (int)(threaded ? readers_expected() + 1 : 1), what, detail);
+   if (!threaded)
+   {
+      filestream_delete(lpl);
+      retro_atomic_store_release_int(&walk_allocations, 0);
+      retro_atomic_store_release_int(&walk_alloc_fail, 1);
+      retro_atomic_store_release_int(&walk_alloc_watch, 1);
+      started = run_scan(dir) && scan_completed;
+      retro_atomic_store_release_int(&walk_alloc_watch, 0);
+      allocations = retro_atomic_load_acquire_int(&walk_allocations);
+      check(started && allocations == 2 && file_contains(lpl, last)
+            && !retro_atomic_load_acquire_int(&walk_alloc_fail),
+            "archive walk allocation failure recovers",
+            "failed first allocation, one reusable buffer for later archives");
+   }
    free(names);
    free(rec);
    return;
@@ -10357,6 +10548,122 @@ fixture:
    free(names);
    free(rec);
    check(0, "fixture", "could not write the no-claim set");
+}
+
+/* At the reusable walk block's CRC capacity, just beyond it, then a
+ * small archive: the separate fingerprint array must not retire it. */
+static void archive_walk_boundaries_lane(const char *root, const char *pl_dir)
+{
+   static const char *const files[] = { "a_exact.zip", "b_larger.zip", "c_small.zip", "d_512.zip", "e_513.zip", "f_full.zip", "g_split.zip" };
+   static const char *const labels[] = { "Walk Exact", "Walk Larger", "Walk Small", "FP 512", "FP 513", "FP Full", "FP Split" };
+   static char db[512], dir[512], path[1024], lpl[1024];
+   unsigned capacity = sizeof(struct walk_allocation_shape) / sizeof(uint32_t);
+   unsigned counts[7];
+   unsigned maximum = 1;
+   unsigned i, k;
+   zip_entry_t *entries = NULL;
+   char (*names)[32] = NULL;
+   uint8_t (*data)[4] = NULL;
+   db_rec_t records[7];
+   bool started;
+   char detail[96];
+   counts[0] = capacity;
+   counts[1] = capacity + 1;
+   counts[2] = 1;
+   counts[3] = 512;
+   counts[4] = 513;
+   while (maximum <= capacity)
+      maximum *= 2;
+   counts[5] = maximum;
+   counts[6] = maximum * 7 / 8;
+   sprintf(db, "%s/walk_boundary_db", root);
+   sprintf(dir, "%s/walk_boundary", root);
+   path_mkdir(db);
+   path_mkdir(dir);
+   entries = (zip_entry_t*)calloc(maximum, sizeof(*entries));
+   names = (char(*)[32])calloc(maximum, sizeof(*names));
+   data = (uint8_t(*)[4])calloc(maximum, sizeof(*data));
+   if (!entries || !names || !data)
+      goto fixture;
+   for (i = 0; i < maximum; i++)
+   {
+      sprintf(names[i], i + 1 == maximum
+            ? "long_member_%05uX.rd" : "long_member_%05u.rd", i);
+      fill_forced(data[i], 4, i, maximum - i);
+      entries[i].name = names[i];
+      entries[i].data = data[i];
+      entries[i].len = 4;
+      entries[i].crc = maximum - i;
+   }
+   for (k = 0; k < 7; k++)
+   {
+      uint32_t fp = 0;
+      if (k == 6)
+         for (i = 0; i < counts[k]; i++)
+            sprintf(names[i], "long_member_%05u_payload.rd", i);
+      for (i = 0; i < counts[k]; i++)
+      {
+         uint32_t crc = maximum - counts[k] + 1 + i;
+         uint8_t be[4];
+         be[0] = (uint8_t)(crc >> 24); be[1] = (uint8_t)(crc >> 16);
+         be[2] = (uint8_t)(crc >> 8); be[3] = (uint8_t)crc;
+         fp = encoding_crc32(fp, be, sizeof(be));
+      }
+      sprintf(path, "%s/%s", dir, files[k]);
+      if (!write_zip_entries(path, entries, counts[k]))
+         goto fixture;
+      set_rec(&records[k], labels[k], 0xEA000000u + k,
+            zip_bytes(entries, counts[k]));
+      records[k].rom_name = files[k];
+      records[k].set_fp = fp;
+   }
+   sprintf(path, "%s/Test MF Arcade.rdb", db);
+   if (!write_db_set(path, records, 7))
+      goto fixture;
+   sprintf(lpl, "%s/Test MF Arcade.lpl", pl_dir);
+   filestream_delete(lpl);
+   use_queue(false);
+   use_db(db);
+   retro_atomic_store_release_int(&walk_allocations, 0);
+   retro_atomic_store_release_int(&walk_alloc_watch, 1);
+   fp_payload_size = (capacity + 1) * sizeof(uint32_t);
+   fp_sort_size = 256 * sizeof(size_t) + fp_payload_size;
+   fp_name_sort_size = 256 * sizeof(size_t) + maximum * sizeof(uint32_t);
+   fp_split_sort_size = 256 * sizeof(size_t) + counts[6] * sizeof(uint32_t);
+   retro_atomic_store_release_int(&fp_split_allocations, 0);
+   retro_atomic_store_release_int(&fp_name_allocations, 0);
+   retro_atomic_store_release_int(&fp_allocations, 0);
+   retro_atomic_store_release_int(&fp_alloc_watch, 1);
+   started = run_scan(dir) && scan_completed;
+   retro_atomic_store_release_int(&fp_alloc_watch, 0);
+   retro_atomic_store_release_int(&walk_alloc_watch, 0);
+   check(started && file_contains(lpl, labels[0]) && file_contains(lpl, labels[1])
+         && file_contains(lpl, labels[2]) && file_contains(lpl, labels[3])
+         && file_contains(lpl, labels[4]) && file_contains(lpl, labels[5])
+         && file_contains(lpl, labels[6])
+         && retro_atomic_load_acquire_int(&walk_allocations) == 1,
+         "archive walk survives fingerprint buffer boundaries",
+         "exact capacity, allocated fallback, then small: one walk allocation");
+   check(started && !retro_atomic_load_acquire_int(&fp_allocations),
+         "fingerprint buffers borrow unused member capacity",
+         "large unsorted set: no CRC or radix scratch allocation");
+   sprintf(detail, "%u members, %d radix allocations, misaligned name tail",
+         maximum, retro_atomic_load_acquire_int(&fp_name_allocations));
+   check(started && !retro_atomic_load_acquire_int(&fp_name_allocations),
+         "full member array borrows spare name storage", detail);
+   sprintf(detail, "%u members, %d radix allocations, separate spare tails",
+         counts[6], retro_atomic_load_acquire_int(&fp_split_allocations));
+   check(started && !retro_atomic_load_acquire_int(&fp_split_allocations),
+         "fingerprint input and sort borrow different tails", detail);
+   free(entries);
+   free(names);
+   free(data);
+   return;
+fixture:
+   free(entries);
+   free(names);
+   free(data);
+   check(0, "fixture", "could not write archive walk boundary set");
 }
 
 #define SG_VARIANTS 4
@@ -10520,6 +10827,7 @@ static void serial_error_lane(const char *root, const char *pl_dir,
    use_queue(threaded);
    use_db(db);
    retro_atomic_store_release_int(&hex_fails, 0);
+   retro_atomic_store_release_int(&serial_hex_allocations, 0);
    hex_fail = "SLUS-00152";
    started  = run_scan(dir) && scan_completed;
    hex_fail = NULL;
@@ -10528,7 +10836,9 @@ static void serial_error_lane(const char *root, const char *pl_dir,
    sprintf(crc, "%08X|crc", (unsigned)cart.crc);
    sprintf(detail, "%d failed queries", fails);
    sprintf(what, "after an error: the next file by its CRC %s", q);
-   check(   started && fails == 1 && file_contains(lpl, "SE Cart")
+   check(   started && fails == 1
+         && !retro_atomic_load_acquire_int(&serial_hex_allocations)
+         && file_contains(lpl, "SE Cart")
          && file_contains(lpl, crc) && !file_contains(lpl, "|serial"),
          what, detail);
    return;
@@ -12287,6 +12597,14 @@ dir_list_iter_t *__wrap_scan_paths_walk(const char *dir, const char *ext,
    return iter;
 }
 
+/* Linked with --wrap: any walk is cut short while dir_walk_cut is
+ * set. */
+bool __real_dir_list_iter_incomplete(const dir_list_iter_t *iter);
+bool __wrap_dir_list_iter_incomplete(const dir_list_iter_t *iter)
+{
+   return dir_walk_cut || __real_dir_list_iter_incomplete(iter);
+}
+
 /* Linked with --wrap: the playlist folder walk fails as out of
  * memory does. */
 int __real_dir_list_iter_step(dir_list_iter_t *iter,
@@ -13676,6 +13994,17 @@ static void local_kind_lane(const char *root, const char *pl_dir)
          sprintf(path, "%s/game.bin", dir);
       else
          strlcpy(path, dir, sizeof(path));
+      stat_watch_calls = 0;
+      stat_watch_path  = path;
+      {
+         char out[1024];
+         bool valid = manual_content_scan_get_playlist_content_path(
+               cfg, path, 0, out, sizeof(out));
+         stat_watch_path = NULL;
+         check(stat_watch_calls == 1 && valid == (file != 0)
+               && (!valid || !strcmp(out, path)),
+               "playlist path uses one stat", path);
+      }
       for (source = 0; source < 3; source++)
       {
          manual_content_scan_fs_t *fs = NULL;
@@ -14908,6 +15237,18 @@ static void unmatched_lines_run(const char *root, const char *db_dir,
          sizeof(config_get_ptr()->paths.directory_playlist));
    use_queue(threaded);
 
+   if (!threaded)
+   {
+      bool ran;
+      delete_playlists(res_pl);
+      slice_titles = 0;
+      slice_title_watch = true;
+      ran = capture_scan(dat_dir, out, err, true);
+      slice_title_watch = false;
+      check(ran && slice_titles == 1,
+            "one database title for a two-file slice", q);
+   }
+
    /* One archive's member stores no CRC, so it is expanded. */
    delete_playlists(res_pl);
    if (capture_scan(dir, out, err, true))
@@ -14929,8 +15270,13 @@ static void unmatched_lines_run(const char *root, const char *db_dir,
    strlcpy(manual_content_scan_get_dat_file_path_ptr(), dat,
          manual_content_scan_get_dat_file_path_size());
    delete_playlists(res_pl);
+   slice_titles = 0;
+   slice_title_watch = !threaded;
    if (capture_scan(dat_dir, out, err, true))
       qq_check("DAT", q, out, 1);
+   slice_title_watch = false;
+   if (!threaded)
+      check(slice_titles == 1, "one manual title for a two-file slice", q);
 
    manual_content_scan_get_dat_file_path_ptr()[0] = '\0';
    manual_content_scan_set_menu_scan_use_db(
@@ -15095,6 +15441,15 @@ static void smb_down_lane(const char *root, const char *pl_dir,
          goto fixture;
    }
    use_queue(threaded);
+   /* A dead share has no timestamp to give: one request, and the
+    * caller's value untouched. */
+   {
+      int64_t stamp = 123;
+      retro_atomic_store_release_int(&smb_stat_count, 0);
+      check(!path_get_mtime("smb://host/share/x", &stamp) && stamp == 123
+            && retro_atomic_load_acquire_int(&smb_stat_count) == 1,
+            "smb timestamp unavailable on a dead share", q);
+   }
    smb_stat_log = log;
 
    /* A dead server: a refresh-all, then a --scan and a refresh on it. */
@@ -15327,6 +15682,70 @@ static void check_ps_serial_windows(const char *path)
          && !intfstream_file_get_serial(path, 0, sizeof(image), serial, sizeof(serial), &size)
          && !strcmp(serial, "PSX.EXE"),
          "boot executable overrides an earlier serial across reads", NULL);
+}
+
+/* A playlist that cannot be written, as on a full disk: the scan says
+ * that it failed, not that it finished. Here its temporary file cannot
+ * be made. */
+static void unsaved_lane(const char *root, const char *pl_dir,
+      uint32_t crc_a, uint32_t sz_a, bool threaded)
+{
+   char pl[512], a[512], out[1024], err[1024], p[1024], stale[1024];
+   char what[128], detail[160];
+   const char *q = threaded ? "(threaded)" : "(regular)";
+   task_dbscan_item_t *items;
+   bool ran;
+
+   sprintf(pl,  "%s/unsaved_pl",      root);
+   sprintf(a,   "%s/unsaved_a",       root);
+   sprintf(out, "%s/unsaved_out.txt", root);
+   sprintf(err, "%s/unsaved_err.txt", root);
+   path_mkdir(pl);
+   path_mkdir(a);
+   delete_playlists(pl);
+   sprintf(p, "%s/01_alpha.bin", a);
+   sprintf(stale, "%s/00_gone.bin", a);
+   if (!write_content(p, crc_a, sz_a))
+      goto fixture;
+   sprintf(p, "%s/a_ok.lpl", pl);
+   if (!refresh_write(p, a, NULL, stale))
+      goto fixture;
+   sprintf(p, "%s/b_full.lpl.tmp", pl);
+   filestream_delete(p);
+   sprintf(p, "%s/b_full.lpl", pl);
+   if (!refresh_write(p, a, NULL, stale))
+      goto fixture;
+   sprintf(p, "%s/b_full.lpl.tmp", pl);
+   path_mkdir(p);
+   sprintf(p, "%s/b_full.lpl", pl);
+   strlcpy(config_get_ptr()->paths.directory_playlist, pl,
+         sizeof(config_get_ptr()->paths.directory_playlist));
+   use_queue(threaded);
+   if (!(items = (task_dbscan_item_t*)calloc(1, sizeof(*items))))
+      goto fixture;
+   refresh_item(&items[0], TASK_DBSCAN_ITEM_REFRESH_ALL, NULL);
+   ran = refresh_run(items, 1, out, err, true);
+   sprintf(what, "unsaved playlist %s: reported as failed", q);
+   snprintf(detail, sizeof(detail), "%u items, ran %u, failed %u",
+         chain_seen, chain_totals.ran, chain_totals.failed);
+   check(   ran && chain_seen == 2
+         && chain_saw(0, "a_ok",   TASK_DBSCAN_RAN,    1)
+         && chain_saw(1, "b_full", TASK_DBSCAN_FAILED, 1)
+         && chain_totals.ran == 1 && chain_totals.failed == 1, what, detail);
+   sprintf(what, "unsaved playlist %s: its line", q);
+   check(file_contains(err, "\"b_full.lpl\"."), what, err);
+   sprintf(what, "unsaved playlist %s: the file as it was", q);
+   check(file_contains(p, stale), what, p);
+   goto end;
+
+fixture:
+   check(0, "fixture", "could not write the unsaved playlist lane");
+end:
+   sprintf(p, "%s/b_full.lpl.tmp", pl);
+   filestream_delete(p);
+   manual_content_scan_reset_settings();
+   strlcpy(config_get_ptr()->paths.directory_playlist, pl_dir,
+         sizeof(config_get_ptr()->paths.directory_playlist));
 }
 
 int main(int argc, char **argv)
@@ -16606,6 +17025,8 @@ int main(int argc, char **argv)
 #endif
    empty_folder_lane(root, pl_dir, crc_a, sz_a, false);
    empty_folder_lane(root, pl_dir, crc_a, sz_a, true);
+   unsaved_lane(root, pl_dir, crc_a, sz_a, false);
+   unsaved_lane(root, pl_dir, crc_a, sz_a, true);
    group_scan_lane(root, pl_dir, db_dir, false);
    group_scan_lane(root, pl_dir, db_dir, true);
    refresh_group_lane(root, pl_dir, db_dir, false);
@@ -16700,6 +17121,7 @@ int main(int argc, char **argv)
       late_member_lane(root, pl_dir);
       no_claim_lane(root, pl_dir, true);
       no_claim_lane(root, pl_dir, false);
+      archive_walk_boundaries_lane(root, pl_dir);
       size_gate_lane(root, pl_dir, true);
       size_gate_lane(root, pl_dir, false);
       first_match_whole_lane(root, pl_dir, true);

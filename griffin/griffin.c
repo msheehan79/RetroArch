@@ -837,6 +837,7 @@ VIDEO DRIVER
 #if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12) \
  || (defined(HAVE_D3D9) && defined(HAVE_HLSL))
 #include "../gfx/common/d3dcompiler_common.c"
+#include "../gfx/common/d3d_pass_code.c"
 #endif
 
 #if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12)
@@ -1621,7 +1622,9 @@ MESSAGE
 /*============================================================
 CONFIGURATION
 ============================================================ */
+#ifndef GRIFFIN_SPLIT_FRONTEND
 #include "../configuration.c"
+#endif
 
 /*============================================================
 STATE MANAGER
@@ -1731,7 +1734,9 @@ GIT
 RETROARCH
 ============================================================ */
 #include "../retroarch.c"
+#ifndef GRIFFIN_SPLIT_FRONTEND
 #include "../runloop.c"
+#endif
 #include "../core_instance.c"
 #ifdef HAVE_LINK
 /* macOS CarbonCore declares crash; libco's amd64.c defines its own */
@@ -1763,6 +1768,7 @@ RETROARCH
 #include "../ui/companion/companion_thumbs.c"
 #include "../ui/companion/companion_dock.c"
 #include "../ui/companion/companion_controls.c"
+#include "../ui/companion/companion_displays.c"
 #include "../ui/companion/companion_cheats.c"
 #endif
 #include "../libretro-common/queues/task_queue.c"
@@ -1928,7 +1934,9 @@ NETPLAY
 #ifdef HAVE_NETWORKING
 #include "../network/natt_desc.c"
 #include "../network/natt.c"
+#ifndef GRIFFIN_SPLIT_FRONTEND
 #include "../network/netplay/netplay_frontend.c"
+#endif
 #include "../network/netplay/netplay_link.c"
 #include "../libretro-common/link/link_net.c"
 #include "../network/netplay/netplay_room_parse.c"

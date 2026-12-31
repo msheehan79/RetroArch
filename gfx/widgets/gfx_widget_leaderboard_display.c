@@ -24,7 +24,10 @@
 
 #include "../../cheevos/cheevos.h"
 
+#include <limits.h>
+
 #define CHEEVO_LBOARD_ARRAY_SIZE 4
+#define CHEEVO_LBOARD_SCORE_SIZE 24 /* Includes the terminator. */
 #define CHEEVO_CHALLENGE_ARRAY_SIZE 8
 
 #define CHEEVO_LBOARD_DISPLAY_PADDING 3
@@ -33,9 +36,9 @@
 
 struct leaderboard_display_info
 {
-   unsigned id;
+   struct lbd_cmd *current;
    unsigned width;
-   char display[24]; /* should never exceed 12 bytes, but aligns the structure at 32 bytes */
+   bool natural_spacing;
 };
 
 struct challenge_display_info
@@ -126,8 +129,9 @@ static mpsc_stack_t lbd_pending;
 
 /* Producers claim a record until the owner finishes using it. A tracker
  * can retain both its visible caption and a replacement awaiting a badge. */
-static struct lbd_cmd lbd_slots[8];
-static retro_atomic_int_t lbd_busy[8];
+/* Keep the original burst capacity even with all scores on screen. */
+static struct lbd_cmd lbd_slots[8 + CHEEVO_LBOARD_ARRAY_SIZE];
+static retro_atomic_int_t lbd_busy[ARRAY_SIZE(lbd_slots)];
 
 static struct lbd_cmd *lbd_acquire(void)
 {
@@ -169,8 +173,11 @@ static void lbd_hide_progress(struct progress_tracker_info *tracker)
 
 struct gfx_widget_leaderboard_display_state
 {
-   const dispgfx_widget_t *dispwidget_ptr;
+   uint32_t metrics_generation;
    struct leaderboard_display_info tracker_info[CHEEVO_LBOARD_ARRAY_SIZE];
+   /* Samples borrow the font metrics, never the producer queue or badges. */
+   struct leaderboard_display_info sample_row;
+   struct lbd_cmd sample_score, sample_progress;
    struct challenge_display_info challenge_info[CHEEVO_CHALLENGE_ARRAY_SIZE];
    struct progress_tracker_info progress_tracker;
    unsigned tracker_count;
@@ -195,11 +202,16 @@ static bool gfx_widget_leaderboard_display_init(
    gfx_widget_leaderboard_display_state_t *state =
       &p_w_leaderboard_display_st;
    memset(state, 0, sizeof(*state));
-   state->dispwidget_ptr   = (const dispgfx_widget_t*)
-      dispwidget_get_ptr();
    mpsc_stack_init(&lbd_pending);
 
    return true;
+}
+
+static void gfx_widgets_clear_leaderboard_displays_state(void)
+{
+   gfx_widget_leaderboard_display_state_t *state = &p_w_leaderboard_display_st;
+   while (state->tracker_count)
+      lbd_release(state->tracker_info[--state->tracker_count].current);
 }
 
 static void gfx_widget_leaderboard_display_drop_tracker_badges(
@@ -232,16 +244,18 @@ static void gfx_widget_leaderboard_display_free(void)
       lbd_release(cmd);
    }
    gfx_widget_leaderboard_display_drop_tracker_badges(state);
-   state->tracker_count   = 0;
+   gfx_widgets_clear_leaderboard_displays_state();
    state->challenge_count = 0;
-   state->dispwidget_ptr  = NULL;
 }
 
 static void gfx_widget_leaderboard_display_context_destroy(void)
 {
    gfx_widget_leaderboard_display_state_t *state = &p_w_leaderboard_display_st;
    gfx_widget_leaderboard_display_drop_tracker_badges(state);
-   state->tracker_count   = 0;
+   gfx_widgets_clear_leaderboard_displays_state();
+   state->fixed_char_width = 0;
+   state->sample_row.current = NULL;
+   state->sample_row.width = 0;
    state->challenge_count = 0;
 }
 
@@ -348,12 +362,87 @@ static void gfx_widget_progress_tracker_poll(
    }
 }
 
+static unsigned lbd_left(unsigned column, unsigned width, unsigned size, unsigned margin)
+{
+   if (width <= size)
+      return 0;
+   if (column == 1)
+      return (width - size) / 2;
+   margin = MIN(margin, width - size);
+   return column == 0 ? margin : width - size - margin;
+}
+
+static unsigned lbd_row_y(unsigned *cursor, bool top, unsigned size, unsigned margin)
+{
+   unsigned y;
+   if (!top)
+   {
+      *cursor = *cursor > size + margin ? *cursor - size - margin : 0;
+      return *cursor;
+   }
+   y = *cursor + margin;
+   *cursor = y + size;
+   return y;
+}
+
+static void lbd_invalidate_metrics(gfx_widget_leaderboard_display_state_t *state)
+{
+   unsigned i;
+   state->fixed_char_width = 0;
+   state->sample_row.width = 0;
+   state->sample_progress.data.width = UINT_MAX;
+   for (i = 0; i < state->tracker_count; i++)
+      state->tracker_info[i].width = 0;
+   if (state->progress_tracker.current)
+      state->progress_tracker.current->data.width = UINT_MAX;
+}
+
+static void lbd_measure_score(gfx_widget_leaderboard_display_state_t *state,
+      struct leaderboard_display_info *row, const gfx_widget_font_data_t *font)
+{
+   const char *ptr = row->current->value;
+   unsigned i;
+   if (!state->fixed_char_width)
+   {
+      char glyph[2] = {0};
+      for (i = 0; i < ARRAY_SIZE(state->char_width); i++)
+      {
+         int width;
+         glyph[0] = (char)(CHEEVO_LBOARD_FIRST_FIXED_CHAR + i);
+         width = font_driver_get_message_width(font->font, glyph, 1, 1);
+         state->char_width[i] = (uint16_t)MAX(0, width);
+         state->fixed_char_width = MAX(state->fixed_char_width, state->char_width[i]);
+      }
+   }
+   row->width = CHEEVO_LBOARD_DISPLAY_PADDING * 2;
+   row->natural_spacing = state->fixed_char_width != 0;
+   while (*ptr)
+   {
+      const char c = *ptr++;
+      unsigned advance = state->fixed_char_width;
+      if (c < CHEEVO_LBOARD_FIRST_FIXED_CHAR || c > CHEEVO_LBOARD_LAST_FIXED_CHAR)
+         row->natural_spacing = false;
+      else
+      {
+         unsigned width = state->char_width[c - CHEEVO_LBOARD_FIRST_FIXED_CHAR];
+         if (c < '0' || c > '9')
+            advance = width;
+         else if (width != advance)
+            row->natural_spacing = false;
+      }
+      row->width += advance;
+   }
+}
+
 static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
 {
    gfx_widget_leaderboard_display_state_t *state = &p_w_leaderboard_display_st;
 
+   const video_frame_info_t *video_info = (const video_frame_info_t*)data;
+   bool preview = video_info->widget_tracker_preview;
+
    /* if there's nothing to display, just bail */
-   if (state->tracker_count == 0 &&
+   if (!preview && state->tracker_count == 0 &&
        state->challenge_count == 0 &&
        state->progress_tracker.show_until == 0 &&
        state->progress_tracker.hold == 0 &&
@@ -365,24 +454,48 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
    {
       unsigned i, x;
       dispgfx_widget_t         *p_dispwidget = (dispgfx_widget_t*)userdata;
-      const video_frame_info_t *video_info   = (const video_frame_info_t*)data;
       gfx_display_t *p_disp                  = (gfx_display_t*)video_info->disp_userdata;
       const unsigned video_width             = VIDEO_SCALE_W(video_info->dims);
       const unsigned video_height            = VIDEO_SCALE_H(video_info->dims);
       const unsigned spacing                 = MIN(video_width, video_height) / 64;
       const unsigned widget_height           = p_dispwidget->gfx_widget_fonts.regular.line_height + (CHEEVO_LBOARD_DISPLAY_PADDING - 1) * 2;
-      unsigned y                             = video_height;
+      const unsigned anchor = video_info->widget_tracker_position;
+      const unsigned column = anchor % 3;
+      const bool top = anchor < 3;
+      const uint32_t score_color = (video_info->widget_tracker_score_color << 8) | 255;
+      const unsigned count = preview ? 1 : state->tracker_count;
+      unsigned cursor = top ? (preview ? MAX(18u, video_height / 12) : 0) : video_height;
+      unsigned y;
       char buffer[2] = "0";
       const char* ptr;
       float char_x, char_y;
 
       gfx_display_set_alpha(p_dispwidget->backdrop_orig, DEFAULT_BACKDROP);
 
-      for (i = 0; i < state->tracker_count; ++i)
+      if (state->metrics_generation != p_dispwidget->gfx_widget_fonts.regular.metrics_generation)
       {
-         const unsigned widget_width = state->tracker_info[i].width;
-         x                           = video_width - widget_width - spacing;
-         y                          -= (widget_height + spacing);
+         state->metrics_generation = p_dispwidget->gfx_widget_fonts.regular.metrics_generation;
+         lbd_invalidate_metrics(state);
+      }
+
+      if (preview && !state->sample_row.current)
+      {
+         state->sample_score.len = (uint8_t)strlcpy(state->sample_score.value,
+               "01:23.45", sizeof(state->sample_score.value));
+         state->sample_progress.len = (uint8_t)strlcpy(state->sample_progress.value,
+               "7/10", sizeof(state->sample_progress.value));
+         state->sample_progress.data.width = UINT_MAX;
+         state->sample_row.current = &state->sample_score;
+      }
+      for (i = 0; i < count; ++i)
+      {
+         struct leaderboard_display_info *row = preview ? &state->sample_row : &state->tracker_info[i];
+         unsigned widget_width;
+         if (!row->width)
+            lbd_measure_score(state, row, &p_dispwidget->gfx_widget_fonts.regular);
+         widget_width = row->width;
+         x = lbd_left(column, video_width, widget_width, spacing);
+         y = lbd_row_y(&cursor, top, widget_height, spacing);
 
          /* Backdrop */
          gfx_display_draw_quad(
@@ -399,7 +512,16 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
          char_y = (float)(y + widget_height - (CHEEVO_LBOARD_DISPLAY_PADDING - 1)
                - p_dispwidget->gfx_widget_fonts.regular.line_descender);
 
-         ptr = state->tracker_info[i].display;
+         ptr = row->current->value;
+         /* Tabular digits already occupy the intended cells. Keep the
+          * original per-glyph centering for proportional digits. */
+         if (row->natural_spacing)
+         {
+            gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.regular,
+                  ptr, row->current->len, char_x, char_y, video_info->dims,
+                  score_color, TEXT_ALIGN_LEFT, true);
+            continue;
+         }
          while (*ptr)
          {
             float next_char_x = char_x + state->fixed_char_width;
@@ -420,22 +542,25 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
             gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.regular,
                   buffer, 1, char_x, char_y,
                   VIDEO_SCALE_PACK(video_width, video_height),
-                  TEXT_COLOR_INFO, TEXT_ALIGN_LEFT, true);
+                  score_color, TEXT_ALIGN_LEFT, true);
 
             char_x = next_char_x;
          }
       }
 
-      if (state->challenge_count)
+      if (!preview && state->challenge_count)
       {
          const unsigned widget_size = spacing * 4;
 
-         x = video_width;
-         y -= (widget_size + spacing);
+         const unsigned step = widget_size + spacing;
+         const unsigned group = state->challenge_count * step - spacing;
+         const unsigned left = lbd_left(column, video_width, group, spacing);
+         y = lbd_row_y(&cursor, top, widget_size, spacing);
 
          for (i = 0; i < state->challenge_count; ++i)
          {
-            x -= (widget_size + spacing);
+            unsigned index = column == 0 ? i : state->challenge_count - 1 - i;
+            x = left + index * step;
 
             if (!state->challenge_info[i].image)
             {
@@ -498,18 +623,19 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
          }
       }
 
-      if (     state->progress_tracker.show_until
+      if (preview || state->progress_tracker.show_until
             || state->progress_tracker.hold)
       {
          retro_time_t now = video_info->frame_time;
 
-         gfx_widget_progress_tracker_poll(&state->progress_tracker, now, false);
+         if (!preview)
+            gfx_widget_progress_tracker_poll(&state->progress_tracker, now, false);
 
-         if (!state->progress_tracker.show_until)
+         if (!preview && !state->progress_tracker.show_until)
          {
             /* first update, its badge a few frames away: nothing yet */
          }
-         else if (  now >= state->progress_tracker.show_until
+         else if (!preview && now >= state->progress_tracker.show_until
                /* not while an update waits: it restarts the clock */
                && !state->progress_tracker.hold)
          {
@@ -520,9 +646,17 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
          {
             const unsigned image_size = spacing * 4;
             const unsigned tracker_height = image_size + spacing;
-            const unsigned tracker_width = state->progress_tracker.current->data.width + image_size + spacing * 2;
-            x = video_width - tracker_width - spacing;
-            y -= (tracker_height + spacing);
+            struct lbd_cmd *current = preview ? &state->sample_progress : state->progress_tracker.current;
+            unsigned tracker_width;
+            if (current->data.width == UINT_MAX)
+            {
+               int width = font_driver_get_message_width(p_dispwidget->gfx_widget_fonts.regular.font,
+                     current->value, current->len, 1);
+               current->data.width = width > 0 ? (unsigned)width : 0;
+            }
+            tracker_width = current->data.width + image_size + spacing * 2;
+            x = lbd_left(column, video_width, tracker_width, spacing);
+            y = lbd_row_y(&cursor, top, tracker_height, spacing);
 
             /* Backdrop */
             gfx_display_draw_quad(
@@ -538,7 +672,7 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
             x += spacing / 2;
             y += spacing / 2;
 
-            if (!state->progress_tracker.image)
+            if (preview || !state->progress_tracker.image)
             {
                /* default icon */
                if (GFX_SURFACE_HANDLE(p_dispwidget->gfx_widgets_icons_textures[
@@ -589,13 +723,12 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
             x += image_size + spacing;
             y = (float)y + image_size / 2 + p_dispwidget->gfx_widget_fonts.regular.line_height / 2 - p_dispwidget->gfx_widget_fonts.regular.line_descender;
             gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.regular,
-                  state->progress_tracker.current->value, state->progress_tracker.current->len, x, y,
-                  VIDEO_SCALE_PACK(video_width, video_height),
-                  TEXT_COLOR_INFO, TEXT_ALIGN_LEFT, true);
+                  current->value, current->len, x, y, video_info->dims,
+                  (video_info->widget_tracker_progress_color << 8) | 255, TEXT_ALIGN_LEFT, true);
          }
       }
 
-      if (state->disconnected || state->loading)
+      if (!preview && (state->disconnected || state->loading))
       {
          static const char loading_text[][7] = { "RA ", "RA .", "RA ..", "RA ..." };
          const gfx_widget_font_data_t *font = &p_dispwidget->gfx_widget_fonts.msg_queue;
@@ -618,9 +751,8 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
             state->status_width[index] = MAX(width, 0) + CHEEVO_LBOARD_DISPLAY_PADDING * 2;
          }
          disconnect_widget_width = state->status_width[index];
-         x = video_width > disconnect_widget_width + spacing
-               ? video_width - disconnect_widget_width - spacing : 0;
-         y -= disconnect_widget_height + spacing;
+         x = lbd_left(column, video_width, disconnect_widget_width, spacing);
+         y = lbd_row_y(&cursor, top, disconnect_widget_height, spacing);
 
          if (state->loading)
             state->loading = (state->loading & 127) + 1;
@@ -650,15 +782,6 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
 
 }
 
-static void gfx_widgets_clear_leaderboard_displays_state(void)
-{
-   gfx_widget_leaderboard_display_state_t* state = &p_w_leaderboard_display_st;
-
-
-   state->tracker_count = 0;
-
-}
-
 static void lbd_push(uint8_t kind, unsigned id,
       const char *value, const char *badge, bool flag)
 {
@@ -672,8 +795,10 @@ static void lbd_push(uint8_t kind, unsigned id,
    cmd->badge[0]  = '\0';
    if (value)
    {
-      size_t len = strlcpy(cmd->value, value, sizeof(cmd->value));
-      cmd->len = (uint8_t)MIN(len, sizeof(cmd->value) - 1);
+      size_t capacity = kind == LBD_CMD_SET_TRACKER
+            ? CHEEVO_LBOARD_SCORE_SIZE : sizeof(cmd->value);
+      size_t len = strlcpy(cmd->value, value, capacity);
+      cmd->len = (uint8_t)MIN(len, capacity - 1);
    }
    if (badge)
       strlcpy(cmd->badge, badge, sizeof(cmd->badge));
@@ -687,79 +812,39 @@ void gfx_widgets_clear_leaderboard_displays(void)
    lbd_push(LBD_CMD_CLEAR_TRACKERS, 0, NULL, NULL, false);
 }
 
-static void gfx_widgets_set_leaderboard_display_state(unsigned id, const char* value)
+/* Keep the command itself until replacement or removal. Width is
+ * resolved only for the final update that reaches a frame. */
+static void gfx_widgets_set_leaderboard_display_state(struct lbd_cmd *cmd)
 {
-   unsigned i;
    gfx_widget_leaderboard_display_state_t *state = &p_w_leaderboard_display_st;
-
-
-   for (i = 0; i < state->tracker_count; ++i)
-   {
-      if (state->tracker_info[i].id == id)
+   struct leaderboard_display_info *rows = state->tracker_info;
+   unsigned i;
+   for (i = 0; i < state->tracker_count; i++)
+      if (rows[i].current->data.id == cmd->data.id)
          break;
-   }
 
-   if (i < CHEEVO_LBOARD_ARRAY_SIZE)
+   if (i < state->tracker_count)
    {
-      if (value == NULL)
+      lbd_release(rows[i].current);
+      if (!cmd->has_value)
       {
-         /* hide display */
+         state->tracker_count--;
          if (i < state->tracker_count)
-         {
-            --state->tracker_count;
-            if (i < state->tracker_count)
-            {
-               /* Multi-element downward shift - regions overlap,
-                * so memcpy is undefined here */
-               memmove(&state->tracker_info[i], &state->tracker_info[i + 1],
-                     (state->tracker_count - i) * sizeof(state->tracker_info[i]));
-            }
-         }
-      }
-      else
-      {
-         /* calculate fixed width spacing */
-         if (state->fixed_char_width == 0)
-         {
-            char buffer[2] = "0";
-            int j = 0;
-            for (j = 0; j < (int)ARRAY_SIZE(state->char_width); ++j)
-            {
-               buffer[0] = (char)(j + CHEEVO_LBOARD_FIRST_FIXED_CHAR);
-               state->char_width[j] = (uint16_t)font_driver_get_message_width(
-                     state->dispwidget_ptr->gfx_widget_fonts.regular.font,
-                     buffer, 1, 1);
-               if (state->char_width[j] > state->fixed_char_width)
-                  state->fixed_char_width = state->char_width[j];
-            }
-         }
-
-         /* show or update display */
-         if (i == state->tracker_count)
-            state->tracker_info[state->tracker_count++].id = id;
-
-         strlcpy(state->tracker_info[i].display, value,
-               sizeof(state->tracker_info[i].display));
-
-         {
-            unsigned width = CHEEVO_LBOARD_DISPLAY_PADDING * 2;
-            const char* ptr = state->tracker_info[i].display;
-            while (*ptr)
-            {
-               const char c = *ptr++;
-               if (c >= '0' && c <= '9')
-                  width += state->fixed_char_width;
-               else if (c >= CHEEVO_LBOARD_FIRST_FIXED_CHAR && c <= CHEEVO_LBOARD_LAST_FIXED_CHAR)
-                  width += state->char_width[c - CHEEVO_LBOARD_FIRST_FIXED_CHAR];
-               else
-                  width += state->fixed_char_width;
-            }
-
-            state->tracker_info[i].width = width;
-         }
+            memmove(&rows[i], &rows[i + 1], (state->tracker_count - i) * sizeof(*rows));
+         lbd_release(cmd);
+         return;
       }
    }
+   else if (!cmd->has_value || i == ARRAY_SIZE(state->tracker_info))
+   {
+      lbd_release(cmd);
+      return;
+   }
+   else
+      state->tracker_count++;
 
+   rows[i].current = cmd;
+   rows[i].width = 0;
 }
 
 void gfx_widgets_set_leaderboard_display(unsigned id, const char* value)
@@ -870,12 +955,10 @@ static void gfx_widget_set_achievement_progress_state(struct lbd_cmd *cmd)
    struct progress_tracker_info *tracker = &state->progress_tracker;
    const retro_time_t now = anim_widgets_get_ptr()->cur_time;
    gfx_surface_t *image = gfx_widget_progress_tracker_find_badge(tracker, cmd->badge);
-   int width = font_driver_get_message_width(
-         state->dispwidget_ptr->gfx_widget_fonts.regular.font, cmd->value, cmd->len, 1);
 
    lbd_release(tracker->next);
    tracker->next = cmd;
-   cmd->data.width = width > 0 ? (unsigned)width : 0;
+   cmd->data.width = UINT_MAX;
    if (image)
       gfx_widget_progress_tracker_commit(tracker, image, now);
    else
@@ -930,9 +1013,8 @@ static void gfx_widget_leaderboard_display_iterate(void *user_data,
       switch (cmd->kind)
       {
          case LBD_CMD_SET_TRACKER:
-            gfx_widgets_set_leaderboard_display_state(cmd->data.id,
-                  cmd->has_value ? cmd->value : NULL);
-            break;
+            gfx_widgets_set_leaderboard_display_state(cmd);
+            continue; /* transferred or released */
          case LBD_CMD_CLEAR_TRACKERS:
             gfx_widgets_clear_leaderboard_displays_state();
             break;
@@ -966,6 +1048,7 @@ static void gfx_widget_leaderboard_display_layout(void *data, bool is_threaded,
       const char *dir_assets, char *font_path)
 {
    gfx_widget_leaderboard_display_state_t *state = &p_w_leaderboard_display_st;
+   lbd_invalidate_metrics(state);
    state->status_width[0] = state->status_width[1] = 0;
 }
 

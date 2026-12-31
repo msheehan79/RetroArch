@@ -40,6 +40,7 @@ typedef struct
 {
    fake_node_t nodes[FAKE_NFS_MAX_NODES];
    unsigned    calls[FAKE_OP_COUNT];
+   size_t      written;
    /* the fail_nth call of fail_op fails with fail_status */
    int         fail_op;
    unsigned    fail_nth;
@@ -63,7 +64,9 @@ typedef struct
    int         no_locks;     /* none can be made */
    int         unlocked_change; /* a save was replaced or removed without */
    int         want_lock;    /* and that is looked for */
+   unsigned    gets;         /* files opened to be read */
    unsigned    sames;        /* looked at and changed in one request */
+   unsigned    places;       /* put where there is none in one, likewise */
    unsigned    aheads;       /* pieces sent and not waited for */
    int         ahead_ends;   /* no place for the one after so many */
    int         ahead_fails;  /* so many of them fail, as is told later */

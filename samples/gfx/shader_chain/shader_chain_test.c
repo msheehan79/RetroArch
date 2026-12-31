@@ -276,7 +276,7 @@ int main(void)
       glslang_output out;
       struct slang_blob *vs, *fs;
       char key[33];
-      CHECK(slang_compile_pass_detached("a.slang", &out, key), "detached compile");
+      CHECK(slang_compile_pass_detached("a.slang", &out, key, NULL, NULL), "detached compile");
       slang_blob_table_stats(&n, &reused);
       CHECK(n == 0, "a detached compile lists nothing");
       CHECK(strlen(key) == 32, "the detached compile names the pass's key");
@@ -290,7 +290,7 @@ int main(void)
       CHECK(live.pass[0].vertex_blob == vs && live.pass[0].fragment_blob == fs,
             "by reference");
       /* a second offer of a listed pass is dropped, references and all */
-      CHECK(slang_compile_pass_detached("a.slang", &out, key), "detached compile again");
+      CHECK(slang_compile_pass_detached("a.slang", &out, key, NULL, NULL), "detached compile again");
       vs = slang_blob_ref(out.vertex_blob);
       glslang_output_free(&out);
       slang_blob_offer(key, vs, NULL);
@@ -302,6 +302,105 @@ int main(void)
       slang_blob_offers_release();
       slang_blob_table_stats(&n, &reused);
       CHECK(n == 0, "released offers leave the table");
+   }
+
+   /* what the driver will ask for is printed with the detached compile:
+    * the chain's compile is handed that text, not a new one, and a pass
+    * that asks for another is printed for */
+   printf("detached a with its HLSL, offer, load a twice, and as MSL\n");
+   {
+      struct slang_text_target hlsl, msl;
+      glslang_output out, first, second, other;
+      struct slang_blob *vs, *fs;
+      const char *vs_text, *fs_text;
+      char key[33];
+      memset(&hlsl, 0, sizeof(hlsl));
+      hlsl.hlsl    = true;
+      hlsl.version = 50;
+      memset(&msl, 0, sizeof(msl));
+      msl.msl      = true;
+      msl.version  = 20000;
+      CHECK(slang_compile_pass_detached("a.slang", &out, key, NULL, &hlsl), "detached compile with text");
+      vs      = slang_blob_ref(out.vertex_blob);
+      fs      = slang_blob_ref(out.fragment_blob);
+      vs_text = vs->text;
+      fs_text = fs->text;
+      CHECK(vs_text && fs_text && !out.vertex_text && !out.fragment_text, "the text is on the blobs");
+      glslang_output_free(&out);
+      slang_blob_offer(key, vs, fs);
+      CHECK(glslang_compile_shader_text("a.slang", &other, NULL, &msl), "the pass as MSL");
+      CHECK(other.vertex_text && strstr(other.vertex_text, "metal_stdlib") && vs->text == vs_text,
+            "another language is printed and leaves the text");
+      CHECK(glslang_compile_shader_text("a.slang", &first, NULL, &hlsl), "the pass as HLSL");
+      CHECK(first.vertex_text == vs_text && first.fragment_text == fs_text && !vs->text && !fs->text,
+            "the text itself is handed over");
+      CHECK(glslang_compile_shader_text("a.slang", &second, NULL, &hlsl), "and again");
+      CHECK(second.vertex_text && first.vertex_text && second.vertex_text != first.vertex_text
+            && !strcmp(second.vertex_text, first.vertex_text)
+            && !strcmp(second.fragment_text, first.fragment_text), "printed anew, the same");
+      glslang_output_free(&other);
+      glslang_output_free(&first);
+      glslang_output_free(&second);
+      slang_blob_offers_release();
+      /* a driver that reads the text on the blobs: nothing is moved or
+       * printed again, however many passes ask, and one that takes its
+       * text gets another */
+      hlsl.stays = true;
+      CHECK(slang_compile_pass_detached("a.slang", &out, key, NULL, &hlsl), "detached compile, text to stay");
+      vs      = slang_blob_ref(out.vertex_blob);
+      fs      = slang_blob_ref(out.fragment_blob);
+      vs_text = vs->text;
+      fs_text = fs->text;
+      glslang_output_free(&out);
+      slang_blob_offer(key, vs, fs);
+      CHECK(glslang_compile_shader_text("a.slang", &first, NULL, &hlsl), "a pass that reads it");
+      CHECK(glslang_compile_shader_text("a.slang", &second, NULL, &hlsl), "and another");
+      CHECK(vs_text && fs_text && vs->text == vs_text && fs->text == fs_text
+            && first.vertex_blob == vs && second.fragment_blob == fs
+            && !first.vertex_text && !first.fragment_text
+            && !second.vertex_text && !second.fragment_text, "both read it on the blobs");
+      hlsl.stays = false;
+      CHECK(glslang_compile_shader_text("a.slang", &other, NULL, &hlsl), "a pass that takes it");
+      CHECK(vs->text == vs_text && other.vertex_text && other.vertex_text != vs_text
+            && !strcmp(other.vertex_text, vs_text) && !strcmp(other.fragment_text, fs_text),
+            "gets a copy of its own");
+      glslang_output_free(&other);
+      glslang_output_free(&first);
+      glslang_output_free(&second);
+      slang_blob_offers_release();
+      /* the chain's own compile leaves it there too, and a stage the
+       * remap makes comes with its own on its blob */
+      hlsl.stays = true;
+      CHECK(glslang_compile_shader_text("a.slang", &first, NULL, &hlsl), "compiled here, text to stay");
+      CHECK(first.vertex_blob->text && first.fragment_blob->text
+            && !first.vertex_text && !first.fragment_text, "on the blobs");
+      vs = fs = NULL;
+      {
+         enum slang_rect_result res;
+         char *vt = NULL, *ft = NULL;
+         CHECK(slang_compile_colour("a.slang", first.vertex, first.vertex_len,
+                  first.fragment, first.fragment_len, true, &hlsl, NULL,
+                  &res, &vs, &fs, &vt, &ft), "the frame's colours remapped");
+         CHECK(res == SLANG_RECT_REWRITTEN && !vs && fs && fs->text && !vt && !ft,
+               "the rewritten stage holds its text, the other is left");
+         slang_blob_unref(vs);
+         slang_blob_unref(fs);
+         vs = fs = NULL;
+         /* a later pass's Source is no frame: known without the file */
+         CHECK(slang_compile_colour("missing.slang", first.vertex, first.vertex_len,
+                  first.fragment, first.fragment_len, false, &hlsl, NULL,
+                  &res, &vs, &fs, &vt, &ft) && res == SLANG_RECT_UNCHANGED
+               && !vs && !fs, "a pass that reads no frame was opened again");
+      }
+      glslang_output_free(&first);
+      slang_blob_table_stats(&n, &reused);
+      CHECK(n == 0, "nothing left behind");
+      hlsl.stays = false;
+      /* never asked for: freed with its blob */
+      CHECK(slang_compile_pass_detached("b.slang", &out, key, NULL, &hlsl), "text nobody takes");
+      glslang_output_free(&out);
+      slang_blob_table_stats(&n, &reused);
+      CHECK(n == 0, "nothing left");
    }
 
    /* a stage rslc refuses: the line names the stage, the file and the

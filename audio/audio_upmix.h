@@ -152,6 +152,26 @@ void audio_layout_permute(void *out, const void *in, size_t frames,
 #define UPMIX_CENTRE_GAIN 0.5f        /* -6 dB on the sum */
 #define UPMIX_REAR_GAIN   0.70710678f /* -3 dB */
 
+/* The staged and direct headphone paths must round the feedback step
+ * alike even when only one loop would contract the multiply and add. */
+static INLINE float audio_upmix_bass_step(float state, float coeff, float mid)
+{
+#if defined(__FMA__) && (defined(__GNUC__) || defined(__clang__))
+   return __builtin_fmaf(coeff, mid - state, state);
+#else
+   return state + coeff * (mid - state);
+#endif
+}
+
+/* A low-pass's memory at the end of a call. In silence it decays without
+ * reaching zero, and ends among the denormals, which cost most CPUs
+ * dozens of times what other numbers do for as long as the silence
+ * lasts; far below anything heard, it is zero instead. */
+static INLINE float audio_upmix_settle(float state)
+{
+   return (state < 1.0e-15f && state > -1.0e-15f) ? 0.0f : state;
+}
+
 typedef struct audio_upmix
 {
    uint32_t layout;     /* the mask; AUDIO_LAYOUT_STEREO passes through */

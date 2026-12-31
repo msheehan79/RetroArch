@@ -155,6 +155,13 @@ typedef struct d3d9_video
 {
    overlay_t *menu;
    void *renderchain_data;
+   /* d3d9_hlsl: the preset's programs and lookup textures between two
+    * chains (d3d9_hlsl_made_t) */
+   void *preset_made;
+   /* and the decoded textures the GPU still reads (d3d9_hlsl_lend_t) */
+   void *preset_lends;
+   /* and what its parse has read, for the next chain to be compiled from */
+   void *preset_files;
 
    char *shader_path;
    overlay_t *overlays;
@@ -205,6 +212,8 @@ typedef struct d3d9_video
    bool should_resize;
    bool quitting;
    bool needs_restore;
+   /* The preset set is not the one the chain was made for */
+   bool preset_changed;
    bool overlays_enabled;
    /* overlays[].tex are the overlay pack's (load_textures) */
    bool overlays_borrowed;
@@ -362,6 +371,12 @@ void *d3d9_create(void);
 bool d3d9_initialize_symbols(enum gfx_ctx_api api);
 
 void d3d9_deinitialize_symbols(void);
+
+#ifndef _XBOX
+/* Whether the window, @dims now, is not the size its back buffer was
+ * made: Present stretches it until a reset */
+bool d3d9_backbuffer_outgrown(d3d9_video_t *d3d, unsigned dims);
+#endif
 
 void d3d9_make_d3dpp(d3d9_video_t *d3d,
       const video_info_t *info, void *_d3dpp);

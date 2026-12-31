@@ -887,6 +887,7 @@ static bool core_info_cache_write(const core_info_t *items, size_t count,
    if (!file)
    {
       RARCH_ERR("[Core info] Failed to write core info cache file: \"%s\".\n", write_path);
+      filestream_delete(write_path);
       return false;
    }
 
@@ -1183,11 +1184,11 @@ static bool core_info_cache_write(const core_info_t *items, size_t count,
       goto end;
 
    /* Commit: only now does the new cache replace the old one. */
-   intfstream_close(file);
+   wrote_ok = intfstream_close(file) == 0;
    free(file);
    file    = NULL;
 
-   if (filestream_rename(write_path, file_path) != 0)
+   if (!wrote_ok || filestream_rename(write_path, file_path) != 0)
    {
       filestream_delete(write_path);
       RARCH_ERR("[Core info] Failed to write core info cache file: \"%s\".\n",
@@ -2789,6 +2790,9 @@ bool core_info_get_core_updater_info(const char *info_path,
    info->supported_extensions = config_take_string_cached(conf,
          "supported_extensions", &info->supported_extensions_len);
 
+   info->databases = config_take_string(conf, "database");
+   info->categories = config_take_string(conf, "categories");
+
    /* > system_name: the manufacturer goes in front unless it says
     *   nothing ("N/A", "Various", in any case), lists several makers,
     *   or the system name already names it anywhere ("Atari 2600",
@@ -2844,6 +2848,10 @@ void core_info_clear_core_updater_info(core_updater_info_t *info)
    free(info->description);
    free(info->licenses);
    free(info->supported_extensions);
+   free(info->categories);
+   info->categories = NULL;
+   free(info->databases);
+   info->databases = NULL;
    free(info->system_name);
    info->display_name         = NULL;
    info->description          = NULL;

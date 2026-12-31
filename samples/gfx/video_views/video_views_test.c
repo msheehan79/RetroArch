@@ -57,14 +57,6 @@ typedef struct fake_chain
    int id;
 } fake_chain_t;
 
-typedef struct fake_own_build
-{
-   const struct video_shader *preset;
-   int step;
-   int steps_needed;
-   bool active;
-} fake_own_build_t;
-
 typedef struct fake_drv
 {
    int stock_made, stock_fail, synced;
@@ -81,16 +73,9 @@ typedef struct fake_drv
    /* Image chains made from the main preset: tries, the last one's xr,
     * and whether they fail */
    int image_made, image_last_xr, image_fails;
+   int images_later, images_asked;   /* a load builds them */
    /* A retired chain's slot and generation (0: none) still held */
    int held_slot, held_gen;
-   /* Templates built in the frame, whether they fail or can't be
-    * drawn, whether the driver runs no file, stepped build tracking,
-    * and the generations named */
-   int own_made, own_make_fails, undrawable, refuses_own;
-   int own_steps_needed, own_begins, own_steps, own_cancels;
-   int own_begin_fails, own_step_fail_at;
-   fake_own_build_t own_build_pool[4];
-   int own_named[RETRO_VIDEO_SCREENS_MAX];
 } fake_drv_t;
 
 static fake_chain_t own_objs[RETRO_VIDEO_VIEWS_MAX];
@@ -99,8 +84,6 @@ static fake_chain_t image_objs[RETRO_VIDEO_SCREENS_MAX];
 static const video_views_map_t *fake_map;
 
 static fake_chain_t clone_objs[RETRO_VIDEO_SCREENS_MAX];
-
-static fake_chain_t t_made_obj;
 
 static const video_views_picks_t t_no_picks = { 0, 0 };
 
@@ -3410,53 +3393,18 @@ static fake_chain_t *fake_own_clone(fake_drv_t *d, fake_chain_t *tpl)
    return &clone_objs[d->own_cloned++ % RETRO_VIDEO_SCREENS_MAX];
 }
 
-static void *fake_own_begin(fake_drv_t *d,
-      const struct video_shader *preset)
-{
-   fake_own_build_t *b;
-   d->own_begins++;
-   if (d->own_begin_fails)
-      return NULL;
-   b               = &d->own_build_pool[d->own_begins & 3];
-   b->preset       = preset;
-   b->step         = 0;
-   b->steps_needed = d->own_steps_needed > 1 ? d->own_steps_needed : 1;
-   b->active       = true;
-   return b;
-}
-
-static int fake_own_step(fake_drv_t *d, void *build,
-      fake_chain_t **tpl_out, bool *drawable_out)
-{
-   fake_own_build_t *b = (fake_own_build_t*)build;
-   CHECK(b && b->active);
-   d->own_steps++;
-   b->step++;
-   if (d->own_step_fail_at > 0 && b->step >= d->own_step_fail_at)
-      return VV_OWN_STEP_FAILED;
-   if (b->step < b->steps_needed)
-      return VV_OWN_STEP_IN_PROGRESS;
-   b->active     = false;
-   d->own_made++;
-   *drawable_out = !d->undrawable;
-   *tpl_out      = d->own_make_fails ? NULL : &t_made_obj;
-   return VV_OWN_STEP_DONE;
-}
-
-static void fake_own_cancel(fake_drv_t *d, void *build)
-{
-   fake_own_build_t *b = (fake_own_build_t*)build;
-   CHECK(b && b->active);
-   b->active = false;
-   d->own_cancels++;
-}
-
 static fake_chain_t *fake_image_create(fake_drv_t *d, unsigned screen,
       bool xr)
 {
    d->image_made++;
    d->image_last_xr = xr ? 1 : 0;
    return d->image_fails ? NULL : &image_objs[screen];
+}
+
+static bool fake_image_later(fake_drv_t *d)
+{
+   d->images_asked++;
+   return d->images_later != 0;
 }
 
 #define VV_FN(name)                     fake_vv_##name
@@ -3482,12 +3430,9 @@ static fake_chain_t *fake_image_create(fake_drv_t *d, unsigned screen,
 #define VV_OWN_FREE(drv, c)             fake_own_free(drv, c)
 #define VV_OWN_CLONE(drv, t)            fake_own_clone(drv, t)
 #define VV_OWN_HELD(drv, t)             fake_own_held(drv, t)
-#define VV_OWN_BEGIN(drv, p)            fake_own_begin(drv, p)
-#define VV_OWN_STEP(drv, b, tpl, ok)    fake_own_step(drv, b, tpl, ok)
-#define VV_OWN_CANCEL(drv, b)           fake_own_cancel(drv, b)
-#define VV_OWN_REFUSED(drv)             ((drv)->refuses_own != 0)
 #define VV_WINDOWS
 #define VV_IMAGE_CREATE(drv, s, xr)     fake_image_create(drv, s, xr)
+#define VV_IMAGE_LATER(drv)             fake_image_later(drv)
 #define VV_ROWS_UP
 static void fake_own_held(fake_drv_t *d, video_views_own_tally_t *tally);
 #include "gfx/video_views_draw.h"
@@ -3499,7 +3444,6 @@ static void fake_own_held(fake_drv_t *d, video_views_own_tally_t *tally)
 {
    if (d->held_gen)
       fake_vv_own_hold(tally, (unsigned)d->held_slot, d->held_gen);
-   fake_vv_own_named_hold(d->own_named, tally);
 }
 
 /* The same driver without the alpha, fill, image and own-chain hooks,
@@ -3537,6 +3481,7 @@ static void fake_own_held(fake_drv_t *d, video_views_own_tally_t *tally)
 #define VV_OWN_FREE(drv, c)             fake_own_free(drv, c)
 #define VV_OWN_CLONE(drv, t)            fake_own_clone(drv, t)
 #define VV_IMAGE_CREATE(drv, s, xr)     fake_image_create(drv, s, xr)
+#define VV_IMAGE_LATER(drv)             fake_image_later(drv)
 #include "gfx/video_views_draw.h"
 
 static void layout_3ds(video_views_map_t *map, video_views_layout_t *l,
@@ -5586,50 +5531,53 @@ static void test_layout_prefs(void)
    global.gap            = 8;
    global.small_position = VIDEO_SMALL_POSITION_BELOW;
    global.small_size     = 75;
-   video_layout_prefs_resolve(NULL, &global, &out);
+   video_layout_set_resolve(NULL, -1, &global, &out);
    CHECK(t_layout_is(&out, &global));
-   video_layout_prefs_resolve(&prefs, &global, &out);
+   video_layout_set_resolve(&prefs.layouts, -1, &global, &out);
    CHECK(t_layout_is(&out, &global));
 
    /* The two set from the store, the rest global */
    memset(&mine, 0, sizeof(mine));
    mine.layout = VIDEO_SCREEN_LAYOUT_HYBRID;
    mine.swap   = true;
-   video_layout_prefs_set(&prefs, T_LAYOUT(LAYOUT) | T_LAYOUT(SWAP), &mine);
-   CHECK(prefs.layout_set == (T_LAYOUT(LAYOUT) | T_LAYOUT(SWAP)));
-   CHECK(prefs.dirty);
+   video_layout_set_put(&prefs.layouts, -1,
+         T_LAYOUT(LAYOUT) | T_LAYOUT(SWAP), &mine);
+   CHECK(prefs.layouts.set == (T_LAYOUT(LAYOUT) | T_LAYOUT(SWAP)));
+   CHECK(prefs.layouts.dirty);
    want        = global;
    want.layout = VIDEO_SCREEN_LAYOUT_HYBRID;
    want.swap   = true;
-   video_layout_prefs_resolve(&prefs, &global, &out);
+   video_layout_set_resolve(&prefs.layouts, -1, &global, &out);
    CHECK(t_layout_is(&out, &want));
    /* In place, as the driver resolves */
    out = global;
-   video_layout_prefs_resolve(&prefs, &out, &out);
+   video_layout_set_resolve(&prefs.layouts, -1, &out, &out);
    CHECK(t_layout_is(&out, &want));
 
    /* The same values again change nothing */
-   prefs.dirty = false;
-   video_layout_prefs_set(&prefs, T_LAYOUT(LAYOUT) | T_LAYOUT(SWAP), &mine);
-   CHECK(!prefs.dirty);
+   prefs.layouts.dirty = false;
+   video_layout_set_put(&prefs.layouts, -1,
+         T_LAYOUT(LAYOUT) | T_LAYOUT(SWAP), &mine);
+   CHECK(!prefs.layouts.dirty);
    mine.layout = VIDEO_SCREEN_LAYOUT_SINGLE;
-   video_layout_prefs_set(&prefs, T_LAYOUT(LAYOUT), &mine);
-   CHECK(prefs.dirty && prefs.layout.layout == VIDEO_SCREEN_LAYOUT_SINGLE);
+   video_layout_set_put(&prefs.layouts, -1, T_LAYOUT(LAYOUT), &mine);
+   CHECK(prefs.layouts.dirty);
+   CHECK(prefs.layouts.values.layout == VIDEO_SCREEN_LAYOUT_SINGLE);
 
    /* Clearing one unset changes nothing; one set shows the global value */
-   prefs.dirty = false;
-   video_layout_prefs_set(&prefs, T_LAYOUT(GAP), NULL);
-   CHECK(!prefs.dirty);
-   video_layout_prefs_set(&prefs, T_LAYOUT(LAYOUT), NULL);
-   CHECK(prefs.dirty && prefs.layout_set == T_LAYOUT(SWAP));
-   video_layout_prefs_resolve(&prefs, &global, &out);
+   prefs.layouts.dirty = false;
+   video_layout_set_put(&prefs.layouts, -1, T_LAYOUT(GAP), NULL);
+   CHECK(!prefs.layouts.dirty);
+   video_layout_set_put(&prefs.layouts, -1, T_LAYOUT(LAYOUT), NULL);
+   CHECK(prefs.layouts.dirty && prefs.layouts.set == T_LAYOUT(SWAP));
+   video_layout_set_resolve(&prefs.layouts, -1, &global, &out);
    want.layout = VIDEO_SCREEN_LAYOUT_HORIZONTAL;
    CHECK(t_layout_is(&out, &want));
 
    /* A value stored equal to a cleared one's is a change too */
-   prefs.dirty = false;
-   video_layout_prefs_set(&prefs, T_LAYOUT(LAYOUT), &mine);
-   CHECK(prefs.dirty && (prefs.layout_set & T_LAYOUT(LAYOUT)));
+   prefs.layouts.dirty = false;
+   video_layout_set_put(&prefs.layouts, -1, T_LAYOUT(LAYOUT), &mine);
+   CHECK(prefs.layouts.dirty && (prefs.layouts.set & T_LAYOUT(LAYOUT)));
 
    /* Each from the store, alone */
    mine.swap           = true;
@@ -5640,7 +5588,7 @@ static void test_layout_prefs(void)
    for (p = 0; p < VIDEO_LAYOUT_PREF_COUNT; p++)
    {
       memset(&prefs, 0, sizeof(prefs));
-      video_layout_prefs_set(&prefs, VIDEO_LAYOUT_PREF_BIT(p), &mine);
+      video_layout_set_put(&prefs.layouts, -1, VIDEO_LAYOUT_PREF_BIT(p), &mine);
       want = global;
       switch (p)
       {
@@ -5663,7 +5611,7 @@ static void test_layout_prefs(void)
             want.small_size     = mine.small_size;
             break;
       }
-      video_layout_prefs_resolve(&prefs, &global, &out);
+      video_layout_set_resolve(&prefs.layouts, -1, &global, &out);
       CHECK(t_layout_is(&out, &want));
    }
 }
@@ -10646,6 +10594,26 @@ static void t_own_image_build(const t_own_fns_t *f)
          && d.own_last == &o[5] && d.own_last_gen == 5
          && set.image[3] == &image_objs[3]);
    CHECK(!set.image_gen[3] && !set.image_slot[3]);
+
+   /* Left to a load: all that lack one named, asked for once, one from a
+    * file let go, and what is built or failed not named. The headset's
+    * are built here still. */
+   memset(&d, 0, sizeof(d));
+   memset(&own, 0, sizeof(own));
+   memset(&set, 0, sizeof(set));
+   memset(&map, 0, sizeof(map));
+   d.images_later    = 1;
+   own.image_failed  = 0x8;
+   set.image[1]      = &image_objs[1];
+   set.image_gen[1]  = 7;
+   set.image[4]      = &image_objs[4];
+   CHECK(!f->image_build(&d, &own, &set, &map, 0x1e, false)
+         && !d.image_made && d.images_asked == 1 && own.image_later == 0x6
+         && !set.image[1] && d.own_retired == 1);
+   CHECK(!f->image_build(&d, &own, &set, &map, 0x10, false)
+         && !own.image_later && d.images_asked == 1);
+   CHECK(f->image_build(&d, &own, &set, &map, 0x2, true)
+         && d.image_made == 1 && d.images_asked == 1);
 }
 
 /* Image screen 2's file chain across a Filter change, as a frame takes,
@@ -10953,225 +10921,6 @@ static void t_own_clear(const t_own_fns_t *f)
       CHECK(!set.image[i] && !own.tpl[i]);
 }
 
-/* Stepped own build: multi-frame completion, 1 step/frame cap, active
- * build held in tally, cancellation on gen change / !views / refused /
- * own_clear, and failures at begin / step / finalize */
-static void test_own_build_stepped(video_views_map_t *map,
-      video_views_chains_t *set, video_views_own_t *own,
-      video_screen_shaders_report_t *report, video_views_own_tally_t *tally,
-      fake_drv_t *d)
-{
-   /* 3-step build takes 3 frames, 1 step/frame cap across slots, held in tally */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 0 && own->build_gen == 3);
-   CHECK(!own->tpl[0] && !own->tpl[1]);
-   CHECK(d->own_begins == 1 && d->own_steps == 1 && !d->own_made && !d->own_cancels);
-   CHECK(!t_atomic(&report->built[0]) && !t_atomic(&report->failed[0]));
-   memset(tally, 0, sizeof(*tally));
-   fake_vv_own_templates(d, own, map, tally);
-   CHECK(tally->held[0] == 3);
-   fake_vv_own_settle_templates(d, own, set, map, 0x3, 0x3, 0, 0);
-   CHECK(t_atomic(&report->released[0]) == 2 && t_atomic(&report->released[1]) == 1);
-
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 0 && own->build_gen == 3);
-   CHECK(!own->tpl[0] && !own->tpl[1]);
-   CHECK(d->own_begins == 1 && d->own_steps == 2 && !d->own_made && !d->own_cancels);
-   memset(tally, 0, sizeof(*tally));
-   fake_vv_own_templates(d, own, map, tally);
-   CHECK(tally->held[0] == 3);
-
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen);
-   CHECK(own->tpl[0] == &t_made_obj && own->tpl_gen[0] == 3 && !own->tpl[1]);
-   CHECK(d->own_begins == 1 && d->own_steps == 3 && d->own_made == 1 && !d->own_cancels);
-   CHECK(t_atomic(&report->built[0]) == 3);
-
-   /* Slot 1 starts after slot 0 finishes, over 3 frames */
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 1 && own->build_gen == 2 && !own->tpl[1]);
-   CHECK(d->own_begins == 2 && d->own_steps == 4);
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && !own->tpl[1] && d->own_steps == 5);
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen);
-   CHECK(own->tpl[1] == &t_made_obj && own->tpl_gen[1] == 2 && d->own_made == 2);
-   CHECK(!fake_vv_own_build(d, own, map, d->own_named, true));
-
-   /* Slot gen change mid-build cancels old build and starts new gen */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 0 && own->build_gen == 3);
-   map->own_gen[0] = 4;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(d->own_cancels == 1 && !t_atomic(&report->failed[0]) && !t_atomic(&report->built[0]));
-   CHECK(own->build && own->build_slot == 0 && own->build_gen == 4 && !own->tpl[0]);
-   CHECK(d->own_begins == 2 && d->own_steps == 2 && d->own_named[0] == 4);
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && own->tpl[0] == &t_made_obj && own->tpl_gen[0] == 4);
-   CHECK(t_atomic(&report->built[0]) == 4);
-
-   /* Preset cleared mid-build cancels slot 0 and starts slot 1 */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   map->own_preset[0] = NULL;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(d->own_cancels == 1 && own->build && own->build_slot == 1 && own->build_gen == 2);
-
-   /* !views, VV_OWN_REFUSED, and !own_report cancel active build cleanly */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, false));
-   CHECK(!own->build && !own->build_gen && d->own_cancels == 1);
-   CHECK(d->own_named[0] == 3 && !t_atomic(&report->failed[0]) && !t_atomic(&report->built[0]));
-   CHECK(!fake_vv_own_build(d, own, map, d->own_named, false));
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && d->own_begins == 2);
-   d->refuses_own = 1;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen && d->own_cancels == 2);
-   CHECK(!d->own_named[0] && !d->own_named[1]);
-   CHECK(t_atomic(&report->refused[0]) == 3 && !t_atomic(&report->failed[0]));
-   d->refuses_own = 0;
-   retro_atomic_store_release_int(&report->refused[0], 0);
-   retro_atomic_store_release_int(&report->refused[1], 0);
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build != NULL);
-   map->own_report = NULL;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen && d->own_cancels == 3);
-
-   /* own_clear mid-build calls VV_OWN_CANCEL and zeroes build state */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 0 && own->build_gen == 3);
-   fake_vv_own_clear(d, own, set);
-   CHECK(d->own_cancels == 1 && !own->build && !own->build_gen && !own->build_slot);
-
-   /* Failure on step 2 of 3 cancels build and publishes report.failed */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   d->own_step_fail_at = 2;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && !d->own_cancels && !t_atomic(&report->failed[0]));
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen && d->own_cancels == 1);
-   CHECK(!own->tpl[0] && !d->own_made && t_atomic(&report->failed[0]) == 3);
-   d->own_step_fail_at = 0;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 1 && own->build_gen == 2);
-
-   /* drawable == false at finalize consumes build without cancel and fails */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   d->undrawable       = 1;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen && !d->own_cancels);
-   CHECK(!own->tpl[0] && d->own_last == &t_made_obj && t_atomic(&report->failed[0]) == 3);
-
-   /* VV_OWN_BEGIN returning NULL publishes report.failed without step/cancel */
-   t_own_setup(map, set, own, report, d);
-   d->own_begin_fails = 1;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(!own->build && !own->build_gen && d->own_begins == 1 && !d->own_steps && !d->own_cancels);
-   CHECK(t_atomic(&report->failed[0]) == 3);
-
-   /* Already-built template at build_gen cancels stale in-flight build */
-   t_own_setup(map, set, own, report, d);
-   d->own_steps_needed = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(own->build && own->build_slot == 0 && own->build_gen == 3);
-   own->tpl[0]     = &t_tpl_objs[0];
-   own->tpl_gen[0] = 3;
-   CHECK(fake_vv_own_build(d, own, map, d->own_named, true));
-   CHECK(d->own_cancels == 1 && own->build && own->build_slot == 1 && own->build_gen == 2);
-}
-
-/* A frame's own build: nothing without a report; one template a frame,
- * for a slot without one that a view wants or that was never built;
- * every named generation held, none failed, released or refused, and
- * none built while views are not drawn; each refused while the driver
- * runs no file; a template views can't draw, or none, fails it */
-static void test_own_build(void)
-{
-   video_views_map_t map;
-   video_views_chains_t set;
-   video_views_own_t own;
-   video_screen_shaders_report_t report;
-   video_views_own_tally_t tally;
-   fake_drv_t d;
-   int before = failures;
-   t_own_setup(&map, &set, &own, &report, &d);
-   map.own_report = NULL;
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(!d.own_made && !d.own_named[0] && !d.own_named[1]);
-   map.own_report = &report;
-   CHECK(fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 1 && own.tpl[0] == &t_made_obj && own.tpl_gen[0] == 3);
-   CHECK(d.own_named[0] == 3 && d.own_named[1] == 2 && own.report == &report);
-   memset(&tally, 0, sizeof(tally));
-   fake_own_held(&d, &tally);
-   CHECK(tally.held[0] == 3 && tally.held[1] == 2);
-   CHECK(fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 2 && own.tpl[1] == &t_made_obj && own.tpl_gen[1] == 2);
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   own.pending_count = 0;
-   own.tpl[0]        = NULL;
-   retro_atomic_store_release_int(&report.built[0], 3);
-   retro_atomic_store_release_int(&report.wanted[0], 0);
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   retro_atomic_store_release_int(&report.wanted[0], 1);
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, false));
-   CHECK(d.own_made == 2 && d.own_named[0] == 3);
-   CHECK(fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 3 && own.tpl[0] == &t_made_obj);
-   own.pending_count = 0;
-   own.tpl[0]        = NULL;
-   retro_atomic_store_release_int(&report.failed[0], 3);
-   retro_atomic_store_release_int(&report.released[1], 2);
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 3 && !d.own_named[0] && !d.own_named[1]);
-   retro_atomic_store_release_int(&report.failed[0], 0);
-   retro_atomic_store_release_int(&report.released[1], 0);
-   retro_atomic_store_release_int(&report.refused[0], 3);
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(!d.own_named[0] && d.own_named[1] == 2);
-   retro_atomic_store_release_int(&report.refused[0], 0);
-   map.own_preset[0] = NULL;
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 3 && !d.own_named[0] && d.own_named[1] == 2);
-   t_own(&map, 0, 0, 3);
-   d.refuses_own = 1;
-   CHECK(!fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 3 && !d.own_named[0] && !d.own_named[1]);
-   CHECK(t_atomic(&report.refused[0]) == 3 && t_atomic(&report.refused[1]) == 2);
-   d.refuses_own = 0;
-   retro_atomic_store_release_int(&report.refused[0], 0);
-   retro_atomic_store_release_int(&report.refused[1], 0);
-   retro_atomic_store_release_int(&report.wanted[0], 1);
-   d.undrawable  = 1;
-   CHECK(fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 4 && !own.tpl[0] && d.own_last == &t_made_obj);
-   CHECK(t_atomic(&report.failed[0]) == 3);
-   retro_atomic_store_release_int(&report.failed[0], 0);
-   d.undrawable     = 0;
-   d.own_make_fails = 1;
-   CHECK(fake_vv_own_build(&d, &own, &map, d.own_named, true));
-   CHECK(d.own_made == 5 && !own.tpl[0] && t_atomic(&report.failed[0]) == 3);
-   test_own_build_stepped(&map, &set, &own, &report, &tally, &d);
-   if (failures != before)
-      printf("  (own build)\n");
-}
-
 /* A view placed in the layout, blank too, or with its screen in a screen
  * window from the first; windows' wants of the screens each holds */
 static void test_views_windows(void)
@@ -11428,7 +11177,6 @@ int main(void)
    test_layout_integer_window();
    test_layout_integer_no_screens();
    test_own_bookkeeping();
-   test_own_build();
    test_views_windows();
 
    if (failures)

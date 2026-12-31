@@ -55,11 +55,48 @@
 #include "../tasks/task_content.h"
 #include "../tasks/tasks_internal.h"
 #include "gfx_surface.h"
+#include "gfx_monochrome.h"
+#include "widget_monochrome.inc"
 
 #define BASE_FONT_SIZE      32.0f
 #define MSG_QUEUE_FONT_SIZE 20.0f
 
 static dispgfx_widget_t dispwidget_st = {0};
+
+/* Owned by the widget thread, including during context teardown. */
+static struct gfx_mono_work *widget_icon_work;
+static uint16_t widget_icon_side[MENU_WIDGETS_ICON_LAST];
+static unsigned widget_icon_target;
+static unsigned widget_icon_next = MENU_WIDGETS_ICON_LAST;
+
+static const char *const gfx_widgets_icons_names[MENU_WIDGETS_ICON_LAST] = {
+   "menu_pause.png",
+   "menu_frameskip.png",
+   "menu_rewind.png",
+   "resume.png",
+
+   "menu_hourglass.png",
+   "menu_check.png",
+   "menu_add.png",
+   "menu_exit.png",
+
+   "menu_info.png",
+
+   "menu_achievements.png",
+
+   "menu_volume_med.png",
+   "menu_volume_max.png",
+   "menu_volume_min.png",
+   "menu_volume_mute.png"
+};
+
+static void gfx_widgets_upgrade_icon(dispgfx_widget_t *p_dispwidget);
+
+static unsigned gfx_widgets_icon_side(unsigned dims)
+{
+   unsigned edge = MIN(VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+   return !edge ? 0 : edge > 900 ? GFX_MONO_SIDE : edge > 480 ? 128 : 64;
+}
 
 /* Set by gfx_widgets_reload_assets() on the thread that asks; taken by
  * the next layout pass on the thread that drives the widgets, which
@@ -1425,8 +1462,12 @@ static void gfx_widgets_layout(
 
    /* Recorded here rather than at the call sites, so context reset
     * and the in-place rebuild cannot disagree on what is loaded. */
+   memset(p_dispwidget->status_preview_width, 0,
+         sizeof(p_dispwidget->status_preview_width));
    p_dispwidget->status_text_width = 0;
+   p_dispwidget->task_error_label.width = 0;
    memset(p_dispwidget->queue_preview, 0, sizeof(p_dispwidget->queue_preview));
+   memset(p_dispwidget->remote_labels, 0, sizeof(p_dispwidget->remote_labels));
    memset(p_dispwidget->indicator_labels, 0, sizeof(p_dispwidget->indicator_labels));
    strlcpy(p_dispwidget->last_font_path, font_path ? font_path : "",
          sizeof(p_dispwidget->last_font_path));
@@ -1566,6 +1607,17 @@ static INLINE bool gfx_widgets_update_layout(
        retro_atomic_load_acquire_int(&widget_fonts_reload))
    {
       p_dispwidget->last_scale_factor = scale_factor;
+      if (dims != p_dispwidget->last_video_dims)
+      {
+         unsigned side = gfx_widgets_icon_side(dims);
+         /* Retarget unfinished uploads in either direction. Already large
+          * enough icons are skipped by the upload pass. */
+         if (!widget_icon_work || side != widget_icon_target)
+         {
+            widget_icon_target = side;
+            widget_icon_next   = 0;
+         }
+      }
       p_dispwidget->last_video_dims   = dims;
       widget_fonts_force              = retro_atomic_cas_int(
             &widget_fonts_reload, 1, 0);
@@ -1577,6 +1629,9 @@ static INLINE bool gfx_widgets_update_layout(
       widget_fonts_force              = false;
       return true;
    }
+   /* A stable layout leaves room for one upload. */
+   if (widget_icon_next < MENU_WIDGETS_ICON_LAST)
+      gfx_widgets_upgrade_icon(p_dispwidget);
    return false;
 }
 
@@ -1719,90 +1774,85 @@ void gfx_widgets_draw_text_len(gfx_widget_font_data_t *font,
    font->usage_count++;
 }
 
-static int gfx_widgets_draw_indicator(
+struct gfx_indicator_row
+{
+   int cursor;
+   int edge_y;
+   int bar_left, bar_right;
+   unsigned rgb;
+   bool left, bottom;
+};
+
+/* Translations live in immutable tables. A language change selects
+ * a different entry, and font rebuilds clear the cached metrics. */
+static INLINE void gfx_widgets_measure_label(gfx_widget_indicator_label_t *label,
+      const char *txt, gfx_widget_font_data_t *font)
+{
+   if (label->text != txt || label->width <= 0)
+   {
+      label->text  = txt;
+      label->len   = strlen(txt);
+      label->width = font_driver_get_message_width(font->font,
+            txt, label->len, 1.0f);
+   }
+}
+
+static void gfx_widgets_draw_indicator(
       dispgfx_widget_t *p_dispwidget,
-      gfx_display_t            *p_disp,
-      gfx_display_ctx_driver_t *dispctx,
-      void *userdata,
-      unsigned video_dims,
-      enum gfx_widgets_icon id, int y, int top_right_x_advance,
-      enum msg_hash_enums msg)
+      gfx_display_t *p_disp, gfx_display_ctx_driver_t *dispctx,
+      void *userdata, unsigned video_dims, struct gfx_indicator_row *row,
+      enum gfx_widgets_icon id, enum msg_hash_enums msg)
 {
    uintptr_t icon = GFX_SURFACE_HANDLE(p_dispwidget->gfx_widgets_icons_textures[id]);
-   unsigned width;
-
-   gfx_display_set_alpha(p_dispwidget->backdrop_orig, DEFAULT_BACKDROP);
+   gfx_widget_indicator_label_t *label = &p_dispwidget->indicator_labels[id];
+   int height = p_dispwidget->simple_widget_height;
+   int x, y, width;
 
    if (icon)
+      width = height = height * 2;
+   else
    {
-      unsigned height = p_dispwidget->simple_widget_height * 2;
-      width           = height;
+      const char *txt = msg_hash_to_str(msg);
+      gfx_widgets_measure_label(label, txt, &p_dispwidget->gfx_widget_fonts.regular);
+      width = label->width + p_dispwidget->simple_widget_padding * 2;
+   }
 
-      gfx_display_draw_quad(
-            p_disp,
-            userdata,
-            video_dims,
-            top_right_x_advance - width, y,
-            VIDEO_SCALE_PACK(width, height),
-            video_dims,
-            p_dispwidget->backdrop_orig,
-            NULL
-      );
+   x = row->left ? row->cursor : row->cursor - width;
+   row->cursor += row->left ? width : -width;
+   y = row->bottom ? row->edge_y - height : row->edge_y;
+   if (row->bar_right > row->bar_left && x < row->bar_right && x + width > row->bar_left)
+      y += row->bottom ? -(int)p_dispwidget->simple_widget_height
+                       : (int)p_dispwidget->simple_widget_height;
 
+   gfx_display_set_alpha(p_dispwidget->backdrop_orig, DEFAULT_BACKDROP);
+   gfx_display_draw_quad(p_disp, userdata, video_dims, x, y,
+         VIDEO_SCALE_PACK(width, height), video_dims, p_dispwidget->backdrop_orig, NULL);
+   if (icon)
+   {
+      float *color = p_dispwidget->pure_white;
+      float tint[16];
+      if (row->rgb != 0xffffff)
+      {
+         unsigned i;
+         for (i = 0; i < 16; i += 4)
+         {
+            tint[i]     = HEX_R(row->rgb);
+            tint[i + 1] = HEX_G(row->rgb);
+            tint[i + 2] = HEX_B(row->rgb);
+            tint[i + 3] = 1.0f;
+         }
+         color = tint;
+      }
       gfx_display_blend_begin(dispctx, userdata);
-      gfx_widgets_draw_icon(
-            userdata,
-            p_disp,
-            video_dims,
-            VIDEO_SCALE_PACK(width, height),
-            icon,
-            top_right_x_advance - width, y,
-            0.0f, /* rad */
-            1.0f, /* cos(rad)   = cos(0)  = 1.0f */
-            0.0f, /* sine(rad)  = sine(0) = 0.0f */
-            p_dispwidget->pure_white
-            );
+      gfx_widgets_draw_icon(userdata, p_disp, video_dims, VIDEO_SCALE_PACK(width, height),
+            icon, x, y, 0.0f, 1.0f, 0.0f, color);
       gfx_display_blend_end(dispctx, userdata);
    }
    else
-   {
-      gfx_widget_indicator_label_t *label = &p_dispwidget->indicator_labels[id];
-      const char *txt = msg_hash_to_str(msg);
-      unsigned height = p_dispwidget->simple_widget_height;
-
-      /* Translations live in immutable tables. A language change
-       * selects a different entry, and font rebuilds clear the cache. */
-      if (label->text != txt || label->width <= 0)
-      {
-         label->text  = txt;
-         label->len   = strlen(txt);
-         label->width = font_driver_get_message_width(
-               p_dispwidget->gfx_widget_fonts.regular.font,
-               txt, label->len, 1.0f);
-      }
-      width = label->width + p_dispwidget->simple_widget_padding * 2;
-
-      gfx_display_draw_quad(
-            p_disp,
-            userdata,
-            video_dims,
-            top_right_x_advance - width, y,
-            VIDEO_SCALE_PACK(width, height),
-            video_dims,
-            p_dispwidget->backdrop_orig,
-            NULL
-      );
-
       gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.regular,
-            txt, label->len,
-            top_right_x_advance - width
-            + p_dispwidget->simple_widget_padding,
-            y + (height / 2.0f) +
-            p_dispwidget->gfx_widget_fonts.regular.line_centre_offset,
-            video_dims, TEXT_COLOR_INFO, TEXT_ALIGN_LEFT, false);
-   }
-
-   return width;
+            label->text, label->len, x + p_dispwidget->simple_widget_padding,
+            y + height / 2.0f + p_dispwidget->gfx_widget_fonts.regular.line_centre_offset,
+            video_dims, (row->rgb << 8) | 255, TEXT_ALIGN_LEFT, false);
 }
 
 static float msg_queue_bar[16]   = COLOR_HEX_TO_FLOAT(BG_COLOR_MARGIN, 1.0f);
@@ -1887,16 +1937,24 @@ static void gfx_widgets_draw_task_msg(
    unsigned progress = (unsigned)msg->task_progress;
    bool show_progress = !finished && progress < ARRAY_SIZE(percentages);
    size_t label_len = 0;
+   unsigned label_space = 0;
+   unsigned glyph_width = p_dispwidget->gfx_widget_fonts.msg_queue.glyph_width;
 
    if (show_progress)
    {
       label = percentages[progress];
       label_len = progress < 10 ? 2 : progress < 100 ? 3 : 4;
+      label_space = glyph_width * ((unsigned)label_len + 2);
    }
    else if (finished && (msg->flags & DISPWIDG_FLAG_TASK_ERROR))
    {
+      gfx_widget_indicator_label_t *error = &p_dispwidget->task_error_label;
       label = msg_hash_to_str(MSG_ERROR);
-      label_len = strlen(label);
+      gfx_widgets_measure_label(error, label, &p_dispwidget->gfx_widget_fonts.msg_queue);
+      label_len = error->len;
+      /* Reserve a gap and a right inset even for proportional fonts. */
+      label_space = error->width > 0 ? (unsigned)error->width + 2 * glyph_width
+            : glyph_width * ((unsigned)label_len + 2);
    }
 
    if (msg_alternative)
@@ -1905,9 +1963,7 @@ static void gfx_widgets_draw_task_msg(
    {
       rect_width = p_dispwidget->simple_widget_padding + msg->width
             + p_dispwidget->msg_queue_icon_size_x / 2
-            /* Reserve the right inset and a gap before the percentage. */
-            + (unsigned)(p_dispwidget->gfx_widget_fonts.msg_queue.glyph_width
-                  * (label_len ? label_len + 2 : 0));
+            + label_space;
    }
    text_color             = COLOR_TEXT_ALPHA(p_dispwidget->msg_queue_text_color, (unsigned)(msg->alpha * 255.0f));
 
@@ -2079,9 +2135,7 @@ static void gfx_widgets_draw_task_msg(
       text_color = COLOR_TEXT_ALPHA(p_dispwidget->msg_queue_text_color, (unsigned)(msg->alpha * 128));
       gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.msg_queue,
          label, label_len,
-         rect_x + rect_width - (msg_alternative
-               ? p_dispwidget->gfx_widget_fonts.msg_queue.glyph_width * 3
-               : p_dispwidget->gfx_widget_fonts.msg_queue.glyph_width),
+         rect_x + rect_width - (msg_alternative ? glyph_width * 3 : glyph_width),
          text_y_base,
          video_dims,
          text_color,
@@ -2295,6 +2349,11 @@ bool gfx_widgets_visible(void *data)
    if (notifications_hidden)
       return false;
    if (video_info->widget_volume_preview || video_info->widget_core_message_placing
+         || video_info->widget_playback_placing
+         || video_info->widget_status_placing || video_info->widget_stats_placing
+         || video_info->widget_tracker_preview
+         || video_info->widget_unlock_preview
+         || video_info->widget_shot_placing
          || video_info->widget_notification_placing || video_info->widget_load_placing)
       return true;
 
@@ -2330,8 +2389,9 @@ bool gfx_widgets_visible(void *data)
 }
 
 static void gfx_widgets_remote_pad(video_frame_info_t *info,
-      gfx_display_t *disp, gfx_widget_font_data_t *font)
+      gfx_display_t *disp, dispgfx_widget_t *widgets)
 {
+   gfx_widget_font_data_t *font = &widgets->gfx_widget_fonts.regular;
    unsigned state = info->remote_pad_bar;
    unsigned status = state & REMOTE_BAR_STATUS_MASK;
    unsigned focus = state >> REMOTE_BAR_FOCUS_SHIFT;
@@ -2369,17 +2429,18 @@ static void gfx_widgets_remote_pad(video_frame_info_t *info,
                info->dims, white, NULL);
       return;
    }
-   for (i = 0; i < 5; i++)
+   for (i = 0; i < ARRAY_SIZE(widgets->remote_labels); i++)
    {
+      gfx_widget_indicator_label_t *metrics = &widgets->remote_labels[i];
       const char *label = i == 0 ? "<" : i == 1 ? ">" :
             msg_hash_to_str(i == 2 ? MENU_ENUM_LABEL_VALUE_AUTO :
                   i == 3 ? MSG_REMOTE_PAD_EDIT : MSG_REMOTE_PAD_EXIT);
-      size_t len = strlen(label);
-      int pixels = font_driver_get_message_width(font->font, label, len, 1.0f);
-      float scale = pixels > r.w * 0.88f ? r.w * 0.88f / pixels : 1.0f;
+      float scale;
+      gfx_widgets_measure_label(metrics, label, font);
+      scale = metrics->width > r.w * 0.88f ? r.w * 0.88f / metrics->width : 1.0f;
       if (font->line_height * scale > r.h * 0.65f)
          scale = r.h * 0.65f / font->line_height;
-      gfx_display_draw_text_len(font->font, label, len,
+      gfx_display_draw_text_len(font->font, label, metrics->len,
             r.x + (i + 0.5f) * r.w, r.y + (r.h - line) * 0.5f
             + font->line_centre_offset * scale, info->dims,
             0xffffffff, TEXT_ALIGN_CENTER, scale, false, 0.0f, true);
@@ -2401,6 +2462,7 @@ static void gfx_widgets_frame_state(void *data)
    bool core_status_msg_show        = video_info->core_status_msg_show;
    bool time_show                   = video_info->time_show;
    bool onscreen_panels             = fps_show || framecount_show || memory_show || core_status_msg_show || time_show;
+   int status_left = 0, status_right = 0;
    void *userdata                   = video_info->userdata;
    unsigned output_dims             = video_info->dims;
    unsigned layout_dims             = gfx_widgets_layout_dims(output_dims,
@@ -2415,7 +2477,6 @@ static void gfx_widgets_frame_state(void *data)
    bool menu_screensaver_active     = (video_info->menu_st_flags & MENU_ST_FLAG_SCREENSAVER_ACTIVE) != 0;
 #endif
    bool notifications_hidden        = video_info->notifications_hidden || video_info->msg_queue_delay;
-   int top_right_x_advance          = video_width;
 
    /* Second-pass icon layout: when async widget icons finish loading,
     * detect the transition and recompute icon-dependent layout.
@@ -2577,15 +2638,56 @@ static void gfx_widgets_frame_state(void *data)
 #endif
 
    /* On-Screen Panels (FPS, framecount, memory, core status message, time) */
-   if (onscreen_panels)
+   if (video_info->widget_stats_placing)
+   {
+      static const struct { const char *text; size_t len; } lines[] = {
+         { "Video: 1920 x 1080", sizeof("Video: 1920 x 1080") - 1 },
+         { "FPS: 60.00", sizeof("FPS: 60.00") - 1 },
+         { "Audio: 48000 Hz", sizeof("Audio: 48000 Hz") - 1 }
+      };
+      unsigned i, anchor = video_info->widget_stats_position;
+      unsigned rgb = video_info->widget_stats_color;
+      int x = anchor == 2 ? video_width / 2 : anchor == 3 ? video_width - 4 : 4;
+      int y = VIDEO_SCALE_H(layout_dims) / 8;
+      for (i = 0; i < ARRAY_SIZE(lines); i++)
+      {
+         y += p_dispwidget->gfx_widget_fonts.regular.line_height;
+         gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.regular,
+               lines[i].text, lines[i].len, x, y, video_info->dims,
+               (rgb << 8) | 255, anchor == 2 ? TEXT_ALIGN_CENTER :
+               anchor == 3 ? TEXT_ALIGN_RIGHT : TEXT_ALIGN_LEFT, true);
+      }
+   }
+   else if (onscreen_panels || video_info->widget_status_placing)
    {
       const char *txt;
       size_t      txt_len;
       int         txt_width;
       int         total_width;
       int         status_txt_x;
+      int         left, top;
+      int         anchor = video_info->widget_status_position;
+      int         room_y = (int)VIDEO_SCALE_H(layout_dims) - p_dispwidget->simple_widget_height;
+      bool        preview = video_info->widget_status_placing;
+      int        *cached_width = &p_dispwidget->status_text_width;
 
-      if (*p_dispwidget->gfx_widgets_status_text == '\0')
+      if (preview)
+      {
+#define STATUS_FPS "FPS:  60.00"
+#define STATUS_MEM "MEM: 128.00/4096.00MB"
+         static const struct { const char *text; size_t len; } samples[] = {
+            { STATUS_FPS " || " STATUS_MEM, sizeof(STATUS_FPS " || " STATUS_MEM) - 1 },
+            { STATUS_FPS, sizeof(STATUS_FPS) - 1 },
+            { STATUS_MEM, sizeof(STATUS_MEM) - 1 }
+         };
+#undef STATUS_FPS
+#undef STATUS_MEM
+         unsigned sample = video_info->widget_preview_sample % ARRAY_SIZE(samples);
+         txt = samples[sample].text;
+         txt_len = samples[sample].len;
+         cached_width = &p_dispwidget->status_preview_width[sample];
+      }
+      else if (!*p_dispwidget->gfx_widgets_status_text)
       {
          /* Rare fallback when no panel content is set this frame. */
          txt     = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE);
@@ -2600,21 +2702,35 @@ static void gfx_widgets_frame_state(void *data)
          txt_len = p_dispwidget->gfx_widgets_status_text_len;
       }
 
-      txt_width = p_dispwidget->status_text_width;
+      txt_width = *cached_width;
       if (txt_width <= 0)
       {
          txt_width = font_driver_get_message_width(
                p_dispwidget->gfx_widget_fonts.regular.font,
                txt, txt_len, 1.0f);
          /* The translated fallback may change independently. */
-         if (txt == p_dispwidget->gfx_widgets_status_text)
-            p_dispwidget->status_text_width = txt_width;
+         if (preview || txt == p_dispwidget->gfx_widgets_status_text)
+            *cached_width = txt_width;
       }
       total_width  = txt_width
          + p_dispwidget->simple_widget_padding * 2;
 
-      status_txt_x = top_right_x_advance
-         - p_dispwidget->simple_widget_padding - txt_width;
+      left = (int)video_width - total_width;
+      if (anchor == 1 || anchor == 4 || anchor == 6)
+         left = 0;
+      else if (anchor == 2 || anchor == 7)
+         left /= 2;
+      top = anchor >= 6 ? room_y : anchor >= 4 ? room_y / 2 : 0;
+      if (preview && !top)
+         top = VIDEO_SCALE_H(layout_dims) / 8;
+      /* Each icon or translated label tests its own footprint against
+       * the bar, including centered bars on narrow screens. */
+      if (top == (video_info->widget_playback_position >= 6 ? room_y : 0))
+      {
+         status_left = left;
+         status_right = left + total_width;
+      }
+      status_txt_x = left + p_dispwidget->simple_widget_padding;
       /* Ensure that left hand side of text does
        * not bleed off the edge of the screen */
       if (status_txt_x < 0)
@@ -2626,8 +2742,7 @@ static void gfx_widgets_frame_state(void *data)
             p_disp,
             userdata,
             video_info->dims,
-            top_right_x_advance - total_width,
-            0,
+            left, top,
             VIDEO_SCALE_PACK(total_width, p_dispwidget->simple_widget_height),
             video_info->dims,
             p_dispwidget->backdrop_orig,
@@ -2637,61 +2752,45 @@ static void gfx_widgets_frame_state(void *data)
       gfx_widgets_draw_text_len(&p_dispwidget->gfx_widget_fonts.regular,
             txt, txt_len,
             status_txt_x,
-            p_dispwidget->simple_widget_height / 2.0f
+            top + p_dispwidget->simple_widget_height / 2.0f
             + p_dispwidget->gfx_widget_fonts.regular.line_centre_offset,
-            video_info->dims, TEXT_COLOR_INFO, TEXT_ALIGN_LEFT, true);
+            video_info->dims, (video_info->widget_status_color << 8) | 255,
+            TEXT_ALIGN_LEFT, true);
    }
 
-   /* Indicators */
-   if (widgets_is_paused)
-      top_right_x_advance -= gfx_widgets_draw_indicator(
-            p_dispwidget,
-            p_disp,
-            dispctx,
-            userdata,
-            video_info->dims,
-            MENU_WIDGETS_ICON_PAUSED,
-            (onscreen_panels ? p_dispwidget->simple_widget_height : 0),
-            top_right_x_advance,
-            MSG_PAUSED);
-
-   if (widgets_is_fastmotion)
-      top_right_x_advance -= gfx_widgets_draw_indicator(
-            p_dispwidget,
-            p_disp,
-            dispctx,
-            userdata,
-            video_info->dims,
-            MENU_WIDGETS_ICON_FAST_FORWARD,
-            (onscreen_panels ? p_dispwidget->simple_widget_height : 0),
-            top_right_x_advance,
-            MSG_FAST_FORWARD);
-
-   if (widgets_is_rewinding)
-      top_right_x_advance -= gfx_widgets_draw_indicator(
-            p_dispwidget,
-            p_disp,
-            dispctx,
-            userdata,
-            video_info->dims,
-            MENU_WIDGETS_ICON_REWIND,
-            (onscreen_panels ? p_dispwidget->simple_widget_height : 0),
-            top_right_x_advance,
-            MSG_REWINDING);
-
-   if (widgets_is_slowmotion)
+   /* Preview one mode without changing the runloop playback flags. */
+   if (video_info->widget_playback_placing)
    {
-      top_right_x_advance -= gfx_widgets_draw_indicator(
-            p_dispwidget,
-            p_disp,
-            dispctx,
-            userdata,
-            video_info->dims,
-            MENU_WIDGETS_ICON_SLOW_MOTION,
-            (onscreen_panels ? p_dispwidget->simple_widget_height : 0),
-            top_right_x_advance,
-            MSG_SLOW_MOTION);
-      (void)top_right_x_advance;
+      unsigned sample = video_info->widget_preview_sample & 3;
+      widgets_is_paused     = sample == 0;
+      widgets_is_fastmotion = sample == 1;
+      widgets_is_rewinding  = sample == 2;
+      widgets_is_slowmotion = sample == 3;
+   }
+   if (widgets_is_paused || widgets_is_fastmotion || widgets_is_rewinding || widgets_is_slowmotion)
+   {
+      struct gfx_indicator_row row;
+      unsigned corner = video_info->widget_playback_position;
+      row.left      = corner == 1 || corner == 6;
+      row.bottom    = corner >= 6;
+      row.cursor    = row.left ? 0 : (int)video_width;
+      row.edge_y    = row.bottom ? VIDEO_SCALE_H(layout_dims)
+                    : video_info->widget_playback_placing ? VIDEO_SCALE_H(layout_dims) / 8 : 0;
+      row.rgb       = video_info->widget_playback_color;
+      row.bar_left  = status_left;
+      row.bar_right = status_right;
+      if (widgets_is_paused)
+         gfx_widgets_draw_indicator(p_dispwidget, p_disp, dispctx, userdata,
+               video_info->dims, &row, MENU_WIDGETS_ICON_PAUSED, MSG_PAUSED);
+      if (widgets_is_fastmotion)
+         gfx_widgets_draw_indicator(p_dispwidget, p_disp, dispctx, userdata,
+               video_info->dims, &row, MENU_WIDGETS_ICON_FAST_FORWARD, MSG_FAST_FORWARD);
+      if (widgets_is_rewinding)
+         gfx_widgets_draw_indicator(p_dispwidget, p_disp, dispctx, userdata,
+               video_info->dims, &row, MENU_WIDGETS_ICON_REWIND, MSG_REWINDING);
+      if (widgets_is_slowmotion)
+         gfx_widgets_draw_indicator(p_dispwidget, p_disp, dispctx, userdata,
+               video_info->dims, &row, MENU_WIDGETS_ICON_SLOW_MOTION, MSG_SLOW_MOTION);
    }
 
    for (i = 0; i < ARRAY_SIZE(widgets); i++)
@@ -2743,7 +2842,7 @@ static void gfx_widgets_frame_state(void *data)
 
 remote_controls:
    if (video_info->remote_pad_bar)
-      gfx_widgets_remote_pad(video_info, p_disp, &p_dispwidget->gfx_widget_fonts.regular);
+      gfx_widgets_remote_pad(video_info, p_disp, p_dispwidget);
 
    /* Ensure all text is flushed */
    gfx_widgets_flush_text(video_info->dims,
@@ -2897,75 +2996,88 @@ static void gfx_widgets_free(dispgfx_widget_t *p_dispwidget)
          &p_dispwidget->gfx_widget_fonts.msg_queue.raster_block.carr);
 }
 
-#include "gfx_monochrome.h"
-#include "widget_monochrome.inc"
-
-/* Reuse the scanline workspace across a batch. As with the menu
- * textures, fall back to disk if rendering or uploading fails. */
-static void gfx_widgets_load_monochrome(gfx_surface_t **slots,
-      const char *const *names, size_t count, const char *dir)
+static unsigned gfx_widgets_submit_mono(gfx_surface_t *surface, const char *name,
+      unsigned side, bool rgba)
 {
-   struct gfx_mono_work *work = (struct gfx_mono_work*)malloc(sizeof(*work));
-   bool rgba = gfx_surface_wants_rgba();
-   size_t i;
-   for (i = 0; i < count; i++)
-   {
-      char path[PATH_MAX_LENGTH];
-      gfx_surface_t *surface = gfx_surface_still(&slots[i],
-            gfx_display_texture_filter());
-      size_t j;
-      if (!surface)
-         continue;
-      for (j = 0; work && j < ARRAY_SIZE(widget_mono_icons); j++)
-         if (string_is_equal(names[i], widget_mono_name(j)))
-            break;
-      if (work && j < ARRAY_SIZE(widget_mono_icons)
-            && gfx_mono_outline(work,
-               widget_mono_points + widget_mono_icons[j].start,
-               widget_mono_icons[j].count))
+   size_t j;
+   if (!widget_icon_work)
+      return 0;
+   for (j = 0; j < ARRAY_SIZE(widget_mono_icons); j++)
+      if (string_is_equal(name, widget_mono_name(j)))
       {
          struct texture_image img = {0};
-         img.width = img.height = GFX_MONO_SIDE;
-         img.pixels = work->pixels;
+         unsigned drawn = gfx_mono_outline_size(widget_icon_work,
+               widget_mono_points + widget_mono_icons[j].start,
+               widget_mono_icons[j].count, side);
+         if (!drawn)
+            return 0;
+         img.width = img.height = drawn;
+         img.pixels = widget_icon_work->pixels;
          img.supports_rgba = rgba;
-         if (gfx_surface_submit_image_now_borrowed(surface, &img))
-            continue;
+         return gfx_surface_submit_image_now_borrowed(surface, &img) ? drawn : 0;
       }
-      fill_pathname_join_special(path, dir, names[i], sizeof(path));
-      gfx_surface_submit_path(surface, path, rgba);
-   }
-   free(work);
+   return 0;
 }
 
-static void gfx_widgets_load_icons(dispgfx_widget_t *p_dispwidget)
+static void gfx_widgets_upgrade_icon(dispgfx_widget_t *p_dispwidget)
 {
-   /* Icons */
-   static const char
-      *gfx_widgets_icons_names[MENU_WIDGETS_ICON_LAST]         = {
-         "menu_pause.png",
-         "menu_frameskip.png",
-         "menu_rewind.png",
-         "resume.png",
+   while (widget_icon_next < MENU_WIDGETS_ICON_LAST)
+   {
+      unsigned i = widget_icon_next++;
+      gfx_surface_t *surface = p_dispwidget->gfx_widgets_icons_textures[i];
+      unsigned drawn;
+      if (!surface || widget_icon_side[i] >= widget_icon_target)
+         continue;
+      if (!widget_icon_work)
+      {
+         widget_icon_work = (struct gfx_mono_work*)malloc(sizeof(*widget_icon_work));
+         if (!widget_icon_work)
+         {
+            widget_icon_next = MENU_WIDGETS_ICON_LAST;
+            return;
+         }
+      }
+      /* A declined upload keeps its old size until another resize. */
+      drawn = gfx_widgets_submit_mono(surface, gfx_widgets_icons_names[i],
+            widget_icon_target, gfx_surface_wants_rgba());
+      if (drawn)
+         widget_icon_side[i] = (uint16_t)drawn;
+      break;
+   }
+   if (widget_icon_next == MENU_WIDGETS_ICON_LAST && widget_icon_work)
+   {
+      free(widget_icon_work);
+      widget_icon_work = NULL;
+   }
+}
 
-         "menu_hourglass.png",
-         "menu_check.png",
-         "menu_add.png",
-         "menu_exit.png",
-
-         "menu_info.png",
-
-         "menu_achievements.png",
-
-         "menu_volume_med.png",
-         "menu_volume_max.png",
-         "menu_volume_min.png",
-         "menu_volume_mute.png"
-      };
-
+static void gfx_widgets_load_icons(dispgfx_widget_t *p_dispwidget, unsigned dims)
+{
+   bool rgba = gfx_surface_wants_rgba();
+   size_t i;
    p_dispwidget->flags &= ~DISPGFX_WIDGET_FLAG_MSG_QUEUE_HAS_ICONS;
-   gfx_widgets_load_monochrome(p_dispwidget->gfx_widgets_icons_textures,
-         gfx_widgets_icons_names, MENU_WIDGETS_ICON_LAST,
-         p_dispwidget->monochrome_png_path);
+   widget_icon_next = MENU_WIDGETS_ICON_LAST;
+   widget_icon_target = gfx_widgets_icon_side(dims);
+   if (!widget_icon_target)
+      widget_icon_target = GFX_MONO_SIDE;
+   if (!widget_icon_work)
+      widget_icon_work = (struct gfx_mono_work*)malloc(sizeof(*widget_icon_work));
+   for (i = 0; i < MENU_WIDGETS_ICON_LAST; i++)
+   {
+      gfx_surface_t *surface = gfx_surface_still(
+            &p_dispwidget->gfx_widgets_icons_textures[i], gfx_display_texture_filter());
+      widget_icon_side[i] = surface ? (uint16_t)gfx_widgets_submit_mono(
+            surface, gfx_widgets_icons_names[i], widget_icon_target, rgba) : 0;
+      if (surface && !widget_icon_side[i])
+      {
+         char path[PATH_MAX_LENGTH];
+         fill_pathname_join_special(path, p_dispwidget->monochrome_png_path,
+               gfx_widgets_icons_names[i], sizeof(path));
+         gfx_surface_submit_path(surface, path, rgba);
+      }
+   }
+   free(widget_icon_work);
+   widget_icon_work = NULL;
 }
 
 /* @layout: lay out here; otherwise the threaded video worker does, and
@@ -2980,7 +3092,7 @@ static void gfx_widgets_context_reset(
 {
    size_t i;
 
-   gfx_widgets_load_icons(p_dispwidget);
+   gfx_widgets_load_icons(p_dispwidget, dims);
 
    for (i = 0; i < ARRAY_SIZE(widgets); i++)
    {
@@ -3023,7 +3135,7 @@ void gfx_widgets_reload_assets(void)
       retro_atomic_store_release_int(&widget_assets_reload, 1);
    else
 #endif
-      gfx_widgets_load_icons(p_dispwidget);
+      gfx_widgets_load_icons(p_dispwidget, p_dispwidget->last_video_dims);
 
    /* Fonts are rebuilt by the next layout pass, on the thread that
     * drives the widgets, which retires the old ones */
@@ -3188,6 +3300,9 @@ static void gfx_widgets_font_retire(gfx_widget_font_data_t *font_data)
 static void gfx_widgets_context_destroy(dispgfx_widget_t *p_dispwidget)
 {
    size_t i;
+   free(widget_icon_work);
+   widget_icon_work = NULL;
+   widget_icon_next = MENU_WIDGETS_ICON_LAST;
 
    for (i = 0; i < ARRAY_SIZE(widgets); i++)
    {
@@ -3450,7 +3565,7 @@ void gfx_widgets_worker_step(void *data,
       retro_atomic_store_release_int(&widget_relayout_done, 1);
    if (     retro_atomic_load_relaxed_int(&widget_assets_reload)
          && retro_atomic_cas_int(&widget_assets_reload, 1, 0))
-      gfx_widgets_load_icons(p_dispwidget);
+      gfx_widgets_load_icons(p_dispwidget, p_dispwidget->last_video_dims);
 
    /* The panels' text, carried with the frame */
    if (status_text_len)

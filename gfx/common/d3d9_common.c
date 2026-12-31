@@ -16,9 +16,9 @@
 #define CINTERFACE
 
 #ifdef HAVE_CONFIG_H
-#include <compat/win32_guid.h>
 #include "config.h"
 #endif
+#include <compat/win32_guid.h>
 
 /* For Xbox we will just link statically
  * to Direct3D libraries instead. */
@@ -420,6 +420,28 @@ void d3d9_make_d3dpp(d3d9_video_t *d3d,
    d3dpp->MultiSampleQuality      = 0;
 #endif
 }
+
+#ifndef _XBOX
+bool d3d9_backbuffer_outgrown(d3d9_video_t *d3d, unsigned dims)
+{
+   D3DSURFACE_DESC desc;
+   LPDIRECT3DSURFACE9 surf = NULL;
+   bool ret                = false;
+
+   if (     !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims)
+         || !d3d->dev
+         || !d3d9_is_windowed_enable(d3d->video_info.fullscreen)
+         || IsIconic(win32_get_window())
+         || FAILED(IDirect3DDevice9_GetBackBuffer(d3d->dev, 0, 0,
+               D3DBACKBUFFER_TYPE_MONO, &surf))
+         || !surf)
+      return false;
+   if (SUCCEEDED(IDirect3DSurface9_GetDesc(surf, &desc)))
+      ret = (VIDEO_SCALE_PACK(desc.Width, desc.Height) != dims);
+   IDirect3DSurface9_Release(surf);
+   return ret;
+}
+#endif
 
 void d3d9_present_init(d3d9_video_t *d3d, bool vsync)
 {

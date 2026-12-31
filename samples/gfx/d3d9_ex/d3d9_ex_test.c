@@ -56,6 +56,24 @@ void video_driver_modify_disp_flags(uint32_t set, uint32_t clear)
    disp_flags = (disp_flags | set) & ~clear;
 }
 
+static HWND the_window;
+HWND win32_get_window(void) { return the_window; }
+
+static settings_t the_settings;
+settings_t *config_get_ptr(void) { return &the_settings; }
+
+/* The window's own part of a fullscreen toggle, done or refused */
+static bool window_restyles;
+static unsigned window_restyled;
+bool win32_window_set_fullscreen(unsigned dims, bool fullscreen)
+{
+   (void)dims;
+   (void)fullscreen;
+   if (window_restyles)
+      window_restyled++;
+   return window_restyles;
+}
+
 /* d3d9_present times itself on the perf counter, told in microseconds
  * at its rate: QPC here, as the real one is where there is no rdtsc */
 retro_time_t cpu_features_get_time_usec(void)
@@ -141,7 +159,7 @@ static bool read_back(LPDIRECT3DDEVICE9 dev, LPDIRECT3DTEXTURE9 tex,
 {
    D3DLOCKED_RECT lr;
    unsigned y;
-   if (!d3d9_tex_twin(tex))
+   if (!d3d9_dev_is_ex(dev))
    {
       /* A managed texture: the runtime's copy is what it uploads */
       if (FAILED(IDirect3DTexture9_LockRect(tex, 0, &lr, NULL,
@@ -280,6 +298,35 @@ static void run(HWND w, bool ex)
                VIDEO_SCALE_PACK(200, 100));
          CHECK(holds(dev, tex, 3, 0, 0, 160, 90, true),
                "a frame written into the loan reaches the GPU");
+      }
+   }
+
+   {
+      /* A lookup texture, filled from where it was decoded */
+      d3d9_tex_lend_t lend;
+      LPDIRECT3DTEXTURE9 over;
+      write_frame(own, TEX_W * 4, 6, TEX_W, TEX_H);
+      over = d3d9_tex_create_over(dev, TEX_W, TEX_H, D3DFMT_X8R8G8B8, own,
+            &lend);
+      if (!ex)
+         CHECK(!over && !lend.over && !lend.sent,
+               "a texture over pixels is left to the copy");
+      else
+      {
+         unsigned polls = 0;
+         CHECK(over && lend.over && lend.sent && !d3d9_tex_twin(over),
+               "a texture is made over pixels, with no twin");
+         while (!d3d9_tex_lend_done(&lend) && polls < 10000000)
+            polls++;
+         CHECK(!lend.over && !lend.sent,
+               "the pixels are let go once the GPU has them");
+         memset(own, 0, sizeof(own));
+         if (over)
+         {
+            CHECK(holds(dev, over, 6, 0, 0, TEX_W, TEX_H, true),
+                  "and the texture keeps what they were");
+            d3d9_tex_release(over);
+         }
       }
    }
 
@@ -694,6 +741,83 @@ static void dead_run(HWND w)
    CHECK(refused, "a device that will not reset asks for a new driver");
    CHECK(reset, "and resets once nothing holds it back");
    CHECK(!left, "and is given back");
+   free(d3d);
+}
+
+/* A window that changed size: its back buffer is told to be the wrong
+ * size until a reset makes it the window's own, and a fullscreen toggle
+ * keeps the device, unless a core would lose what it holds on it. */
+static void size_run(bool ex)
+{
+   static const unsigned sizes[][2] = {
+      { 200, 120 }, { 320, 240 }, { 90, 300 }, { 64, 64 }
+   };
+   D3DPRESENT_PARAMETERS pp;
+   RECT r;
+   unsigned i, dims, restyled;
+   HWND top          = CreateWindowA("STATIC", "size", WS_POPUP | WS_VISIBLE,
+         0, 0, 64, 64, NULL, NULL, NULL, NULL);
+   d3d9_video_t *d3d = (d3d9_video_t*)calloc(1, sizeof(*d3d));
+   bool told = true, kept = true;
+
+   the_window = top;
+   memset(&pp, 0, sizeof(pp));
+   pp.Windowed             = TRUE;
+   pp.SwapEffect           = D3DSWAPEFFECT_DISCARD;
+   pp.BackBufferCount      = 2;
+   pp.BackBufferFormat     = D3DFMT_X8R8G8B8;
+   pp.hDeviceWindow        = top;
+   if (     !top || !d3d
+         || !(d3d->dev = make_device(top, ex, D3DSWAPEFFECT_DISCARD)))
+   {
+      CHECK(false, "a device on a window of its own");
+      free(d3d);
+      return;
+   }
+   for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+   {
+      SetWindowPos(top, NULL, 0, 0, sizes[i][0], sizes[i][1],
+            SWP_NOZORDER | SWP_NOACTIVATE);
+      GetClientRect(top, &r);
+      dims  = VIDEO_SCALE_PACK(r.right, r.bottom);
+      told &= d3d9_backbuffer_outgrown(d3d, dims);
+      pp.BackBufferWidth  = 0;
+      pp.BackBufferHeight = 0;
+      kept &= d3d9_hlsl_reset(d3d, &pp)
+            && !d3d9_backbuffer_outgrown(d3d, dims);
+   }
+   CHECK(told, "a resized window has outgrown its back buffer");
+   CHECK(kept, "a reset makes it the window's size again");
+   CHECK(!d3d9_backbuffer_outgrown(d3d, 0), "no size asks for no reset");
+   d3d->video_info.fullscreen = true;
+   CHECK(!d3d9_backbuffer_outgrown(d3d, VIDEO_SCALE_PACK(9, 9)),
+         "nor does exclusive fullscreen");
+   d3d->video_info.fullscreen = false;
+
+   disp_flags      = 0;
+   window_restyled = 0;
+   window_restyles = true;
+   d3d9_hlsl_set_video_mode(d3d, 0, true);
+   CHECK(window_restyled == 1 && !disp_flags && d3d->video_info.fullscreen,
+         "a fullscreen toggle keeps the driver");
+   window_restyles = false;
+   d3d9_hlsl_set_video_mode(d3d, 0, false);
+   CHECK((disp_flags & VIDEO_FLAG_DRIVER_REINIT)
+         && d3d->video_info.fullscreen, "one the window refuses restarts it");
+   disp_flags      = 0;
+   window_restyles = true;
+   restyled        = window_restyled;
+   d3d->hw.enable  = true;
+   d3d->hw.shared  = true;
+   d3d9_hlsl_set_video_mode(d3d, 0, false);
+   CHECK(ex ? (window_restyled == restyled + 1 && !disp_flags)
+         : (window_restyled == restyled
+            && (disp_flags & VIDEO_FLAG_DRIVER_REINIT)),
+         "a core's objects are kept, or it is told");
+   disp_flags      = 0;
+   IDirect3DDevice9_Release(d3d->dev);
+   the_window      = NULL;
+   DestroyWindow(top);
    free(d3d);
 }
 
@@ -1332,6 +1456,8 @@ int main(void)
    unbind_run(w, false, true);
    unbind_run(w, true, true);
    dead_run(w);
+   size_run(false);
+   size_run(true);
    lifetime_run(w, false);
    lifetime_run(w, true);
    contention_run(w, false);

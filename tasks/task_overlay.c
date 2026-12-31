@@ -787,6 +787,14 @@ static void task_overlay_load_desc_image(
                split ? OVERLAY_ART_CAP : OVERLAY_ART_WHOLE))
       {
          desc->image_index = overlay->load_images_size - 1;
+         /* The grip light follows the handle, leaving the shaft at index - 1. */
+         if (desc->grip && desc->stick.grip_button != OVERLAY_GRIP_OFF &&
+               !task_overlay_load_image_texture(loader, overlay, image + 1,
+                  "@shape/circle/fff9eaff/fff9eaff/0", false, NULL, desc, OVERLAY_ART_WHOLE))
+         {
+            loader->loading_status = OVERLAY_IMAGE_TRANSFER_ERROR;
+            return;
+         }
          if (loader->format_version == 2 && !strncmp(ref, "@shape/", 7))
             overlay->flags |= OVERLAY_HAS_SHAPES;
          if (OVERLAY_HAS_IMAGE(image))
@@ -1502,6 +1510,8 @@ static bool task_overlay_load_desc(
          desc->shaft = desc->grip || !strcmp(style.kind, "stick-ball");
          if (desc->shaft)
             loader->extra_rims++;
+         if (desc->grip && desc->stick.grip_button != OVERLAY_GRIP_OFF)
+            loader->extra_rims++;
       }
    }
    if (input_overlay->motions && input_overlay->motions[desc_idx].depth &&
@@ -2039,7 +2049,8 @@ static void task_overlay_handler(retro_task_t *task)
       /* The editor may adopt the parsed document from a loose v2 preset.
        * Archive configs have an IO context owned by this loader. */
       if (loader->format_version == 2 && !loader->conf_archive
-            && !overlay_builtin_find(loader->overlay_path))
+            && !overlay_builtin_find(loader->overlay_path)
+            && strcmp(loader->overlay_path, OVERLAY_V2_OSK_PATH))
       {
          data->editable_conf = loader->conf;
          loader->conf = NULL;
@@ -2133,7 +2144,7 @@ bool task_push_overlay_load_default(
       }
    }
 
-   if (overlay_builtin_find(overlay_path))
+   if (!strcmp(overlay_path, OVERLAY_V2_OSK_PATH) || overlay_builtin_find(overlay_path))
       conf = overlay_builtin_load(overlay_path);
    else
 #ifdef HAVE_COMPRESSION

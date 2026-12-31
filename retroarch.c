@@ -72,6 +72,7 @@
 #include <encodings/utf.h>
 #include <time/rtime.h>
 
+#include <retro_atomic.h>
 #include <libretro.h>
 #define VFS_FRONTEND
 #include <vfs/vfs_implementation.h>
@@ -256,8 +257,12 @@
 #include "os/lakka/cpufreq/cpufreq.h"
 #include "led/led_driver.h"
 #include "midi_driver.h"
+#include "midi/midi_message.h"
 #include "core.h"
 #include "configuration.h"
+#ifdef HAVE_SWITCH_MTP
+#include "os/libnx/switch_mtp.h"
+#endif
 #include "list_special.h"
 #include "manual_content_scan.h"
 #ifdef HAVE_CHEATS
@@ -712,13 +717,18 @@ static void uninit_location(void *data, location_driver_state_t *location_st)
 }
 
 static void *rarch_midi_drv_data;
+/* Set once an open is complete, for the audio thread, which renders a
+ * synth driver whenever it finds one. Closing waits for no one: the audio
+ * driver is stopped before the MIDI driver is freed. */
+static retro_atomic_int_t rarch_midi_drv_synth_ready;
 static struct midi_device_names rarch_midi_drv_inputs;
 static struct midi_device_names rarch_midi_drv_outputs;
 static uint8_t *rarch_midi_drv_input_buffer;
 static uint8_t *rarch_midi_drv_output_buffer;
 
 static midi_event_t rarch_midi_drv_input_event;  /* ptr alignment */
-static midi_event_t rarch_midi_drv_output_event; /* ptr alignment */
+static size_t rarch_midi_drv_input_pos;          /* read of that event */
+static midi_message_t rarch_midi_drv_output_message;
 
 static bool rarch_midi_drv_input_enabled;
 static bool rarch_midi_drv_output_enabled;
@@ -886,7 +896,8 @@ bool midi_driver_set_all_sounds_off(void)
          result = false;
    }
 
-   if (!midi_drv->flush(rarch_midi_drv_data))
+   rarch_midi_drv_output_pending = !midi_drv->flush(rarch_midi_drv_data);
+   if (rarch_midi_drv_output_pending)
       result = false;
 
    if (!result)
@@ -921,6 +932,8 @@ bool midi_driver_set_volume(unsigned volume)
       return false;
    }
 
+   /* The core may not flush for a while: the menu is up. */
+   rarch_midi_drv_output_pending = !midi_drv->flush(rarch_midi_drv_data);
    return true;
 }
 
@@ -943,19 +956,17 @@ static bool midi_driver_init_io_buffers(void)
 
    rarch_midi_drv_input_event.data       = midi_drv_input_buffer;
    rarch_midi_drv_input_event.data_size  = 0;
+   rarch_midi_drv_input_pos              = 0;
 
-   rarch_midi_drv_output_event.data      = midi_drv_output_buffer;
-   rarch_midi_drv_output_event.data_size = 0;
+   midi_message_init(&rarch_midi_drv_output_message,
+         midi_drv_output_buffer, MIDI_DRIVER_BUF_SIZE);
 
    return true;
 }
 
 bool midi_driver_synth_active(void)
 {
-   return midi_drv
-       && midi_drv->render
-       && rarch_midi_drv_data
-       && rarch_midi_drv_data != (void*)-1;
+   return retro_atomic_load_acquire_int(&rarch_midi_drv_synth_ready) != 0;
 }
 
 bool midi_driver_render_audio(float *out, size_t frames, unsigned rate)
@@ -970,8 +981,12 @@ bool midi_driver_render_audio(float *out, size_t frames, unsigned rate)
  * another device and the next GET_MIDI_INTERFACE can retry. */
 static void midi_driver_close(void)
 {
+   retro_atomic_store_release_int(&rarch_midi_drv_synth_ready, 0);
+
    if (rarch_midi_drv_data)
    {
+      /* The device may go on without us. */
+      midi_driver_set_all_sounds_off();
       midi_drv->free(rarch_midi_drv_data);
       rarch_midi_drv_data = NULL;
    }
@@ -1070,6 +1085,9 @@ static bool midi_driver_open(settings_t *settings)
       RARCH_ERR("[MIDI] Initialization failed.\n");
       return false;
    }
+
+   retro_atomic_store_release_int(&rarch_midi_drv_synth_ready,
+         midi_drv->render && rarch_midi_drv_data != (void*)-1);
    return true;
 }
 
@@ -1139,6 +1157,9 @@ bool midi_driver_set_output(void *settings_data, const char *output)
    if (string_is_equal(output, MIDI_DRIVER_OFF))
       output = NULL;
 
+   /* No note-off reaches the last device from here on. */
+   midi_driver_set_all_sounds_off();
+
    if (!midi_drv->set_output(rarch_midi_drv_data, output))
    {
       if (output)
@@ -1178,8 +1199,6 @@ bool midi_driver_output_enabled(void)
 
 bool midi_driver_read(uint8_t *byte)
 {
-   static int i = 0;
-
    if (!rarch_midi_drv_data || !rarch_midi_drv_input_enabled || !byte)
    {
 #ifdef DEBUG
@@ -1193,16 +1212,18 @@ bool midi_driver_read(uint8_t *byte)
       return false;
    }
 
-   if (i == (int)rarch_midi_drv_input_event.data_size)
+   if (rarch_midi_drv_input_pos >= rarch_midi_drv_input_event.data_size)
    {
+      /* The last read may have left the event pointing into the driver. */
+      rarch_midi_drv_input_event.data      = rarch_midi_drv_input_buffer;
       rarch_midi_drv_input_event.data_size = MIDI_DRIVER_BUF_SIZE;
-      if (!midi_drv->read(rarch_midi_drv_data, &rarch_midi_drv_input_event))
+      rarch_midi_drv_input_pos             = 0;
+      if (     !midi_drv->read(rarch_midi_drv_data, &rarch_midi_drv_input_event)
+            || !rarch_midi_drv_input_event.data_size)
       {
-         rarch_midi_drv_input_event.data_size = i;
+         rarch_midi_drv_input_event.data_size = 0;
          return false;
       }
-
-      i = 0;
 
 #ifdef DEBUG
       if (rarch_midi_drv_input_event.data_size == 1)
@@ -1224,14 +1245,14 @@ bool midi_driver_read(uint8_t *byte)
 #endif
    }
 
-   *byte = rarch_midi_drv_input_event.data[i++];
+   *byte = rarch_midi_drv_input_event.data[rarch_midi_drv_input_pos++];
 
    return true;
 }
 
 bool midi_driver_write(uint8_t byte, uint32_t delta_time)
 {
-   static int event_size;
+   midi_event_t event;
 
    if (!rarch_midi_drv_data || !rarch_midi_drv_output_enabled)
    {
@@ -1244,109 +1265,19 @@ bool midi_driver_write(uint8_t byte, uint32_t delta_time)
       return false;
    }
 
-   if (byte >= 0x80)
-   {
-      if (     rarch_midi_drv_output_event.data_size
-            && rarch_midi_drv_output_event.data[0] == 0xF0)
-      {
-         if (byte == 0xF7)
-            event_size = (int)rarch_midi_drv_output_event.data_size + 1;
-         else
-         {
-            if (!midi_drv->write(rarch_midi_drv_data,
-                     &rarch_midi_drv_output_event))
-               return false;
+   if (!midi_message_put(&rarch_midi_drv_output_message, byte, delta_time,
+            &event))
+      return true;
 
-#ifdef DEBUG
-            switch (rarch_midi_drv_output_event.data_size)
-            {
-               case 1:
-                  RARCH_LOG("[MIDI] Out [0x%02X].\n",
-                        rarch_midi_drv_output_event.data[0]);
-                  break;
-               case 2:
-                  RARCH_LOG("[MIDI] Out [0x%02X, 0x%02X].\n",
-                        rarch_midi_drv_output_event.data[0],
-                        rarch_midi_drv_output_event.data[1]);
-                  break;
-               case 3:
-                  RARCH_LOG("[MIDI] Out [0x%02X, 0x%02X, 0x%02X].\n",
-                        rarch_midi_drv_output_event.data[0],
-                        rarch_midi_drv_output_event.data[1],
-                        rarch_midi_drv_output_event.data[2]);
-                  break;
-               default:
-                  RARCH_LOG("[MIDI] Out [0x%02X, ...], size %u.\n",
-                        rarch_midi_drv_output_event.data[0],
-                        rarch_midi_drv_output_event.data_size);
-                  break;
-            }
-#endif
-
-            rarch_midi_drv_output_pending             = true;
-            event_size                                = (int)midi_driver_get_event_size(byte);
-            rarch_midi_drv_output_event.data_size     = 0;
-            rarch_midi_drv_output_event.delta_time    = 0;
-         }
-      }
-      else
-      {
-         event_size                                   = (int)midi_driver_get_event_size(byte);
-         rarch_midi_drv_output_event.data_size        = 0;
-         rarch_midi_drv_output_event.delta_time       = 0;
-      }
-   }
-
-   if (rarch_midi_drv_output_event.data_size < MIDI_DRIVER_BUF_SIZE)
-   {
-      rarch_midi_drv_output_event.data[rarch_midi_drv_output_event.data_size] = byte;
-      ++rarch_midi_drv_output_event.data_size;
-      rarch_midi_drv_output_event.delta_time += delta_time;
-   }
-   else
-   {
-#ifdef DEBUG
-      RARCH_ERR("[MIDI] Output event dropped.\n");
-#endif
+   if (!midi_drv->write(rarch_midi_drv_data, &event))
       return false;
-   }
-
-   if (event_size == (int)rarch_midi_drv_output_event.data_size)
-   {
-      if (!midi_drv->write(rarch_midi_drv_data, &rarch_midi_drv_output_event))
-         return false;
 
 #ifdef DEBUG
-      switch (rarch_midi_drv_output_event.data_size)
-      {
-         case 1:
-            RARCH_LOG("[MIDI] Out [0x%02X].\n",
-                  rarch_midi_drv_output_event.data[0]);
-            break;
-         case 2:
-            RARCH_LOG("[MIDI] Out [0x%02X, 0x%02X].\n",
-                  rarch_midi_drv_output_event.data[0],
-                  rarch_midi_drv_output_event.data[1]);
-            break;
-         case 3:
-            RARCH_LOG("[MIDI] Out [0x%02X, 0x%02X, 0x%02X].\n",
-                  rarch_midi_drv_output_event.data[0],
-                  rarch_midi_drv_output_event.data[1],
-                  rarch_midi_drv_output_event.data[2]);
-            break;
-         default:
-            RARCH_LOG("[MIDI] Out [0x%02X, ...], size %u.\n",
-                  rarch_midi_drv_output_event.data[0],
-                  rarch_midi_drv_output_event.data_size);
-            break;
-      }
+   RARCH_LOG("[MIDI] Out [0x%02X, ...], size %u.\n",
+         event.data[0], (unsigned)event.data_size);
 #endif
 
-      rarch_midi_drv_output_pending             = true;
-      rarch_midi_drv_output_event.data_size     = 0;
-      rarch_midi_drv_output_event.delta_time    = 0;
-   }
-
+   rarch_midi_drv_output_pending = true;
    return true;
 }
 
@@ -4932,33 +4863,9 @@ bool command_event(enum event_command cmd, void *data)
          break;
       case CMD_EVENT_SAVE_STATE:
       case CMD_EVENT_SAVE_STATE_TO_RAM:
-         {
-            int  prev_slot = settings->ints.state_slot;
-            bool advanced  = false;
-            if (core_session_states_refused())
-               return false;
-            if (settings->bools.savestate_auto_index)
-            {
-               int next_slot = command_event_get_next_savestate_auto_index(
-                     settings);
-               RARCH_LOG("[State] auto-index advance: slot %d -> %d "
-                     "(max_keep %u) before save.\n",
-                     prev_slot, next_slot,
-                     settings->uints.savestate_max_keep);
-               configuration_set_int(settings, settings->ints.state_slot,
-                  next_slot);
-               advanced = true;
-            }
-            if (!command_event_main_state(cmd))
-            {
-               /* Turned away, the save wrote nothing to the slot moved
-                * to: the next load would have found it empty */
-               if (advanced)
-                  configuration_set_int(settings, settings->ints.state_slot,
-                     prev_slot);
-               return false;
-            }
-         }
+         if (     core_session_states_refused()
+               || !command_event_save_state(cmd, settings))
+            return false;
          break;
       case CMD_EVENT_SAVE_STATE_DECREMENT:
          {
@@ -5600,14 +5507,14 @@ bool command_event(enum event_command cmd, void *data)
       case CMD_EVENT_HISTORY_DEINIT:
          if (g_defaults.content_history)
          {
-            playlist_write_file(g_defaults.content_history);
+            playlist_write_last(g_defaults.content_history);
             playlist_free(g_defaults.content_history);
          }
          g_defaults.content_history = NULL;
 
          if (g_defaults.music_history)
          {
-            playlist_write_file(g_defaults.music_history);
+            playlist_write_last(g_defaults.music_history);
             playlist_free(g_defaults.music_history);
          }
          g_defaults.music_history = NULL;
@@ -5615,7 +5522,7 @@ bool command_event(enum event_command cmd, void *data)
 #if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_WEBMPLAYER)
          if (g_defaults.video_history)
          {
-            playlist_write_file(g_defaults.video_history);
+            playlist_write_last(g_defaults.video_history);
             playlist_free(g_defaults.video_history);
          }
          g_defaults.video_history = NULL;
@@ -5624,7 +5531,7 @@ bool command_event(enum event_command cmd, void *data)
 #if defined(HAVE_IMAGEVIEWER) || defined(HAVE_MENU)
          if (g_defaults.image_history)
          {
-            playlist_write_file(g_defaults.image_history);
+            playlist_write_last(g_defaults.image_history);
             playlist_free(g_defaults.image_history);
          }
          g_defaults.image_history = NULL;
@@ -6011,9 +5918,15 @@ bool command_event(enum event_command cmd, void *data)
                      playlist_qsort(g_defaults.content_favorites);
 
                   playlist_write_file(g_defaults.content_favorites);
-                  _msg = msg_hash_to_str(MSG_ADDED_TO_FAVORITES);
-                  runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
-                        MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+                  if (playlist_is_saved(g_defaults.content_favorites))
+                  {
+                     _msg = msg_hash_to_str(MSG_ADDED_TO_FAVORITES);
+                     runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                           MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+                  }
+                  else
+                     runloop_msg_save_failed(playlist_get_conf_path(
+                              g_defaults.content_favorites));
 #if TARGET_OS_TV
                   update_topshelf();
 #endif
@@ -6070,9 +5983,14 @@ bool command_event(enum event_command cmd, void *data)
                      playlist_qsort(playlist);
 
                   playlist_write_file(playlist);
-                  _msg = msg_hash_to_str(MSG_ADDED_TO_PLAYLIST);
-                  runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
-                        MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+                  if (playlist_is_saved(playlist))
+                  {
+                     _msg = msg_hash_to_str(MSG_ADDED_TO_PLAYLIST);
+                     runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                           MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+                  }
+                  else
+                     runloop_msg_save_failed(add->playlist_path);
                }
                playlist_free(playlist);
                menu_st->flags                  |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -6209,6 +6127,9 @@ bool command_event(enum event_command cmd, void *data)
       case CMD_EVENT_MENU_SAVE_AS_CONFIG:
          {
             char conf_path[PATH_MAX_LENGTH];
+#ifdef HAVE_CONFIGFILE
+            char prev_path[PATH_MAX_LENGTH];
+#endif
             size_t _len = fill_pathname_join(conf_path,
                   settings->paths.directory_menu_config,
                   (char*)data, sizeof(conf_path));
@@ -6217,10 +6138,18 @@ bool command_event(enum event_command cmd, void *data)
             if (!string_ends_with(conf_path, FILE_PATH_CONFIG_EXTENSION))
                strlcpy(conf_path + _len, FILE_PATH_CONFIG_EXTENSION, sizeof(conf_path) - _len);
 
+#ifdef HAVE_CONFIGFILE
+            *prev_path = '\0';
+            if (!path_is_empty(RARCH_PATH_CONFIG))
+               strlcpy(prev_path, path_get(RARCH_PATH_CONFIG), sizeof(prev_path));
+#endif
             if (*conf_path)
                path_set(RARCH_PATH_CONFIG, conf_path);
 #ifdef HAVE_CONFIGFILE
             command_event_save_current_config(OVERRIDE_NONE);
+            /* Not to go on with a config that is not there */
+            if (*prev_path && !path_is_valid(conf_path))
+               path_set(RARCH_PATH_CONFIG, prev_path);
 #endif
          }
          break;
@@ -7530,11 +7459,7 @@ void retroarch_save_for_suspend(void)
    runloop_core_options_save();
 #ifdef HAVE_CONFIGFILE
    /* The running core's screen choices, likewise */
-   {
-      video_driver_state_t *video_st = video_state_get_ptr();
-      config_save_video_screen_prefs(video_st->screen_prefs.library_name,
-            &video_st->screen_prefs, &video_st->screen_shaders);
-   }
+   runloop_screen_prefs_save();
 #endif
 
    if (settings->bools.config_save_on_exit)
@@ -7588,6 +7513,21 @@ void retroarch_save_for_suspend(void)
  * whatever survives the bound meets the old abandonment, now the
  * fallback instead of the rule. Scheduled-for-later tasks (a set
  * 'when') do not hold the wait and are dropped as designed. */
+static bool retroarch_task_holds_exit(retro_task_t *task, void *data)
+{
+   (void)data;
+   return !(task_get_flags(task) & RETRO_TASK_FLG_DETACHABLE);
+}
+
+static bool retroarch_tasks_hold_exit(void *data)
+{
+   task_finder_data_t find;
+   (void)data;
+   find.func     = retroarch_task_holds_exit;
+   find.userdata = NULL;
+   return task_queue_find(&find);
+}
+
 void retroarch_drain_tasks_for_exit(void)
 {
    task_content_cancel_session_load(CONTENT_SESSION_CANCEL_QUIT);
@@ -7597,7 +7537,9 @@ void retroarch_drain_tasks_for_exit(void)
    audio_driver_mixer_shutdown();
 #endif
    task_queue_reset();
-   task_queue_wait_timeout(NULL, NULL, 3 * 1000 * 1000);
+   /* task_queue_deinit() leaves behind what needs nothing torn down */
+   task_queue_wait_timeout(retroarch_tasks_hold_exit, NULL,
+         3 * 1000 * 1000);
 }
 
 void main_exit(void *args)
@@ -9674,6 +9616,26 @@ static bool retroarch_parse_input_and_config(
 #ifdef HAVE_NFSCLIENT
       retroarch_nfs_init();
 #endif
+#if defined(HAVE_CONFIGFILE) && (defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT))
+      /* An appended config on a share is only within reach now */
+      if (!path_is_empty(RARCH_PATH_CONFIG_APPEND))
+      {
+         const char *append = path_get(RARCH_PATH_CONFIG_APPEND);
+         if (strstr(append, "smb://") || strstr(append, "nfs://"))
+         {
+            config_load();
+#ifdef HAVE_SMBCLIENT
+            retroarch_smb_init();
+#endif
+#ifdef HAVE_NFSCLIENT
+            retroarch_nfs_init();
+#endif
+         }
+      }
+#endif
+#ifdef HAVE_SWITCH_MTP
+      switch_mtp_enable(settings->bools.switch_mtp_enable);
+#endif
 
       /* Remember the startup config path so "Save Main
        * Configuration" can find it after config_replace()
@@ -10934,7 +10896,7 @@ bool retroarch_main_init_core(int argc, char *argv[],
    }
 
 #ifdef HAVE_CHEATS
-   cheat_manager_state_free();
+   cheat_manager_session_begin();
    command_event_init_cheats(
          settings->bools.apply_cheats_after_load,
          settings->paths.path_cheat_database,
@@ -11272,6 +11234,7 @@ bool retroarch_main_deinit_begin(void)
    input_driver_state_t *input_st  = input_state_get_ptr();
    if (!runloop_is_inited())
    return false;
+   kept_sender_stop();
    command_event(CMD_EVENT_NETPLAY_DEINIT, NULL);
 #ifdef HAVE_NETWORKING
    /* Free netplay lobby state at shutdown. room_list and
@@ -12174,6 +12137,15 @@ void retroarch_favorites_init(void)
    RARCH_LOG("[Playlist] %s: \"%s\".\n",
          msg_hash_to_str(MSG_LOADING_FAVORITES_FILE),
          path_content_favorites);
+   /* The folder of the built-in playlists. It is made as the config is
+    * read, but on a share only now, with the settings for it in use. */
+   if (path_is_share(path_content_favorites))
+   {
+      char dir[PATH_MAX_LENGTH];
+      fill_pathname_parent_dir(dir, path_content_favorites, sizeof(dir));
+      if (path_presence_soon(dir) == 0 && !path_mkdir(dir))
+         RARCH_ERR("[Playlist] Failed to create \"%s\".\n", dir);
+   }
    playlist_config_set_path(&playlist_config, path_content_favorites);
    g_defaults.content_favorites = playlist_init(&playlist_config);
 
@@ -12192,7 +12164,7 @@ void retroarch_favorites_deinit(void)
    if (!g_defaults.content_favorites)
       return;
 
-   playlist_write_file(g_defaults.content_favorites);
+   playlist_write_last(g_defaults.content_favorites);
    playlist_free(g_defaults.content_favorites);
    g_defaults.content_favorites = NULL;
 }

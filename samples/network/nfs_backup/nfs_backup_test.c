@@ -41,6 +41,7 @@
 /* as with a thread; the clock is this test's */
 #define CLOUD_SYNC_LOST_USEC ((retro_time_t)30 * 1000000)
 #define CLOUD_SYNC_LOST_WAIT 1000
+#define CLOUD_SYNC_SENT_LARGE 64
 #include "../../../network/cloud_sync/nfs.c"
 
 #include "fake_nfs.h"
@@ -644,7 +645,7 @@ static void test_versions(void)
    static const bool hashed[THEN_COUNT] = { false, true, false, true, true, true };
    cloud_sync_version_t v, was;
    done_t               d;
-   unsigned             then, op, keep, sent, reads;
+   unsigned             then, op, keep, sent, reads, looks;
 
    CHECK((cloud_sync_nfs.flags & CLOUD_SYNC_DRIVER_FLG_VERSIONS) != 0, "it keeps versions");
    for (then = 0; then < THEN_COUNT; then++)
@@ -655,6 +656,9 @@ static void test_versions(void)
       const char *what = op == REPLACE ? "replace" : "remove";
       bool        ok   = goes[then] || (then == GONE && op == REMOVE);
       begin("");
+      /* or not all of it comes with the opening */
+      if (then == SAME_AGAIN)
+         fake_nfs.brings = sent ? 1 : -1;
       if (then >= SECONDS)
       {
          fake_nfs.clock      = (uint64_t)1700000000u * 1000000000u;
@@ -689,7 +693,7 @@ static void test_versions(void)
             break;
          }
       }
-      reads = fake_nfs.calls[FAKE_OP_READ];
+      reads = fake_nfs.gets;
       memset(&d, 0, sizeof(d));
       if (op == REPLACE)
          upload("saves/a.srm", "new", !keep, &d);
@@ -701,7 +705,7 @@ static void test_versions(void)
       }
       CHECK(d.calls == 1 && d.success == ok && v.refused == !ok,
             "%s, case %u, keep %u, sent %u: success %d, refused %d", what, then, keep, sent, d.success, v.refused);
-      CHECK((fake_nfs.calls[FAKE_OP_READ] != reads) == hashed[then], "%s, case %u: its MD5 is taken only when it must be", what, then);
+      CHECK((fake_nfs.gets != reads) == hashed[then], "%s, case %u: its MD5 is taken only when it must be", what, then);
       if (!ok)
          CHECK(!v.known && !*v.etag && (then == GONE ? !fake_nfs_find("cloud_sync/saves/a.srm")
                   : fake_nfs_is("cloud_sync/saves/a.srm", "two")), "%s, case %u: the other is left as it is", what, then);
@@ -724,9 +728,16 @@ static void test_versions(void)
       if (d.file)
          filestream_close(d.file);
       CHECK(d.success && v.known && !*v.etag, "that there is none is known");
+      fake_nfs_mkdir_node("cloud_sync/saves");
       if (then)
          fake_nfs_put("cloud_sync/saves/a.srm", "two");
+      looks = fake_nfs.calls[FAKE_OP_STAT];
       upload("saves/a.srm", "new", true, &d);
+      /* nor is it asked for where the link says so */
+      looks = fake_nfs.calls[FAKE_OP_STAT] - looks;
+      CHECK(looks == (fake_nfs_no_links ? 1u : 0u) + (fake_nfs_no_put ? 1u : 0u), "none, case %u: %u looks", then, looks);
+      CHECK(fake_nfs.places == (fake_nfs_version == 4 && !fake_nfs_no_same ? 1u : 0u)
+            && no_temp_files(), "none, case %u: %u in one request", then, fake_nfs.places);
       CHECK(d.success == !then && v.refused == (then != 0)
             && fake_nfs_is("cloud_sync/saves/a.srm", then ? "two" : "new"), "none, case %u", then);
       end();
@@ -1069,6 +1080,11 @@ static void test_put(void)
    upload_version = &v;
    upload("saves/a/one.srm", "one", true, &d);
    CHECK(d.success && remote_is("cloud_sync/saves/a/one.srm", "one"), "a directory that is not there is made");
+   i = fake_nfs.calls[FAKE_OP_MKDIR];
+   memset(&v, 0, sizeof(v));
+   upload("saves/b/one.srm", "one", true, &d);
+   CHECK(d.success && remote_is("cloud_sync/saves/b/one.srm", "one")
+         && fake_nfs.calls[FAKE_OP_MKDIR] == i + 1, "one beside it at once");
    for (i = 0; i < 4; i++)
    {
       const char *text  = i == 1 ? "" : i == 2 ? big : "two";
@@ -1611,6 +1627,56 @@ static void test_lock(void)
    end();
 }
 
+/* A sync that is cut off with a lock on a save leaves a note of it, and the
+ * next one removes the lock; not one another device can have by now */
+static void test_lock_noted(void)
+{
+   static const struct { int age; const char *dir; bool gone; } c[] = {
+      { 0, NULL, true }, { 40, NULL, true }, { 50, NULL, false }, { -30, NULL, false },
+      { 0, "cloud_sync/saves", false }, { 0, "cloud_sync/lock-x", false },
+      { 0, "cloud_sync/saves/0123.rauploading", false } };
+   char     lock[128], path[160], text[200];
+   done_t   d;
+   unsigned i;
+
+   snprintf(path, sizeof(path), "%.*s.lock", (int)(strlen(note) - strlen(".upload")), note);
+   CHECK(cloud_sync_lock_path(lock, sizeof(lock), "cloud_sync/saves/a.srm"), "it fits");
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      const char *held = c[i].dir ? c[i].dir : lock;
+      FILE       *f;
+      begin("");
+      if (!fake_nfs_find("cloud_sync"))
+         fake_nfs_mkdir_node("cloud_sync");
+      if (!fake_nfs_find("cloud_sync/saves"))
+         fake_nfs_mkdir_node("cloud_sync/saves");
+      finish();
+      if (!fake_nfs_find(held))
+         fake_nfs_dir_now(held);
+      if ((f = fopen(path, "wb")))
+      {
+         snprintf(text, sizeof(text), "%lu %s", (unsigned long)time(NULL) - c[i].age, held);
+         fputs(text, f);
+         fclose(f);
+      }
+      start();
+      CHECK(!fake_nfs_find(held) == c[i].gone, "%u: a lock noted %d s ago", i, c[i].age);
+      CHECK(!path_is_valid(path), "%u: and the note", i);
+      if (fake_nfs_find(held) && strcmp(held, "cloud_sync/saves"))
+         rnfs_rmdir(nfs_st.ctx, held);
+      upload("saves/a.srm", "one", true, &d);
+      CHECK(d.success && !path_is_valid(path), "%u: one that ends leaves none", i);
+      end();
+   }
+   /* what is noted is what is read */
+   cloud_sync_lock_note(path, lock);
+   CHECK(path_is_valid(path) && cloud_sync_lock_noted(path, text, sizeof(text))
+         && !strcmp(text, lock) && !path_is_valid(path), "noted \"%s\"", text);
+   CHECK(!cloud_sync_lock_noted(path, text, sizeof(text)), "no note");
+   cloud_sync_lock_note(path, lock);
+   CHECK(!cloud_sync_lock_noted(path, text, strlen(lock)), "nor one cut short");
+}
+
 /* An upload is hashed as it goes */
 static void test_upload_hashed(void)
 {
@@ -1667,6 +1733,67 @@ static void test_download_hashed(void)
    end();
 }
 
+/* A large upload that a sync was cut off in is gone on with by the next */
+static void test_part_there(void)
+{
+   static const char path[] = "cloud_sync/saves/0123456789abcdef.rauploading";
+   static const char text[] =
+      "0123456789012345678901234567890123456789012345678901234567890123456789"
+      "abcdefghijklmnopqrstuvwxyz";
+   char     part[160], prefix[64], hex[33];
+   unsigned i;
+   done_t   d;
+
+   snprintf(part, sizeof(part), "%.*s.part", (int)(strlen(note) - strlen(".upload")), note);
+   snprintf(prefix, sizeof(prefix), "%.50s", text);
+   md5_of(hex, prefix);
+   for (i = 0; i < 6; i++)
+   {
+      FILE  *f;
+      size_t was;
+      begin("");
+      finish();
+      if (!fake_nfs_find("cloud_sync"))
+         fake_nfs_mkdir_node("cloud_sync");
+      fake_nfs_mkdir_node("cloud_sync/saves");
+      /* what came after those 50 is not all there */
+      if (i != 2)
+         fake_nfs_put(path, i == 3 ? "0123" :
+               "01234567890123456789012345678901234567890123456789...");
+      if ((f = fopen(part, "wb")))
+      {
+         fprintf(f, i == 4 ? "50 %s\nsaves/a.sr" : "50 %s\nsaves/a.srm\n%s\n", hex, path);
+         fclose(f);
+      }
+      if ((f = fopen(note, "wb")))
+      {
+         fputs(path, f);
+         fclose(f);
+      }
+      start();
+      CHECK(!fake_nfs_find(path) == (i == 2 || i == 4), "%u: it is left for its save", i);
+      was = fake_nfs.written;
+      if (i == 5)
+         upload("saves/b.srm", "another", true, &d);
+      else
+      {
+         char s[128];
+         strlcpy(s, text, sizeof(s));
+         if (i == 1)
+            s[0] = 'x';
+         upload("saves/a.srm", s, true, &d);
+         CHECK(d.success && fake_nfs_is("cloud_sync/saves/a.srm", s), "%u: the save is whole", i);
+         CHECK(fake_nfs.written - was == strlen(text) - (i ? 0 : 50),
+               "%u: %u bytes were sent", i, (unsigned)(fake_nfs.written - was));
+      }
+      CHECK(d.success, "%u: sent", i);
+      finish();
+      CHECK(!fake_nfs_find(path) && !path_is_valid(part) && !path_is_valid(note),
+            "%u: nothing is left of it", i);
+      end();
+   }
+}
+
 int main(void)
 {
    int i;
@@ -1702,6 +1829,7 @@ int main(void)
       test_upload_hashed();
       test_versions();
       test_own_upload_file();
+      test_part_there();
       test_links();
       test_get();
       test_put();
@@ -1709,6 +1837,7 @@ int main(void)
       test_link_lost();
       test_lock_ours();
       test_lock();
+      test_lock_noted();
    }
 
    remove(note);

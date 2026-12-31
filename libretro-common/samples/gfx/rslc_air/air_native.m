@@ -190,15 +190,21 @@ static int extended(id<MTLDevice> device, NSString *dir)
    for (k = 0; k < 2; k++)
    {
       id<MTLLibrary> vs = load(device, dir, [NSString stringWithFormat:@"pull_vs%s", as[k]].UTF8String, YES);
-      for (i = 0; i < 4; i++)
+      id<MTLLibrary> layer = load(device, dir, [NSString stringWithFormat:@"layer_vs%s", as[k]].UTF8String, YES);
+      for (i = 0; i < 5; i++)
       {
          MTLRenderPipelineDescriptor *psd = [MTLRenderPipelineDescriptor new];
-         NSString *name = [NSString stringWithFormat:@"%s%s", fs[i], as[k]];
+         /* the fifth: the stage that chooses the layer, with the first's */
+         NSString *name = [NSString stringWithFormat:@"%s%s", i == 4 ? "layer_vs" : fs[i], as[k]];
          id<MTLLibrary> lib;
+         if (i == 4 && ![device supportsFamily:MTLGPUFamilyApple5]
+               && ![device supportsFamily:MTLGPUFamilyMac2])
+            continue;
          if (i == 3 && (!k || ![device supportsFamily:MTLGPUFamilyApple1]))
             continue;   /* Metal 2.3's, on a tiled GPU */
-         lib                   = load(device, dir, name.UTF8String, YES);
-         psd.vertexFunction    = [vs newFunctionWithName:@"main0"];
+         lib                   = i == 4 ? load(device, dir, [NSString stringWithFormat:@"%s%s", fs[0],
+               as[k]].UTF8String, YES) : load(device, dir, name.UTF8String, YES);
+         psd.vertexFunction    = [i == 4 ? layer : vs newFunctionWithName:@"main0"];
          psd.fragmentFunction  = [lib newFunctionWithName:@"main0"];
          psd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
          psd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
@@ -307,7 +313,7 @@ int main(int argc, char **argv)
       for (i = 0; i < sizeof(fragments) / sizeof(fragments[0]); i++)
       {
          id<MTLBuffer> out[2];
-         unsigned off = 0;
+         unsigned off = 0, first = 0;
          float worst  = 0;
          BOOL ok      = YES;
          for (k = 0; k < 2; k++)
@@ -334,7 +340,8 @@ int main(int argc, char **argv)
                   d       = e > d || e != e ? (e == e ? e : 9.0f) : d;
                   drawn  |= a[4 * k + c] != 0;
                }
-               off  += d > 0.002f;
+               if (d > 0.002f && !off++)
+                  first = k;
                worst = d > worst ? d : worst;
             }
             /* two compilers may round apart where a value is cut in two */
@@ -342,6 +349,13 @@ int main(int argc, char **argv)
          }
          printf("%s %s: %u of %u pixels apart, at most %g\n", ok ? "ok  " : "FAIL", fragments[i], off,
                SIDE * SIDE, worst);
+         if (!ok && off)
+         {
+            const float *a = (const float*)out[0].contents + 4 * first;
+            const float *b = (const float*)out[1].contents + 4 * first;
+            printf("FAIL %s: at %u,%u the source has %g %g %g %g, the AIR %g %g %g %g\n", fragments[i],
+                  first % SIDE, first / SIDE, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+         }
          bad += !ok;
       }
       return bad != 0;

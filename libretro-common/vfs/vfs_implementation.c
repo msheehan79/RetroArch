@@ -75,6 +75,7 @@
 
 /* TODO: Some things are duplicated but I'm really afraid of breaking other platforms by touching this */
 #if defined(VITA)
+#  include <unistd.h>
 #  include <psp2/io/fcntl.h>
 #  include <psp2/io/dirent.h>
 #  include <psp2/io/stat.h>
@@ -832,6 +833,45 @@ int64_t retro_vfs_file_seek_internal(
    return retro_vfs_fd_seek64(stream->fd, offset, whence) == -1 ? -1 : 0;
 }
 
+/* The first aside name of @path (fill_pathname_aside()) that
+ * does not exist.  NULL when all do, or on OOM. */
+static char *retro_vfs_free_aside_name(const char *path)
+{
+   unsigned n;
+   size_t aside_size = strlen(path) + PATH_ASIDE_SUFFIX_SIZE;
+   char  *aside      = (char*)malloc(aside_size);
+
+   if (!aside)
+      return NULL;
+   for (n = 1; fill_pathname_aside(aside, path, n, aside_size); n++)
+      if (!retro_vfs_stat_impl(aside, NULL))
+         return aside;
+   free(aside);
+   return NULL;
+}
+
+/* iOS can refuse to open an existing file for writing with EEXIST.
+ * The file is moved aside for the reopen, removed once that succeeds
+ * and put back if it fails. */
+static FILE *retro_vfs_file_reopen_aside(const char *path,
+      const char *mode_str)
+{
+   FILE *fp    = NULL;
+   char *aside = retro_vfs_free_aside_name(path);
+
+   if (!aside)
+      return NULL;
+   if (retro_vfs_file_rename_impl(path, aside) == 0)
+   {
+      if ((fp = (FILE*)fopen_utf8(path, mode_str)))
+         retro_vfs_file_remove_impl(aside);
+      else
+         retro_vfs_file_rename_impl(aside, path);
+   }
+   free(aside);
+   return fp;
+}
+
 /**
  * retro_vfs_file_open_impl:
  * @path               : path to file
@@ -1318,6 +1358,35 @@ static int64_t vfs_open_size(libretro_vfs_implementation_file *stream)
    return -1;
 }
 
+#if defined(_WIN32) && !defined(_XBOX)
+/* Windows CRT _fseeki64() on a pipe or character device can report
+ * success without seeking, so skip the end-seek probe for non-disk handles. */
+static bool vfs_open_nonseekable(
+      const libretro_vfs_implementation_file *stream)
+{
+   HANDLE h = INVALID_HANDLE_VALUE;
+   if (stream->scheme != VFS_SCHEME_NONE)
+      return false;
+#ifdef VFS_NATIVE
+   if (stream->hints & RFILE_HINT_WIN32_NATIVE)
+      h = stream->fh;
+   else
+#endif
+   if (stream->hints & RFILE_HINT_UNBUFFERED)
+   {
+      if (stream->fd >= 0)
+         h = (HANDLE)_get_osfhandle(stream->fd);
+   }
+   else if (stream->fp)
+   {
+      int fd = _fileno(stream->fp);
+      if (fd >= 0)
+         h = (HANDLE)_get_osfhandle(fd);
+   }
+   return h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_DISK;
+}
+#endif
+
 /* Where a descriptor's size can be asked of the file in one call, a
  * descriptor write needn't track it by asking the position first */
 #if defined(VFS_OPEN_FSTAT) || (defined(_WIN32) && !defined(_XBOX))
@@ -1530,7 +1599,7 @@ static int64_t vfs_stable_size(libretro_vfs_implementation_file *stream,
 
 /* Keep the path alive with the handle, including during failed-open
  * cleanup. Only the handle needs clearing before the path is copied. */
-/* Only scoped readers supply a spare. Its tail always holds at least
+/* Only scoped batches supply a spare. Its tail always holds at least
  * 256 bytes, including when a scheme prefix was stripped before open. */
 static libretro_vfs_implementation_file *vfs_file_alloc(const char *path,
       void **spare)
@@ -1813,17 +1882,15 @@ static libretro_vfs_implementation_file *vfs_file_open(
                }
             }
 #endif
+            errno = 0;
             if (!(fp = (FILE*)fopen_utf8(path, mode_str)))
             {
-#if TARGET_OS_IPHONE
-               if (errno == EEXIST)
-               {
-                  retro_vfs_file_remove_impl(path);
-                  fp = (FILE*)fopen_utf8(path, mode_str);
-               }
+               if (     errno == EEXIST
+                     && (mode & RETRO_VFS_FILE_ACCESS_WRITE)
+                     && !(mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING))
+                  fp = retro_vfs_file_reopen_aside(path, mode_str);
                if (!fp)
-#endif
-               goto error;
+                  goto error;
             }
             stream->fp  = fp;
             break;
@@ -1998,6 +2065,21 @@ static libretro_vfs_implementation_file *vfs_file_open(
                if (stable)
                   stream->fd       = path_wide
                      ? _wsopen(path_wide, sflags, _SH_DENYWR) : -1;
+#if defined(VFS_NATIVE) && defined(VFS_HAVE_FILE_MAPPING)
+               else if (path_wide && (stream->hints
+                        & RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS))
+               {
+                  /* Share deletion like vfs_native_open so a new recording
+                   * can take the name while this reader holds the old file. */
+                  HANDLE h = CreateFileW(path_wide, GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                  stream->fd = h == INVALID_HANDLE_VALUE ? -1
+                     : _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+                  if (stream->fd < 0 && h != INVALID_HANDLE_VALUE)
+                     CloseHandle(h);
+               }
+#endif
                else
                   stream->fd       = _wopen(path_wide, flags,
                      _S_IREAD | _S_IWRITE);
@@ -2148,13 +2230,17 @@ static libretro_vfs_implementation_file *vfs_file_open(
          : vfs_open_size(stream);
       if (known >= 0)
          stream->size = known;
+#if defined(_WIN32) && !defined(_XBOX)
+      else if (vfs_open_nonseekable(stream))
+         stream->size = -1;
+#endif
+      else if (retro_vfs_file_seek_internal(stream, 0, SEEK_END) != 0)
+         stream->size = -1; /* Nonseekable streams can still be read. */
       else
       {
-         retro_vfs_file_seek_internal(stream, 0, SEEK_END);
-
          stream->size = retro_vfs_file_tell_impl(stream);
-
-         retro_vfs_file_seek_internal(stream, 0, SEEK_SET);
+         if (retro_vfs_file_seek_internal(stream, 0, SEEK_SET) != 0)
+            goto error;
       }
    }
 #if defined(_WIN32) && !defined(_XBOX) && !defined(HAVE_MMAP) && defined(HAVE_ZIP_ASSETS)
@@ -2198,7 +2284,8 @@ libretro_vfs_implementation_file *retro_vfs_file_open_cached_impl(
 {
    libretro_vfs_implementation_file *s = vfs_file_open(path, mode, hints, NULL, spare);
 #ifdef HAVE_ASSET_MOUNTS
-   if (!s && path && mode == RETRO_VFS_FILE_ACCESS_READ)
+   if (     !s && path && mode == RETRO_VFS_FILE_ACCESS_READ
+         && !(hints & RETRO_VFS_FILE_ACCESS_HINT_IMPL_NO_ARCHIVE))
    {
       uint8_t *bytes;
       uint64_t size;
@@ -2283,14 +2370,14 @@ int retro_vfs_file_close_cached_impl(libretro_vfs_implementation_file *stream,
 #ifdef HAVE_SMBCLIENT
    if (stream->scheme == VFS_SCHEME_SMB)
    {
-      retro_vfs_file_close_smb(stream);
+      result = retro_vfs_file_close_smb(stream);
       goto netend;
    }
 #endif
 #ifdef HAVE_NFSCLIENT
    if (stream->scheme == VFS_SCHEME_NFS)
    {
-      retro_vfs_file_close_nfs(stream);
+      result = retro_vfs_file_close_nfs(stream);
       goto netend;
    }
 #endif
@@ -3704,7 +3791,10 @@ int64_t retro_vfs_file_read_impl(libretro_vfs_implementation_file *stream,
             {
                /* past an error, where it stands is stdio's to say */
                if (ferror(stream->fp))
+               {
                   stream->stdio_pos = -1;
+                  return -1;
+               }
                break;
             }
             p            += _got;
@@ -4466,6 +4556,14 @@ int retro_vfs_file_flush_impl(libretro_vfs_implementation_file *stream)
 
 int retro_vfs_file_remove_impl(const char *path)
 {
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(path))
+      return retro_vfs_file_remove_smb(path);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(path))
+      return retro_vfs_file_remove_nfs(path);
+#endif
    if (path && *path)
    {
       int ret          = -1;
@@ -4551,6 +4649,83 @@ int retro_vfs_file_remove_impl(const char *path)
    return -1;
 }
 
+bool retro_vfs_file_remove_if_exists_impl(const char *path)
+{
+   if (!path || !*path)
+      return false;
+
+#if defined(ANDROID) && defined(HAVE_SAF)
+   /* SAF does not distinguish a missing document from a refused lookup. */
+   if (path_is_saf(path))
+   {
+      int flags;
+      bool ok;
+      struct retro_vfs_saf_path_buffer saf_buf;
+      if (!retro_vfs_path_buffer_saf(&saf_buf, path))
+         return false;
+      flags = retro_vfs_stat_saf(saf_buf.view.tree, saf_buf.view.path, NULL, NULL);
+      ok = (flags & (RETRO_VFS_STAT_IS_VALID | RETRO_VFS_STAT_IS_DIRECTORY))
+               == RETRO_VFS_STAT_IS_VALID
+         && retro_vfs_file_remove_saf(saf_buf.view.tree, saf_buf.view.path) == 0;
+      retro_vfs_path_buffer_free_saf(&saf_buf);
+      return ok;
+   }
+#endif
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(path))
+      return false;
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(path))
+      return false;
+#endif
+#ifdef VFS_HAVE_MTP
+   if (path_is_mtp(path))
+      return false;
+#endif
+
+#if defined(_WIN32) && !defined(_XBOX)
+   {
+      DWORD err;
+#if defined(LEGACY_WIN32_RUNTIME)
+      if (win32_needs_local_encoding())
+#endif
+#if defined(LEGACY_WIN32_RUNTIME) || defined(LEGACY_WIN32)
+      {
+         char buf[MAX_PATH];
+         char *local = utf8_to_local_string_buf_or_alloc(path, buf, sizeof(buf));
+         if (!local)
+            return false;
+         err = DeleteFileA(local) ? ERROR_SUCCESS : GetLastError();
+         if (local != buf)
+            free(local);
+      }
+#endif
+#if defined(LEGACY_WIN32_RUNTIME)
+      else
+#endif
+#if defined(LEGACY_WIN32_RUNTIME) || !defined(LEGACY_WIN32)
+      {
+         wchar_t buf[VFS_WIDE_STACK];
+         wchar_t *wide = utf8_to_utf16_string_buf_or_alloc(path, buf, VFS_WIDE_STACK);
+         if (!wide)
+            return false;
+         err = DeleteFileW(wide) ? ERROR_SUCCESS : GetLastError();
+         vfs_wide_free(wide, buf);
+      }
+#endif
+      return err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND
+                                  || err == ERROR_PATH_NOT_FOUND;
+   }
+#elif defined(_XBOX)
+   errno = 0;
+   return _unlink(path) == 0 || errno == ENOENT;
+#else
+   errno = 0;
+   return unlink(path) == 0 || errno == ENOENT;
+#endif
+}
+
 /* The branches of retro_vfs_file_rename_impl that move the
  * destination aside; a desktop Windows build takes the Windows branch
  * whatever else is defined (a console define in a test build). */
@@ -4563,24 +4738,71 @@ int retro_vfs_file_remove_impl(const char *path)
 #define VFS_RENAME_ASIDE
 #endif
 
+bool retro_vfs_rename_leaves_aside_impl(void)
+{
+#if defined(LEGACY_WIN32_RUNTIME)
+   return win32_needs_local_encoding() != 0;
+#elif defined(VFS_RENAME_ASIDE) || (defined(ANDROID) && defined(HAVE_SAF))
+   /* SAF does for a name with no room for ".prev" */
+   return true;
+#else
+   return false;
+#endif
+}
+
 #ifdef VFS_RENAME_ASIDE
-/* Where to move @new_path while @old_path takes its place: "<new>.old",
- * whose leftover from an interrupted run gets removed.  The source can
- * be the file of that very name, as when a backup is restored, and must
- * not be mistaken for a leftover.  Compared without regard to case for
- * the FAT volumes most of these targets use. */
-static char *rename_aside_path(const char *old_path, const char *new_path)
+/* Where to move @new_path while another file takes its place:
+ * "<new>.old".  A file already there may be the only copy left by an
+ * interrupted replace, or the user's own, so it is never deleted:
+ * rename_aside_free() finds the next free name instead.  @len is set
+ * to the length of @new_path. */
+static char *rename_aside_path(const char *new_path, size_t *len)
 {
    size_t _len = strlen(new_path);
-   char *aside = (char*)malloc(_len + sizeof(".old2"));
+   char *aside = (char*)malloc(_len + sizeof(".old99"));
 
    if (!aside)
       return NULL;
    memcpy(aside, new_path, _len);
    memcpy(aside + _len, ".old", sizeof(".old"));
-   if (string_is_equal_case_insensitive(aside, old_path))
-      memcpy(aside + _len, ".old2", sizeof(".old2"));
+   *len = _len;
    return aside;
+}
+
+static bool rename_aside_exists(const char *path)
+{
+#if defined(_XBOX)
+   return GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES;
+#elif defined(_WIN32)
+   return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#elif defined(VITA) || defined(PSP)
+   SceIoStat st;
+   return sceIoGetstat(path, &st) >= 0;
+#else
+   struct stat st;
+   return stat(path, &st) == 0;
+#endif
+}
+
+/* Writes the first free one of "<new>.old", "<new>.old2" ...
+ * "<new>.old99" after the @len characters of @aside, and returns
+ * which (1 to 99), or 0 when all are taken. */
+static unsigned rename_aside_free(char *aside, size_t len)
+{
+   unsigned n;
+
+   for (n = 1; n <= 99; n++)
+   {
+      char *s = aside + len + STRLEN_CONST(".old");
+      if (n > 9)
+         *s++ = (char)('0' + n / 10);
+      if (n > 1)
+         *s++ = (char)('0' + n % 10);
+      *s = '\0';
+      if (!rename_aside_exists(aside))
+         return n;
+   }
+   return 0;
 }
 #endif
 
@@ -4593,18 +4815,20 @@ static char *rename_aside_path(const char *old_path, const char *new_path)
 static int win32_rename_replace_local(const char *old_local,
       const char *new_local)
 {
+   size_t _len;
    char *aside;
    int ret;
 
    if (rename(old_local, new_local) == 0)
       return 0;
 
-   if (!(aside = rename_aside_path(old_local, new_local)))
+   if (!(aside = rename_aside_path(new_local, &_len)))
       return -1;
 
    ret = -1;
-   remove(aside);                      /* a leftover from an earlier run */
-   if (rename(new_local, aside) == 0)
+   if (     rename(new_local, aside) == 0
+         || (     rename_aside_free(aside, _len) > 1
+               && rename(new_local, aside) == 0))
    {
       if (rename(old_local, new_local) == 0)
       {
@@ -4620,7 +4844,7 @@ static int win32_rename_replace_local(const char *old_local,
 }
 #endif
 
-int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
+static int vfs_rename_local(const char *old_path, const char *new_path)
 {
 #if defined(ANDROID) && defined(HAVE_SAF)
       if (path_is_saf(old_path) && path_is_saf(new_path))
@@ -4761,6 +4985,7 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
     * moved-aside copy deleted only then - or put back if the second
     * move fails. */
    {
+      size_t _len;
       char *aside;
       int ret;
 
@@ -4770,12 +4995,13 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
       if (GetFileAttributes(new_path) == INVALID_FILE_ATTRIBUTES)
          return MoveFile(old_path, new_path) ? 0 : -1;
 
-      if (!(aside = rename_aside_path(old_path, new_path)))
+      if (!(aside = rename_aside_path(new_path, &_len)))
          return -1;
 
       ret = -1;
-      DeleteFile(aside);               /* a leftover from an earlier run */
-      if (MoveFile(new_path, aside))
+      if (     MoveFile(new_path, aside)
+            || (     rename_aside_free(aside, _len) > 1
+                  && MoveFile(new_path, aside)))
       {
          if (MoveFile(old_path, new_path))
          {
@@ -4808,6 +5034,7 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
     * the replacement cannot be. */
    {
       SceIoStat st;
+      size_t _len;
       char *aside;
       int ret;
 
@@ -4821,14 +5048,14 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
       if (sceIoGetstat(new_path, &st) < 0)
          return -1;
 
-      if (!(aside = rename_aside_path(old_path, new_path)))
+      if (!(aside = rename_aside_path(new_path, &_len)))
          return -1;
 
       ret = -1;
-      /* A leftover aside from an earlier run is removed only when it
-       * is in the way: a lookup of a missing name scans the directory. */
+      /* A free name is looked for only when "<new>.old" is taken: a
+       * lookup of a missing name scans the directory. */
       if (     sceIoRename(new_path, aside) >= 0
-            || (     sceIoRemove(aside) >= 0
+            || (     rename_aside_free(aside, _len) > 1
                   && sceIoRename(new_path, aside) >= 0))
       {
          if (sceIoRename(old_path, new_path) >= 0)
@@ -4845,17 +5072,20 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
    }
 #elif defined(_3DS) || defined(PS2) || defined(WIIU) || defined(GEKKO) || defined(__PSL1GHT__) || defined(__PS3__) || defined(SWITCH)
    /* The filesystems here refuse to rename onto an existing entry -
-    * FS on 3DS and Switch, FatFs behind bdmfs_fatfs on PS2, libfat
+    * FS on 3DS and Switch, FatFs behind bdmfs_fatfs on PS2's USB
+    * drives, libfat
     * on Wii and GameCube, LV2's sys_fs_rename on PS3 - and libnx,
     * ps2sdk, libfat and PSL1GHT pass that refusal through, while libctru
     * clears the way by deleting the destination first, leaving
     * nothing on disk until the rename lands.  Wii U's FSRename()
-    * is taken to behave the same way.  So when a destination is in
+    * is taken to behave the same way, and PFS on a PS2 hard disk
+    * replaces the destination too.  So when a destination is in
     * the way, move it aside before calling rename() at all: it is
     * removed only once its replacement is in place, and put back
     * if the replacement cannot be. */
    {
       struct stat st;
+      size_t _len;
       char *aside;
       int ret;
 
@@ -4865,15 +5095,22 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
       if (stat(new_path, &st) != 0)
          return rename(old_path, new_path) == 0 ? 0 : -1;
 
-      if (!(aside = rename_aside_path(old_path, new_path)))
+      if (!(aside = rename_aside_path(new_path, &_len)))
          return -1;
 
       ret = -1;
-      /* A leftover aside from an earlier run is removed only when it
-       * is in the way: a lookup of a missing name scans the directory. */
+#if defined(_3DS) || defined(WIIU) || defined(PS2)
+      /* libctru's rename() and PFS would delete a file at the aside
+       * name, and Wii U's FSRename() is not known to refuse one */
+      if (     rename_aside_free(aside, _len)
+            && rename(new_path, aside) == 0)
+#else
+      /* A free name is looked for only when "<new>.old" is taken: a
+       * lookup of a missing name scans the directory. */
       if (     rename(new_path, aside) == 0
-            || (     remove(aside) == 0
+            || (     rename_aside_free(aside, _len) > 1
                   && rename(new_path, aside) == 0))
+#endif
       {
          if (rename(old_path, new_path) == 0)
          {
@@ -4893,6 +5130,19 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
       return -1;
    return rename(old_path, new_path) == 0 ? 0 : -1;
 #endif
+}
+
+int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
+{
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(old_path) || path_is_smb(new_path))
+      return retro_vfs_file_rename_smb(old_path, new_path);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(old_path) || path_is_nfs(new_path))
+      return retro_vfs_file_rename_nfs(old_path, new_path);
+#endif
+   return vfs_rename_local(old_path, new_path);
 }
 
 const char *retro_vfs_file_get_path_impl(
@@ -6007,27 +6257,29 @@ static int vfs_stat_win32_wide(const char *path, size_t trim,
 
 /* One platform ladder serves stat, stat_64, get_mtime and the POSIX
  * fallback of dirent_stat.  @mtime is filled (seconds since the Unix
- * epoch) where the platform reports one; the SMB and SAF backends do
- * not carry it through their stat helpers yet, so it is left untouched
- * there and callers treat -1 from get_mtime as "unavailable". */
-static int retro_vfs_stat_full(const char *path, int64_t *size, int64_t *mtime)
+ * epoch) where the backend reports one, and left untouched otherwise.
+ * MTP never does, so a timestamp-only request there fails without
+ * contacting the device. */
+static int vfs_stat_full_internal(const char *path, int64_t *size,
+      int64_t *mtime, bool mtime_only)
 {
-   int ret                   = RETRO_VFS_STAT_IS_VALID;
+   int ret = RETRO_VFS_STAT_IS_VALID;
+   (void)mtime_only;
 
    if (!path || !*path)
       return 0;
 
 #ifdef VFS_HAVE_MTP
    if (path_is_mtp(path))
-      return vfs_mtp_stat(path, size);
+      return mtime_only ? 0 : vfs_mtp_stat(path, size);
 #endif
 #ifdef HAVE_SMBCLIENT
    if (path_is_smb(path))
-      return retro_vfs_stat_smb(path, size);
+      return retro_vfs_stat_smb(path, size, mtime);
 #endif
 #ifdef HAVE_NFSCLIENT
    if (path_is_nfs(path))
-      return retro_vfs_stat_nfs(path, size);
+      return retro_vfs_stat_nfs(path, size, mtime);
 #endif
 
 #if defined(ANDROID) && defined(HAVE_SAF)
@@ -6036,7 +6288,7 @@ static int retro_vfs_stat_full(const char *path, int64_t *size, int64_t *mtime)
       struct retro_vfs_saf_path_buffer saf_buf;
       if (!retro_vfs_path_buffer_saf(&saf_buf, path))
          return 0;
-      ret = retro_vfs_stat_saf(saf_buf.view.tree, saf_buf.view.path, size);
+      ret = retro_vfs_stat_saf(saf_buf.view.tree, saf_buf.view.path, size, mtime);
       retro_vfs_path_buffer_free_saf(&saf_buf);
       return ret;
    }
@@ -6198,6 +6450,12 @@ static int retro_vfs_stat_full(const char *path, int64_t *size, int64_t *mtime)
    return ret;
 }
 
+static INLINE int retro_vfs_stat_full(const char *path, int64_t *size,
+      int64_t *mtime)
+{
+   return vfs_stat_full_internal(path, size, mtime, false);
+}
+
 #ifdef HAVE_ZIP_ASSETS
 /* Do not infer absence from access errors or failed path conversions. */
 bool retro_vfs_native_path_missing(const char *path)
@@ -6235,22 +6493,38 @@ int retro_vfs_stat_64_impl(const char *path, int64_t *size)
    return flags;
 }
 
+bool retro_vfs_quiet_impl(const char *path, int waits)
+{
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(path))
+      return retro_vfs_quiet_smb(waits);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(path))
+      return retro_vfs_quiet_nfs(path, waits);
+#endif
+   return false;
+}
+
+int retro_vfs_presence_impl(const char *path)
+{
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(path))
+      return retro_vfs_presence_smb(path);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(path))
+      return retro_vfs_presence_nfs(path);
+#endif
+   return (retro_vfs_stat_64_impl(path, NULL) & RETRO_VFS_STAT_IS_VALID) ? 1 : 0;
+}
+
 int retro_vfs_get_mtime_impl(const char *path, int64_t *mtime)
 {
-   int64_t t = 0;
-   int flags;
-   bool got_it;
-
-   if (!mtime)
-      return -1;
-
-   /* The SMB/SAF stat helpers leave @mtime untouched; a sentinel that
-    * no real file system reports tells those cases apart from a genuine
-    * timestamp. */
-   t     = INT64_MIN;
-   flags = retro_vfs_stat_full(path, NULL, &t);
-   got_it = (flags != 0) && (t != INT64_MIN);
-   if (!got_it)
+   /* A backend with no time for the file leaves @t untouched */
+   int64_t t = INT64_MIN;
+   if (!mtime || !vfs_stat_full_internal(path, NULL, &t, true)
+         || t == INT64_MIN)
       return -1;
    *mtime = t;
    return 0;
@@ -6288,6 +6562,14 @@ int retro_vfs_stat_impl(const char *path, int32_t *size)
 
 int retro_vfs_mkdir_impl(const char *dir)
 {
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(dir))
+      return retro_vfs_mkdir_smb(dir);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(dir))
+      return retro_vfs_mkdir_nfs(dir);
+#endif
 #if defined(ANDROID) && defined(HAVE_SAF)
    if (path_is_saf(dir))
    {
@@ -6364,6 +6646,14 @@ int retro_vfs_mkdir_impl(const char *dir)
  * directory removal here, where an empty directory is simply left. */
 int retro_vfs_rmdir_impl(const char *dir)
 {
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(dir))
+      return retro_vfs_rmdir_smb(dir);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(dir))
+      return retro_vfs_rmdir_nfs(dir);
+#endif
    if (!dir || !*dir)
       return -1;
 #if defined(ANDROID) && defined(HAVE_SAF)
@@ -6465,6 +6755,7 @@ struct libretro_vfs_implementation_dir
    uint64_t native_names;
    bool virtual_only;
 #endif
+   bool read_error;
 #if defined(_WIN32)
 #if defined(LEGACY_WIN32_RUNTIME)
    /* Unlike every other site, the difference here is a type, not a
@@ -7671,14 +7962,22 @@ static bool vfs_native_readdir(libretro_vfs_implementation_dir *rdir)
 {
 #ifdef VFS_HAVE_MTP
    if (rdir->mtp)
-      return vfs_mtp_next(rdir->mtp);
+   {
+      if (vfs_mtp_next(rdir->mtp))
+         return true;
+      rdir->read_error = vfs_mtp_dir_error(rdir->mtp);
+      return false;
+   }
 #endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
    {
       struct smbc_dirent *de = retro_vfs_readdir_smb(rdir->smb_handle);
       if (!de)
+      {
+         rdir->read_error = rdir->smb_handle->error;
          return false;
+      }
       rdir->smb_is_dir = (de->type == RETRO_SMB_DIRENT_DIR);
       return true;
    }
@@ -7691,7 +7990,10 @@ static bool vfs_native_readdir(libretro_vfs_implementation_dir *rdir)
    {
       struct nfs_dirent *de = retro_vfs_readdir_nfs(rdir->nfs_handle);
       if (!de)
+      {
+         rdir->read_error = rdir->nfs_handle->error;
          return false;
+      }
       rdir->nfs_name   = de->name;
       rdir->nfs_is_dir = (de->type == RETRO_NFS_DIRENT_DIR);
       return true;
@@ -7701,34 +8003,72 @@ static bool vfs_native_readdir(libretro_vfs_implementation_dir *rdir)
 #endif
 #if defined(ANDROID) && defined(HAVE_SAF)
    if (rdir->saf_directory != NULL)
-      return retro_vfs_readdir_saf(rdir->saf_directory);
+   {
+      if (retro_vfs_readdir_saf(rdir->saf_directory))
+         return true;
+      rdir->read_error = rdir->saf_directory->error;
+      return false;
+   }
 #endif
 
 #if defined(_WIN32)
    if (rdir->next)
-#if defined(LEGACY_WIN32_RUNTIME)
    {
+      BOOL found;
+#if defined(LEGACY_WIN32_RUNTIME)
       if (win32_needs_local_encoding())
-         return (FindNextFileA(rdir->directory, &rdir->entry.a) != 0);
-      return (FindNextFileW(rdir->directory, &rdir->entry.w) != 0);
-   }
+         found = FindNextFileA(rdir->directory, &rdir->entry.a);
+      else
+         found = FindNextFileW(rdir->directory, &rdir->entry.w);
 #elif defined(LEGACY_WIN32)
-      return (FindNextFile(rdir->directory, &rdir->entry) != 0);
+      found = FindNextFile(rdir->directory, &rdir->entry);
 #else
-      return (FindNextFileW(rdir->directory, &rdir->entry) != 0);
+      found = FindNextFileW(rdir->directory, &rdir->entry);
 #endif
+      if (!found && GetLastError() != ERROR_NO_MORE_FILES)
+         rdir->read_error = true;
+      return (found != 0);
+   }
 
    rdir->next = true;
    return (rdir->directory != INVALID_HANDLE_VALUE);
 #elif defined(VITA)
-   return (sceIoDread(rdir->directory, &rdir->entry) > 0);
+   {
+      int ret = sceIoDread(rdir->directory, &rdir->entry);
+      if (ret < 0)
+         rdir->read_error = true;
+      return (ret > 0);
+   }
 #elif defined(__PSL1GHT__) || defined(__PS3__)
    uint64_t nread;
    rdir->error = sysFsReaddir(rdir->directory, &rdir->entry, &nread);
+   if (rdir->error)
+   {
+      rdir->read_error = true;
+      return false;
+   }
    return (nread != 0);
-#else
+#elif defined(PS2) || defined(PSP) || defined(ORBIS) || defined(DJGPP)
+   /* not known to leave errno alone at the end of a folder */
    return ((rdir->entry = readdir(rdir->directory)) != NULL);
+#else
+   errno = 0;
+   if ((rdir->entry = readdir(rdir->directory)))
+      return true;
+#if defined(_3DS) || defined(SWITCH) || defined(GEKKO) || defined(WIIU)
+   /* some libsysbase builds leave dirnext's ENOENT at the end */
+   if (errno == ENOENT)
+      return false;
 #endif
+   if (errno)
+      rdir->read_error = true;
+   return false;
+#endif
+}
+
+bool retro_vfs_dirent_error_impl(libretro_vfs_implementation_dir *rdir)
+{
+   return rdir && rdir->read_error;
 }
 
 #if defined(_WIN32)
@@ -8093,18 +8433,32 @@ bool retro_vfs_dirent_is_link_impl(libretro_vfs_implementation_dir *rdir)
 
 /* Whether @path names a link of its own, as dirent_is_link says of an
  * entry. */
-bool retro_vfs_path_is_link_impl(const char *path)
+#if defined(_WIN32) && !defined(_XBOX)
+static int vfs_win32_path_link_status(HANDLE h, bool link)
+{
+   DWORD err;
+   if (h != INVALID_HANDLE_VALUE)
+   {
+      FindClose(h);
+      return link ? 1 : 0;
+   }
+   err = GetLastError();
+   return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+      ? 0 : -1;
+}
+#endif
+
+int retro_vfs_path_link_status_impl(const char *path)
 {
    if (!path || !*path)
-      return false;
+      return -1;
 #if defined(ANDROID) && defined(HAVE_SAF)
    if (path_is_saf(path))
-      return false;
+      return 0;
 #endif
 #if defined(_WIN32) && !defined(_XBOX)
    {
-      HANDLE h  = INVALID_HANDLE_VALUE;
-      bool link = false;
+      int status = -1;
 #if defined(LEGACY_WIN32_RUNTIME)
       if (win32_needs_local_encoding())
       {
@@ -8114,8 +8468,9 @@ bool retro_vfs_path_is_link_impl(const char *path)
                local_buf, sizeof(local_buf));
          if (path_local)
          {
-            if ((h = FindFirstFileA(path_local, &fd)) != INVALID_HANDLE_VALUE)
-               link = VFS_FIND_DATA_IS_LINK(&fd);
+            HANDLE h = FindFirstFileA(path_local, &fd);
+            status = vfs_win32_path_link_status(h,
+                  h != INVALID_HANDLE_VALUE && VFS_FIND_DATA_IS_LINK(&fd));
             if (path_local != local_buf)
                free(path_local);
          }
@@ -8127,8 +8482,9 @@ bool retro_vfs_path_is_link_impl(const char *path)
          wchar_t *path_wide = utf8_to_utf16_string_buf_or_alloc(path, path_buf, VFS_WIDE_STACK);
          if (path_wide)
          {
-            if ((h = FindFirstFileW(path_wide, &fd)) != INVALID_HANDLE_VALUE)
-               link = VFS_FIND_DATA_IS_LINK(&fd);
+            HANDLE h = FindFirstFileW(path_wide, &fd);
+            status = vfs_win32_path_link_status(h,
+                  h != INVALID_HANDLE_VALUE && VFS_FIND_DATA_IS_LINK(&fd));
             vfs_wide_free(path_wide, path_buf);
          }
       }
@@ -8140,8 +8496,9 @@ bool retro_vfs_path_is_link_impl(const char *path)
                local_buf, sizeof(local_buf));
          if (path_local)
          {
-            if ((h = FindFirstFile(path_local, &fd)) != INVALID_HANDLE_VALUE)
-               link = VFS_FIND_DATA_IS_LINK(&fd);
+            HANDLE h = FindFirstFile(path_local, &fd);
+            status = vfs_win32_path_link_status(h,
+                  h != INVALID_HANDLE_VALUE && VFS_FIND_DATA_IS_LINK(&fd));
             if (path_local != local_buf)
                free(path_local);
          }
@@ -8153,24 +8510,30 @@ bool retro_vfs_path_is_link_impl(const char *path)
          wchar_t *path_wide = utf8_to_utf16_string_buf_or_alloc(path, path_buf, VFS_WIDE_STACK);
          if (path_wide)
          {
-            if ((h = FindFirstFileW(path_wide, &fd)) != INVALID_HANDLE_VALUE)
-               link = VFS_FIND_DATA_IS_LINK(&fd);
+            HANDLE h = FindFirstFileW(path_wide, &fd);
+            status = vfs_win32_path_link_status(h,
+                  h != INVALID_HANDLE_VALUE && VFS_FIND_DATA_IS_LINK(&fd));
             vfs_wide_free(path_wide, path_buf);
          }
       }
 #endif
-      if (h != INVALID_HANDLE_VALUE)
-         FindClose(h);
-      return link;
+      return status;
    }
 #elif defined(VFS_HAVE_POSIX_METADATA)
    {
       struct stat st;
-      return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+      if (lstat(path, &st) == 0)
+         return S_ISLNK(st.st_mode) ? 1 : 0;
+      return errno == ENOENT ? 0 : -1;
    }
 #else
-   return false;
+   return 0;
 #endif
+}
+
+bool retro_vfs_path_is_link_impl(const char *path)
+{
+   return retro_vfs_path_link_status_impl(path) == 1;
 }
 
 /* The join-and-stat fallback: one full-path stat per entry, which is

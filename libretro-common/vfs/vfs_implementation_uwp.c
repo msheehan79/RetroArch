@@ -116,6 +116,7 @@ struct libretro_vfs_implementation_dir
     bool smb_is_dir;
 #endif
     bool next;
+    bool read_error;
     bool name_valid;   /* name_utf8 is the current entry's name */
 };
 
@@ -433,19 +434,37 @@ int retro_vfs_file_flush_impl(libretro_vfs_implementation_file* stream)
     return -1;
 }
 
-int retro_vfs_file_remove_impl(const char *path)
+static DWORD uwp_vfs_file_remove(const char *path)
 {
    wchar_t local[MAX_PATH];
    wchar_t *wide = uwp_wide_path(path, local, true);
-   BOOL ret;
+   DWORD err;
 
    if (!wide)
-      return -1;
+      return ERROR_INVALID_NAME;
 
    /* Try Win32 first, this should work in AppData */
-   ret = DeleteFileFromAppW(wide);
+   err = DeleteFileFromAppW(wide) ? ERROR_SUCCESS : GetLastError();
    UWP_WIDE_PATH_FREE(wide, local);
-   return ret ? 0 : -1;
+   return err;
+}
+
+int retro_vfs_file_remove_impl(const char *path)
+{
+   return uwp_vfs_file_remove(path) == ERROR_SUCCESS ? 0 : -1;
+}
+
+bool retro_vfs_file_remove_if_exists_impl(const char *path)
+{
+#ifdef HAVE_SMBCLIENT
+   if (path && !strncmp(path, "smb://", 6))
+      return false;
+#endif
+   {
+      DWORD err = uwp_vfs_file_remove(path);
+      return err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND
+                                  || err == ERROR_PATH_NOT_FOUND;
+   }
 }
 
 libretro_vfs_implementation_file* retro_vfs_file_open_impl(
@@ -760,12 +779,14 @@ int retro_vfs_restrict_permissions_impl(const char* path)
 /* MoveFileFromAppW cannot replace an existing file, so a destination in
  * the way is moved aside, the source moved into place, and the moved-aside
  * copy deleted only then - or put back if the source could not be moved.
- * A leftover aside from an interrupted run is removed only when it is in
- * the way, and never if it is the source being restored. */
+ * The aside is "<new>.old".  A file already there may be the only copy
+ * left by an interrupted run, or the user's own, so it is never deleted:
+ * the first free of "<new>.old2" ... "<new>.old99" is taken instead. */
 static bool uwp_move_file_replacing(const wchar_t *old_path,
       const wchar_t *new_path)
 {
     WIN32_FILE_ATTRIBUTE_DATA target_info;
+    WIN32_FILE_ATTRIBUTE_DATA aside_info;
     wchar_t *aside = NULL;
 
     /* Names differing only in case are one file here: moving it aside
@@ -778,27 +799,37 @@ static bool uwp_move_file_replacing(const wchar_t *old_path,
           && !(target_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
     {
         size_t new_len = wcslen(new_path);
+        unsigned n     = 1;
 
-        /* The name, ".old", a "2" where that is the source, and the end */
-        if (!(aside = (wchar_t*)malloc((new_len + 6) * sizeof(wchar_t))))
+        /* The name, ".old", two digits and the end */
+        if (!(aside = (wchar_t*)malloc((new_len + 7) * sizeof(wchar_t))))
             return false;
 
         memcpy(aside, new_path, new_len * sizeof(wchar_t));
         memcpy(aside + new_len, L".old", 5 * sizeof(wchar_t));
 
-        if (_wcsicmp(aside, old_path) == 0)
+        /* Both return nonzero on success. */
+        if (!MoveFileFromAppW(new_path, aside))
         {
-            aside[new_len + 4] = L'2';
-            aside[new_len + 5] = L'\0';
-        }
-
-        /* All three return nonzero on success. */
-        if (     !MoveFileFromAppW(new_path, aside)
-              && (     !DeleteFileFromAppW(aside)
-                    || !MoveFileFromAppW(new_path, aside)))
-        {
-            free(aside);
-            return false;
+            /* A free name is looked for only when "<new>.old" is taken */
+            while (GetFileAttributesExFromAppW(aside,
+                     GetFileExInfoStandard, &aside_info))
+            {
+                wchar_t *digit = aside + new_len + 4;
+                if (++n > 99)
+                    break;
+                if (n > 9)
+                    *digit++ = (wchar_t)(L'0' + n / 10);
+                *digit++     = (wchar_t)(L'0' + n % 10);
+                *digit       = L'\0';
+            }
+            if (     n == 1
+                  || n > 99
+                  || !MoveFileFromAppW(new_path, aside))
+            {
+                free(aside);
+                return false;
+            }
         }
     }
 
@@ -881,6 +912,11 @@ static int uwp_move_dir(const wchar_t *old_path, const wchar_t *new_path)
 
     RemoveDirectoryFromAppW(old_path);
     return 0;
+}
+
+bool retro_vfs_rename_leaves_aside_impl(void)
+{
+    return true;
 }
 
 int retro_vfs_file_rename_impl(const char* old_path, const char* new_path)
@@ -1151,6 +1187,19 @@ int retro_vfs_stat_64_impl(const char *path, int64_t *size)
 
    UWP_WIDE_PATH_FREE(wide, local);
    return ret;
+}
+
+bool retro_vfs_quiet_impl(const char *path, int waits)
+{
+   (void)path;
+   (void)waits;
+   return false;
+}
+
+/* The stat above has no network schemes */
+int retro_vfs_presence_impl(const char *path)
+{
+   return (retro_vfs_stat_64_impl(path, NULL) & RETRO_VFS_STAT_IS_VALID) ? 1 : 0;
 }
 
 /* VFS API v5 ------------------------------------------------------- */
@@ -1461,6 +1510,7 @@ libretro_vfs_implementation_dir* retro_vfs_opendir_impl(
     rdir->orig_path  = strdup(name);
     rdir->directory  = INVALID_HANDLE_VALUE;
     rdir->next       = false;
+    rdir->read_error = false;
     rdir->name_valid = false;
 #ifdef HAVE_SMBCLIENT
     rdir->smb_handle = NULL;
@@ -1532,7 +1582,10 @@ bool retro_vfs_readdir_impl(libretro_vfs_implementation_dir* rdir)
     {
         struct smbc_dirent *de = retro_vfs_readdir_smb(rdir->smb_handle);
         if (!de)
+        {
+            rdir->read_error = rdir->smb_handle->error;
             return false;
+        }
 
         rdir->smb_is_dir = (de->type == RETRO_SMB_DIRENT_DIR);
        return true;
@@ -1547,10 +1600,20 @@ bool retro_vfs_readdir_impl(libretro_vfs_implementation_dir* rdir)
     rdir->name_valid = false;
 
     if (rdir->next)
-        return (FindNextFileW(rdir->directory, &rdir->entry) != 0);
+    {
+        BOOL found = FindNextFileW(rdir->directory, &rdir->entry);
+        if (!found && GetLastError() != ERROR_NO_MORE_FILES)
+            rdir->read_error = true;
+        return (found != 0);
+    }
 
     rdir->next = true;
     return (rdir->directory != INVALID_HANDLE_VALUE);
+}
+
+bool retro_vfs_dirent_error_impl(libretro_vfs_implementation_dir* rdir)
+{
+    return rdir && rdir->read_error;
 }
 
 const char* retro_vfs_dirent_get_name_impl(libretro_vfs_implementation_dir* rdir)
@@ -1594,24 +1657,35 @@ bool retro_vfs_dirent_is_link_impl(libretro_vfs_implementation_dir *rdir)
    return UWP_FIND_DATA_IS_LINK(&rdir->entry);
 }
 
-bool retro_vfs_path_is_link_impl(const char *path)
+int retro_vfs_path_link_status_impl(const char *path)
 {
    WIN32_FIND_DATAW fd;
    HANDLE h;
    wchar_t local[MAX_PATH];
    wchar_t *wide = uwp_wide_path(path, local, true);
-   bool link     = false;
+   int status;
    if (!wide)
-      return false;
+      return -1;
    h = FindFirstFileExFromAppW(wide, FindExInfoBasic, &fd,
          FindExSearchNameMatch, NULL, 0);
-   UWP_WIDE_PATH_FREE(wide, local);
-   if (h != INVALID_HANDLE_VALUE)
+   if (h == INVALID_HANDLE_VALUE)
    {
-      link = UWP_FIND_DATA_IS_LINK(&fd);
+      DWORD err = GetLastError();
+      status = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+         ? 0 : -1;
+   }
+   else
+   {
+      status = UWP_FIND_DATA_IS_LINK(&fd) ? 1 : 0;
       FindClose(h);
    }
-   return link;
+   UWP_WIDE_PATH_FREE(wide, local);
+   return status;
+}
+
+bool retro_vfs_path_is_link_impl(const char *path)
+{
+   return retro_vfs_path_link_status_impl(path) == 1;
 }
 
 int retro_vfs_dirent_stat_impl(libretro_vfs_implementation_dir* rdir,

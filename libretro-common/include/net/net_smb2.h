@@ -128,6 +128,9 @@ void rsmb_set_cancel(struct rsmb_ctx *c, bool (*cancelled)(void *),
  **/
 int rsmb_connect(struct rsmb_ctx *c, const char *server, const char *share);
 void rsmb_disconnect(struct rsmb_ctx *c);
+/* Closes the connection without the calls that end the session, which
+ * a server that has stopped answering would let run out. */
+void rsmb_hang_up(struct rsmb_ctx *c);
 
 struct rsmb_file *rsmb_open(struct rsmb_ctx *c, const char *path, int flags);
 int64_t rsmb_read(struct rsmb_ctx *c, struct rsmb_file *f, void *buf, size_t len);
@@ -200,6 +203,8 @@ void rsmb_close_later(struct rsmb_ctx *c, struct rsmb_file *f);
 #define RSMB_PUT_MAX (64 * 1024)
 uint8_t *rsmb_put_begin(struct rsmb_ctx *c, const char *path, size_t len);
 int rsmb_put_end(struct rsmb_ctx *c, struct rsmb_stat *st);
+/* All that was written is on the server's disk: 0, or -1. */
+int rsmb_flush(struct rsmb_ctx *c, struct rsmb_file *f);
 /* Sets the end of file. */
 int rsmb_ftruncate(struct rsmb_ctx *c, struct rsmb_file *f, uint64_t size);
 /* Per-request I/O limits negotiated with the server. */
@@ -211,6 +216,8 @@ int rsmb_stat(struct rsmb_ctx *c, const char *path, struct rsmb_stat *st);
  * -EEXIST when the new name is taken, and -1 for any other failure. */
 int rsmb_unlink(struct rsmb_ctx *c, const char *path);
 int rsmb_mkdir(struct rsmb_ctx *c, const char *path);
+/* An empty directory */
+int rsmb_rmdir(struct rsmb_ctx *c, const char *path);
 /* A new directory that is there until this is closed, or the connection
  * goes: the server removes it then, unless it is what went. @st, when
  * wanted, has its date. NULL with @error as above. */
@@ -262,6 +269,10 @@ enum rsmb_phase rsmb_get_phase(const struct rsmb_ctx *c);
  * 2 AES-GMAC (3.1.1, when the server chose it). */
 unsigned rsmb_get_sign_alg(const struct rsmb_ctx *c);
 int rsmb_get_fd(const struct rsmb_ctx *c);
+/* The connection was given up after a call had no answer in time. */
+int rsmb_timed_out(const struct rsmb_ctx *c);
+/* Valid UTF-8 whose UTF-16LE form fits in a request's path field. */
+bool rsmb_path_fits(const char *path);
 
 RETRO_END_DECLS
 

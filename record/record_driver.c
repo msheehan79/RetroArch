@@ -130,6 +130,10 @@ void recording_gpu_poll(void)
       if (loop->quit_pending || loop->content_closing)
          command_event(CMD_EVENT_RECORD_DEINIT, NULL);
    }
+   else if (recording_state.data && recording_state.driver
+         && recording_state.driver->ended
+         && recording_state.driver->ended(recording_state.data))
+      command_event(CMD_EVENT_RECORD_DEINIT, NULL);
    record_nvenc_poll();
    record_metal_poll();
    record_mediacodec_poll();
@@ -421,7 +425,12 @@ bool recording_deinit(void)
    video_driver_gpu_record_deinit();
 
    if (!success)
-      RARCH_ERR("[Recording] Failed to finalize recording.\n");
+   {
+      const char *_msg = msg_hash_to_str(MSG_RECORDING_STOPPED_BY_ERROR);
+      RARCH_ERR("[Recording] %s\n", _msg);
+      runloop_msg_queue_push(_msg, strlen(_msg), 1, 240, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+   }
 
    /* Push recording to video history playlist */
 #ifdef HAVE_FFMPEG
@@ -575,6 +584,9 @@ bool recording_init(void)
             msg_hash_to_str(MSG_HW_RENDERED_MUST_USE_POSTSHADED_RECORDING));
       video_gpu_record = true;
    }
+   /* PQ samples, which 8 bits and SDR have no use for: as shown */
+   else if (video_driver_pix_fmt == RETRO_PIXEL_FORMAT_HDR10_2101010)
+      video_gpu_record = true;
 
    RARCH_LOG("[Recording] %s: FPS: %.2f, Sample rate: %.2f Hz.\n",
          msg_hash_to_str(MSG_CUSTOM_TIMING_GIVEN),
@@ -694,8 +706,9 @@ bool recording_init(void)
       params.channels = recording_st->channels = 2;
       recording_st->layout = AUDIO_LAYOUT_STEREO;
    }
-   /* XRGB2101010 source frames are down-converted to XRGB8888 before the
-    * recording path sees them (see video_driver_frame), so they record as
+   /* XRGB2101010 source frames are down-converted to XRGB8888 for the
+    * recorder, by video_driver_frame() where the driver needs that as
+    * well and by recording_dump_frame() where not, so they record as
     * ARGB8888 just like a native XRGB8888 core. */
    params.pix_fmt                   =
       (   video_driver_pix_fmt == RETRO_PIXEL_FORMAT_XRGB8888

@@ -59,8 +59,12 @@ bool image_texture_load(struct texture_image *img, const char *path)
 { (void)img; (void)path; return false; }
 void image_yuv_coefficients(unsigned flags, float c[6]) { (void)flags; memset(c, 0, 6 * sizeof(float)); }
 
-void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info)
-{ (void)menu_is_alive; (void)video_info; }
+bool menu_driver_frame_before_texture(bool menu_is_alive, video_frame_info_t *video_info)
+{
+   (void)menu_is_alive; (void)video_info;
+   return false;
+}
+void menu_driver_frame_stats(video_frame_info_t *info) { (void)info; }
 
 void rglgen_resolve_symbols(rglgen_proc_address_t proc) { (void)proc; }
 
@@ -174,14 +178,18 @@ void gl_glsl_in_place_begin(void *shader_data, bool flipped,
       unsigned tex_dims)
 { (void)shader_data; (void)flipped; (void)view_pos; (void)view_dims; (void)frame_h; (void)tex_dims; }
 void gl_glsl_in_place_end(void *shader_data) { (void)shader_data; }
-void *gl_glsl_init_lent(const struct video_shader *lent)
-{ (void)lent; return NULL; }
-void *gl_glsl_init_lent_begin(const struct video_shader *lent)
-{ (void)lent; return NULL; }
-int gl_glsl_init_lent_step(void *data)
-{ (void)data; return -1; }
-void gl_glsl_init_lent_cancel(void *data)
-{ (void)data; }
+void *gl_glsl_load_begin(const char *path, const struct video_shader *lent,
+      struct video_shader *parsed)
+{ (void)path; (void)lent; (void)parsed; return NULL; }
+unsigned gl_glsl_load_steps(const void *data)
+{ (void)data; return 0; }
+bool gl_glsl_load_step(void *data, unsigned step, void *files)
+{ (void)files; (void)data; (void)step; return false; }
+unsigned gl_glsl_first_draws(const void *data)
+{ (void)data; return 0; }
+void gl_glsl_first_draw(void *data, unsigned draw,
+      const gl_glsl_targets_t *targets)
+{ (void)data; (void)draw; (void)targets; }
 void gl_glsl_set_media_aspect(void *data, float aspect)
 { (void)data; (void)aspect; }
 void gl_glsl_set_viewer_hdr(bool enabled) { (void)enabled; }
@@ -189,3 +197,9 @@ void gl_glsl_set_viewer_hdr(bool enabled) { (void)enabled; }
 struct gl_planar_sample;
 bool gl_glsl_set_media_planar(void *data, const struct gl_planar_sample *sample)
 { (void)data; (void)sample; return false; }
+bool gl_glsl_media_planar_pays(void *data, unsigned source_dims, unsigned dims)
+{ (void)data; (void)source_dims; (void)dims; return false; }
+
+/* presets loaded beside the frames: no tasks here */
+bool task_queue_is_threaded(void) { return false; }
+uintptr_t sthread_get_current_thread_id(void) { return 1; }

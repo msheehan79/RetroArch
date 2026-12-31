@@ -557,6 +557,13 @@ enum menu_button_style
    MENU_BUTTONS_LAST
 };
 
+enum pix16_layout
+{
+   PIX16_LAYOUT_AUTO = 0,
+   PIX16_LAYOUT_STANDARD,
+   PIX16_LAYOUT_WIDE
+};
+
 enum pix16_transition
 {
    PIX16_TRANSITION_SWIRL = 0,
@@ -748,6 +755,10 @@ enum menu_input_binds_ctl_state
 /* A confirm box with named buttons offers at most this many */
 #define MENU_DIALOG_BUTTONS_MAX 3
 
+/* Handled by menu_dialog_confirm() without queuing a runloop command. */
+#define MENU_CONFIRM_PORT_RESET (~1u)
+#define MENU_CONFIRM_QR_PROFILE (~0u)
+
 struct menu_dialog
 {
    const char           *confirm_text; /* borrowed until the dialog closes */
@@ -755,6 +766,7 @@ struct menu_dialog
    enum menu_dialog_type current_type;
    unsigned              confirm_msg;
    unsigned              confirm_cmd;
+   unsigned              reset_port;
    unsigned              pending_cmd;
    /* Named buttons, left to right (enum msg_hash_enums); the first
     * one cancels */

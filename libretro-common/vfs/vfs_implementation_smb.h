@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <vfs/vfs.h>
+#include "vfs_cancel.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,7 @@ typedef struct {
    struct smbc_dirent ent;   /* the entry readdir returns; per handle, so
                               * listings on different threads never share it */
    bool entry_valid;
+   bool error;               /* the listing stopped on a read error */
 } smb_dir_handle;
 
 /* Hands the client new settings: they are copied, strings included,
@@ -71,11 +73,7 @@ unsigned smb_settings_generation(void);
 #ifdef HAVE_RETROSMB
 /* Borrow a caller-owned scope until restored. Contexts copy the pair,
  * so userdata must outlive the handles opened within the scope. */
-typedef struct smb_cancel
-{
-   bool (*cancelled)(void *);
-   void *userdata;
-} smb_cancel_t;
+typedef vfs_cancel_t smb_cancel_t;
 
 smb_cancel_t *smb_cancel_scope(smb_cancel_t *scope);
 #endif
@@ -110,6 +108,10 @@ enum smb_url_result
  * I/O. */
 enum smb_url_result smb_url_check(const char *url, char *detail, size_t len);
 
+/* False when the path of an smb:// @url cannot be asked for: it is too
+ * long, or is not UTF-8. No I/O. */
+bool smb_url_path_fits(const char *url);
+
 /* File operations */
 bool    retro_vfs_file_open_smb(libretro_vfs_implementation_file *stream,
         const char *path, unsigned mode, unsigned hints);
@@ -123,6 +125,13 @@ int64_t retro_vfs_file_seek_smb(libretro_vfs_implementation_file *stream,
         int64_t offset, int whence);
 int64_t retro_vfs_file_tell_smb(libretro_vfs_implementation_file *stream);
 int     retro_vfs_file_close_smb(libretro_vfs_implementation_file *stream);
+int     retro_vfs_file_remove_smb(const char *path);
+/* Replaces @new_path. -1, with nothing changed, unless both URLs name
+ * the same server and share. */
+int     retro_vfs_file_rename_smb(const char *old_path, const char *new_path);
+/* As retro_vfs_mkdir_impl(), and the removal of an empty directory */
+int     retro_vfs_mkdir_smb(const char *path);
+int     retro_vfs_rmdir_smb(const char *path);
 
 /* Nonblocking discovery. Time is supplied in monotonic microseconds.
  * Poll returns true when complete; host strings are borrowed until free. */
@@ -142,7 +151,12 @@ int retro_vfs_dirent_stat_smb(smb_dir_handle *dh, int64_t *size, int64_t *mtime)
 int                 retro_vfs_closedir_smb(smb_dir_handle* dh);
 
 /* Stat */
-int retro_vfs_stat_smb(const char *path, int64_t *size);
+int retro_vfs_stat_smb(const char *path, int64_t *size, int64_t *mtime);
+/* As retro_vfs_quiet_impl(), of the configured server. */
+bool retro_vfs_quiet_smb(int waits);
+
+/* As retro_vfs_presence_impl(). */
+int retro_vfs_presence_smb(const char *path);
 
 /* Errors */
 int retro_vfs_file_error_smb(libretro_vfs_implementation_file *stream);

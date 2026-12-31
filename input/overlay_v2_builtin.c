@@ -8,6 +8,8 @@
 #include <string.h>
 #include <compat/msvc.h>
 #include <string/stdstring.h>
+#include <file/file_path.h>
+#include <retro_miscellaneous.h>
 #include "../core_info.h"
 #include "overlay_v2_builtin.h"
 
@@ -280,6 +282,69 @@ static const struct pad_control pad_gp32[] = {
    { "r", "button_r/33465aff/ffffffff/4", 209, -302, 130, 61 }
 };
 
+/* Named_Overlays bindings from libretro/common-overlays. Keep the
+ * Jaguar keypad visible alongside the three action buttons. */
+static const struct pad_control pad_jaguar[] = {
+   { "y", "button_c", 395, 96, 72, 72 },
+   { "b", "button_b", 250, 33, 72, 72 },
+   { "a", "button_a", 100, -12, 72, 72 },
+   { "retrok_num1", "label_1", 380, -524, 62, 46 },
+   { "retrok_num2", "label_2", 240, -524, 62, 46 },
+   { "retrok_num3", "label_3", 100, -524, 62, 46 },
+   { "retrok_num4", "label_4", 380, -418, 62, 46 },
+   { "retrok_num5", "label_5", 240, -418, 62, 46 },
+   { "retrok_num6", "label_6", 100, -418, 62, 46 },
+   { "retrok_num7", "label_7", 380, -312, 62, 46 },
+   { "retrok_num8", "label_8", 240, -312, 62, 46 },
+   { "retrok_num9", "label_9", 100, -312, 62, 46 },
+   { "retrok_minus", "label_SUB", 380, -206, 62, 46 },
+   { "retrok_num0", "label_0", 240, -206, 62, 46 },
+   { "retrok_equals", "label_EQ", 100, -206, 62, 46 }
+};
+
+static const struct pad_control pad_loopy[] = {
+   { "b", "button_a", 502, 110, 72, 72 },
+   { "a", "button_b", 378, 10, 72, 72 },
+   { "y", "button_c", 232, -46, 72, 72 },
+   { "x", "button_d", 80, -46, 72, 72 }
+};
+
+static const struct pad_control pad_hartung[] = {
+   { "b", "button_a", 312, 52, 94, 94 },
+   { "a", "button_b", 118, -24, 94, 94 }
+};
+
+static const struct pad_control pad_cave[] = {
+   { "b", "button_z", 320, 52, 94, 94 },
+   { "a", "button_x", 120, -24, 94, 94 },
+   { "x", "label_W", -150, -438, 85, 60 },
+   { "y", "label_Y", -150, -296, 85, 60 },
+   { "l", "label_A", 150, -438, 85, 60 },
+   { "r", "label_S", 150, -296, 85, 60 }
+};
+
+/* Keep the keyboard and fast-forward keys clear of both stick clicks. */
+static const struct pad_control pad_computer[] = {
+   { "select", "button_select", -110, 0, 50, 36 },
+   { "start", "button_start", 110, 0, 50, 36 },
+   { "menu_toggle", "menu_hamburger", 0, 0, 39, 39 },
+   { "osk_toggle", "label_KB", 0, -146, 70, 50 },
+   { "hold_fast_forward", "label_FF", 0, -266, 70, 50 }
+};
+
+static const struct pad_control pad_wii[] = {
+   { "a", "button_a", 212, -40, 100, 100 },
+   { "b", "button_b", -209, -260, 82, 82 },
+   { "x", "button_1", 302, 142, 64, 64 },
+   { "y", "button_2", 140, 142, 64, 64 },
+   { "r2", "label_SHAKE", 210, -348, 116, 52 },
+   { "r3", "label_HOME", 210, -220, 100, 48 },
+   { "l", "button_l", -315, -414, 72, 52 },
+   { "l2", "button_l2", -118, -414, 72, 52 },
+   { "l3", "button_l3", -353, 266, 54, 46 },
+   { "r", "button_r", 363, 278, 54, 46 }
+};
+
 #define PAD_DUAL_EXTRAS \
    { "l", "button_l1", -280, -300, 75, 58 }, \
    { "r", "button_r1", 280, -300, 75, 58 }, \
@@ -539,7 +604,15 @@ const struct overlay_builtin_pad overlay_builtin_pads[] = {
    BUILTIN_PAD_N("leverless-arcade-color", "Leverless Arcade - Color", "Leverless-Arcade-Color",
          pad_center, pad_leverless, 12, 0),
    BUILTIN_PAD("control-panel", "Control Panel", "Control-Panel",
-         pad_center, pad_panel, 0)
+         pad_center, pad_panel, 0),
+   BUILTIN_PAD("computer", "Computer / Keyboard", "Computer", pad_computer, pad_dual, 2),
+   BUILTIN_PAD("jaguar", "Atari Jaguar", "Atari-Jaguar", pad_center, pad_jaguar, 0),
+   BUILTIN_PAD("loopy", "Casio Loopy", "Casio-Loopy", pad_center, pad_loopy, 0),
+   BUILTIN_PAD("cave-story", "Cave Story", "Cave-Story", pad_center, pad_cave, 0),
+   BUILTIN_PAD("game-master", "Hartung Game Master", "Game-Master", pad_center, pad_hartung, 0),
+   BUILTIN_PAD("sg1000", "SG-1000", "SG-1000", pad_menu, pad_sms, 1),
+   BUILTIN_PAD("vircon32", "Vircon32", "Vircon32", pad_start, pad_snes, 0),
+   BUILTIN_PAD("wii", "Wii", "Wii", pad_center, pad_wii, 2)
 };
 #undef BUILTIN_PAD
 #undef BUILTIN_PAD_N
@@ -608,6 +681,32 @@ static const struct pad_system pad_systems[] = {
    { "SNK - Neo Geo CD", "builtin:neogeo", "" },
    { "NEC - PC-FX", "builtin:pcfx", "" },
    { "The 3DO Company - 3DO", "builtin:3do", "" },
+   { "Atari - 8-bit", "builtin:computer", "" },
+   { "Commodore - 64", "builtin:computer", "" },
+   { "Commodore - Amiga", "builtin:computer", "" },
+   { "Commodore - PET", "builtin:computer", "" },
+   { "Commodore - Plus-4", "builtin:computer", "" },
+   { "Commodore - VIC-20", "builtin:computer", "" },
+   { "DOS", "builtin:computer", "" },
+   { "Enterprise - 128", "builtin:computer", "" },
+   { "Infocom - Z-Machine", "builtin:computer", "" },
+   { "Microsoft - MSX", "builtin:computer", "" },
+   { "Microsoft - MSX2", "builtin:computer", "" },
+   { "NEC - PC-8001", "builtin:computer", "" },
+   { "NEC - PC-98", "builtin:computer", "" },
+   { "Atari - Jaguar", "builtin:jaguar", "jag" },
+   { "Casio - Loopy", "builtin:loopy", "" },
+   { "Cave Story", "builtin:cave-story", "" },
+   { "Hartung - Game Master", "builtin:game-master", "" },
+   { "Sega - SG-1000", "builtin:sg1000", "sg" },
+   { "Vircon32", "builtin:vircon32", "v32" },
+   { "Nintendo - Wii", "builtin:wii", "wbfs" },
+   { "Nintendo - Wii (Digital)", "builtin:wii", "wbfs" },
+   { "Sony - PlayStation 2", "builtin:playstation", "" },
+   { "Sony - PlayStation 3", "builtin:playstation", "" },
+   { "Sony - PlayStation 3 (PSN)", "builtin:playstation", "" },
+   { "Nintendo - Wii U", "builtin:dual-analog", "" },
+   { "retropad", "builtin:neo-retropad", "" },
    { "GamePark - GP32", "builtin:gp32", "gxb|fxe" }
 };
 
@@ -668,6 +767,200 @@ const char *overlay_builtin_preferred(const char *preset, const char *playlist_d
    return common && !ambiguous ? common : preset;
 }
 
+const char *overlay_builtin_resolve(const char *path, bool osk)
+{
+   const char *legacy = osk ? "keyboards/US-101/US-101.cfg"
+         : "gamepads/neo-retropad/neo-retropad.cfg";
+   size_t len = strlen(path), n = strlen(legacy);
+   char expanded[PATH_MAX_LENGTH];
+   const char *member;
+   size_t i;
+   if (len < n || (len > n && !strchr("/\\#", path[len - n - 1])))
+      return path;
+   for (i = 0; i < n; i++)
+   {
+      char c = path[len - n + i];
+      if ((c == '\\' ? '/' : c) != legacy[i])
+         return path;
+   }
+
+   /* For an archive member, test the container, not the virtual path. */
+   fill_pathname_expand_special(expanded, path, sizeof(expanded));
+   if ((member = path_get_archive_delim(expanded)))
+      expanded[member - expanded] = '\0';
+   if (path_is_valid(expanded))
+      return path;
+   return osk ? OVERLAY_V2_OSK_PATH : OVERLAY_V2_BUILTIN_PATH;
+}
+
+/* The keyboard is separate from the gamepad picker. Both pages use
+ * twelve equal columns with a wide space bar and a fixed hide key. */
+static config_file_t *overlay_builtin_keyboard(void)
+{
+   static const struct
+   {
+      const char *bind;
+      const char *legend;
+      unsigned span;
+   } rows[10][12] = {
+      {
+         {"retrok_escape", "ESC", 1},
+         {"retrok_num1", "1", 1},
+         {"retrok_num2", "2", 1},
+         {"retrok_num3", "3", 1},
+         {"retrok_num4", "4", 1},
+         {"retrok_num5", "5", 1},
+         {"retrok_num6", "6", 1},
+         {"retrok_num7", "7", 1},
+         {"retrok_num8", "8", 1},
+         {"retrok_num9", "9", 1},
+         {"retrok_num0", "0", 1},
+         {"retrok_backspace", "BS", 1}
+      }, {
+         {"retrok_tab", "TAB", 1},
+         {"retrok_q", "Q", 1},
+         {"retrok_w", "W", 1},
+         {"retrok_e", "E", 1},
+         {"retrok_r", "R", 1},
+         {"retrok_t", "T", 1},
+         {"retrok_y", "Y", 1},
+         {"retrok_u", "U", 1},
+         {"retrok_i", "I", 1},
+         {"retrok_o", "O", 1},
+         {"retrok_p", "P", 1},
+         {"retrok_del", "DEL", 1}
+      }, {
+         {"retrok_capslock", "CAP", 1},
+         {"retrok_a", "A", 1},
+         {"retrok_s", "S", 1},
+         {"retrok_d", "D", 1},
+         {"retrok_f", "F", 1},
+         {"retrok_g", "G", 1},
+         {"retrok_h", "H", 1},
+         {"retrok_j", "J", 1},
+         {"retrok_k", "K", 1},
+         {"retrok_l", "L", 1},
+         {"retrok_quote", "QUO", 1},
+         {"retrok_enter", "RET", 1}
+      }, {
+         {"retrok_shift", "SH", 1},
+         {"retrok_z", "Z", 1},
+         {"retrok_x", "X", 1},
+         {"retrok_c", "C", 1},
+         {"retrok_v", "V", 1},
+         {"retrok_b", "B", 1},
+         {"retrok_n", "N", 1},
+         {"retrok_m", "M", 1},
+         {"retrok_comma", "COM", 1},
+         {"retrok_period", "DOT", 1},
+         {"retrok_up", "UP", 1},
+         {"retrok_slash", "SL", 1}
+      }, {
+         {"overlay_next", "FN", 1},
+         {"retrok_ctrl", "CTRL", 1},
+         {"retrok_alt", "ALT", 1},
+         {"retrok_space", "SPACE", 4},
+         {"retrok_left", "LEFT", 1},
+         {"retrok_down", "DOWN", 1},
+         {"retrok_right", "RIGHT", 1},
+         {"osk_toggle", "HIDE", 2}
+      }, {
+         {"retrok_f1", "F1", 1},
+         {"retrok_f2", "F2", 1},
+         {"retrok_f3", "F3", 1},
+         {"retrok_f4", "F4", 1},
+         {"retrok_f5", "F5", 1},
+         {"retrok_f6", "F6", 1},
+         {"retrok_f7", "F7", 1},
+         {"retrok_f8", "F8", 1},
+         {"retrok_f9", "F9", 1},
+         {"retrok_f10", "F10", 1},
+         {"retrok_f11", "F11", 1},
+         {"retrok_f12", "F12", 1}
+      }, {
+         {"retrok_backquote", "TIL", 1},
+         {"retrok_minus", "SUB", 1},
+         {"retrok_equals", "EQ", 1},
+         {"retrok_leftbracket", "LB", 1},
+         {"retrok_rightbracket", "RB", 1},
+         {"retrok_backslash", "BSL", 1},
+         {"retrok_semicolon", "SEM", 1},
+         {"retrok_insert", "INS", 1},
+         {"retrok_home", "HOME", 1},
+         {"retrok_pageup", "PGU", 1},
+         {"retrok_end", "END", 1},
+         {"retrok_pagedown", "PGD", 1}
+      }, {
+         {"retrok_print_screen", "PRT", 1},
+         {"retrok_scroll_lock", "SCR", 1},
+         {"retrok_pause", "PAUSE", 1},
+         {"retrok_numlock", "NUM", 1},
+         {"retrok_divide", "DIV", 1},
+         {"retrok_multiply", "MUL", 1},
+         {"retrok_subtract", "SUB", 1},
+         {"retrok_keypad7", "7", 1},
+         {"retrok_keypad8", "8", 1},
+         {"retrok_keypad9", "9", 1},
+         {"retrok_add", "ADD", 1},
+         {"retrok_kp_enter", "RET", 1}
+      }, {
+         {"retrok_rshift", "RSH", 1},
+         {"retrok_rctrl", "RCT", 1},
+         {"retrok_ralt", "ALT", 1},
+         {"retrok_keypad0", "0", 1},
+         {"retrok_keypad1", "1", 1},
+         {"retrok_keypad2", "2", 1},
+         {"retrok_keypad3", "3", 1},
+         {"retrok_keypad4", "4", 1},
+         {"retrok_keypad5", "5", 1},
+         {"retrok_keypad6", "6", 1},
+         {"retrok_kp_period", "DOT", 1},
+         {"retrok_backspace", "BS", 1}
+      }, {
+         {"overlay_next", "ABC", 1},
+         {"retrok_ctrl", "CTRL", 1},
+         {"retrok_alt", "ALT", 1},
+         {"retrok_space", "SPACE", 4},
+         {"retrok_left", "LEFT", 1},
+         {"retrok_down", "DOWN", 1},
+         {"retrok_right", "RIGHT", 1},
+         {"osk_toggle", "HIDE", 2}
+      }
+   };
+   unsigned page;
+   config_file_t *conf = config_file_new_alloc();
+   if (!conf)
+      return NULL;
+   config_set_uint(conf, "overlay_format_version", 2);
+   config_set_uint(conf, "overlays", 2);
+   for (page = 0; page < 2; page++)
+   {
+      unsigned row, count = 0;
+      char key[64], value[128];
+      config_set_string(conf, page ? "overlay1_normalized" : "overlay0_normalized", "true");
+      config_set_string(conf, page ? "overlay1_full_screen" : "overlay0_full_screen", "true");
+      for (row = 0; row < 5; row++)
+      {
+         unsigned i, col = 0, r = page * 5 + row;
+         for (i = 0; i < 12 && rows[r][i].bind; i++, count++)
+         {
+            unsigned span = rows[r][i].span;
+            snprintf(key, sizeof(key), "overlay%u_desc%u", page, count);
+            snprintf(value, sizeof(value), "%s,%.8f,%.8f,rect,%.8f,0.049",
+                  rows[r][i].bind, (col + span * 0.5) / 12, 0.55 + row * 0.1,
+                  (span - 0.02) / 24);
+            config_set_string(conf, key, value);
+            snprintf(key, sizeof(key), "overlay%u_desc%u_overlay", page, count);
+            snprintf(value, sizeof(value), "@shape/label_%s", rows[r][i].legend);
+            config_set_string(conf, key, value);
+            col += span;
+         }
+      }
+      config_set_uint(conf, page ? "overlay1_descs" : "overlay0_descs", count);
+   }
+   return conf;
+}
+
 config_file_t *overlay_builtin_load(const char *path)
 {
    const struct overlay_builtin_pad *pad = overlay_builtin_find(path);
@@ -684,6 +977,8 @@ config_file_t *overlay_builtin_load(const char *path)
    unsigned common, stick_start;
    unsigned page, count;
    config_file_t *conf;
+   if (path && !strcmp(path, OVERLAY_V2_OSK_PATH))
+      return overlay_builtin_keyboard();
    if (!pad)
       return NULL;
    if (pad == overlay_builtin_pads)

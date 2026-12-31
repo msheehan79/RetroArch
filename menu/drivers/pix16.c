@@ -364,7 +364,7 @@ enum pix16_hit_kind
    PIX16_HIT_NONE, PIX16_HIT_ENTRY, PIX16_HIT_GEAR, PIX16_HIT_POWER, PIX16_HIT_ADD,
    PIX16_HIT_ORDER, PIX16_HIT_PAGE, PIX16_HIT_TAB, PIX16_HIT_BACK, PIX16_HIT_ARCADE,
    PIX16_HIT_MANAGE, PIX16_HIT_ORDER_ROW, PIX16_HIT_WIZARD,
-   PIX16_HIT_GAME, PIX16_HIT_QUIT, PIX16_HIT_PAUSE, PIX16_HIT_SCREEN,
+   PIX16_HIT_GAME, PIX16_HIT_QUIT, PIX16_HIT_PAUSE,
    PIX16_HIT_ACTION, PIX16_HIT_OSK, PIX16_HIT_SCROLL
 };
 typedef struct pix16_hit
@@ -389,6 +389,7 @@ enum pix16_flags
 struct pix16_art
 {
    bool custom;
+   bool generated_logo;
    struct pix16_art *next;    /* the cache key follows this struct */
    uint16_t *px;              /* converted pixels followed by the mask */
    uint8_t *mask;             /* 0 transparent, 1 opaque, 2 opaque with glint */
@@ -442,11 +443,16 @@ enum { PIX16_BROWSE_DIR = 0, PIX16_BROWSE_GAME, PIX16_BROWSE_DAT };
 #define PIX16_PICK_ROWS 9
 #define PIX16_WIZ_ROWS ((size_t)((PIX16_FB_HEIGHT - 52 - 70) / 14))
 
+struct pix16_icon_name
+{
+   const char *stem;
+};
+
 struct pix16_icon_list
 {
    char *stems;
    struct retro_array_size stems_size;
-   char **sorted;
+   struct pix16_icon_name *sorted;
    size_t count;
 };
 
@@ -550,6 +556,7 @@ typedef struct
    unsigned palette;          /* PIX16_PALETTE_* */
    unsigned transition;       /* PIX16_TRANSITION_* */
    unsigned background;       /* PIX16_BACKGROUND_* */
+   menu_grid_palette_t grid_palette;
    uint16_t bg_ramp[8];       /* bg_dark .. bg_light .. near white */
    struct pix16_art *arts[PIX16_ART_BUCKETS];
    uint32_t *art_scratch; /* shared by procedural misses in one render */
@@ -700,10 +707,7 @@ typedef struct
    bool popc_active;
    bool boot_enabled;         /* the Boot Screen setting */
    bool start_enabled;        /* the Start Screen setting */
-   bool screen_asked;         /* the 4:3 / widescreen question was answered */
-   bool screen_prompt;        /* the question is on screen now */
-   unsigned screen_sel;       /* 0 = 4:3, 1 = widescreen */
-   bool wide_cfg;             /* the Widescreen Layout setting */
+   bool wide_cfg;             /* resolved layout before game viewport fitting */
    bool reduced_motion;       /* the Reduced Motion setting */
    bool boot_active;
    bool boot_counted;
@@ -935,6 +939,7 @@ enum pix16_qm_row
    PIX16_QM_QUIT,
    PIX16_QM_SAVE,
    PIX16_QM_LOAD,
+   PIX16_QM_SHADERS,          /* last: left out when there are none */
    PIX16_QM_ROWS
 };
 
@@ -1179,6 +1184,9 @@ static void pix16_prepare_colors(pix16_t *pix)
 
    for (i = 0; i < PIX16_C_LAST; i++)
       pix->colors[i] = pix->conv(pal[i]);
+   pix->grid_palette.background = pal[PIX16_C_BG_A];
+   pix->grid_palette.text       = pal[PIX16_C_TEXT];
+   pix->grid_palette.accent     = pal[PIX16_C_J_GOLD];
    for (i = 0; i < PIX16_TAB_COUNT; i++)
    {
       pix->tab_color[i] = pix->conv(pix16_tabs[i].color);
@@ -1358,13 +1366,34 @@ static uint32_t pix16_utf8_next(const char **sp)
    return cp;
 }
 
+#ifdef HAVE_LANGEXTRA
+#include "pix16_thai.h"
+
+static bool pix16_thai_mark(uint32_t cp)
+{
+   return cp == 0xE31 || (cp >= 0xE34 && cp <= 0xE3A)
+         || (cp >= 0xE47 && cp <= 0xE4E);
+}
+#endif
+
 /* Text is measured in 4-pixel units: two for a letter, three for
  * CJK, kana and Hangul (their 10-pixel glyphs plus a gap) */
 #define PIX16_UNIT_W 4
+/* With the extra ranges GCC duplicates the width tests in many text
+ * loops at -O3. Keep one copy, as in the RGUI rendering helpers. */
+#if defined(HAVE_LANGEXTRA) && !defined(__OPTIMIZE_SIZE__) && defined(__GNUC__)
+#if __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 3)
+__attribute__((noinline))
+#endif
+#endif
 static int pix16_cp_units(uint32_t cp)
 {
    if (cp < 0x80)
       return 2;   /* nearly every character drawn */
+#ifdef HAVE_LANGEXTRA
+   if (pix16_thai_mark(cp))
+      return 0;
+#endif
    if (     (cp >= 0x200B && cp <= 0x200F)
          || cp == 0x2060 || cp == 0xFEFF)
       return 0;   /* zero-width spaces and marks */
@@ -1753,6 +1782,41 @@ static uint32_t pix16_cp_upper(uint32_t cp)
    return up;
 }
 
+#ifdef HAVE_LANGEXTRA
+/* In a normal cell the body occupies rows 1..6. Leave a blank row
+ * before marks, and use a second tier for a tone above a vowel. */
+static const char *pix16_thai_cluster(pix16_t *pix, int x, int y,
+      uint32_t cp, const char *s, uint16_t color, int scale)
+{
+   const uint8_t *base = pix16_thai_rows[cp - 0xE01];
+   bool upper = false;
+
+   pix16_glyph_rows(pix, x, y, -1, base, 10, 1, color, scale);
+   if (cp > 0xE2E)
+      return s;
+   while (*s)
+   {
+      const char *p = s;
+      uint32_t mark = pix16_utf8_next(&p);
+      int top;
+      if (!pix16_thai_mark(mark))
+         break;
+      if (mark >= 0xE38 && mark <= 0xE3A)
+         top = cp >= 0xE0D && cp <= 0xE10 ? 2 : 0;
+      else
+      {
+         top = upper ? -4 : -2;
+         upper = true;
+      }
+      /* Leave room for a tall right stem. */
+      pix16_glyph_rows(pix, x, y, top, pix16_thai_rows[mark - 0xE01],
+            10, top < 0 && base[1] ? 0 : 1, color, scale);
+      s = p;
+   }
+   return s;
+}
+#endif
+
 /* Draws what fits in max_chars columns of PIX16_GLYPH_W (0 =
  * unlimited); a character that would go past them is left off.
  * Returns the width drawn, unscaled. */
@@ -1770,6 +1834,22 @@ static int pix16_text(pix16_t *pix, int x, int y, const char *s,
       if (max_chars && n + (size_t)units > max_u)
          break;
       s = next;
+#ifdef HAVE_LANGEXTRA
+      if (cp >= 0xE01 && cp <= 0xE5B && (cp < 0xE3B || cp >= 0xE3F))
+      {
+         if (!units)
+            continue; /* orphan mark at the start of a clipped string */
+         /* Shadow the whole cluster first so a tone's shadow cannot
+          * paint over the upper vowel. */
+         if (pix->text_shadow)
+            pix16_thai_cluster(pix, x + scale, y + scale, cp, s,
+                  pix->colors[PIX16_C_J_SHADOW], scale);
+         s = pix16_thai_cluster(pix, x, y, cp, s, color, scale);
+         x += PIX16_GLYPH_W * scale;
+         n += 2;
+         continue;
+      }
+#endif
       /* a capital is as wide as its letter: widths need no change */
       if (pix->text_upper && cp >= 'a')
          cp = pix16_cp_upper(cp);
@@ -2623,14 +2703,8 @@ static void pix16_load_settings(pix16_t *pix)
    /* Do not move the targets under the finger on the first tap. */
    bool touch = (menu->input_state.pointer.flags & MENU_INP_PTR_FLG_PRESSED)
          ? pix->touch_guide : menu_button_touch_only(menu);
-   pix->wide_cfg = settings && settings->bools.menu_pix16_widescreen;
    pix->reduced_motion = settings && settings->bools.menu_pix16_reduced_motion;
    pix->start_enabled = settings && settings->bools.menu_pix16_start_screen;
-#ifdef RARCH_MOBILE
-   pix->screen_asked = true; /* the display chooses the layout */
-#else
-   pix->screen_asked  = settings && settings->bools.menu_pix16_screen_asked;
-#endif
    {
       unsigned pal = settings ? settings->uints.menu_pix16_palette
             : PIX16_PALETTE_SIXTEEN;
@@ -2686,6 +2760,18 @@ static menu_rows_t *pix16_selection_buf(void)
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_list_t *menu_list     = menu_st->entries.list;
    return menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+}
+
+/* The running game's Quick Menu itself. menu_is_running_quick_menu() is
+ * also true in its Save States submenu, which pix16 shows like any
+ * other submenu so that B goes back up to the Quick Menu. */
+static bool pix16_in_quick_menu(void)
+{
+   const char *label = NULL;
+   if (!menu_is_running_quick_menu())
+      return false;
+   menu_entries_get_last_stack(NULL, &label, NULL, NULL, NULL);
+   return !label || !string_is_equal(label, MENU_ENUM_LABEL_SAVESTATE_LIST_STR);
 }
 
 static size_t pix16_stack_depth(void)
@@ -3230,7 +3316,7 @@ static size_t pix16_setting_indicator(pix16_t *pix, int left, int right,
    }
    if (menu_setting_is_response(entry))
    {
-      const float *samples = menu_setting_response_samples();
+      const float *samples = menu_setting_response_samples(entry->enum_idx);
       unsigned previous = 0;
       int marker = menu_response_track(entry, x - 35 - pix->view_x,
             y + 3 - pix->view_y, 30, 5, 3);
@@ -3264,7 +3350,7 @@ static size_t pix16_setting_indicator(pix16_t *pix, int left, int right,
       {
          menu_input_meter_track(entry, x - 36 - pix->view_x, y + 3 - pix->view_y,
                32, 5, travel.marker, 2);
-         if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD)
+         if (menu_setting_is_player_threshold(entry->enum_idx))
          {
             menu_axis_threshold_draw(pix, 0, x - 36, y + 3, 32, travel.marker,
                   2, 1, color, pix16_diagram_rect);
@@ -3275,7 +3361,7 @@ static size_t pix16_setting_indicator(pix16_t *pix, int left, int right,
                   x - 36, y + 3, 1, color, pix16_diagram_rect);
          for (i = 0; i < 32; i += 4)
             pix16_fill(pix, x - 36 + (int)i, y + 3, 2, 1, color);
-         if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY)
+         if (menu_analog_label(entry->enum_idx) == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY)
          {
             menu_sensitivity_draw(&travel, pix, 0, x - 36, y + 3, 32, 2, 1,
                   color, pix16_diagram_rect);
@@ -3504,7 +3590,7 @@ static size_t pix16_draw_row_value(pix16_t *pix, const char *value,
       cols = MAX(cols, 2);
    else if (selected && menu_setting_is_overlay_position(pix->entry.enum_idx))
       cols = MAX(cols, 6);
-   else if (selected && (pix->entry.enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
+   else if (selected && (menu_analog_label(pix->entry.enum_idx) == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
          || pix->entry.enum_idx == MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN))
       cols = MAX(cols, 4);
    else if (selected && pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_TICKER_SPEED)
@@ -3911,6 +3997,19 @@ static size_t pix16_wrap_line(const char *s, size_t cols)
       n     = (size_t)(p - s);
       /* CJK has no spaces: any wide glyph ends a breakable run, as
        * does a zero-width space */
+#ifdef HAVE_LANGEXTRA
+      if (cp >= 0xE01 && cp <= 0xE5B)
+      {
+         /* Keep a leading vowel with its consonant and the following
+          * signs with their base, even in text without spaces. */
+         uint32_t next = pix16_utf8_next(&p);
+         if ((cp < 0xE40 || cp > 0xE44) && !pix16_thai_mark(next)
+               && next != 0xE30 && next != 0xE32 && next != 0xE33
+               && next != 0xE45 && next != 0xE46)
+            cut = n;
+      }
+      else
+#endif
       if (units != 2)
          cut = n;
    }
@@ -4114,6 +4213,7 @@ static struct pix16_art *pix16_art_alloc(const char *name, size_t len,
    if (!art)
       return NULL;
    memcpy(art + 1, name, len + 1);
+   art->generated_logo = false;
    art->w = width;
    art->h = height;
    art->px = pixels ? (uint16_t*)((uint8_t*)art + base) : NULL;
@@ -4265,6 +4365,79 @@ static struct pix16_art *pix16_dot_build(pix16_t *pix, size_t index,
    return art;
 }
 
+/* Pixel lettering and the main-menu emblem. Each row describes the
+ * left half of the symmetric emblem or one five-column letter. */
+static unsigned pix16_logo_ink(int x, int y)
+{
+   static const uint16_t emblem[] = {
+      0x020, 0x010, 0x27f, 0x2e7, 0x2e7,
+      0x3ff, 0x0ff, 0x030, 0x060
+   };
+   static const uint8_t letters[][7] = {
+      {30,17,17,30,20,18,17}, /* R */
+      {31,16,16,30,16,16,31}, /* E */
+      {31, 4, 4, 4, 4, 4, 4}, /* T */
+      {14,17,17,17,17,17,14}, /* O */
+      {14,17,17,31,17,17,17}, /* A */
+      {15,16,16,16,16,16,15}, /* C */
+      {17,17,17,31,17,17,17}  /* H */
+   };
+   static const uint8_t title[] = {0,1,2,0,3,4,0,5,6};
+   int dx = x < 112 ? 111 - x : x - 112;
+   if (y >= 6 && y < 51)
+   {
+      int row = (y - 6) / 5;
+      if (dx < 50 && (emblem[row] & (1 << (dx / 5))))
+         return y < 20 ? 1 : (y < 34 ? 2 : 3);
+      /* Three stepped wings on either side. */
+      if (y >= 21 && y < 41 && (y - 21) % 8 < 4
+            && dx >= 58 && dx < 102 - (y - 21) / 8 * 12)
+         return 4 + (y - 21) / 8;
+   }
+   if (y >= 62 && y < 90 && x >= 6 && x < 218)
+   {
+      int col = (x - 6) / 4;
+      int row = (y - 62) / 4;
+      if (letters[title[col / 6]][row] & (16 >> (col % 6)))
+         return row == 0 ? 1 : (row < 3 ? 4 : (row < 5 ? 5 : 6));
+   }
+   return 0;
+}
+
+static struct pix16_art *pix16_boot_logo(pix16_t *pix, const char *name, size_t len)
+{
+   static const uint32_t colors[] = {
+      0, 0xfffff8ce, 0xff81fff7, 0xff27c6f5,
+      0xffffea77, 0xffffbd38, 0xffff852b, 0xff932d45, 0xff10132f
+   };
+   uint16_t palette[ARRAY_SIZE(colors)];
+   struct pix16_art *art = pix16_sprite_alloc(pix, name, len, 224, 100);
+   unsigned i;
+   int x, y;
+   if (!art)
+      return NULL;
+   art->generated_logo = true;
+   for (i = 1; i < ARRAY_SIZE(colors); i++)
+      palette[i] = pix->conv(colors[i]);
+   for (y = 0; y < 100; y++)
+      for (x = 0; x < 224; x++)
+      {
+         unsigned ink = pix16_logo_ink(x, y);
+         if (!ink && pix16_logo_ink(x, y - 3))
+            ink = 7;
+         if (!ink && (pix16_logo_ink(x - 2, y) || pix16_logo_ink(x + 2, y)
+                  || pix16_logo_ink(x, y + 2) || pix16_logo_ink(x, y - 5)))
+            ink = 8;
+         if (ink)
+         {
+            i = y * art->w + x;
+            art->px[i] = palette[ink];
+            art->mask[i] = ink < 7 ? 2 : 1;
+         }
+      }
+   return art;
+}
+
 /* Tiles borrow entries until video reset. Inserting another icon must
  * never move them. A cached entry without pixels records a miss. */
 static const struct pix16_art *pix16_art_load(pix16_t *pix,
@@ -4381,6 +4554,18 @@ static const struct pix16_art *pix16_art_load(pix16_t *pix,
    if (!ok)
       return NULL;
 cache:
+   /* Explicit picks prefer the installed PNG, but a saved name must
+    * still resolve when the pack is absent or the file is unusable. */
+   if (!art && custom)
+   {
+      i = pix16_dot_find(playlist_base, (size_t)-1);
+      if (i < ARRAY_SIZE(pix16_dot_programs) && pix16_dot_programs[i].count)
+         if (!(art = pix16_dot_build(pix, i, playlist_base, n)))
+            return NULL;
+   }
+   if (!art && !custom && string_is_equal(playlist_base, "@boot_logo"))
+      art = pix16_boot_logo(pix, playlist_base, n);
+
    /* Keep native Dot-Art and explicit overrides. The grouped Arcade tile
     * tries FBNeo next when Arcade.png is absent. */
    if (!art && !custom && playlist_base[0] != '@'
@@ -4418,6 +4603,9 @@ static const struct pix16_art *pix16_art_get(pix16_t *pix, const char *base)
    return pix16_art_load(pix, string_is_empty(icon) ? base : icon, !string_is_empty(icon));
 }
 
+static void pix16_art_blit(pix16_t *pix, const struct pix16_art *art,
+      int ox, int oy, unsigned dw, unsigned dh);
+
 /* Centre the cropped sprite in its box using nearest-neighbour sampling. */
 static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
       int bx, int by, int bw, int bh)
@@ -4427,8 +4615,7 @@ static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
     * set, whatever shape the console is; a very wide one is pulled back
     * in so it never spills out of the box */
    int zoom   = ((bh * 3 / 4) * 100) / (int)art->h;
-   int x, y, ox, oy, left, right, top, bottom;
-   unsigned step, remainder, first, phase;
+   int ox, oy;
 
    if (zoom < 1)
       zoom = 1;
@@ -4445,6 +4632,14 @@ static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
    ox = bx + (bw - (int)dw) / 2;
    oy = by + (bh - (int)dh) / 2;
 
+   pix16_art_blit(pix, art, ox, oy, dw, dh);
+}
+
+static void pix16_art_blit(pix16_t *pix, const struct pix16_art *art,
+      int ox, int oy, unsigned dw, unsigned dh)
+{
+   int x, y, left, right, top, bottom;
+   unsigned step, remainder, first, phase;
    left   = ox < pix->clip_x0 ? pix->clip_x0 - ox : 0;
    right  = ox + (int)dw > pix->clip_x1 ? pix->clip_x1 - ox : (int)dw;
    top    = oy < pix->clip_y0 ? pix->clip_y0 - oy : 0;
@@ -4937,25 +5132,35 @@ static bool pix16_icon_append(struct pix16_icon_list *list, const char *name)
 
 static int pix16_icon_compare(const void *a, const void *b)
 {
-   return dir_list_compare_paths(*(char *const*)a, *(char *const*)b, false);
+   return dir_list_compare_paths(((const struct pix16_icon_name*)a)->stem,
+         ((const struct pix16_icon_name*)b)->stem, false);
 }
 
-/* Index only after the last append, when the stem buffer can no longer move. */
+/* Index only after the last append, when the stem buffer can no longer move.
+ * Borrow the built-in names. An installed match replaces its slot so that
+ * the saved stem preserves the filesystem's spelling. */
 static bool pix16_icon_index(struct pix16_icon_list *list)
 {
-   size_t i;
-   char *stem = list->stems;
-   if (!list->count)
-      return true;
-   if (list->count > SIZE_MAX / sizeof(*list->sorted) ||
-         !(list->sorted = (char**)malloc(list->count * sizeof(*list->sorted))))
+   size_t i, files = list->count;
+   size_t count = ARRAY_SIZE(pix16_dot_programs);
+   const char *stem = list->stems;
+   if (files > SIZE_MAX / sizeof(*list->sorted) - count ||
+         !(list->sorted = (struct pix16_icon_name*)malloc(
+            (files + count) * sizeof(*list->sorted))))
       return false;
-   for (i = 0; i < list->count; i++)
+   for (i = 0; i < count; i++)
+      list->sorted[i].stem = pix16_dot_programs[i].name;
+   for (i = 0; i < files; i++)
    {
-      list->sorted[i] = stem;
+      size_t id = pix16_dot_find(stem, (size_t)-1);
+      if (id < ARRAY_SIZE(pix16_dot_programs))
+         list->sorted[id].stem = stem;
+      else
+         list->sorted[count++].stem = stem;
       stem += strlen(stem) + 1;
    }
-   qsort(list->sorted, list->count, sizeof(*list->sorted), pix16_icon_compare);
+   list->count = count;
+   qsort(list->sorted, count, sizeof(*list->sorted), pix16_icon_compare);
    return true;
 }
 
@@ -4973,29 +5178,31 @@ static struct pix16_icon_list *pix16_icon_scan(void)
 {
    settings_t *settings = config_get_ptr();
    struct pix16_icon_list *list;
-   struct RDIR *entry;
+   struct RDIR *entry = NULL;
    char dir[PATH_MAX_LENGTH];
 
-   if (!settings || string_is_empty(settings->paths.directory_assets))
+   if (!(list = (struct pix16_icon_list*)calloc(1, sizeof(*list))))
       return NULL;
-   fill_pathname_join_special(dir, settings->paths.directory_assets,
-         "xmb" PATH_DEFAULT_SLASH() "dot-art" PATH_DEFAULT_SLASH() "png",
-         sizeof(dir));
-   entry = retro_opendir_include_hidden(dir, false);
-   if (!entry)
-      return NULL;
-   list = (struct pix16_icon_list*)calloc(1, sizeof(*list));
-   while (list && retro_readdir(entry))
+   if (settings && !string_is_empty(settings->paths.directory_assets))
+   {
+      fill_pathname_join_special(dir, settings->paths.directory_assets,
+            "xmb" PATH_DEFAULT_SLASH() "dot-art" PATH_DEFAULT_SLASH() "png",
+            sizeof(dir));
+      entry = retro_opendir_include_hidden(dir, false);
+   }
+   while (entry && retro_readdir(entry))
    {
       const char *name = retro_dirent_get_name(entry);
       if (name && !retro_dirent_is_dir(entry, NULL) && !pix16_icon_append(list, name))
       {
+         retro_closedir(entry);
          pix16_icon_free(list);
-         list = NULL;
+         return NULL;
       }
    }
-   retro_closedir(entry);
-   if (list && !pix16_icon_index(list))
+   if (entry)
+      retro_closedir(entry);
+   if (!pix16_icon_index(list))
    {
       pix16_icon_free(list);
       return NULL;
@@ -5028,7 +5235,7 @@ static size_t pix16_merge_slot(const pix16_t *pix, size_t row)
 static const char *pix16_mg_pick_text(pix16_t *pix, size_t row)
 {
    if (pix->mg_icons)
-      return row < pix->mg_icons->count ? pix->mg_icons->sorted[row] : "";
+      return row < pix->mg_icons->count ? pix->mg_icons->sorted[row].stem : "";
    if (pix->mg_icon)
       return row == 0 ? pix16_msg(MSG_PIX16_MORE) : pix16_systems[row - 1].short_name;
    return pix->order_slots[pix16_merge_slot(pix, row)].label;
@@ -5814,7 +6021,7 @@ static bool pix16_is_grid_view(void)
 {
    return    pix16_stack_depth() == 1
           && pix16_root_tab() == PIX16_TAB_LISTS
-          && !menu_is_running_quick_menu();
+          && !pix16_in_quick_menu();
 }
 
 #define PIX16_GRID_SLOTS    12   /* systems per page, whatever the layout */
@@ -6874,7 +7081,6 @@ static void pix16_mg_pick_apply(pix16_t *pix, size_t row)
    if (pix->mg_icon && !pix->mg_icons && row == 0)
    {
       struct pix16_icon_list *icons = pix16_icon_scan();
-      /* Keep MORE selectable so a download can be retried in place. */
       if (!icons || !icons->count)
       {
          pix16_notify(pix16_msg(icons ? MSG_PIX16_NO_ITEMS : MSG_MISSING_ASSETS));
@@ -7823,7 +8029,7 @@ static void pix16_fav_add_entry(void)
    size_t k;
    if (     !list || list->size < 1
          || list->list[0].type != FILE_TYPE_PLAYLIST_ENTRY
-         || menu_is_running_quick_menu()
+         || pix16_in_quick_menu()
          || !g_defaults.content_favorites)
       return;
    for (k = 0; k < list->size; k++)
@@ -7888,7 +8094,7 @@ static void pix16_fav_toggle(pix16_t *pix)
       ne.crc32     = e->crc32;
       playlist_push(fav, &ne);
    }
-   playlist_write_file(fav);
+   menu_playlist_write(fav);
    pix16_sfx(PIX16_SFX_OK);
    /* rebuild the list so the toggle shows its new text */
    menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -8165,7 +8371,7 @@ static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
       PIX16_G('A', pix16_msg(MSG_PIX16_GUIDE_OK));
       PIX16_G('B', pix16_msg(MSG_PIX16_GUIDE_BACK));
    }
-   else if (menu_is_running_quick_menu() && !pix->qm_full)
+   else if (pix16_in_quick_menu() && !pix->qm_full)
    {
       PIX16_G('A', pix16_msg(MSG_PIX16_GUIDE_OK));
       PIX16_G('B', pix16_msg(MSG_PIX16_GUIDE_RESUME));
@@ -8180,7 +8386,7 @@ static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
       if (pix->grid_pages > 1 && !PIX16_BAR_FOCUS(pix))
          PIX16_G('L', pix16_msg(MSG_PIX16_GUIDE_PAGE));
    }
-   else if (menu_is_running_quick_menu())
+   else if (pix16_in_quick_menu())
    {
       PIX16_G('A', pix16_msg(MSG_PIX16_GUIDE_OK));
       PIX16_G('B', pix16_msg(MSG_PIX16_GUIDE_BACK));
@@ -9209,51 +9415,63 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
 
 /* ------------------------------------------------------------------
  * In-game pause window: RESUME GAME / QUIT GAME / SAVE STATE / LOAD STATE
+ * / SHADERS
  * ------------------------------------------------------------------ */
 
-static int pix16_find_last_state(const struct playlist_entry *e);
+static int pix16_find_last_state(const char *content, const char *core_path);
 
 static bool pix16_pause_active(const pix16_t *pix)
 {
-   return pix && !pix->qm_full && menu_is_running_quick_menu();
+   return pix && !pix->qm_full && pix16_in_quick_menu();
 }
 
 /* Newest save state of the running game */
 static void pix16_pause_refresh_slot(pix16_t *pix)
 {
-   struct playlist_entry pe;
-   const char *content = path_get(RARCH_PATH_CONTENT);
-   memset(&pe, 0, sizeof(pe));
-   pe.path      = (char*)content;
-   pe.core_path = (char*)path_get(RARCH_PATH_CORE);
-   pix->qm_slot = string_is_empty(content)
-         ? PIX16_SLOT_NONE : pix16_find_last_state(&pe);
+   pix->qm_slot = pix16_find_last_state(path_get(RARCH_PATH_CONTENT),
+         path_get(RARCH_PATH_CORE));
    pix->qm_slot_valid = true;
+}
+
+/* The Quick Menu's own Shaders entry, under the pause window. Not there
+ * when the video driver has no shaders or the entry is hidden. */
+static bool pix16_pause_find_shaders(size_t *idx)
+{
+   menu_rows_t *list = pix16_selection_buf();
+   size_t i;
+   for (i = 0; list && i < list->size; i++)
+      if (     list->list[i].label
+            && string_is_equal(list->list[i].label, MENU_ENUM_LABEL_SHADER_OPTIONS_STR))
+      {
+         *idx = i;
+         return true;
+      }
+   return false;
 }
 
 static bool pix16_pause_row_enabled(const pix16_t *pix, unsigned row)
 {
+   size_t idx;
+   if (row == PIX16_QM_SHADERS)
+      return pix16_pause_find_shaders(&idx);
    if (row == PIX16_QM_LOAD)
       return pix->qm_slot != PIX16_SLOT_NONE;
    return true;
 }
 
 /* Name of the running game: its playlist label when it was started from
- * a playlist (History's newest entry), else the file name */
-static void pix16_pause_title(char *out, size_t len)
+ * a playlist (History's newest entry), else the file name.
+ * Borrow History and message strings for this draw. Only the file name needs writable storage. */
+static const char *pix16_pause_title(char *out, size_t len)
 {
    const char *content = path_get(RARCH_PATH_CONTENT);
-   out[0] = '\0';
    if (g_defaults.content_history && playlist_size(g_defaults.content_history) > 0)
    {
       const struct playlist_entry *e = NULL;
       playlist_get_index(g_defaults.content_history, 0, &e);
       if (     e && !string_is_empty(e->label) && !string_is_empty(content)
             && string_is_equal(e->path, content))
-      {
-         strlcpy(out, e->label, len);
-         return;
-      }
+         return e->label;
    }
    if (!string_is_empty(content))
    {
@@ -9262,18 +9480,34 @@ static void pix16_pause_title(char *out, size_t len)
       if ((hash = strchr(out, '#')))
          *hash = '\0';
       path_remove_extension(out);
+      if (*out)
+         return out;
    }
-   if (!*out)
-      strlcpy(out, pix16_msg(MSG_PIX16_PAUSED), len);
+   return pix16_msg(MSG_PIX16_PAUSED);
 }
 
-/* In a game, CRT SwitchRes leaves the screen in the game's mode (e.g.
- * 2560x224 or 256x224). A 320x240 menu scaled into it drops lines or
- * columns and the text looks squished, so only the part of the
- * framebuffer the mode can show 1:1 is sent: 224 lines lose the empty
- * border rows; narrow modes keep the centre (for the pause window). */
-/* Desktop: 480x270 when set up for 16:9 and the picture really is wide; 320x240
- * otherwise (a 4:3 game's pause menu on a widescreen TV, or 4:3 set) */
+#ifndef RARCH_MOBILE
+#define PIX16_WIDE_ASPECT 1.55f
+
+static bool pix16_layout_wide(unsigned layout, unsigned dims)
+{
+   video_driver_state_t *video = video_state_get_ptr();
+   unsigned w = VIDEO_SCALE_W(dims);
+   unsigned h = VIDEO_SCALE_H(dims);
+   float aspect;
+
+   if (layout == PIX16_LAYOUT_STANDARD || layout == PIX16_LAYOUT_WIDE)
+      return layout == PIX16_LAYOUT_WIDE;
+   aspect = (float)w / h;
+   /* Only the video thread may call into a threaded context. */
+   if (!video_driver_thread_wrapper_active()
+         && video->current_video_context.translate_aspect)
+      aspect = video->current_video_context.translate_aspect(
+            video->context_data, w, h);
+   return aspect >= PIX16_WIDE_ASPECT;
+}
+#endif
+
 static void pix16_apply_size(pix16_t *pix, unsigned dims)
 {
    int w, h;
@@ -9296,8 +9530,15 @@ static void pix16_apply_size(pix16_t *pix, unsigned dims)
    }
 #else
    struct video_viewport vp;
-   bool wide = pix->wide_cfg;
-   (void)dims;
+   settings_t *settings = config_get_ptr();
+   bool wide;
+
+   /* Keep the last layout while the output surface is unavailable. */
+   if (!VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims))
+      return;
+   wide = pix16_layout_wide(settings ? settings->uints.menu_pix16_layout
+         : PIX16_LAYOUT_AUTO, dims);
+   pix->wide_cfg = wide;
 
    /* no game: the menu fills the screen (see pix16_set_texture), so
     * only a game's own picture can make it 4:3 */
@@ -9307,7 +9548,7 @@ static void pix16_apply_size(pix16_t *pix, unsigned dims)
       if (video_driver_get_viewport_info(&vp)
             && VIDEO_SCALE_W(vp.dims) && VIDEO_SCALE_H(vp.dims)
             && (float)VIDEO_SCALE_W(vp.dims)
-               / (float)VIDEO_SCALE_H(vp.dims) < 1.55f)
+               / (float)VIDEO_SCALE_H(vp.dims) < PIX16_WIDE_ASPECT)
          wide = false;
    }
    w = wide ? 480 : 320;
@@ -9341,6 +9582,11 @@ static void pix16_apply_size(pix16_t *pix, unsigned dims)
    memset(pix->fb, 0, sizeof(uint16_t) * PIX16_FB_PIXELS);
 }
 
+/* In a game, CRT SwitchRes leaves the screen in the game's mode (e.g.
+ * 2560x224 or 256x224). A 320x240 menu scaled into it drops lines or
+ * columns and the text looks squished, so only the part of the
+ * framebuffer the mode can show 1:1 is sent: 224 lines lose the empty
+ * border rows; narrow modes keep the centre (for the pause window). */
 static void pix16_update_view(pix16_t *pix, bool pause)
 {
    int vw = PIX16_FB_WIDTH, vh = PIX16_FB_HEIGHT;
@@ -9383,13 +9629,19 @@ static void pix16_draw_pause(pix16_t *pix, bool jrpg)
 {
    static const enum msg_hash_enums labels[PIX16_QM_ROWS] = {
       MSG_PIX16_RESUME_GAME, MSG_PIX16_QUIT_GAME,
-      MSG_PIX16_SAVE_STATE,  MSG_PIX16_LOAD_STATE
+      MSG_PIX16_SAVE_STATE,  MSG_PIX16_LOAD_STATE,
+      MENU_ENUM_LABEL_VALUE_SHADER_OPTIONS
    };
+   bool can_load;
+   const char *text[PIX16_QM_ROWS];
    char title[NAME_MAX_LENGTH];
-   char slot_txt[64], slot_max[64];
-   int slot_w;
+   char slot_buf[64];
+   const char *slot_txt = pix16_msg(MSG_PIX16_AUTO);
+   int slot_w, auto_w;
    int w = PIX16_QM_W;
-   int h = 30 + PIX16_QM_ROWS * PIX16_QM_ROW_H + 6;
+   unsigned rows = pix16_pause_row_enabled(pix, PIX16_QM_SHADERS)
+         ? PIX16_QM_ROWS : PIX16_QM_SHADERS;
+   int h = 30 + (int)rows * PIX16_QM_ROW_H + 6;
    int x = (PIX16_FB_WIDTH  - w) / 2;
    int y = (PIX16_FB_HEIGHT - h) / 2 - 8;
    unsigned k;
@@ -9397,24 +9649,27 @@ static void pix16_draw_pause(pix16_t *pix, bool jrpg)
    pix16_clear_hits(pix);
    if (!pix->qm_slot_valid)
       pix16_pause_refresh_slot(pix);
-   if (!pix16_pause_row_enabled(pix, pix->qm_sel))
+   can_load = pix16_pause_row_enabled(pix, PIX16_QM_LOAD);
+   if (pix->qm_sel >= rows || (pix->qm_sel == PIX16_QM_LOAD && !can_load))
       pix->qm_sel = PIX16_QM_RESUME;
-
-   if (pix->qm_slot == -1)
-      strlcpy(slot_txt, pix16_msg(MSG_PIX16_AUTO), sizeof(slot_txt));
-   else
-      snprintf(slot_txt, sizeof(slot_txt), pix16_msg(MSG_PIX16_SLOT), pix->qm_slot);
 
    /* wide enough for the longest translated row; the slot tag's
     * widest form is reserved so a new save state keeps the width */
-   snprintf(slot_max, sizeof(slot_max), pix16_msg(MSG_PIX16_SLOT), 99);
-   slot_w = pix16_text_w(slot_max);
-   if (pix16_text_w(pix16_msg(MSG_PIX16_AUTO)) > slot_w)
-      slot_w = pix16_text_w(pix16_msg(MSG_PIX16_AUTO));
-   for (k = 0; k < PIX16_QM_ROWS; k++)
+   snprintf(slot_buf, sizeof(slot_buf), pix16_msg(MSG_PIX16_SLOT), 99);
+   slot_w = pix16_text_w(slot_buf);
+   auto_w = pix16_text_w(slot_txt);
+   if (auto_w > slot_w)
+      slot_w = auto_w;
+   if (can_load && pix->qm_slot != -1)
    {
-      int rw = 42 + (int)pix16_strlen_glyphs(pix16_msg(labels[k]))
-            * PIX16_GLYPH_W;
+      snprintf(slot_buf, sizeof(slot_buf), pix16_msg(MSG_PIX16_SLOT), pix->qm_slot);
+      slot_txt = slot_buf;
+   }
+   for (k = 0; k < rows; k++)
+   {
+      int rw;
+      text[k] = pix16_msg(labels[k]);
+      rw = 42 + (int)pix16_strlen_glyphs(text[k]) * PIX16_GLYPH_W;
       if (k == PIX16_QM_LOAD)
          rw += slot_w + 2 * PIX16_GLYPH_W;
       if (rw > w)
@@ -9436,23 +9691,25 @@ static void pix16_draw_pause(pix16_t *pix, bool jrpg)
       pix16_fill(pix, x, y, w, 2, pix->colors[PIX16_C_RED]);
    }
 
-   pix16_pause_title(title, sizeof(title));
    pix->text_shadow = jrpg;
-   pix16_text_ticker(pix, x + 12, y + 10, title,
+   pix16_text_ticker(pix, x + 12, y + 10,
+         pix16_pause_title(title, sizeof(title)),
          jrpg ? pix->colors[PIX16_C_J_GOLD] : pix->colors[PIX16_C_YELLOW],
          (size_t)((w - 24) / PIX16_GLYPH_W), true);
 
-   for (k = 0; k < PIX16_QM_ROWS; k++)
+   for (k = 0; k < rows; k++)
    {
       int ty      = y + 30 + (int)k * PIX16_QM_ROW_H + 4;
       bool sel    = (k == pix->qm_sel);
-      bool on     = pix16_pause_row_enabled(pix, k);
+      bool on     = k != PIX16_QM_LOAD || can_load;
       uint16_t c  = !on ? (jrpg ? pix->colors[PIX16_C_J_DIM] : pix->colors[PIX16_C_TEXT_DIM])
                   : jrpg ? pix->colors[PIX16_C_J_TEXT]
                   : (sel ? pix->colors[PIX16_C_TEXT] : pix->colors[PIX16_C_TEXT_DIM]);
       if (on) pix16_hit_add(pix, x + 6, ty - 4, w - 12, PIX16_QM_ROW_H, PIX16_HIT_PAUSE, k);
-      pix16_text_fit(pix, x + 30, ty, pix16_msg(labels[k]), c,
+      pix->text_upper = k == PIX16_QM_SHADERS;
+      pix16_text_fit(pix, x + 30, ty, text[k], c,
             (size_t)((w - 42) / PIX16_GLYPH_W));
+      pix->text_upper = false;
       if (k == PIX16_QM_LOAD && on)
          pix16_text(pix, x + w - 12 - pix16_text_w(slot_txt), ty,
                slot_txt, jrpg ? pix->colors[PIX16_C_J_VALUE] : pix->colors[PIX16_C_VALUE],
@@ -9526,6 +9783,17 @@ static void pix16_pause_do(pix16_t *pix, unsigned row)
          command_event(CMD_EVENT_LOAD_STATE, NULL);
          command_event(CMD_EVENT_RESUME, NULL);
          break;
+      case PIX16_QM_SHADERS:
+      {
+         size_t idx;
+         if (!pix16_pause_find_shaders(&idx))
+            return;
+         /* B in there comes back to this window */
+         menu_state_get_ptr()->selection_ptr = idx;
+         pix16_get_entry(pix, idx);
+         generic_menu_entry_action(pix, &pix->entry, idx, MENU_ACTION_OK);
+         break;
+      }
    }
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
@@ -10460,7 +10728,8 @@ static void pix16_draw_logo_screen(pix16_t *pix, int ms)
 
    if (logo)
    {
-      pix16_art_draw(pix, logo, lx, ly, lw, lh);
+      /* The shine samples the mask in native logo coordinates. */
+      pix16_art_blit(pix, logo, lx, ly, lw, lh);
       if (ms >= PIX16_LOGO_DROP_MS)
          pix16_logo_shine(pix, logo, lx, ly, ms - PIX16_LOGO_DROP_MS);
    }
@@ -10481,14 +10750,20 @@ static void pix16_draw_logo_screen(pix16_t *pix, int ms)
          { 208, 18 }, { 40, 100 }, { 26, 200 }, { 175, 92 }, { 128, 190 },
          { 12, 10 }, { 128, 158 }, { 230, 205 }, { 243, 12 }, { 80, 196 }
       };
+      /* Native pixel positions on the built-in emblem and lettering. */
+      static const uint8_t highlights[][2] = {
+         {139,8}, {17,23}, {8,64}, {159,18}, {112,64},
+         {65,33}, {90,42}, {216,86}, {205,23}, {80,64}
+      };
       int since = ms - PIX16_LOGO_DROP_MS;
-      int k     = (since / 700) % (int)(sizeof(spots) / sizeof(spots[0]));
+      int k     = (since / 700) % (logo->generated_logo
+            ? (int)ARRAY_SIZE(highlights) : (int)ARRAY_SIZE(spots));
       int ph    = since % 700;
       if (ph < 320)
       {
          static const int8_t rs[8] = { 1, 2, 3, 3, 2, 2, 1, 1 };
-         int sx = lx + spots[k][0] * lw / 255;
-         int sy = ly + spots[k][1] * lh / 255;
+         int sx = lx + (logo->generated_logo ? highlights[k][0] : spots[k][0] * lw / 255);
+         int sy = ly + (logo->generated_logo ? highlights[k][1] : spots[k][1] * lh / 255);
          pix16_sparkle(pix, sx, sy, rs[ph / 40]);
       }
    }
@@ -10531,105 +10806,6 @@ static void pix16_draw_logo_screen(pix16_t *pix, int ms)
    if (ms < 90)
       pix16_fill(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT,
             pix->conv(ms < 45 ? 0xFFF0F4FF : 0xFF8890C0));
-
-   if (!pix->screen_asked && ms >= PIX16_LOGO_DROP_MS)
-      pix->screen_prompt = true;
-}
-
-/* First run: ask what the screen is, so the layout fits it */
-static void pix16_draw_screen_prompt(pix16_t *pix, bool jrpg)
-{
-   static const enum msg_hash_enums rows[4] = {
-      MSG_PIX16_SCREEN_43,   MSG_PIX16_SCREEN_43_FULL,
-      MSG_PIX16_SCREEN_WIDE, MSG_PIX16_SCREEN_WIDE_FULL
-   };
-   int w    = 200;
-   int row_h = 16;
-   int h    = 30 + 4 * row_h + 6;
-   int x, y, k;
-   size_t cols;
-
-   /* wide enough for the translated title and rows, glove room
-    * either side of a row */
-   if (w < pix16_text_w(pix16_msg(MSG_PIX16_SCREEN)) + 24)
-      w = pix16_text_w(pix16_msg(MSG_PIX16_SCREEN)) + 24;
-   for (k = 0; k < 4; k++)
-      if (w < pix16_text_w(pix16_msg(rows[k])) + 48)
-         w = pix16_text_w(pix16_msg(rows[k])) + 48;
-   if (w > PIX16_FB_WIDTH - 2 * PIX16_SAFE)
-      w = PIX16_FB_WIDTH - 2 * PIX16_SAFE;
-   cols = (size_t)((w - 48) / PIX16_GLYPH_W);
-   x    = (PIX16_FB_WIDTH  - w) / 2;
-   y    = (PIX16_FB_HEIGHT - h) / 2;
-
-   pix16_clear_hits(pix);
-   if (jrpg)
-   {
-      if (!pix16_popup_window(pix, x, y, w, h))
-         return;
-   }
-   else
-   {
-      pix16_panel(pix, x, y, w, h, pix->colors[PIX16_C_PANEL]);
-      pix16_fill(pix, x, y, w, 2, pix->tab_color[PIX16_TAB_SETUP]);
-   }
-   pix->text_shadow = jrpg;
-   pix16_text_fit(pix, x + 12, y + 10, pix16_msg(MSG_PIX16_SCREEN),
-         jrpg ? pix->colors[PIX16_C_J_GOLD] : pix->colors[PIX16_C_YELLOW],
-         (size_t)((w - 24) / PIX16_GLYPH_W));
-
-   for (k = 0; k < 4; k++)
-   {
-      int ty   = y + 30 + k * row_h + 4;
-      bool sel = ((unsigned)k == pix->screen_sel);
-      uint16_t c = jrpg ? pix->colors[PIX16_C_J_TEXT]
-                   : (sel ? pix->colors[PIX16_C_TEXT]
-                          : pix->colors[PIX16_C_TEXT_DIM]);
-      const char *label = pix16_msg(rows[k]);
-      int lx = x + (w - pix16_text_w_max(label, cols)) / 2;
-
-      pix16_hit_add(pix, x + 6, ty - 4, w - 12, row_h, PIX16_HIT_SCREEN, k);
-      pix16_text_fit(pix, lx, ty, label, c, cols);
-      if (sel)
-      {
-         if (jrpg)
-         {
-            pix->text_shadow = false;
-            pix16_glove_at(pix, lx - 18, ty - 1, pix16_glove_context(pix, 12));
-            pix->text_shadow = true;
-         }
-         else
-            pix16_cursor(pix, lx - 14, ty, pix->colors[PIX16_C_TEXT]);
-      }
-   }
-   pix->text_shadow = false;
-}
-
-/* Answer the question: the answer is the layout and the window state,
- * and it is asked once */
-static void pix16_screen_choice(pix16_t *pix)
-{
-   settings_t *settings = config_get_ptr();
-   bool wide            = pix->screen_sel >= 2;
-   bool full            = (pix->screen_sel & 1) != 0;
-
-   if (settings)
-   {
-      settings->bools.menu_pix16_widescreen    = wide;
-      settings->bools.menu_pix16_screen_asked  = true;
-   }
-   pix->wide_cfg      = wide;
-   pix->screen_asked  = true;
-   pix->screen_prompt = false;
-   pix->scr_key_valid = false;
-   pix16_sfx(PIX16_SFX_OK);
-   pix->flags |= PIX16_FLAG_FORCE_REDRAW;
-
-   if (settings && full != settings->bools.video_fullscreen)
-   {
-      settings->bools.video_fullscreen = full;
-      command_event(CMD_EVENT_FULLSCREEN_APPLY, NULL);
-   }
 }
 
 /* Draws the boot screen; false once it is over */
@@ -10679,13 +10855,6 @@ static bool pix16_draw_boot(pix16_t *pix)
 {
    retro_time_t now = menu_driver_get_current_time();
 
-   /* the sequence starts once the first-run question is answered */
-   if (pix->screen_prompt)
-   {
-      pix->boot_t0 = now;
-      pix16_j_background(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT);
-      return true;
-   }
    if (!pix->boot_t0)
       pix->boot_t0 = now;
    if (pix->boot_phase == 0)
@@ -11691,10 +11860,12 @@ static void pix16_wiz_run(pix16_t *pix)
          playlist_set_default_core_name(pl, w->core_name);
       }
       playlist_push(pl, &e);
-      playlist_write_file(pl);
+      if (menu_playlist_write(pl))
+      {
+         snprintf(msg, sizeof(msg), pix16_msg(MSG_PIX16_WIZ_ADDED), label, w->system);
+         pix16_notify(msg);
+      }
       playlist_free(pl);
-      snprintf(msg, sizeof(msg), pix16_msg(MSG_PIX16_WIZ_ADDED), label, w->system);
-      pix16_notify(msg);
    }
 
    if (!pix16_groups_set(w->system, *w->place ? w->place : "HOME"))
@@ -12911,7 +13082,6 @@ static bool pix16_media_open(pix16_t *pix)
    pix->media_active = true;
    pix->media_reopen = false;
    pix->boot_active = false;
-   pix->screen_prompt = false;
    pix->flags &= ~PIX16_FLAG_BOOT_PENDING;
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    return true;
@@ -13364,9 +13534,9 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
 
    if (!pix || !pix->fb)
       return;
-#ifdef RARCH_MOBILE
    /* Reflow before idle-frame rejection and pointer processing. */
    pix16_apply_size(pix, dims);
+#ifdef RARCH_MOBILE
    pix16_update_view(pix, false);
 #endif
    if (!retro_atomic_load_relaxed_int(&pix->media_resources_tried)
@@ -13393,22 +13563,26 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
    {
       pix16_preview_reset(pix);
       if (pix->media_wait_image) return;
-#ifndef RARCH_MOBILE
-      pix16_apply_size(pix, dims);
-#endif
       pix->view_x = pix->view_y = 0;
       pix->view_w = PIX16_FB_WIDTH; pix->view_h = PIX16_FB_HEIGHT;
+#if defined(HAVE_OVERLAY) && defined(HAVE_GFX_WIDGETS)
+      /* The transport normally bypasses the software menu. Keep the
+       * editor on the same framebuffer and coordinates as its input. */
+      if (menu_media_placement_active())
+      {
+         pix16_clip_reset(pix);
+         pix->frame_published = false;
+         pix->launch_fx_in_upload = false;
+         menu_grid_draw(pix, p_disp->framebuf_dims, MENU_GRID_PIX16,
+               pix16_grid_rect, pix16_grid_label, pix16_canvas_span, &pix->grid_palette);
+         pix16_mouse_draw(pix);
+         pix16_finish_view(pix, p_disp, NULL);
+      }
+#endif
       return;
    }
    pix16_load_settings(pix);
    pix16_pointer_update(pix);
-
-   /* first run: the question comes up over the first thing drawn,
-    * after any question RetroArch is asking, which takes the input */
-   if (!pix->screen_asked && !pix->media.settings_open)
-      pix->screen_prompt = !(menu_st->dialog_st.button_count
-            || (menu_st->dialog_st.confirm_msg
-               && menu_st->dialog_st.confirm_cmd));
 
    /* First time the menu comes up with nothing running: open the
     * systems (playlists) list instead of the main menu */
@@ -13446,17 +13620,12 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
       }
       else
       {
-#ifndef RARCH_MOBILE
-         pix16_apply_size(pix, dims);
-#endif
          pix16_update_view(pix, false);
          pix16_clip_reset(pix);
          pix16_clear_hits(pix);
          pix->frame_published = false;
          pix->launch_fx_in_upload = false;
          pix16_draw_boot(pix);
-         if (pix->screen_prompt)
-            pix16_draw_screen_prompt(pix, pix->theme == PIX16_THEME_JRPG);
          pix16_mouse_draw(pix);
          pix->flags    |= PIX16_FLAG_FORCE_REDRAW;
          p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
@@ -13509,9 +13678,6 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
          pix->handover = false;
       else
       {
-#ifndef RARCH_MOBILE
-         pix16_apply_size(pix, dims);
-#endif
          pix16_update_view(pix, false);
          pix16_clip_reset(pix);
          pix->launch_fx_in_upload = false;
@@ -13591,7 +13757,7 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
          && !MENU_ENTRIES_NEEDS_REFRESH(menu_st)
          && pix16_stack_depth() <= 1
          && pix16_root_tab() == PIX16_TAB_LISTS
-         && !menu_is_running_quick_menu()
+         && !pix16_in_quick_menu()
          && !menu_input_dialog_get_display_kb())
    {
       pix->flags     &= ~PIX16_FLAG_LISTS_CHANGED;
@@ -13613,6 +13779,10 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
    pix16_preview_update(pix);
    if (menu_settings_take_redraw())
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+#ifdef HAVE_REMOTE_RETROPAD
+   if (menu_pad_visible())
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+#endif
    if (!(pix->flags & PIX16_FLAG_FORCE_REDRAW))
    {
       if (MENU_ENTRIES_NEEDS_REFRESH(menu_st))
@@ -13629,7 +13799,7 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
    depth   = pix16_stack_depth();
    tab     = pix16_root_tab();
    at_root = (depth <= 1);
-   quick   = menu_is_running_quick_menu();
+   quick   = pix16_in_quick_menu();
 
    /* the gear only exists on the systems page */
    if (quick || !at_root || tab != PIX16_TAB_LISTS)
@@ -13656,9 +13826,6 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
       pix->shown_title = pix->title;
 
    pix->text_shadow = false;
-#ifndef RARCH_MOBILE
-   pix16_apply_size(pix, dims);
-#endif
    pix16_clip_reset(pix);
 
    /* window transitions: a new screen closes the old windows and opens
@@ -13828,12 +13995,26 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
          int h = desc_y - PIX16_GAP - list_y;
          int side = at_root ? 0 : pix16_browser_panel(pix, PIX16_SAFE,
                list_y, full_w, h, false);
+         int column = menu_pad_column() ? full_w / 3
+            : menu_setting_has_input_preview(menu_st->stick_preview.id)
+               ? full_w / 5 : 0;
          if (PIX16_FB_HEIGHT > PIX16_FB_WIDTH)
-            pix16_draw_list(pix, PIX16_SAFE, list_y + side, full_w,
+            pix16_draw_list(pix, PIX16_SAFE, list_y + side, full_w - column,
                   h - side, hl_bg, hl_fg, side != 0);
          else
-            pix16_draw_list(pix, PIX16_SAFE + side, list_y, full_w - side,
+            pix16_draw_list(pix, PIX16_SAFE + side, list_y, full_w - side - column,
                   h, hl_bg, hl_fg, side != 0);
+
+#ifdef HAVE_REMOTE_RETROPAD
+         if (menu_pad_column() && !menu_pad_binding())
+            menu_pad_software(pix, p_disp->framebuf_dims,
+                  PIX16_FB_WIDTH - PIX16_SAFE - column, PIX16_FB_WIDTH - PIX16_SAFE,
+                  list_y, list_y + h, pix16_grid_rect, pix16_grid_label);
+#endif
+         menu_stick_preview_draw(NULL, pix, p_disp->framebuf_dims,
+               PIX16_FB_WIDTH - PIX16_SAFE, list_y, list_y + h,
+               list_y + (int)(sel - menu_st->entries.begin) * PIX16_ROW_H,
+               column, pix16_grid_rect);
 
          if (list && sel < list->size)
          {
@@ -13855,6 +14036,17 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
          pix16_draw_footer(pix, at_root);
    }
 
+#ifdef HAVE_REMOTE_RETROPAD
+   if (menu_pad_visible() && !menu_pad_column())
+   {
+      menu_rows_t *pad_rows = pix16_selection_buf();
+      menu_pad_software(pix, p_disp->framebuf_dims,
+            0, VIDEO_SCALE_W(p_disp->framebuf_dims),
+            PIX16_SAFE + PIX16_BAR_H + PIX16_GAP + (pad_rows ? pad_rows->size : 0) * PIX16_ROW_STRIDE + 6,
+            PIX16_FB_HEIGHT - PIX16_SAFE - PIX16_FOOTER_H - PIX16_DESC_H - PIX16_GAP * 2,
+            pix16_grid_rect, pix16_grid_label);
+   }
+#endif
    if (pix->game_menu_open)
    {
       menu_rows_t *gl = pix16_selection_buf();
@@ -13910,12 +14102,15 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
 
    if (!string_is_empty(pix->msg))
    {
-      pix16_draw_messagebox(pix, pix->msg);
+#ifdef HAVE_REMOTE_RETROPAD
+      if (menu_pad_binding())
+         menu_pad_prompt_software(pix, p_disp->framebuf_dims, PIX16_GLYPH_W, 10,
+               pix16_grid_rect, pix16_grid_label, pix16_canvas_span);
+      else
+#endif
+         pix16_draw_messagebox(pix, pix->msg);
       pix->msg[0] = '\0';
    }
-   /* the first-run question sits over whatever the frame shows */
-   if (pix->screen_prompt)
-      pix16_draw_screen_prompt(pix, pix->theme == PIX16_THEME_JRPG);
    pix->text_shadow = false;
 
    /* the launch effect post-processes the frame that was just drawn */
@@ -13930,7 +14125,7 @@ static void pix16_render_frame(void *data, unsigned dims, bool is_idle)
    }
 
    menu_grid_draw(pix, p_disp->framebuf_dims, MENU_GRID_PIX16, pix16_grid_rect, pix16_grid_label,
-         pix16_canvas_span);
+         pix16_canvas_span, &pix->grid_palette);
 
    /* The sampled launch image, unlike the menu, excludes the cursor. */
    if (!pix->swirl_active || (!own && !pix->launch_fx_in_upload))
@@ -13970,7 +14165,11 @@ static void pix16_set_texture(void *data)
    if (!pix || !pix->fb)
       return;
 
-   if (pix->tiles_active || pix->media_active)
+   if (pix->tiles_active || (pix->media_active
+#if defined(HAVE_OVERLAY) && defined(HAVE_GFX_WIDGETS)
+         && !menu_media_placement_active()
+#endif
+         ))
    {
       if (pix->tiles_active || !pix->media_wait_image)
          pix16_media_clear_browser(pix);
@@ -14051,6 +14250,9 @@ static void pix16_frame(void *data, video_frame_info_t *video_info)
             font ? &pix->browser_icons.theme : NULL))
       return;
    fullscreen = pix16_menu_fullscreen(pix->wide_cfg);
+#if defined(HAVE_OVERLAY) && defined(HAVE_GFX_WIDGETS)
+   if (!menu_media_placement_active())
+#endif
    if (pix16_media_frame(pix, video_info, fullscreen, font))
       return;
    if (fullscreen)
@@ -14160,6 +14362,7 @@ static void pix16_free(void *data)
    if (!pix)
       return;
    pix16_media_close(pix, false);
+   menu_media_controls_free_extras(&pix->media);
    font_driver_free(pix->media_font);
    pix->media_font = NULL;
    pix16_art_free_all(pix);
@@ -14437,9 +14640,8 @@ static bool pix16_visit_state(void *ctx, const char *entry, int type)
    int slot;
    (void)type;
 
-   if (!pix16_state_path(search, entry))
-      return true;
-   base = path_basename(search->path);
+   /* The iterator lends the name until this callback returns. */
+   base = path_basename(entry);
    if (strncmp(base, search->name, search->name_len) ||
          strncmp(base + search->name_len, ".state", 6))
       return true;
@@ -14456,7 +14658,7 @@ static bool pix16_visit_state(void *ctx, const char *entry, int type)
          return true;
       slot = (int)v;
    }
-   if (stat(search->path, &st) == 0 &&
+   if (pix16_state_path(search, entry) && stat(search->path, &st) == 0 &&
          (search->slot == PIX16_SLOT_NONE || st.st_mtime > search->best))
    {
       search->slot = slot;
@@ -14482,10 +14684,10 @@ static void pix16_scan_states(struct pix16_state_search *search,
 {
    dir_list_iter_t *iter;
    size_t saved_prefix = search->prefix;
-   size_t len;
+   size_t len, dir_len;
    if (string_is_empty(dir) || !path_is_directory(dir))
       return;
-   len = strlen(dir);
+   dir_len = len = strlen(dir);
    if (len >= PATH_MAX_LENGTH)
       return;
    iter = dir_list_iter_new_sink(dir, NULL, subdirs, false, false,
@@ -14499,12 +14701,13 @@ static void pix16_scan_states(struct pix16_state_search *search,
    search->prefix = len;
    dir_list_iter_step(iter, NULL, NULL);
    dir_list_iter_free(iter);
+   /* Leave the directory ready for the next component. */
+   search->path[dir_len] = '\0';
    search->prefix = saved_prefix;
 }
 
-/* Most recently written save state for a playlist entry, following
- * RetroArch's save state folder settings. PIX16_SLOT_NONE if none. */
-static int pix16_find_last_state(const struct playlist_entry *e)
+/* Borrow the running game's or playlist's paths for this synchronous scan. */
+static int pix16_find_last_state(const char *content, const char *core_path)
 {
    settings_t *settings = config_get_ptr();
    char name[NAME_MAX_LENGTH];
@@ -14512,48 +14715,45 @@ static int pix16_find_last_state(const struct playlist_entry *e)
    const char *core_name = NULL;
    core_info_t *core_info = NULL;
    struct pix16_state_search search = {0};
-   char *hash, *content, *base_dir, *dir, *dir2;
-   char *buf;
+   const char *base_dir, *hash;
+   char *dir;
 
-   if (!e || string_is_empty(e->path))
+   if (string_is_empty(content))
       return PIX16_SLOT_NONE;
-   /* four path buffers: too big for the stack */
-   if (!(buf = (char*)malloc(4 * PATH_MAX_LENGTH)))
-      return PIX16_SLOT_NONE;
-   content  = buf;
-   base_dir = buf + PATH_MAX_LENGTH;
-   dir      = buf + 2 * PATH_MAX_LENGTH;
-   dir2     = buf + 3 * PATH_MAX_LENGTH;
+   base_dir = dir_get_ptr(RARCH_DIR_SAVESTATE);
+   if (settings->bools.savestates_in_content_dir)
+      base_dir = NULL;
 
-   /* "game.zip#rom.sfc" -> "game.zip"; states are named after it */
-   strlcpy(content, e->path, PATH_MAX_LENGTH);
+   /* Build candidates directly in the scan buffer. Only a derived
+    * base directory needs separate storage across scans. */
+   if (!(dir = (char*)malloc((string_is_empty(base_dir) ? 2 : 1) * PATH_MAX_LENGTH)))
+      return PIX16_SLOT_NONE;
+   search.path = dir;
+
+   /* States for "game.zip#rom.sfc" use the outer archive name. */
    if ((hash = strchr(content, '#')))
-      *hash = '\0';
+   {
+      size_t len = (size_t)(hash - content);
+      if (len >= PATH_MAX_LENGTH)
+         len = PATH_MAX_LENGTH - 1;
+      memcpy(dir, content, len);
+      dir[len] = '\0';
+      content = dir;
+   }
    strlcpy(name, path_basename(content), sizeof(name));
    path_remove_extension(name);
-
+   if (string_is_empty(base_dir))
    {
-      const char *state_dir = dir_get_ptr(RARCH_DIR_SAVESTATE);
-      if (     string_is_empty(state_dir)
-            || settings->bools.savestates_in_content_dir)
-         fill_pathname_basedir(base_dir, content, PATH_MAX_LENGTH);
-      else
-         strlcpy(base_dir, state_dir, PATH_MAX_LENGTH);
+      fill_pathname_basedir(dir + PATH_MAX_LENGTH, content, PATH_MAX_LENGTH);
+      base_dir = dir + PATH_MAX_LENGTH;
    }
-
-   content_dir_name[0] = '\0';
    fill_pathname_parent_dir_name(content_dir_name, content,
          sizeof(content_dir_name));
 
-   if (!string_is_empty(e->core_path) && core_info_find(e->core_path, &core_info)
+   if (!string_is_empty(core_path) && core_info_find(core_path, &core_info)
          && core_info)
       core_name = core_info->core_name;
 
-   /* the plain folder, plus the per-content-folder and per-core
-    * sub-folders RetroArch may be sorting states into */
-   /* The content path is no longer needed. Reuse its buffer for entries
-    * throughout the scan, including the one level of per-core folders. */
-   search.path = content;
    search.name = name;
    search.name_len = strlen(name);
    search.slot = PIX16_SLOT_NONE;
@@ -14564,8 +14764,8 @@ static int pix16_find_last_state(const struct playlist_entry *e)
       pix16_scan_states(&search, dir, false);
       if (core_name)
       {
-         fill_pathname_join_special(dir2, dir, core_name, PATH_MAX_LENGTH);
-         pix16_scan_states(&search, dir2, false);
+         fill_pathname_join(dir, dir, core_name, PATH_MAX_LENGTH);
+         pix16_scan_states(&search, dir, false);
       }
    }
    if (core_name)
@@ -14583,7 +14783,7 @@ static int pix16_find_last_state(const struct playlist_entry *e)
          pix16_scan_states(&search, dir, true);
       }
    }
-   free(buf);
+   free(dir);
    return search.slot;
 }
 
@@ -14602,7 +14802,7 @@ static void pix16_game_menu_open(pix16_t *pix, size_t idx)
    if (playlist && list && idx < list->size)
       playlist_get_index(playlist, list->list[idx].entry_idx, &pe);
    if (pe)
-      pix->game_menu_slot = pix16_find_last_state(pe);
+      pix->game_menu_slot = pix16_find_last_state(pe->path, pe->core_path);
 }
 
 static void pix16_draw_game_menu(pix16_t *pix, bool jrpg)
@@ -14900,31 +15100,6 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
    if (pix && pix->swirl_active)
       return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
 
-   /* the first-run question takes every button while it is up */
-   if (pix && pix->screen_prompt)
-   {
-      switch (action)
-      {
-         case MENU_ACTION_LEFT:
-         case MENU_ACTION_UP:
-            pix->screen_sel = (pix->screen_sel + 3) % 4;
-            pix16_sfx(PIX16_SFX_UP);
-            break;
-         case MENU_ACTION_RIGHT:
-         case MENU_ACTION_DOWN:
-            pix->screen_sel = (pix->screen_sel + 1) % 4;
-            pix16_sfx(PIX16_SFX_DOWN);
-            break;
-         case MENU_ACTION_OK:
-            pix16_screen_choice(pix);
-            break;
-         default:
-            break;
-      }
-      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
-      return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
-   }
-
    /* boot screen: any button moves it along */
    if (pix && pix->boot_active)
    {
@@ -14952,7 +15127,7 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
 
    /* "Close Content" in RetroArch's full Quick Menu asks first too */
    if (     pix && action == MENU_ACTION_OK && pix->qm_full
-         && menu_is_running_quick_menu())
+         && pix16_in_quick_menu())
    {
       menu_rows_t *ql = pix16_selection_buf();
       size_t qs       = menu_state_get_ptr()->selection_ptr;
@@ -14975,7 +15150,7 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
    /* B at the top of RetroArch's full Quick Menu: back to the pause
     * window instead of out to the main menu */
    if (     pix && pix->qm_full && action == MENU_ACTION_CANCEL
-         && menu_is_running_quick_menu())
+         && pix16_in_quick_menu())
    {
       pix->qm_full = false;
       pix->flags  |= PIX16_FLAG_FORCE_REDRAW;
@@ -14985,7 +15160,7 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
 
    /* In a game list, A plays the game straight away; Start opens
     * RetroArch's options for it (core, favourites, delete...) */
-   if (pix && !menu_is_running_quick_menu()
+   if (pix && !pix16_in_quick_menu()
          && (action == MENU_ACTION_OK || action == MENU_ACTION_START))
    {
       menu_rows_t *list = pix16_selection_buf();
@@ -15555,7 +15730,7 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
    /* B at the top of MAIN / SETUP / NET goes back to the systems page */
    if (     pix && action == MENU_ACTION_CANCEL
          && pix16_stack_depth() == 1
-         && !menu_is_running_quick_menu()
+         && !pix16_in_quick_menu()
          && pix16_root_tab() != PIX16_TAB_LISTS)
    {
       pix16_sfx(PIX16_SFX_BACK);
@@ -15569,7 +15744,7 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
 
    /* Inside lists: L/R page, Select jumps to the next letter */
    if (     pix
-         && (pix16_stack_depth() > 1 || menu_is_running_quick_menu())
+         && (pix16_stack_depth() > 1 || pix16_in_quick_menu())
          && (   action == MENU_ACTION_SCROLL_UP || action == MENU_ACTION_SCROLL_DOWN
              || action == MENU_ACTION_INFO)
          && pix16_fast_scroll(pix, action))
@@ -15577,7 +15752,7 @@ static int pix16_menu_entry_action(void *userdata, struct menu_row_view *entry,
 
    /* Options screen (MAIN / SETUP / NET): the top bar */
    if (     pix && pix16_stack_depth() == 1
-         && !menu_is_running_quick_menu()
+         && !pix16_in_quick_menu()
          && pix16_root_tab() != PIX16_TAB_LISTS)
    {
       int order[PIX16_TAB_COUNT];
@@ -15670,7 +15845,6 @@ static void pix16_pointer_focus(pix16_t *pix, const pix16_hit_t *hit)
       case PIX16_HIT_GAME: pix->game_menu_sel = (unsigned)value; break;
       case PIX16_HIT_QUIT: pix->quit_sel = (unsigned)value; break;
       case PIX16_HIT_PAUSE: pix->qm_sel = (unsigned)value; break;
-      case PIX16_HIT_SCREEN: pix->screen_sel = (unsigned)value; break;
       case PIX16_HIT_OSK: menu_st->osk_ptr = (int)value; break;
       default: break;
    }
@@ -15988,7 +16162,7 @@ static int pix16_pointer_up(void *data, unsigned x, unsigned y, unsigned ptr,
       pix->scroll_drag = pix->scroll_swallow = false;
       return 0;
    }
-   if (pix->boot_active && !pix->screen_prompt)
+   if (pix->boot_active)
    {
       if (gesture == MENU_INPUT_GESTURE_TAP || gesture == MENU_INPUT_GESTURE_SHORT_PRESS)
          pix16_boot_press(pix);
@@ -16009,7 +16183,7 @@ static int pix16_pointer_up(void *data, unsigned x, unsigned y, unsigned ptr,
    if (pressed && (hit ? hit->kind != pix->press_kind || hit->value != pix->press_value
                        : pix->press_kind != PIX16_HIT_NONE))
       return 0;
-   if (!pix->empty_show || pix->screen_prompt || hit)
+   if (!pix->empty_show || hit)
    {
       enum menu_action command = MENU_ACTION_OK;
       bool mouse = pix->pointer_type == MENU_POINTER_MOUSE;

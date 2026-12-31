@@ -49,6 +49,7 @@
 /* as with a thread; the clock is this test's */
 #define CLOUD_SYNC_LOST_USEC ((retro_time_t)30 * 1000000)
 #define CLOUD_SYNC_LOST_WAIT 1000
+#define CLOUD_SYNC_SENT_LARGE 64
 #include "../../../network/cloud_sync/smb.c"
 
 #include "fake_smb.h"
@@ -766,6 +767,56 @@ static void stop(void)
    CHECK(d.calls == 1 && d.success, "end");
 }
 
+#ifdef SMB_TEST_PLAIN
+/* A sync that is cut off with a lock on a save leaves a note of it, and the
+ * next one removes the lock; not one another device can have by now */
+static void test_lock_noted(void)
+{
+   static const struct { int age; const char *dir; bool gone; } c[] = {
+      { 0, NULL, true }, { 40, NULL, true }, { 50, NULL, false }, { -30, NULL, false },
+      { 0, "cloud_sync/saves", false }, { 0, "cloud_sync/lock-x", false },
+      { 0, "cloud_sync/saves/0123.rauploading", false } };
+   char     lock[128], path[160], text[200];
+   done_t   d;
+   unsigned i;
+
+   snprintf(path, sizeof(path), "%.*s.lock", (int)(strlen(note) - strlen(".upload")), note);
+   CHECK(cloud_sync_lock_path(lock, sizeof(lock), "cloud_sync/saves/a.srm"), "it fits");
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      const char *dir = c[i].dir ? c[i].dir : lock;
+      FILE       *f;
+      start(true);
+      if (!fake_smb_find("cloud_sync/saves"))
+         fake_smb_add_dir("cloud_sync/saves");
+      stop();
+      if (!fake_smb_find(dir))
+         fake_smb_dir_now(dir);
+      if ((f = fopen(path, "wb")))
+      {
+         snprintf(text, sizeof(text), "%lu %s", (unsigned long)time(NULL) - c[i].age, dir);
+         fputs(text, f);
+         fclose(f);
+      }
+      start(false);
+      CHECK(!fake_smb_find(dir) == c[i].gone, "%u: a lock noted %d s ago", i, c[i].age);
+      CHECK(!path_is_valid(path), "%u: and the note", i);
+      if (fake_smb_find(dir) && strcmp(dir, "cloud_sync/saves"))
+         smb2_rmdir(NULL, dir);
+      upload("saves/a.srm", "one", true, &d);
+      CHECK(d.success && !path_is_valid(path), "%u: one that ends leaves none", i);
+      stop();
+   }
+   /* what is noted is what is read */
+   cloud_sync_lock_note(path, lock);
+   CHECK(path_is_valid(path) && cloud_sync_lock_noted(path, text, sizeof(text))
+         && !strcmp(text, lock) && !path_is_valid(path), "noted \"%s\"", text);
+   CHECK(!cloud_sync_lock_noted(path, text, sizeof(text)), "no note");
+   cloud_sync_lock_note(path, lock);
+   CHECK(!cloud_sync_lock_noted(path, text, strlen(lock)), "nor one cut short");
+}
+#endif
+
 /* An upload goes to a file of the sync's own, and one cut off is cleared
  * away by the next sync */
 static void test_own_upload_file(void)
@@ -1064,7 +1115,10 @@ static void test_put(void)
    upload_version = &v;
    upload("saves/a/one.srm", "one", true, &done);
    CHECK(done.success && fake_smb_is("saves/a/one.srm", "one"), "a directory that is not there is made");
-   CHECK(fake_smb.mkdirs == 2, "in %u step(s)", fake_smb.mkdirs);
+   CHECK(fake_smb.mkdirs == 3, "in %u step(s)", fake_smb.mkdirs);
+   memset(&v, 0, sizeof(v));
+   upload("saves/b/one.srm", "one", true, &done);
+   CHECK(done.success && fake_smb_is("saves/b/one.srm", "one") && fake_smb.mkdirs == 4, "one beside it in one");
    fake_smb.stats = 0;
    for (i = 0; i < 4; i++)
    {
@@ -1077,10 +1131,25 @@ static void test_put(void)
       CHECK(v.known && !strncmp(v.etag, v.md5, 32), "its version");
       CHECK(fake_smb.puts == (i != 2 && !fake_smb_no_put), "%u in one message", fake_smb.puts);
       CHECK(fake_smb.stats == (fake_smb_no_put ? 2u : 1u), "upload %u: %u looks", i, fake_smb.stats);
-      /* it is the version that a look finds */
+      /* it is the version that a look finds, one that is enough */
+      fake_smb.stats   = 0;
       CHECK(smb_free("saves/a/two.srm", &v, on_done, &done) && done.success && !v.refused, "the version is that of the file");
+      CHECK(fake_smb.stats == 1, "removed: %u looks", fake_smb.stats);
+      /* and that there is none the rename finds */
+      fake_smb.stats   = 0;
+      memset(&v, 0, sizeof(v));
+      v.known          = true;
+      upload("saves/a/two.srm", text, true, &done);
+      CHECK(done.success && !v.refused && fake_smb_is("saves/a/two.srm", text) && no_temp_files(), "a new one");
+      CHECK(fake_smb.stats == (fake_smb_no_put ? 1u : 0u), "new %u: %u looks", i, fake_smb.stats);
+      memset(&v, 0, sizeof(v));
+      v.known          = true;
+      upload("saves/a/two.srm", "other", true, &done);
+      CHECK(!done.success && v.refused && fake_smb_is("saves/a/two.srm", text) && no_temp_files(), "not over another");
+      memset(&v, 0, sizeof(v));
+      smb_free("saves/a/two.srm", &v, on_done, &done);
    }
-   CHECK(fake_smb.mkdirs == 2, "and not asked for again, %u", fake_smb.mkdirs);
+   CHECK(fake_smb.mkdirs == 4, "and not asked for again, %u", fake_smb.mkdirs);
    CHECK(!fake_smb.truncates, "nor is a new file cut");
    upload_version = NULL;
 
@@ -1670,6 +1739,65 @@ static void test_download_hashed(void)
    CHECK(done.calls == 1 && done.success, "and nobody asking for it is fine");
 }
 
+/* A large upload that a sync was cut off in is gone on with by the next */
+static void test_part_there(void)
+{
+   static const char path[] = "cloud_sync/saves/0123456789abcdef.rauploading";
+   static const char text[] =
+      "0123456789012345678901234567890123456789012345678901234567890123456789"
+      "abcdefghijklmnopqrstuvwxyz";
+   char     part[160], prefix[64], hex[33];
+   unsigned i;
+   done_t   d;
+
+   snprintf(part, sizeof(part), "%.*s.part", (int)(strlen(note) - strlen(".upload")), note);
+   snprintf(prefix, sizeof(prefix), "%.50s", text);
+   md5_of(hex, prefix);
+   for (i = 0; i < 6; i++)
+   {
+      FILE  *f;
+      size_t was;
+      start(true);
+      stop();
+      fake_smb_add_dir("cloud_sync/saves");
+      /* what came after those 50 is not all there */
+      if (i != 2)
+         fake_smb_put(path, i == 3 ? "0123" :
+               "01234567890123456789012345678901234567890123456789...");
+      if ((f = fopen(part, "wb")))
+      {
+         fprintf(f, i == 4 ? "50 %s\nsaves/a.sr" : "50 %s\nsaves/a.srm\n%s\n", hex, path);
+         fclose(f);
+      }
+      if ((f = fopen(note, "wb")))
+      {
+         fputs(path, f);
+         fclose(f);
+      }
+      start(false);
+      CHECK(!fake_smb_find(path) == (i == 2 || i == 4), "%u: it is left for its save", i);
+      was = fake_smb.written;
+      if (i == 5)
+         upload("saves/b.srm", "another", true, &d);
+      else
+      {
+         char s[128];
+         strlcpy(s, text, sizeof(s));
+         if (i == 1)
+            s[0] = 'x';
+         upload("saves/a.srm", s, true, &d);
+         CHECK(d.success && fake_smb_is("cloud_sync/saves/a.srm", s), "%u: the save is whole", i);
+         CHECK(fake_smb.written - was == strlen(text) - (i ? 0 : 50),
+               "%u: %u bytes were sent", i, (unsigned)(fake_smb.written - was));
+      }
+      CHECK(d.success, "%u: sent", i);
+      stop();
+      CHECK(!fake_smb_find(path) && !path_is_valid(part) && !path_is_valid(note),
+            "%u: nothing is left of it", i);
+
+   }
+}
+
 int main(void)
 {
    int i;
@@ -1717,7 +1845,11 @@ int main(void)
       test_ahead();
 #endif
       test_lock();
+#ifdef SMB_TEST_PLAIN
+      test_lock_noted();
+#endif
       test_own_upload_file();
+      test_part_there();
    }
 
    fake_smb_reset();

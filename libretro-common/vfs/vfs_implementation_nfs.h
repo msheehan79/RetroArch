@@ -27,6 +27,7 @@
 #include <boolean.h>
 #include <vfs/vfs.h>
 #include <retro_common_api.h>
+#include "vfs_cancel.h"
 
 RETRO_BEGIN_DECLS
 
@@ -54,6 +55,10 @@ struct nfs_settings
 };
 typedef struct nfs_settings nfs_settings_t;
 
+/* As smb_cancel_scope(): @scope, or NULL, for the calling thread's calls
+ * from here; the one before. */
+vfs_cancel_t *nfs_cancel_scope(vfs_cancel_t *scope);
+
 struct nfs_dirent
 {
    char    name[256];
@@ -66,6 +71,7 @@ typedef struct
    void *ctx;                   /* struct rnfs_ctx, from the pool */
    void *dir;                   /* struct rnfs_dir */
    struct nfs_dirent ent;
+   bool error;                  /* the listing stopped on a read error */
 } nfs_dir_handle;
 
 /* Hands the client new settings: they are copied, strings included,
@@ -85,6 +91,13 @@ int64_t retro_vfs_file_seek_nfs(libretro_vfs_implementation_file *stream,
       int64_t offset, int whence);
 int64_t retro_vfs_file_tell_nfs(libretro_vfs_implementation_file *stream);
 int retro_vfs_file_close_nfs(libretro_vfs_implementation_file *stream);
+int retro_vfs_file_remove_nfs(const char *path);
+/* Replaces @new_path. -1, with nothing changed, unless both URLs name
+ * the same server and export. */
+int retro_vfs_file_rename_nfs(const char *old_path, const char *new_path);
+/* As retro_vfs_mkdir_impl(), and the removal of an empty directory */
+int retro_vfs_mkdir_nfs(const char *path);
+int retro_vfs_rmdir_nfs(const char *path);
 
 /* Directory operations */
 nfs_dir_handle *retro_vfs_opendir_nfs(const char *path, bool include_hidden);
@@ -92,7 +105,12 @@ struct nfs_dirent *retro_vfs_readdir_nfs(nfs_dir_handle *dh);
 int retro_vfs_closedir_nfs(nfs_dir_handle *dh);
 
 /* Stat / error / lifecycle */
-int retro_vfs_stat_nfs(const char *path, int64_t *size);
+int retro_vfs_stat_nfs(const char *path, int64_t *size, int64_t *mtime);
+/* As retro_vfs_quiet_impl(). */
+bool retro_vfs_quiet_nfs(const char *path, int waits);
+
+/* As retro_vfs_presence_impl(). */
+int retro_vfs_presence_nfs(const char *path);
 int retro_vfs_file_error_nfs(libretro_vfs_implementation_file *stream);
 void nfs_shutdown(void);
 

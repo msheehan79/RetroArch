@@ -39,6 +39,10 @@
 #include <vfs/vfs_prefetch.h>
 #include "vfs_implementation_smb.h"
 #include "vfs_cfg_snapshot.h"
+#include "vfs_quiet.h"
+#ifdef HAVE_RETROSMB
+#include "vfs_cancel_scope.h"
+#endif
 
 
 #define SMB_PREFIX "smb://"
@@ -111,52 +115,39 @@ void smb_ctx_free(struct smb2_context *ctx)
 
 #endif
 
+/* The last dial or call had no answer from the server */
+static retro_atomic_int_t smb_silent;
+static vfs_quiet_t smb_quiet;
+
 #ifdef HAVE_RETROSMB
 #define smb_ctx_active(ctx)  smb2_context_active(ctx)
-#if defined(HAVE_THREADS) && defined(HAVE_THREAD_STORAGE)
-static sthread_tls_once_t smb_cancel_key;
-#elif !defined(HAVE_THREADS)
-static smb_cancel_t *smb_scope;
-#elif defined(RTHREADS_COMPILER_TLS)
-static RTHREADS_COMPILER_TLS smb_cancel_t *smb_scope;
-#else
-#define SMB_NO_CANCEL_SCOPE
-#endif
+#define smb_timed_out(ctx, rc) rsmb_timed_out(SMB2_CTX(ctx))
+#define smb_hang_up(ctx)     rsmb_hang_up(SMB2_CTX(ctx))
 
 smb_cancel_t *smb_cancel_scope(smb_cancel_t *scope)
 {
-#if defined(HAVE_THREADS) && defined(HAVE_THREAD_STORAGE)
-   sthread_tls_t *key = sthread_tls_get_key(&smb_cancel_key);
-   smb_cancel_t *previous = key ? (smb_cancel_t*)sthread_tls_get(key) : NULL;
-   if (key)
-      sthread_tls_set(key, scope);
-   return previous;
-#elif defined(SMB_NO_CANCEL_SCOPE)
-   (void)scope;
-   return NULL;
-#else
-   smb_cancel_t *previous = smb_scope;
-   smb_scope = scope;
-   return previous;
-#endif
+   return vfs_cancel_set(scope);
+}
+
+static bool smb_given_up(void)
+{
+   smb_cancel_t *scope = vfs_cancel_now();
+   return scope && scope->cancelled && scope->cancelled(scope->userdata);
 }
 
 static void smb_bind_cancel(struct smb2_context *ctx)
 {
-#if defined(HAVE_THREADS) && defined(HAVE_THREAD_STORAGE)
-   sthread_tls_t *key = sthread_tls_get_key(&smb_cancel_key);
-   smb_cancel_t *scope = key ? (smb_cancel_t*)sthread_tls_get(key) : NULL;
-#elif defined(SMB_NO_CANCEL_SCOPE)
-   smb_cancel_t *scope = NULL;
-#else
-   smb_cancel_t *scope = smb_scope;
-#endif
+   smb_cancel_t *scope = vfs_cancel_now();
    rsmb_set_cancel(SMB2_CTX(ctx), scope ? scope->cancelled : NULL,
          scope ? scope->userdata : NULL);
 }
 #else
 /* Recent libsmb2 only lists server contexts as active. */
 #define smb_ctx_active(ctx)  ((intptr_t)smb2_get_fd(ctx) != -1)
+#define smb_timed_out(ctx, rc) ((rc) == -ETIMEDOUT)
+#define smb_given_up() false
+/* libsmb2 frees one without a word to the server */
+#define smb_hang_up(ctx) ((void)0)
 #endif
 
 /* The connection pools, without a lock. A pool serves one connection
@@ -479,14 +470,26 @@ static struct smb2_context *smb_create_context(const struct smb_conn_key *key,
 {
    int mode = retro_atomic_load_acquire_int(auth_mode);
    int why  = SMB_FAILURE_UNKNOWN;
+   int began = vfs_quiet_time();
    struct smb2_context *ctx;
    if (mode != RETRO_SMB2_SEC_UNDEFINED)
       ctx = smb_connect_with(key, mode, &why);
    else if ((ctx = smb_connect_with(key, RETRO_SMB2_SEC_KRB5, &why)))
       retro_atomic_store_release_int(auth_mode, RETRO_SMB2_SEC_KRB5);
+#ifdef HAVE_RETROSMB
+   /* the server itself did not answer: it would not in the other mode */
+   else if (why == SMB_FAILURE_CONNECT || why == SMB_FAILURE_RESOLVE)
+      ;
+#endif
    else if ((ctx = smb_connect_with(key, RETRO_SMB2_SEC_NTLMSSP, &why)))
       retro_atomic_store_release_int(auth_mode, RETRO_SMB2_SEC_NTLMSSP);
    retro_atomic_store_release_int(failure, ctx ? SMB_FAILURE_CONNECTED : why);
+   retro_atomic_store_release_int(&smb_silent, !ctx && why == SMB_FAILURE_CONNECT);
+   /* One that failed sooner was refused. What is made is only as good
+    * as the calls on it: smb_give() has the answer. */
+   if (     !ctx && why == SMB_FAILURE_CONNECT && !smb_given_up()
+         && vfs_quiet_time() - began >= 2)
+      vfs_quiet_add(&smb_quiet, key->server_address);
    return ctx;
 }
 
@@ -502,7 +505,16 @@ static void smb_pool_reclaim(struct smb_pool *p)
    for (i = 0; i < SMB_MAX_SLOTS; i++)
       if (p->slots[i].ctx)
       {
-         smb2_disconnect_share(p->slots[i].ctx);
+         /* No goodbye to a server that leaves calls unanswered: each
+          * connection would wait for one */
+         if (retro_atomic_load_acquire_int(&smb_silent))
+            smb_hang_up(p->slots[i].ctx);
+         else
+         {
+            smb2_disconnect_share(p->slots[i].ctx);
+            if (smb_timed_out(p->slots[i].ctx, 0))
+               retro_atomic_store_release_int(&smb_silent, 1);
+         }
          smb_ctx_free(p->slots[i].ctx);
          p->slots[i].ctx = NULL;
       }
@@ -707,6 +719,7 @@ bool smb_init_cfg(const struct smb_settings *new_cfg)
          snap->gen = retro_atomic_fetch_add_int(&smb_cfg_gen, 1) + 1;
    }
    vfs_cfg_publish(&smb_cfg_slot, snap ? &snap->hdr : NULL);
+   vfs_quiet_clear(&smb_quiet);
    return true;
 }
 
@@ -792,8 +805,10 @@ static struct smb2_context *smb_connect_private(const struct smb_conn_key *key)
 }
 
 /* A connection to @want_share for one caller. *slot is the pool slot
- * held, or NULL for a private connection the caller owns. */
-static struct smb2_context *smb_take(const char *want_share, struct smb_slot **slot)
+ * held, or NULL for a private connection the caller owns. With
+ * @reading, none is made to a server that has gone quiet. */
+static struct smb2_context *smb_take(const char *want_share, struct smb_slot **slot,
+      bool reading)
 {
    struct smb_conn_key key;
    struct smb_pool    *pool;
@@ -809,6 +824,8 @@ static struct smb2_context *smb_take(const char *want_share, struct smb_slot **s
       smb_note_error("no SMB server set", NULL);
       return NULL;
    }
+   reading = reading && vfs_quiet_now(&smb_quiet, snap->server_address,
+         VFS_QUIET_WAITS);
    /* the pool this copy of the settings already found: nothing to
     * build or compare; else the key, and the pool it names */
    if (!(pool = smb_pool_find_gen(snap->gen, want_share)))
@@ -828,7 +845,8 @@ static struct smb2_context *smb_take(const char *want_share, struct smb_slot **s
          {
             if (sl->ctx)
                smb_ctx_free(sl->ctx);
-            sl->ctx = smb_create_context(&pool->key, &pool->auth_mode, &pool->failure);
+            sl->ctx = reading ? NULL : smb_create_context(&pool->key,
+                  &pool->auth_mode, &pool->failure);
          }
          if (sl->ctx)
          {
@@ -847,14 +865,32 @@ static struct smb2_context *smb_take(const char *want_share, struct smb_slot **s
       smb_pool_put(pool);
    }
    /* every slot busy, or no pool to be had: a private connection */
+   if (reading)
+   {
+      smb_cfg_leave(h);
+      return NULL;
+   }
    smb_conn_key_fill_with(&key, &snap->s, want_share);
    ctx = smb_connect_private(&key);
    smb_cfg_leave(h);
    return ctx;
 }
 
+/* Whether the last call on @ctx had an answer */
+static void smb_note_answer(struct smb2_context *ctx, struct smb_slot *slot)
+{
+   bool silent = smb_timed_out(ctx, 0) != 0;
+   retro_atomic_store_release_int(&smb_silent, silent);
+   if (!silent)
+      vfs_quiet_clear(&smb_quiet);
+   else if (slot)
+      vfs_quiet_add(&smb_quiet, slot->pool->key.server_address);
+}
+
 static void smb_give(struct smb2_context *ctx, struct smb_slot *slot)
 {
+   if (ctx)
+      smb_note_answer(ctx, slot);
 #ifdef HAVE_RETROSMB
    if (ctx)
       rsmb_set_cancel(SMB2_CTX(ctx), NULL, NULL);
@@ -908,6 +944,9 @@ static void smb_drop(struct smb2_context *ctx, struct smb_slot *slot, bool dead)
 {
    if (dead)
    {
+      if (smb_timed_out(ctx, 0))
+         smb_note_answer(ctx, slot);
+      retro_atomic_store_release_int(&smb_silent, 1);
       smb_ctx_free(ctx);
       if (!slot)
          return;
@@ -1022,7 +1061,7 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
    *out       = NULL;
    *out_count = 0;
 
-   if (!network_init() || !(ctx = smb_take("IPC$", &slot)))
+   if (!network_init() || !(ctx = smb_take("IPC$", &slot, false)))
       return false;
    if (!(list = (struct rsmb_share*)calloc(256, sizeof(*list))))
    {
@@ -1038,7 +1077,7 @@ retry:
       if (!retried)
       {
          retried = true;
-         if ((ctx = smb_take("IPC$", &slot)))
+         if ((ctx = smb_take("IPC$", &slot, false)))
             goto retry;
       }
       free(list);
@@ -1096,7 +1135,7 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
    *out       = NULL;
    *out_count = 0;
 
-   if (!network_init() || !(ctx = smb_take("IPC$", &slot)))
+   if (!network_init() || !(ctx = smb_take("IPC$", &slot, false)))
       return false;
    timeout = smb_cfg && smb_cfg->timeout
          ? smb_cfg->timeout : RETRO_SMB2_DEFAULT_CLIENT_TIMEOUT;
@@ -1181,7 +1220,7 @@ failed:
    if (!retried)
    {
       retried = true;
-      if ((ctx = smb_take("IPC$", &slot)))
+      if ((ctx = smb_take("IPC$", &slot, false)))
          goto retry;
    }
    return false;
@@ -1218,8 +1257,7 @@ static bool smb_build_path_with(const struct smb_settings *smb_cfg,
       while (*p && *p != '/')
          p++;
 
-      strlcpy(dest, p, dest_size);
-      return true;
+      return strlcpy(dest, p, dest_size) < dest_size;
    }
 
    /* Build path from settings */
@@ -1233,8 +1271,12 @@ static bool smb_build_path_with(const struct smb_settings *smb_cfg,
       if (smb_cfg && smb_cfg->subdir && *smb_cfg->subdir)
       {
          _len = strlcpy(temp_path, smb_cfg->subdir, sz);
-         if (_len > 0 && _len < sz && temp_path[_len - 1] != '/')
+         if (_len >= sz)
+            return false;
+         if (_len > 0 && temp_path[_len - 1] != '/')
          {
+            if (_len + 1 >= sz)
+               return false;
             temp_path[_len++] = '/';
             temp_path[_len  ] = '\0';
          }
@@ -1245,14 +1287,12 @@ static bool smb_build_path_with(const struct smb_settings *smb_cfg,
       {
          if (relative_path[0] == '/')
             relative_path++;
-         if (_len < sz)
-            strlcpy(temp_path + _len, relative_path, sz - _len);
+         if (strlcpy(temp_path + _len, relative_path, sz - _len) >= sz - _len)
+            return false;
       }
    }
 
-   strlcpy(dest, temp_path, dest_size);
-
-   return true;
+   return strlcpy(dest, temp_path, dest_size) < dest_size;
 }
 
 /* The background prefetcher of a read-only stream: a connection and a
@@ -1343,7 +1383,7 @@ static void smb_prefetch_start(libretro_vfs_implementation_file *stream,
       return;
    if (!(sp = (struct smb_prefetch*)calloc(1, sizeof(*sp))))
       return;
-   if (!(sp->ctx = smb_take(share, &sp->slot)))
+   if (!(sp->ctx = smb_take(share, &sp->slot, true)))
    {
       free(sp);
       return;
@@ -1476,6 +1516,13 @@ static bool smb_enum_shares(char ***out, unsigned *out_count)
    return ok;
 }
 
+#ifdef HAVE_RETROSMB
+/* The built-in client cuts a longer path, which then names another file */
+#define smb_path_fits(path) rsmb_path_fits(path)
+#else
+#define smb_path_fits(path) true
+#endif
+
 /* The path under the share, on the settings as they are now. */
 static bool smb_build_path(char *dest, size_t dest_size, const char *relative_path)
 {
@@ -1483,7 +1530,14 @@ static bool smb_build_path(char *dest, size_t dest_size, const char *relative_pa
    const struct smb_cfg_snap *snap = smb_cfg_enter(&h);
    bool ok = smb_build_path_with(snap ? &snap->s : NULL, dest, dest_size, relative_path);
    smb_cfg_leave(h);
-   return ok;
+   return ok && smb_path_fits(dest);
+}
+
+bool smb_url_path_fits(const char *url)
+{
+   char path[PATH_MAX_LENGTH];
+   return    !string_starts_with(url, SMB_PREFIX)
+          || smb_build_path(path, sizeof(path), url);
 }
 
 bool retro_vfs_file_open_smb(libretro_vfs_implementation_file *stream,
@@ -1503,6 +1557,8 @@ bool retro_vfs_file_open_smb(libretro_vfs_implementation_file *stream,
    stream->smb_fh = (intptr_t)0;
    stream->smb_ctx = (intptr_t)0;
    stream->smb_prefetch = (intptr_t)0;
+   stream->smb_reopen = (intptr_t)0;
+   stream->smb_writes = 0;
 
    smb_effective_share(path, share, sizeof(share));
    if (!*share)
@@ -1537,7 +1593,7 @@ bool retro_vfs_file_open_smb(libretro_vfs_implementation_file *stream,
       flags |= O_CREAT | O_TRUNC;
 
    /* the stream holds its connection from here to close */
-   if (!(smb_context = smb_take(share, &slot)))
+   if (!(smb_context = smb_take(share, &slot, flags == O_RDONLY)))
       return false;
    fh = smb2_open(smb_context, full_path, flags);
    if (!fh)
@@ -1553,9 +1609,10 @@ bool retro_vfs_file_open_smb(libretro_vfs_implementation_file *stream,
          return false;
       }
    }
-   stream->smb_fh   = (intptr_t)(uintptr_t)fh;
-   stream->smb_ctx  = (intptr_t)(uintptr_t)smb_context;
-   stream->smb_slot = (intptr_t)(uintptr_t)slot;
+   stream->smb_fh     = (intptr_t)(uintptr_t)fh;
+   stream->smb_ctx    = (intptr_t)(uintptr_t)smb_context;
+   stream->smb_slot   = (intptr_t)(uintptr_t)slot;
+   stream->smb_writes = (uint8_t)((flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0);
    {
       struct smb_reopen *ro = (struct smb_reopen*)malloc(sizeof(*ro));
       if (ro)
@@ -1824,33 +1881,62 @@ int64_t retro_vfs_file_tell_smb(libretro_vfs_implementation_file *stream)
    return (int64_t)cur;
 }
 
+/* The connection went before the server answered the close of a file
+ * that was written. It answered every write before that, so nothing is
+ * missing as long as the file is that long, which is asked on a new
+ * connection. *@ctx is that one, or @dead set where there is none. */
+static bool smb_closed_whole(struct smb2_context **ctx, struct smb_slot *slot,
+      const struct smb_reopen *ro, uint64_t size, bool *dead)
+{
+   struct smb2_stat_64  st;
+   struct smb2_context *fresh = smb_heal(*ctx, slot, ro->share, dead);
+   if (!fresh)
+      return false;
+   *ctx = fresh;
+   return smb2_stat(fresh, ro->path, &st) >= 0 && st.smb2_size >= size;
+}
+
 int retro_vfs_file_close_smb(libretro_vfs_implementation_file *stream)
 {
-   int ret = -1;
+   int ret       = -1;
+   bool dead     = false;
+   uint64_t size = 0;
+   bool writes;
+   struct smb_reopen *ro;
    struct smb2_context *ctx;
    struct smb_slot *slot;
    intptr_t fh;
    if (!stream || !stream->smb_ctx)
       return -1;
+   writes = stream->smb_writes != 0;
    ctx  = (struct smb2_context *)(void *)(uintptr_t)stream->smb_ctx;
    slot = (struct smb_slot *)(void *)(uintptr_t)stream->smb_slot;
    fh   = stream->smb_fh;
+   ro   = (struct smb_reopen *)(void *)(uintptr_t)stream->smb_reopen;
    smb_prefetch_stop(stream);
+   if (fh && writes)
+      smb2_lseek(ctx, (struct smb2fh *)fh, 0, SEEK_CUR, &size);
    /* no handle after a failed mend; on a dead transport the handle
     * went with the session */
    if (fh && smb_ctx_active(ctx))
       ret = smb2_close(ctx, (struct smb2fh *)fh);
-   stream->smb_fh   = (intptr_t)-1;
-   stream->smb_ctx  = (intptr_t)0;
-   stream->smb_slot = (intptr_t)0;
-   free((void*)(uintptr_t)stream->smb_reopen);
+   /* Not again with a server that did not answer in time */
+   if (     fh && writes && ret < 0 && ro && !smb_timed_out(ctx, ret)
+         && smb_closed_whole(&ctx, slot, ro, size, &dead))
+      ret = 0;
+   stream->smb_fh     = (intptr_t)-1;
+   stream->smb_ctx    = (intptr_t)0;
+   stream->smb_slot   = (intptr_t)0;
+   stream->smb_writes = 0;
+   free(ro);
    stream->smb_reopen = (intptr_t)0;
    /* the server may be gone after a failed mend: no goodbye */
    if (!fh && !slot)
       smb_ctx_free(ctx);
    else
-      smb_give(ctx, slot);
-   return ret;
+      smb_drop(ctx, slot, dead);
+   /* The server may tell of a failed write only here */
+   return writes && ret < 0 ? -1 : 0;
 }
 
 smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
@@ -1899,6 +1985,7 @@ smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
       handle->share_count = count;
       handle->share_index = 0;
       handle->entry_valid = false;
+      handle->error       = false;
       return handle;
    }
 
@@ -1916,7 +2003,7 @@ smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
       memmove(full_path, full_path + 1, strlen(full_path));
 
    /* the listing holds its connection until closedir */
-   if (!(smb_context = smb_take(share, &slot)))
+   if (!(smb_context = smb_take(share, &slot, false)))
       return NULL;
    dir = smb2_opendir(smb_context, full_path);
    if (!dir)
@@ -1949,6 +2036,7 @@ smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
    handle->share_count = 0;
    handle->share_index = 0;
    handle->entry_valid = false;
+   handle->error       = false;
    return handle;
 }
 
@@ -1977,12 +2065,22 @@ struct smbc_dirent* retro_vfs_readdir_smb(smb_dir_handle* dh)
       return result;
    }
 
+   /* a dead transport took the listing with it: not its end */
    if (!dh->ctx || !dh->dir || !smb_ctx_active(dh->ctx))
+   {
+      dh->error = true;
       return NULL;
+   }
 
    ent = smb2_readdir(dh->ctx, dh->dir);
    if (!ent)
+   {
+#ifdef SMB2_HAVE_DIR_ENDED
+      if (!smb2_dir_ended(dh->dir))
+         dh->error = true;
+#endif
       return NULL;
+   }
 
    memset(result, 0, sizeof(*result));
    strlcpy(result->name, ent->name ? ent->name : "", sizeof(result->name));
@@ -2035,7 +2133,9 @@ int retro_vfs_closedir_smb(smb_dir_handle* dh)
    return 0;
 }
 
-int retro_vfs_stat_smb(const char *path, int64_t *size)
+/* *@missing is set when the server answered that nothing is at @path. */
+static int smb_stat_path(const char *path, int64_t *size, int64_t *mtime,
+      bool *missing, bool reading)
 {
    char rel_path[PATH_MAX_LENGTH];
    char share[256];
@@ -2043,6 +2143,9 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
    struct smb2_context *smb_context, *fresh;
    struct smb_slot *slot;
    bool dead;
+   int rc;
+
+   *missing = false;
 
    smb_effective_share(path, share, sizeof(share));
 
@@ -2066,15 +2169,19 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
       memmove(rel_path, rel_path + 1, strlen(rel_path));
 
    /* a connection for this one call */
-   if (!(smb_context = smb_take(share, &slot)))
+   if (!(smb_context = smb_take(share, &slot, reading)))
       return 0;
    memset(&st, 0, sizeof(st));
-   if (smb2_stat(smb_context, rel_path, &st) < 0)
+   if ((rc = smb2_stat(smb_context, rel_path, &st)) < 0)
    {
       if ((fresh = smb_heal(smb_context, slot, share, &dead)))
-         smb_context = fresh;
-      if (!fresh || smb2_stat(smb_context, rel_path, &st) < 0)
       {
+         smb_context = fresh;
+         rc          = smb2_stat(smb_context, rel_path, &st);
+      }
+      if (rc < 0)
+      {
+         *missing = !dead && rc == -ENOENT;
          smb_drop(smb_context, slot, dead);
          return 0;
       }
@@ -2091,8 +2198,216 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
          ? INT64_MAX
          : (int64_t)st.smb2_size;
 
+   /* 0: no time reported */
+   if (mtime && st.smb2_mtime > 0 && st.smb2_mtime <= (uint64_t)INT64_MAX)
+      *mtime = (int64_t)st.smb2_mtime;
+
    return RETRO_VFS_STAT_IS_VALID |
          (st.smb2_type == SMB2_TYPE_DIRECTORY ? RETRO_VFS_STAT_IS_DIRECTORY : 0);
+}
+
+int retro_vfs_stat_smb(const char *path, int64_t *size, int64_t *mtime)
+{
+   bool missing;
+   return smb_stat_path(path, size, mtime, &missing, true);
+}
+
+bool retro_vfs_quiet_smb(int waits)
+{
+   vfs_cfg_hdr_t *h;
+   const struct smb_cfg_snap *snap = smb_cfg_enter(&h);
+   bool ret = snap && vfs_quiet_now(&smb_quiet, snap->server_address, waits);
+   smb_cfg_leave(h);
+   return ret;
+}
+
+int retro_vfs_presence_smb(const char *path)
+{
+   bool missing;
+   /* Asked before a save is read, or written over: always worth a wait */
+   if (smb_stat_path(path, NULL, NULL, &missing, false))
+      return 1;
+   return missing ? 0 : -1;
+}
+
+/* The part of an smb:// URL under its share, "" for the share itself */
+static const char *smb_url_file(const char *path)
+{
+   const char *p = strchr(path + STRLEN_CONST(SMB_PREFIX), '/');
+   if (p)
+      p = strchr(p + 1, '/');
+   if (!p)
+      return "";
+   while (*p == '/')
+      p++;
+   return p;
+}
+
+#ifdef HAVE_RETROSMB
+/* The built-in client asks the server to replace the destination */
+#define smb_replace(ctx, from, to, aside) smb2_rename_over(ctx, from, to)
+#else
+/* libsmb2 asks the server not to: a destination in the way is moved to
+ * its first free aside name (fill_pathname_aside()), and
+ * back if @from cannot take its place. *@aside: the name it may still
+ * have, NULL for none. On a second try, the name from the first. */
+static int smb_replace(struct smb2_context *ctx, const char *from,
+      const char *to, char **aside)
+{
+   unsigned n;
+   int rc = smb2_rename(ctx, from, to);
+
+   if (rc != -EEXIST)
+   {
+      if (!*aside)
+         return rc;
+      /* @from is gone: was only the answer lost? Then @to is there,
+       * and else this puts it back. */
+      if (rc == -ENOENT && smb2_rename(ctx, *aside, to) == -EEXIST)
+         rc = 0;
+      if (rc < 0)
+         return rc;
+   }
+   else
+   {
+      size_t aside_size = strlen(to) + PATH_ASIDE_SUFFIX_SIZE;
+      free(*aside);
+      if (!(*aside = (char*)malloc(aside_size)))
+         return -ENOMEM;
+      for (n = 1; rc == -EEXIST && fill_pathname_aside(*aside, to, n, aside_size); n++)
+         rc = smb2_rename(ctx, to, *aside);
+      if (rc < 0)
+         return rc;
+      if ((rc = smb2_rename(ctx, from, to)) < 0)
+      {
+         if (smb2_rename(ctx, *aside, to) < 0)
+            return rc;
+         free(*aside);
+         *aside = NULL;
+         return rc;
+      }
+   }
+   if (smb2_unlink(ctx, *aside) >= 0)
+   {
+      free(*aside);
+      *aside = NULL;
+   }
+   return rc;
+}
+#endif
+
+/* Moves @from over @to, or without @to deletes it; both are under the
+ * share of @path. */
+static int smb_change(const char *path, const char *from, const char *to)
+{
+   char share[256];
+   struct smb2_context *ctx, *fresh;
+   struct smb_slot *slot;
+   char *aside = NULL;
+   bool dead   = false;
+   int rc;
+
+   smb_effective_share(path, share, sizeof(share));
+   if (     !*share || !smb_path_fits(from) || (to && !smb_path_fits(to))
+         || !(ctx = smb_take(share, &slot, false)))
+      return -1;
+   rc = to ? smb_replace(ctx, from, to, &aside) : smb2_unlink(ctx, from);
+   /* No second try with a server that did not answer the first in time,
+    * but for a destination left aside */
+   if (rc < 0 && !aside && smb_timed_out(ctx, rc))
+      dead = true;
+   else if (  (rc < 0 || aside)
+         && (fresh = smb_heal(ctx, slot, share, &dead)))
+   {
+      ctx = fresh;
+      if (rc >= 0)
+         smb2_unlink(ctx, aside);
+      /* One that was done, and only its answer lost, finds no @from:
+       * then @to is there */
+      else
+      {
+         struct smb2_stat_64 st;
+         rc = to ? smb_replace(ctx, from, to, &aside) : smb2_unlink(ctx, from);
+         if (rc == -ENOENT && (!to || smb2_stat(ctx, to, &st) >= 0))
+            rc = 0;
+      }
+   }
+   free(aside);
+   smb_drop(ctx, slot, dead);
+   return rc < 0 ? -1 : 0;
+}
+
+int retro_vfs_file_remove_smb(const char *path)
+{
+   const char *file = smb_url_file(path);
+   /* The temporary of a write the server stopped answering in is not
+    * worth another wait: the next save takes its place */
+   if (     !*file
+         || (  retro_atomic_load_acquire_int(&smb_silent)
+            && string_ends_with(file, ".tmp")))
+      return -1;
+   return smb_change(path, file, NULL);
+}
+
+int retro_vfs_file_rename_smb(const char *old_path, const char *new_path)
+{
+   const char *from, *to;
+   size_t _len;
+
+   if (     !old_path || !string_starts_with(old_path, SMB_PREFIX)
+         || !new_path || !string_starts_with(new_path, SMB_PREFIX))
+      return -1;
+   from = smb_url_file(old_path);
+   to   = smb_url_file(new_path);
+   _len = (size_t)(from - old_path);
+   if (     !*from || !*to
+         || (size_t)(to - new_path) != _len
+         || strncmp(old_path, new_path, _len))
+      return -1;
+   return smb_change(old_path, from, to);
+}
+
+static int smb_change_dir(const char *path, bool make)
+{
+   char share[256];
+   char dir[PATH_MAX_LENGTH];
+   struct smb2_context *ctx, *fresh;
+   struct smb_slot *slot;
+   bool dead   = false;
+   size_t _len = strlcpy(dir, smb_url_file(path), sizeof(dir));
+   int rc;
+
+   if (_len >= sizeof(dir))
+      return -1;
+   while (_len && dir[_len - 1] == '/')
+      dir[--_len] = '\0';
+   smb_effective_share(path, share, sizeof(share));
+   if (     !_len || !*share || !smb_path_fits(dir)
+         || !(ctx = smb_take(share, &slot, false)))
+      return -1;
+   rc = make ? smb2_mkdir(ctx, dir) : smb2_rmdir(ctx, dir);
+   if (rc < 0 && smb_timed_out(ctx, rc))
+      dead = true;
+   else if (rc < 0 && rc != -EEXIST
+         && (fresh = smb_heal(ctx, slot, share, &dead)))
+   {
+      ctx = fresh;
+      rc  = make ? smb2_mkdir(ctx, dir) : smb2_rmdir(ctx, dir);
+   }
+   smb_drop(ctx, slot, dead);
+   if (rc == -EEXIST)
+      return -2;
+   return rc < 0 ? -1 : 0;
+}
+
+int retro_vfs_mkdir_smb(const char *path)
+{
+   return smb_change_dir(path, true);
+}
+
+int retro_vfs_rmdir_smb(const char *path)
+{
+   return smb_change_dir(path, false);
 }
 
 int retro_vfs_file_error_smb(libretro_vfs_implementation_file *stream)

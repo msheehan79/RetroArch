@@ -21,6 +21,9 @@
 
 #include <math.h>
 #include <compat/strl.h>
+#ifdef HAVE_COMPRESSION
+#include <file/archive_file.h>
+#endif
 #include <file/file_path.h>
 #include <file/archive_mount.h>
 #include <encodings/crc32.h>
@@ -380,6 +383,14 @@ static enum msg_hash_enums action_ok_dl_to_enum(unsigned lbl)
          return MENU_ENUM_LABEL_DEFERRED_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST;
       case ACTION_OK_DL_INPUT_SENSOR_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_INPUT_SENSOR_SETTINGS_LIST;
+      case ACTION_OK_DL_INPUT_PORT_SETUP_SETTINGS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_SETUP_SETTINGS_LIST;
+      case ACTION_OK_DL_INPUT_MAPPING_SETTINGS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_MAPPING_SETTINGS_LIST;
+      case ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_PERIPHERAL_SETTINGS_LIST;
+      case ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_BEHAVIOR_SETTINGS_LIST;
       case ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST:
          return MENU_ENUM_LABEL_DEFERRED_NETPLAY_REQUEST_DEVICES_LIST;
       case ACTION_OK_DL_REMOTE_PAD_MENU:
@@ -573,6 +584,12 @@ static enum msg_hash_enums action_ok_dl_to_enum(unsigned lbl)
          return MENU_ENUM_LABEL_DEFERRED_INPUT_RETROPAD_BINDS_LIST;
       case ACTION_OK_DL_INPUT_PORT_CONTROLLERS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST;
+      case ACTION_OK_DL_INPUT_PORT_ANALOG_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_ANALOG_LIST;
+      case ACTION_OK_DL_INPUT_PORT_OPTIONS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_OPTIONS_LIST;
+      case ACTION_OK_DL_INPUT_PORT_PERIPHERALS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_PERIPHERALS_LIST;
       case ACTION_OK_DL_INPUT_CONTROLLERS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_INPUT_CONTROLLERS_LIST;
       case ACTION_OK_DL_INPUT_HEADSET_CONTROLS_LIST:
@@ -1173,6 +1190,14 @@ int generic_action_ok_displaylist_push(
          info_path          = path;
          info_label         = MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST_STR;
          info.enum_idx      = MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST;
+         dl_type            = DISPLAYLIST_GENERIC;
+         break;
+      case ACTION_OK_DL_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST:
+         info.type          = type;
+         info.directory_ptr = idx;
+         info_path          = path;
+         info_label         = MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST_STR;
+         info.enum_idx      = MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST;
          dl_type            = DISPLAYLIST_GENERIC;
          break;
       case ACTION_OK_DL_VIDEO_SCREEN_SHADER_LIST:
@@ -2115,6 +2140,10 @@ int generic_action_ok_displaylist_push(
       case ACTION_OK_DL_INPUT_TURBO_FIRE_SETTINGS_LIST:
       case ACTION_OK_DL_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST:
       case ACTION_OK_DL_INPUT_SENSOR_SETTINGS_LIST:
+      case ACTION_OK_DL_INPUT_PORT_SETUP_SETTINGS_LIST:
+      case ACTION_OK_DL_INPUT_MAPPING_SETTINGS_LIST:
+      case ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST:
+      case ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST:
       case ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST:
       case ACTION_OK_DL_REMOTE_PAD_MENU:
       case ACTION_OK_DL_REMOTE_PAD_LAYOUT:
@@ -2221,6 +2250,9 @@ int generic_action_ok_displaylist_push(
       case ACTION_OK_DL_AUDIO_MIXER_SETTINGS_LIST:
       case ACTION_OK_DL_INPUT_RETROPAD_BINDS_LIST:
       case ACTION_OK_DL_INPUT_PORT_CONTROLLERS_LIST:
+      case ACTION_OK_DL_INPUT_PORT_ANALOG_LIST:
+      case ACTION_OK_DL_INPUT_PORT_OPTIONS_LIST:
+      case ACTION_OK_DL_INPUT_PORT_PERIPHERALS_LIST:
       case ACTION_OK_DL_INPUT_CONTROLLERS_LIST:
       case ACTION_OK_DL_INPUT_HEADSET_CONTROLS_LIST:
       case ACTION_OK_DL_INPUT_HOTKEY_BINDS_LIST:
@@ -2282,6 +2314,10 @@ int generic_action_ok_displaylist_push(
 
    if (menu_displaylist_ctl(dl_type, &info, settings))
    {
+      /* Keep the directory in path for the file loader. */
+      if (action_type == ACTION_OK_DL_CORE_LIST && type == FILE_TYPE_CORE_CATEGORY
+            && menu_stack->size)
+         menu_rows_set_alt_at_offset(menu_stack, menu_stack->size - 1, path);
       if (menu_displaylist_process(&info))
       {
          menu_displaylist_info_free(&info);
@@ -2334,6 +2370,10 @@ static const ok_dl_map_t ok_dl_map[] = {
    { MENU_ENUM_LABEL_INPUT_TURBO_FIRE_SETTINGS, ACTION_OK_DL_INPUT_TURBO_FIRE_SETTINGS_LIST },
    { MENU_ENUM_LABEL_INPUT_HAPTIC_FEEDBACK_SETTINGS, ACTION_OK_DL_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST },
    { MENU_ENUM_LABEL_INPUT_SENSOR_SETTINGS, ACTION_OK_DL_INPUT_SENSOR_SETTINGS_LIST },
+   { MENU_ENUM_LABEL_INPUT_PORT_SETUP_SETTINGS, ACTION_OK_DL_INPUT_PORT_SETUP_SETTINGS_LIST },
+   { MENU_ENUM_LABEL_INPUT_MAPPING_SETTINGS, ACTION_OK_DL_INPUT_MAPPING_SETTINGS_LIST },
+   { MENU_ENUM_LABEL_INPUT_PERIPHERAL_SETTINGS, ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST },
+   { MENU_ENUM_LABEL_INPUT_BEHAVIOR_SETTINGS, ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST },
 #ifdef HAVE_NETWORKING
    { MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICES, ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST },
    { MENU_ENUM_LABEL_START_NET_RETROPAD, ACTION_OK_DL_REMOTE_PAD_MENU },
@@ -4820,6 +4860,20 @@ static int action_ok_remap_file_remove_game(const char *path,
          idx, entry_idx, ACTION_OK_REMAP_FILE_REMOVE_GAME);
 }
 
+static int action_ok_video_game_layouts_save(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   menu_setting_video_game_layouts(true);
+   return 0;
+}
+
+static int action_ok_video_game_layouts_remove(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   menu_setting_video_game_layouts(false);
+   return 0;
+}
+
 static int action_ok_remap_file_reset(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
@@ -6060,15 +6114,47 @@ static int action_ok_halt_replay(const char *path,
    return 0;
 }
 
-#ifdef HAVE_CHEEVOS
-/* Both of these are bound by the achievement entries below, which are
- * compiled only with achievements on. */
+static int action_ok_core_category(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   const char *menu_label = NULL;
+   bool load;
+   menu_entries_get_last_stack(NULL, &menu_label, NULL, NULL, NULL);
+   load = string_is_equal(menu_label, MENU_ENUM_LABEL_CORE_LIST_STR);
+   if (type == FILE_TYPE_CORE_VIEW)
+   {
+      struct menu_state *menu_st = menu_state_get_ptr();
+      settings_t *settings = config_get_ptr();
+      if (load)
+      {
+         configuration_set_bool(settings, settings->bools.load_core_categories, true);
+      }
+      else
+      {
+         configuration_set_bool(settings, settings->bools.core_updater_categories, true);
+      }
+      menu_st->selection_ptr = 0;
+      menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+      return 0;
+   }
+   if (load)
+      return generic_action_ok_displaylist_push(path, NULL, menu_label,
+            type, idx, entry_idx, ACTION_OK_DL_CORE_LIST);
+#ifdef HAVE_NETWORKING
+   return generic_action_ok_displaylist_push(path, NULL, label,
+         type, idx, entry_idx, ACTION_OK_DL_CORE_UPDATER_LIST);
+#else
+   return 0;
+#endif
+}
+
 static int action_ok_close_submenu(const char* path,
    const char* label, unsigned type, size_t idx, size_t entry_idx)
 {
    return action_cancel_pop_default(path, label, type, idx);
 }
 
+#ifdef HAVE_CHEEVOS
 static int action_ok_cheevos_toggle_hardcore_mode(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
@@ -6118,6 +6204,8 @@ static void refresh_downloaded_bundle(unsigned enum_idx)
 #endif
 
 #ifdef HAVE_COMPRESSION
+static bool download_skips_unchanged(enum msg_hash_enums enum_idx);
+
 static void cb_decompressed(retro_task_t *task,
       void *task_data, void *user_data, const char *err)
 {
@@ -6158,6 +6246,12 @@ static void cb_decompressed(retro_task_t *task,
       if (filestream_exists(dec->source_file))
          filestream_delete(dec->source_file);
    }
+   /* An updater bundle is downloaded anew the next time: one that did
+    * not fit the disk is not to go on filling it. Content is kept, as
+    * it can be of use as it is. */
+   else if (task && task->state
+         && download_skips_unchanged((enum msg_hash_enums)(uintptr_t)user_data))
+      filestream_delete(((decompress_state_t*)task->state)->source_file);
 }
 #endif
 
@@ -6732,7 +6826,7 @@ void cb_generic_download(retro_task_t *task,
       }
 #endif
 
-      if (!filestream_write_file(output_path, data->data, data->len))
+      if (!filestream_write_file_staged(output_path, data->data, data->len))
       {
          err = "Write failed.";
          goto finish;
@@ -7284,6 +7378,33 @@ error:
 #pragma optimize("", on)
 #endif
 
+int menu_confirm_port_reset(unsigned port)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_dialog_confirm_set(menu_st, MSG_CONFIRM_PORT_RESET, MENU_CONFIRM_PORT_RESET);
+   menu_st->dialog_st.reset_port = port;
+   menu_st->dialog_st.button_highlight = 0;
+   return action_ok_dialog_init(menu_st);
+}
+
+#ifdef HAVE_RQR
+int menu_profile_qr_confirm(const char *text)
+{
+   struct menu_state *st = menu_state_get_ptr();
+   menu_dialog_confirm_set(st, MSG_PROFILE_QR_CONFIRM, MENU_CONFIRM_QR_PROFILE);
+   st->dialog_st.confirm_text = text;
+   st->dialog_st.button_highlight = 0;
+   return action_ok_dialog_init(st);
+}
+
+static int action_ok_profile_qr(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   menu_profile_qr_open(type, (unsigned)entry_idx);
+   return 0;
+}
+#endif
+
 int action_delete_savestate(const char *path, const char *label, unsigned type, size_t idx)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
@@ -7616,8 +7737,8 @@ static int action_ok_add_selected_content(enum event_command event,
       }
       else
       {
-         incoming.core_path = FILE_PATH_DETECT;
-         incoming.core_name = FILE_PATH_DETECT;
+         incoming.core_path = (char*)FILE_PATH_DETECT;
+         incoming.core_name = (char*)FILE_PATH_DETECT;
       }
 
       incoming.crc32   = entry->crc32;
@@ -7747,7 +7868,7 @@ static int action_ok_delete_entry(const char *path,
    if (playlist)
    {
       playlist_delete_index(playlist, menu->rpl_entry_selection_ptr);
-      playlist_write_file(playlist);
+      menu_playlist_write(playlist);
 #if TARGET_OS_TV
       update_topshelf();
 #endif
@@ -7960,6 +8081,28 @@ static int action_ok_push_video_hdr_display_settings_list(const char *path,
    return generic_action_ok_displaylist_push(
          menu_setting_video_hdr_display_key(), NULL, label, type, idx,
          entry_idx, ACTION_OK_DL_VIDEO_HDR_DISPLAY_SETTINGS_LIST);
+}
+
+/* The same for Game Screens' row of a display and its layout page */
+static int action_ok_push_video_layout_display_settings_list(
+      const char *path, const char *label, unsigned type, size_t idx,
+      size_t entry_idx)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_list_t *menu_list     = menu_st->entries.list;
+   menu_rows_t *selection_buf = menu_list
+         ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+   const char *key            = (selection_buf && idx < selection_buf->size)
+         ? selection_buf->list[idx].alt : NULL;
+   if (!menu_setting_video_layout_display_open(key))
+   {
+      menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                      | MENU_ST_FLAG_PREVENT_POPULATE;
+      return 0;
+   }
+   return generic_action_ok_displaylist_push(
+         menu_setting_video_layout_display_key(), NULL, label, type, idx,
+         entry_idx, ACTION_OK_DL_VIDEO_LAYOUT_DISPLAY_SETTINGS_LIST);
 }
 #endif
 STATIC_DEFAULT_ACTION_OK_FUNC(action_ok_push_accounts_cheevos_list, ACTION_OK_DL_ACCOUNTS_CHEEVOS_LIST)
@@ -8855,7 +8998,7 @@ static int action_ok_push_dropdown_item_playlist_default_core(
 
 end:
    /* In all cases, update file on disk */
-   playlist_write_file(playlist);
+   menu_playlist_write(playlist);
 
    return action_cancel_pop_default(NULL, NULL, 0, 0);
 }
@@ -8871,7 +9014,7 @@ static int action_ok_push_dropdown_item_playlist_label_display_mode(
          (enum playlist_label_display_mode)idx);
 
    /* In all cases, update file on disk */
-   playlist_write_file(playlist);
+   menu_playlist_write(playlist);
 
    return action_cancel_pop_default(NULL, NULL, 0, 0);
 }
@@ -8886,7 +9029,7 @@ static int generic_set_thumbnail_mode(
 
    playlist_set_thumbnail_mode(playlist, thumbnail_id,
          (enum playlist_thumbnail_mode)idx);
-   playlist_write_file(playlist);
+   menu_playlist_write(playlist);
 
    return action_cancel_pop_default(NULL, NULL, 0, 0);
 }
@@ -8918,7 +9061,7 @@ static int action_ok_playlist_view_choice(const char *path,
       playlist_set_view_group_mode(playlist, (enum playlist_view_group_mode)idx);
    else
       playlist_set_view_sort_mode(playlist, (enum playlist_view_sort_mode)idx);
-   playlist_write_file(playlist);
+   menu_playlist_write(playlist);
    action_cancel_pop_default(NULL, NULL, 0, 0);
    action_cancel_pop_default(NULL, NULL, 0, 0);
    if (group && stack->size && string_is_equal(
@@ -8942,7 +9085,7 @@ static int action_ok_push_dropdown_item_playlist_sort_mode(
    playlist_t *playlist = playlist_get_cached();
 
    playlist_set_sort_mode(playlist, (enum playlist_sort_mode)idx);
-   playlist_write_file(playlist);
+   menu_playlist_write(playlist);
 
    return action_cancel_pop_default(NULL, NULL, 0, 0);
 }
@@ -9819,13 +9962,16 @@ static int action_ok_push_input_port_controllers_list(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
    char port_str[12];
-   /* the list reads its port from its path */
+   unsigned action = ACTION_OK_DL_INPUT_PORT_CONTROLLERS_LIST;
+   if (string_is_equal(label, MENU_ENUM_LABEL_INPUT_PORT_ANALOG_STR))
+      action = ACTION_OK_DL_INPUT_PORT_ANALOG_LIST;
+   else if (string_is_equal(label, MENU_ENUM_LABEL_INPUT_PORT_OPTIONS_STR))
+      action = ACTION_OK_DL_INPUT_PORT_OPTIONS_LIST;
+   else if (string_is_equal(label, MENU_ENUM_LABEL_INPUT_PORT_PERIPHERALS_STR))
+      action = ACTION_OK_DL_INPUT_PORT_PERIPHERALS_LIST;
    snprintf(port_str, sizeof(port_str), "%u", (unsigned)entry_idx);
-   return generic_action_ok_displaylist_push(
-      port_str, NULL,
-      label, type,
-      idx, entry_idx,
-      ACTION_OK_DL_INPUT_PORT_CONTROLLERS_LIST);
+   return generic_action_ok_displaylist_push(port_str, NULL,
+         label, type, idx, entry_idx, action);
 }
 
 static int action_ok_input_plays_as_add_dropdown_box_list(const char *path,
@@ -10742,6 +10888,12 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
       BIND_ACTION_OK(cbs, action_ok_push_video_hdr_display_settings_list);
       return 0;
    }
+   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_SETTINGS
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_SETTINGS_LAST)
+   {
+      BIND_ACTION_OK(cbs, action_ok_push_video_layout_display_settings_list);
+      return 0;
+   }
 #endif
 
    if (cbs->enum_idx != MSG_UNKNOWN)
@@ -11058,8 +11210,13 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
          {MENU_ENUM_LABEL_REMAP_FILE_REMOVE_CONTENT_DIR,       action_ok_remap_file_remove_content_dir},
          {MENU_ENUM_LABEL_REMAP_FILE_REMOVE_GAME,              action_ok_remap_file_remove_game},
          {MENU_ENUM_LABEL_REMAP_FILE_RESET,                    action_ok_remap_file_reset},
+         {MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_SAVE,             action_ok_video_game_layouts_save},
+         {MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_REMOVE,           action_ok_video_game_layouts_remove},
          {MENU_ENUM_LABEL_INPUT_REMAP_FIND,                    action_ok_input_remap_find},
          {MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS,              action_ok_push_input_port_controllers_list},
+         {MENU_ENUM_LABEL_INPUT_PORT_ANALOG,              action_ok_push_input_port_controllers_list},
+         {MENU_ENUM_LABEL_INPUT_PORT_OPTIONS,              action_ok_push_input_port_controllers_list},
+         {MENU_ENUM_LABEL_INPUT_PORT_PERIPHERALS,              action_ok_push_input_port_controllers_list},
          {MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD,                  action_ok_input_plays_as_add_dropdown_box_list},
          {MENU_ENUM_LABEL_REMAP_FILE_FLUSH,                    action_ok_remap_file_flush},
          {MENU_ENUM_LABEL_OVERRIDE_FILE_LOAD,                  action_ok_override_file},
@@ -11620,6 +11777,13 @@ static int menu_cbs_init_bind_ok_compare_type(menu_file_list_cbs_t *cbs,
             BIND_ACTION_OK(cbs, action_ok_pl_content_thumbnails);
 #endif
             break;
+         case FILE_TYPE_CORE_BACK:
+            BIND_ACTION_OK(cbs, action_ok_close_submenu);
+            break;
+         case FILE_TYPE_CORE_CATEGORY:
+         case FILE_TYPE_CORE_VIEW:
+            BIND_ACTION_OK(cbs, action_ok_core_category);
+            break;
          case FILE_TYPE_DOWNLOAD_CORE:
 #ifdef HAVE_NETWORKING
             BIND_ACTION_OK(cbs, action_ok_core_updater_download);
@@ -11970,6 +12134,18 @@ int menu_cbs_init_bind_ok(menu_file_list_cbs_t *cbs,
 
    BIND_ACTION_OK(cbs, action_ok_lookup_setting);
    cbs->action_ok_full_path = false;
+#ifdef HAVE_RQR
+   /* Receiver codes use the same icons but their own pairing callbacks. */
+   if (type >= MENU_SETTING_QR_SHARE && type <= MENU_SETTING_QR_UNDO
+#ifdef HAVE_REMOTE_RETROPAD
+         && cbs->enum_idx != MSG_REMOTE_PAD_SCAN && cbs->enum_idx != MSG_REMOTE_PAD_SHOW
+#endif
+      )
+   {
+      BIND_ACTION_OK(cbs, action_ok_profile_qr);
+      return 0;
+   }
+#endif
 
    if (     string_is_equal(menu_label,
                MENU_ENUM_LABEL_DEFERRED_MANUAL_CONTENT_SCAN_DIR_LIST_STR)

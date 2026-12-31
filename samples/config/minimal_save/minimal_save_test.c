@@ -4,6 +4,8 @@
  * and recording directories, the audio gains, the patch preferences,
  * the config path), and those rows were then compared with themselves,
  * so a user's value was never written and the session lost it. */
+/* libounce has USB file transfer without HAVE_COMMAND. */
+#define HAVE_SWITCH_MTP 1
 #include "../../../configuration.c"
 #include "../../../gfx/video_screen_prefs.c"
 #include "../../../libretro-common/compat/compat_strl.c"
@@ -162,6 +164,15 @@ bool config_file_write(config_file_t *conf, const char *path, bool val)
 { (void)conf; (void)path; (void)val; return true; }
 struct config_entry_list *config_get_entry(const config_file_t *conf, const char *key)
 { (void)conf; (void)key; return NULL; }
+bool config_get_uint(config_file_t *conf, const char *entry, unsigned *val)
+{
+   int i = key_find(entry);
+   (void)conf;
+   if (i < 0)
+      return false;
+   *val = (unsigned)strtoul(keys[i].val, NULL, 10);
+   return true;
+}
 void config_set_string(config_file_t *conf, const char *entry, const char *val)
 { (void)conf; key_put(entry, val); }
 void config_set_path(config_file_t *conf, const char *entry, const char *val)
@@ -234,6 +245,7 @@ int main(void)
    live = config_get_ptr();
    config_set_defaults(live);
    live->bools.config_save_minimal = true;
+   live->bools.switch_mtp_enable   = true;
 
    /* Every row standing for frontend state, away from its default */
    fe_threaded = !DEFAULT_VIDEO_THREADED;
@@ -258,6 +270,8 @@ int main(void)
    expect(!strcmp(rec->config_dir, "/rec_cfg"), "the save cleared the recording config directory");
 
    expect_key("video_threaded", DEFAULT_VIDEO_THREADED ? "false" : "true");
+   expect_key("switch_mtp_enable", "true");
+   live->bools.switch_mtp_enable = false;
    expect_key("audio_mute_enable", "true");
    expect_key("audio_mixer_mute_enable", "true");
    expect_key("user_language", "5");
@@ -279,6 +293,7 @@ int main(void)
    expect(config_save_file("minimal.cfg"), "the second save failed");
 
    expect_no_key("video_threaded");
+   expect_no_key("switch_mtp_enable");
    expect_no_key("audio_mute_enable");
    expect_no_key("audio_mixer_mute_enable");
    expect_no_key("user_language");

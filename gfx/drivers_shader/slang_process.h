@@ -164,6 +164,9 @@ typedef struct
     * A pass it cannot make comes back as MSL, both stages together. */
    bool          air;
    unsigned      air_target;
+   /* Expands '#include' directives through this one where it is not NULL
+    * (glslang_include_cache_new) */
+   void         *include_cache;
 } semantics_map_t;
 
 typedef struct
@@ -214,6 +217,10 @@ typedef struct
    /* The pass reads the frame wherever it lies in its texture, through
     * the rect semantics, or does not read it: see semantics_map_t. */
    bool                frame_in_place;
+   /* A stage samples the frame or its history. One that does not is made
+    * the same for semantics_map_t.viewer_colour: a driver need not have
+    * it made twice. */
+   bool                reads_frame;
    /* It was rewritten for an unspecified filter, as frame_smooth was
     * then: built again when that changes. */
    bool                frame_unspec;
@@ -404,6 +411,11 @@ struct slang_text_target
    /* GLSL: each block one array of vec4 named as its block, as glcore's
     * own pipelines upload them (rslc_names.flatten) */
    bool        flatten;
+   /* the text stays on the stages' blobs (slang_blob.text, with
+    * SLANG_TEXT_STAYS), for every pass that holds them to read there:
+    * the text pointers handed back are NULL, except for a stage whose
+    * blob was compiled without it */
+   bool        stays;
 };
 
 /* What slang_process() writes into its preset, kept here instead for a
@@ -461,6 +473,14 @@ bool glslang_compile_shader_text(const char *shader_path,
       glslang_output *output, void *include_cache,
       const struct slang_text_target *text);
 
+/* How often a stage reads the frame, up to SLANG_FRAME_READS_MAX, going by
+ * its module: the reads of the functions it calls are in it, and a loop's
+ * count SLANG_FRAME_READS_LOOP times. @source: of the first pass, whose
+ * Source is the frame too. */
+#define SLANG_FRAME_READS_MAX  255
+#define SLANG_FRAME_READS_LOOP 8
+unsigned slang_stage_frame_reads(const uint32_t *words, size_t n, bool source);
+
 #ifdef HAVE_RSLC
 /* One stage of GLSL source - include-expanded, as a driver embeds its
  * own shaders - printed for @t by rslc; malloc'd, NULL with the reason
@@ -479,12 +499,14 @@ bool slang_compile_builtin(const char *source, bool fragment,
  * pass's own source: placed from @vs, @fs, the stages as compiled, it
  * hands back the stages it rewrote with their tables and, for @text,
  * their text; a stage left as it was comes back NULL. *verdict as
- * slang_rect_remap_pass() says. False when rslc cannot do it: the
- * caller rewrites the SPIR-V. */
+ * slang_rect_remap_pass() says. A pass whose stages read no frame is
+ * UNCHANGED from @vs, @fs alone, its source not opened; one that is
+ * read again expands its includes through @include_cache, which may be
+ * NULL. False when rslc cannot do it: the caller rewrites the SPIR-V. */
 bool slang_compile_colour(const char *shader_path,
       const uint32_t *vs, size_t vs_words,
       const uint32_t *fs, size_t fs_words, bool source,
-      const struct slang_text_target *text,
+      const struct slang_text_target *text, void *include_cache,
       enum slang_rect_result *verdict,
       struct slang_blob **vs_out, struct slang_blob **fs_out,
       char **vs_text, char **fs_text);
@@ -493,7 +515,7 @@ bool slang_compile_colour(const char *shader_path,
 bool slang_compile_planar(const char *shader_path,
       const uint32_t *vs, size_t vs_words,
       const uint32_t *fs, size_t fs_words, bool source, bool linear,
-      const struct slang_text_target *text,
+      const struct slang_text_target *text, void *include_cache,
       enum slang_rect_result *verdict,
       struct slang_blob **vs_out, struct slang_blob **fs_out,
       char **vs_text, char **fs_text);
@@ -502,7 +524,7 @@ bool slang_compile_remapped(const char *shader_path,
       const uint32_t *vs, size_t vs_words,
       const uint32_t *fs, size_t fs_words,
       bool source, bool linear, enum slang_rect_wrap wrap,
-      const struct slang_text_target *text,
+      const struct slang_text_target *text, void *include_cache,
       enum slang_rect_result *verdict,
       struct slang_blob **vs_out, struct slang_blob **fs_out,
       char **vs_text, char **fs_text);
@@ -510,12 +532,16 @@ bool slang_compile_remapped(const char *shader_path,
 
 /* The compile of one pass on a thread that is not the chain's: it
  * reads, compiles and writes the cache as the chain's thread would,
- * but asks and tells the blob table nothing and prints no text.  @key
- * (33 bytes) gets the cache key of the compiler that made the stages.
- * The chain's thread then offers the output's blobs under it
- * (slang_blob_offer) and its own compile of the pass takes them. */
+ * but asks and tells the blob table nothing.  @key (33 bytes) gets the
+ * cache key of the compiler that made the stages.  What @text asks for,
+ * unless it is NULL, is left on the blobs: the source as slang_blob.text,
+ * Metal's binary as slang_blob.air.
+ * The chain's thread then offers the output's blobs under the key
+ * (slang_blob_offer) and its own compile of the pass takes them, text
+ * and all.  @include_cache may be NULL, or one other threads use too. */
 bool slang_compile_pass_detached(const char *shader_path,
-      glslang_output *output, char *key);
+      glslang_output *output, char *key, void *include_cache,
+      const struct slang_text_target *text);
 
 /* Lists @vs and @fs under @key for the passes to come, holding one
  * reference to each until the chain has taken them or the offers ring

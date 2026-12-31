@@ -380,6 +380,7 @@ struct http_t
    retro_time_t sent_at;      /* the first byte of the request sent */
    size_t       moved_rx;
    size_t       moved_tx;
+   int          unsent;        /* socket_unsent(), once nothing else moved */
    unsigned     moved_stage;
 
    request_t request;
@@ -2100,6 +2101,15 @@ release:
     * which stays what says how long one that is away is waited for */
    if (connected)
       socket_keepalive(conn->fd, 5, 6);
+#ifdef TCP_NODELAY
+   /* The head and the body are a write each, and the body is not to be held
+    * back until the head is acknowledged */
+   if (connected)
+   {
+      int one = 1;
+      setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+   }
+#endif
    return connected;
 }
 
@@ -3953,7 +3963,21 @@ static bool net_http_stalled(struct http_t *state)
       state->moved_tx    = tx;
       state->moved_stage = stage;
       state->moved_at    = now;
+      state->unsent      = -1;
       return false;
+   }
+   /* The system's own buffer may hold a minute's worth of a slow link:
+    * while it empties the peer is there */
+   if (     (tx || state->request_sent) && state->conn && !rx
+         && now - state->moved_at > NET_HTTP_STALL_TIMEOUT / 30)
+   {
+      int unsent = socket_unsent(state->conn->fd);
+      if (unsent >= 0 && state->unsent >= 0 && unsent < state->unsent)
+      {
+         state->moved_at = now;
+         net_http_host_heard(state);
+      }
+      state->unsent = unsent;
    }
    if (now - state->moved_at <= bound)
       return false;

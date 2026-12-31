@@ -444,11 +444,26 @@ enum menu_settings_type
    MENU_SETTING_ACTION_REMAP_FILE_RESET,
    MENU_SETTING_ACTION_REMAP_FILE_FLUSH,
 
+   MENU_SETTING_ACTION_VIDEO_GAME_LAYOUTS_SAVE,
+   MENU_SETTING_ACTION_VIDEO_GAME_LAYOUTS_REMOVE,
+
    MENU_SETTING_ACTION_CONTENTLESS_CORE_RUN,
    MENU_SETTING_ACTION_STATE_SLOT_RUN,
 
+   MENU_SETTING_QR_SHARE,
+   MENU_SETTING_QR_PASTE,
+   MENU_SETTING_QR_SCAN,
+   MENU_SETTING_QR_UNDO,
    MENU_SETTINGS_LAST
 };
+
+int menu_confirm_port_reset(unsigned port);
+
+#ifdef HAVE_RQR
+bool menu_profile_qr_has_undo(unsigned profile);
+bool menu_profile_qr_open(unsigned type, unsigned profile);
+int menu_profile_qr_confirm(const char *text);
+#endif
 
 struct menu_list
 {
@@ -470,7 +485,10 @@ enum menu_thumbnail_refresh_reason
 {
    MENU_THUMBNAIL_REFRESH_CONTENT,
    MENU_THUMBNAIL_REFRESH_TYPE,
-   MENU_THUMBNAIL_REFRESH_ICON
+   MENU_THUMBNAIL_REFRESH_ICON,
+   MENU_THUMBNAIL_REFRESH_GRID,
+   MENU_THUMBNAIL_REFRESH_COVER,
+   MENU_THUMBNAIL_REFRESH_PREVIEW
 };
 
 typedef struct menu_ctx_driver
@@ -737,8 +755,10 @@ struct menu_state
    /* unsigned alignment */
    unsigned input_dialog_kb_idx;
    unsigned video_screen_selected;
-   /* The layout whose rows Game Screens was last built with */
+   /* What Game Screens was last built with: its layout, and the running
+    * game's enum video_game_layouts */
    unsigned screen_layout_listed;
+   unsigned game_layouts_listed;
    /* The slots whose rows read "Pressed", a bit each */
    uint32_t pads_marked;
    /* Each slot's buttons and hats down at the last scan, folded */
@@ -796,6 +816,26 @@ struct menu_state
    /* A list of the controllers is shown and two connected ones show one
     * name: Ozone's footer says a press finds one */
    bool pad_find_hint;
+   struct
+   {
+      retro_time_t idle_since;
+      uint8_t held;
+      uint8_t output;
+      uint8_t winner;
+      uint8_t pending;
+      bool demo;
+      bool ready;
+   } socd_preview;
+   /* The selected port's left and right sticks, sampled before navigation. */
+   struct
+   {
+      enum msg_hash_enums id;
+      float zone;
+      uint16_t triggers[2];
+      int16_t raw[2][2];
+      int16_t output[2][2];
+      bool clicked[2];
+   } stick_preview;
    /* The list on screen lists the controllers: kept while two of them
     * show one name (menu_driver_pads_list_made()) */
    bool pads_listed;
@@ -804,6 +844,10 @@ struct menu_state
    /* enum menu_timedate_date_order of the host's zone, taken on the main
     * thread when the menu opens and when Lakka's zone changes */
    uint8_t timedate_zone_order;
+#ifdef HAVE_OVERLAY
+   /* Port 1, before the menu turns stick deflection into directions. */
+   int16_t overlay_stick_axes[2][2];
+#endif
 
 };
 
@@ -930,6 +974,8 @@ void menu_driver_pads_list_made(void);
 bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data);
 
 void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info);
+bool menu_driver_frame_before_texture(bool menu_is_alive, video_frame_info_t *video_info);
+void menu_driver_frame_stats(video_frame_info_t *video_info);
 
 int menu_driver_deferred_push_content_list(menu_rows_t *list);
 
@@ -993,6 +1039,26 @@ enum menu_meter_style
    MENU_METER_PALETTE
 };
 
+/* Native menu colours, packed as 0xAARRGGBB. */
+typedef struct menu_grid_palette
+{
+   uint32_t background, text, accent;
+   /* GPU menus supply check. Other native controls are MaterialUI only. */
+   void *data;
+   uintptr_t back, search, check;
+   uint32_t hint;
+   void (*rounded)(void *, gfx_display_t *, void *, unsigned,
+         int, int, unsigned, unsigned, unsigned, float *);
+   void (*core_tabs)(void *, void *, unsigned, int, int, int, int, bool);
+} menu_grid_palette_t;
+
+static INLINE uint32_t menu_grid_rgb(const float *rgb)
+{
+   return 0xff000000u | ((uint32_t)(rgb[0] * 255 + 0.5f) << 16)
+         | ((uint32_t)(rgb[1] * 255 + 0.5f) << 8)
+         | (uint32_t)(rgb[2] * 255 + 0.5f);
+}
+
 enum menu_grid_style
 {
    MENU_GRID_MATERIAL,
@@ -1005,9 +1071,117 @@ enum menu_grid_style
 typedef void (*menu_grid_rect_t)(void *, unsigned, int, int, unsigned, unsigned, uint32_t);
 typedef void (*menu_grid_span_t)(void *, unsigned, int, int, unsigned, uint32_t);
 typedef void (*menu_grid_label_t)(void *, unsigned, int, int, int, const char *, uint32_t);
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORKGAMEPAD)
+bool menu_pad_column(void);
+bool menu_pad_visible(void);
+bool menu_pad_binding(void);
+void menu_pad_prompt(gfx_display_t *disp, void *userdata, unsigned dims,
+      font_data_t *font);
+void menu_pad_prompt_software(void *ctx, unsigned dims, int stride, int line,
+      menu_grid_rect_t rect, menu_grid_label_t label, menu_grid_span_t span);
+bool menu_pad_testing(void);
+void menu_pad_draw(gfx_display_t *disp, void *userdata, unsigned dims,
+      font_data_t *font, int left, int right, int top, int bottom);
+void menu_pad_software(void *ctx, unsigned dims, int left, int right,
+      int top, int bottom,
+      menu_grid_rect_t rect, menu_grid_label_t label);
+#else
+static INLINE bool menu_pad_column(void) { return false; }
+static INLINE bool menu_pad_binding(void) { return false; }
+#endif
 bool menu_grid_open(unsigned *draft);
 unsigned menu_grid_preview(const unsigned *draft);
 bool menu_grid_captures_pointer(void);
+
+#define MENU_HOME_SHORTCUTS 9
+enum menu_home_button_shape
+{
+   MENU_HOME_CIRCLE, MENU_HOME_ROUNDED, MENU_HOME_SQUARE, MENU_HOME_SHAPES
+};
+
+/* Two bits per shortcut identity, independent of dock order. */
+static INLINE unsigned menu_home_button_shape(unsigned shapes, unsigned slot)
+{
+   unsigned shape = (shapes >> (2 * slot)) & 3;
+   return shape < MENU_HOME_SHAPES ? shape : MENU_HOME_CIRCLE;
+}
+
+/* The preview and the applied dock share the same spacing and wraps. */
+static INLINE void menu_home_dock_layout(int w, int height, int start, int footer,
+      unsigned count, unsigned *columns, int *step, int *diameter,
+      int *left, int *top, int *row_step)
+{
+   int body = height - start - footer;
+   int gap = MAX(4, MIN(w, body) / 42);
+   *columns = height > w && count > 4 ? (count + 1) / 2 : count;
+   *row_step = MAX(1, body / 5);
+   *step = MAX(1, MIN(body / 6, (w - 2 * gap) / (int)*columns));
+   *diameter = *step * 7 / 10;
+   *left = (w - (int)*columns * *step) / 2;
+   *top = start + body * (count > *columns ? 68 : 78) / 100 - *diameter / 2;
+}
+
+#define MENU_HOME_SCALE_MIN 60
+#define MENU_HOME_SCALE_MAX 120
+static INLINE int menu_home_scale(unsigned value)
+{
+   return value >= MENU_HOME_SCALE_MIN && value <= MENU_HOME_SCALE_MAX
+         ? (int)value : 100;
+}
+static INLINE unsigned menu_home_slot(char key)
+{
+   return key >= 'a' ? key - 'a' : key >= 'A' ? key - 'A' : key - '0';
+}
+
+#if defined(HAVE_OZONE) && defined(HAVE_OVERLAY) && defined(HAVE_GFX_WIDGETS) && !defined(HAVE_HOME_PLACEMENT)
+#define HAVE_HOME_PLACEMENT 1
+#endif
+enum menu_grid_screen
+{
+   MENU_LAYOUT_GAMES, MENU_LAYOUT_LISTS, MENU_LAYOUT_DOWNLOADER, MENU_LAYOUT_LOAD
+};
+
+#ifdef HAVE_HOME_PLACEMENT
+struct gfx_media_controls;
+bool menu_image_placement_active(void);
+void menu_image_placement_open(void);
+void menu_image_placement_layout(struct gfx_media_controls *controls, int w, int h);
+void menu_grid_sidebar_capture(bool enabled);
+bool menu_grid_placement_active(void);
+bool menu_grid_placement_resize_cursor(void);
+bool menu_grid_placement_key(bool down, unsigned code);
+void menu_grid_placement_tiles(int left, int top, int pitch, int size,
+      unsigned columns, unsigned count, int sidebar);
+void menu_grid_placement_open(unsigned screen, unsigned focus);
+void menu_grid_slider_layout(int w, int top, int bottom, int pad,
+      int *x, int *y, int *length);
+float menu_grid_placement_value(unsigned screen, unsigned field);
+typedef struct menu_home_card
+{
+   enum msg_hash_enums label;
+   bool visible;
+} menu_home_card_t;
+
+struct home_placement_view
+{
+   menu_home_card_t cards[MENU_HOME_SHORTCUTS];
+   char keys[MENU_HOME_SHORTCUTS];
+   unsigned shapes;
+   int shape_choice;
+   int count, focus, held;
+   int x, y, header, footer, scale;
+   bool enabled[MENU_HOME_SHORTCUTS];
+   bool dragging;
+};
+
+const struct home_placement_view *menu_home_preview(void);
+int menu_home_preview_scale(void);
+void menu_home_position(const struct home_placement_view *view, int w, int h,
+      int index, int *x, int *y, int *diameter);
+void menu_home_placement_open(const menu_home_card_t *cards, const char *order,
+      int header, int footer);
+#endif
+bool menu_core_grid_selection_visible(void);
 bool menu_settings_take_redraw(void);
 void menu_picker_tracks_clear(void);
 void menu_picker_track(const struct menu_row_view *entry, int x, int y,
@@ -1018,11 +1192,12 @@ bool menu_overlay_canvas_open(unsigned *selection);
 bool menu_overlay_canvas_key(bool down, unsigned code, bool command, bool shift);
 #ifdef HAVE_GFX_WIDGETS
 bool menu_media_placement_delete(bool down);
+bool menu_media_placement_history(bool down, unsigned code, bool command, bool shift);
 void menu_media_placement_press(unsigned pos);
 #endif
 #endif
-void menu_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style, menu_grid_rect_t rect, menu_grid_label_t label, menu_grid_span_t blend);
-void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims, enum menu_grid_style style, font_data_t *font);
+void menu_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style, menu_grid_rect_t rect, menu_grid_label_t label, menu_grid_span_t blend, const menu_grid_palette_t *palette);
+void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims, enum menu_grid_style style, font_data_t *font, const menu_grid_palette_t *palette);
 
 /* Opaque ARGB for the selected color or an adjacent palette swatch. */
 uint32_t menu_picker_neighbor(int delta);
@@ -1131,11 +1306,71 @@ static INLINE unsigned menu_setting_meter_steps(const struct menu_row_view *entr
    return steps;
 }
 
+/* Each port setting has a MAX_USERS range and an end marker. Reuse
+ * the shared setting's presentation while keeping its own identity. */
+static INLINE bool menu_setting_is_player_analog(enum msg_hash_enums id)
+{
+   return id >= MENU_ENUM_LABEL_INPUT_PLAYER_AXIS_THRESHOLD
+       && id < MENU_ENUM_LABEL_INPUT_PLAYER_TRIGGER_FULL_RANGE_LAST;
+}
+
+static INLINE unsigned menu_analog_port(enum msg_hash_enums id)
+{
+   return menu_setting_is_player_analog(id)
+         ? (unsigned)(id - MENU_ENUM_LABEL_INPUT_PLAYER_AXIS_THRESHOLD) % (MAX_USERS + 1) : 0;
+}
+
+static INLINE enum msg_hash_enums menu_analog_label(enum msg_hash_enums id)
+{
+   static const enum msg_hash_enums labels[] = {
+      MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD,
+      MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY,
+      MENU_ENUM_LABEL_INPUT_TRIGGER_FULL_RANGE
+   };
+   return menu_setting_is_player_analog(id)
+         ? labels[(id - MENU_ENUM_LABEL_INPUT_PLAYER_AXIS_THRESHOLD) / (MAX_USERS + 1)] : id;
+}
+
+static INLINE bool menu_setting_is_socd(enum msg_hash_enums id)
+{
+   return id == MENU_ENUM_LABEL_INPUT_SOCD_HORIZONTAL
+       || id == MENU_ENUM_LABEL_INPUT_SOCD_VERTICAL;
+}
+
+static INLINE bool menu_setting_has_input_preview(enum msg_hash_enums id)
+{
+   if (menu_setting_is_socd(id))
+      return true;
+   if (!menu_setting_is_player_analog(id))
+      return false;
+   switch (menu_analog_label(id))
+   {
+      case MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY:
+         return menu_analog_port(id) < MAX_USERS;
+      default:
+         return false;
+   }
+}
+
+void menu_stick_preview_draw(gfx_display_t *disp, void *ctx, unsigned dims,
+      int right, int top, int bottom, int selected_y, int gutter,
+      menu_grid_rect_t rect);
+
 static INLINE bool menu_setting_is_response(const struct menu_row_view *entry)
 {
    return entry->setting_type == ST_FLOAT
-         && (entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE
-          || entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE);
+         && (menu_analog_label(entry->enum_idx) == MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE
+          || menu_analog_label(entry->enum_idx) == MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE);
 }
 
 const char *menu_setting_meter_sample(enum msg_hash_enums id);
@@ -1402,8 +1637,14 @@ static INLINE bool menu_setting_has_fixed_diagram(const struct menu_row_view *en
    return menu_setting_has_fixed_diagram_for(entry->enum_idx, entry->setting_type);
 }
 
+static INLINE bool menu_setting_is_player_threshold(enum msg_hash_enums id)
+{
+   return (unsigned)(id - MENU_ENUM_LABEL_INPUT_PLAYER_AXIS_THRESHOLD) < MAX_USERS;
+}
+
 static INLINE bool menu_setting_is_deadzone(enum msg_hash_enums id)
 {
+   id = menu_analog_label(id);
    return id == MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE
          || id == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
          || id == MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE;
@@ -1454,12 +1695,12 @@ static INLINE unsigned menu_response_stroke(unsigned level, unsigned previous,
 }
 int menu_response_track(const struct menu_row_view *entry, int x, int y,
       int width, int radius, int thumb);
-const float *menu_setting_response_samples(void);
+const float *menu_setting_response_samples(enum msg_hash_enums id);
 bool menu_setting_has_scale(const struct menu_row_view *entry);
 
 static INLINE bool menu_setting_has_zero_center(enum msg_hash_enums id)
 {
-   return id == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
+   return menu_analog_label(id) == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
        || id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN
        || id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET;
 }
@@ -1524,7 +1765,7 @@ static INLINE void menu_deadzone_tick(enum msg_hash_enums id,
    if (travel->end <= travel->start)
       return;
    stroke = MIN(travel->end - travel->start, (unsigned)unit);
-   pos = id == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
+   pos = menu_analog_label(id) == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
          ? travel->start : travel->end - stroke;
    rect(ctx, dims, left + (int)pos, y - 2 * unit, stroke, 5 * unit, color);
 }
@@ -1588,6 +1829,7 @@ struct menu_drop_row
 struct menu_file_drop
 {
    char *data; /* First path, text, or encoded image bytes. */
+   int transfer_id; /* Core registration at the start of this drop. */
    size_t count;
    int x, y;
    bool text;
@@ -1624,12 +1866,23 @@ void menu_picker_drop_begin(void);
 bool menu_driver_read_clipboard_path(char *path);
 bool menu_picker_active(void);
 bool menu_grid_supported(void);
+#ifdef HAVE_OZONE
+void menu_core_sidebar_begin(void);
+void menu_core_sidebar_add(const char *name, const char *label, bool system, size_t index);
+#endif
 bool menu_volume_preview(video_frame_info_t *frame);
 #ifdef HAVE_OVERLAY
 bool menu_widget_placement_preview(video_frame_info_t *frame);
+bool menu_media_placement_active(void);
 int menu_media_placement_open(const char *, const char *, unsigned, size_t, size_t);
+int menu_tracker_placement_open(const char *, const char *, unsigned, size_t, size_t);
+int menu_unlock_placement_open(const char *, const char *, unsigned, size_t, size_t);
+int menu_shot_placement_open(const char *, const char *, unsigned, size_t, size_t);
 int menu_load_placement_open(const char *, const char *, unsigned, size_t, size_t);
 int menu_notification_placement_open(const char *, const char *, unsigned, size_t, size_t);
+int menu_playback_placement_open(const char *, const char *, unsigned, size_t, size_t);
+int menu_status_placement_open(const char *, const char *, unsigned, size_t, size_t);
+int menu_stats_placement_open(const char *, const char *, unsigned, size_t, size_t);
 int menu_core_message_placement_open(const char *, const char *, unsigned, size_t, size_t);
 int menu_widget_placement_open(const char *, const char *, unsigned, size_t, size_t);
 #endif
@@ -1644,6 +1897,13 @@ bool menu_mixer_load_slot(unsigned slot, const char *source);
 #endif
 bool menu_webm_uri(const char *text);
 bool menu_driver_paste_load_content(void);
+struct retro_transfer_callback;
+bool menu_core_transfer_register(const struct retro_transfer_callback *cb);
+bool menu_core_transfer_shortcut(bool paste);
+void menu_core_transfer_poll(void);
+struct retro_transfer;
+bool menu_core_drag_set(const struct retro_transfer *source);
+bool menu_core_transfer_mime(const char *mime);
 unsigned menu_http_directory_rows(menu_rows_t *list);
 bool menu_driver_copy_viewer_image(void);
 void menu_driver_release_viewer_image(void);
@@ -1820,6 +2080,10 @@ bool menu_input_key_bind_set_mode(
 #ifdef HAVE_RUNAHEAD
 void menu_update_runahead_mode(void);
 #endif
+
+/* playlist_write_file(), for a change made in the menu: false when it
+ * could not be saved, which is said on the screen. */
+bool menu_playlist_write(playlist_t *playlist);
 
 size_t menu_playlist_random_selection(
       size_t selection, bool is_explore_list);
@@ -2087,6 +2351,11 @@ unsigned menu_button_draw_legend(menu_button_batch_t *batch,
       float x, float y, float size, unsigned dims, uint32_t color,
       const uint16_t *textures);
 const char *menu_dialog_legend(unsigned icon);
+unsigned menu_button_pad_family(unsigned pad);
+const char *menu_button_default_label(unsigned pos, unsigned family);
+void menu_button_draw_face(gfx_display_t *display, void *userdata,
+      font_data_t *font, const char *key, float x, float y, float size,
+      unsigned dims, uint32_t color);
 bool menu_button_draw(menu_button_batch_t *batch,
       gfx_display_t *display, void *userdata,
       font_data_t *font, const char *key, float top,

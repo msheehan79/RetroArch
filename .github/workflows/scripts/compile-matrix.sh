@@ -94,6 +94,11 @@ check_run() {
    [ "$bad" = 1 ] || echo "ok    $name"
 }
 
+# Orbis builds the widget placement editor without screenshot support.
+check "overlay widgets without screenshots (Orbis)" \
+   "-DHAVE_OVERLAY -DHAVE_GFX_WIDGETS -DHAVE_RPNG -UHAVE_SCREENSHOTS -UHAVE_NETWORKING" \
+   menu/menu_driver.c
+
 AUDIO="libretro-common/formats/audio_transfer.c libretro-common/audio/audio_mixer.c"
 check "wma only" "-DHAVE_RWMA" $AUDIO
 
@@ -1389,7 +1394,8 @@ cm_flush
 echo "== ui companion: the shared core =="
 COMPANION="ui/companion/companion_core.c ui/companion/companion_thumbs.c \
  ui/companion/companion_dock.c \
- ui/companion/companion_controls.c"
+ ui/companion/companion_controls.c \
+ ui/companion/companion_displays.c"
 check "ui companion" "-DHAVE_RGUI -DHAVE_CONFIGFILE" $COMPANION
 check "ui companion: no threads" \
    "$(echo "$BASE" | sed 's/ -DHAVE_THREADS//') -DHAVE_RGUI -DHAVE_CONFIGFILE" \
@@ -1478,6 +1484,8 @@ check "core_instance: static" "" core_instance.c led/led_driver.c
 
 # A declaration alone passes syntax checks even when the static build
 # omits the implementation. Resolve the real session callers together.
+# These configurations also omit video_shader_parse.o, so the deferred
+# loader must not pull in the menu preset copy helper.
 session_link()
 {
    label=$1
@@ -1485,11 +1493,11 @@ session_link()
    if out=$("$CC" $INC $BASE "$@" -r gfx/video_driver.c runloop.c \
          core_session.c gfx/video_session_hw.c -o "$CM_TMP/session.o" 2>&1) &&
          out=$(nm -u "$CM_TMP/session.o" 2>&1) &&
-         ! printf '%s\n' "$out" | grep -q 'video_session_hw_'; then
+         ! printf '%s\n' "$out" | grep -Eq 'video_session_hw_|video_shader_copy_for_menu'; then
       echo "ok    session link: $label"
    else
       echo "FAIL  session link: $label"
-      printf '%s\n' "$out" | grep 'video_session_hw_' || show_out "$out"
+      printf '%s\n' "$out" | grep -E 'video_session_hw_|video_shader_copy_for_menu' || show_out "$out"
       fail=1
    fi
 }

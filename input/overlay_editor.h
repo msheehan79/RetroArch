@@ -24,6 +24,7 @@ enum overlay_editor_property
    OVERLAY_EDIT_GRIP_BUTTON
 };
 struct overlay_stick_settings;
+bool overlay_editor_stick_right(unsigned index);
 void overlay_editor_stick(unsigned index, struct overlay_stick_settings *settings, float *saturation);
 #define OVERLAY_EDITOR_SHAPES "circle", "square", "rounded-rect", "paddle-left", \
    "paddle-right", "diamond", "hexagon", "octagon", "capsule", "knob", "fader-h", "fader-v", \
@@ -97,6 +98,17 @@ bool overlay_editor_bounds(unsigned index, bool visual, float *cx, float *cy,
 bool overlay_editor_is_toggle(unsigned index);
 float overlay_editor_switch_offset(unsigned index);
 bool overlay_editor_match_touch(unsigned index);
+struct overlay_lab_binding
+{
+   /* Visual-only descriptors follow the buttons emitted by an area. */
+   unsigned mask;
+   unsigned directions[4];
+   float bounds[4], low, high;
+   unsigned method;
+   bool area;
+};
+void overlay_editor_lab_binding(unsigned index, struct overlay_lab_binding *binding);
+bool overlay_editor_lab_box(unsigned index, float box[4], bool *radial);
 bool overlay_editor_hitbox(unsigned index, float *cx, float *cy, float *half_w, float *half_h);
 unsigned overlay_editor_detents(unsigned index);
 bool overlay_editor_track_light(unsigned index);

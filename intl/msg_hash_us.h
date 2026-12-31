@@ -1457,6 +1457,14 @@ MSG_HASH(
    "System Manufacturer"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CORE_DOWNLOAD_ALL,
+   "All Cores"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CORE_DOWNLOAD_OTHER,
+   "Other"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_CORE_INFO_CATEGORIES,
    "Categories"
    )
@@ -7722,6 +7730,10 @@ MSG_HASH(
    "Intel XeSS Super Resolution"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_TEMPORAL_UPSCALER_METALFX,
+   "Apple MetalFX"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_TEMPORAL_UPSCALER_QUALITY_AUTO,
    "Auto"
    )
@@ -8192,6 +8204,54 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_SETTINGS,
    "HDR Mode and Brightness for this display. Values left at Default follow Video > HDR; Menu Brightness follows User Interface > Appearance."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_LAYOUT_DISPLAY_SETTINGS,
+   "Display %u"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DISPLAY_SETTINGS,
+   "The screen layout for this display. Default follows the settings above."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_LAYOUT_DISPLAY_DEFAULT,
+   "Default"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DISPLAY_LAYOUT,
+   "How to arrange the game's screens on this display. The first change here gives the display its own layout, starting from the default."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DISPLAY_LAYOUT_SCREENS,
+   "Shows once this display has two game screens."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DISPLAY_LAYOUT_DEFAULT,
+   "The default layout is used while a headset or local multiplayer is running."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT_OWN,
+   "%s has its own layout. This one is for the other displays."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT_SCREENS,
+   "Shows once a display has two game screens."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_GAME_LAYOUTS_SAVE,
+   "Save Layout for This Game"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_GAME_LAYOUTS_SAVE,
+   "Give this game its own copy of these layouts, each display's included. From then on, layout changes made in this game stay in its copy."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_GAME_LAYOUTS_REMOVE,
+   "Remove Layout for This Game"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_GAME_LAYOUTS_REMOVE,
+   "This game has its own layouts. Remove them to use the core's again."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_DISPLAY,
@@ -29912,6 +29972,22 @@ MSG_HASH(
    "Snap to Grid"
    )
 MSG_HASH(
+   MSG_MEDIA_LAYOUT_ICON_STYLE,
+   "Icon Style"
+   )
+MSG_HASH(
+   MSG_MEDIA_LAYOUT_ICON_RING,
+   "Ring"
+   )
+MSG_HASH(
+   MSG_MEDIA_LAYOUT_ICON_DISC,
+   "Disc"
+   )
+MSG_HASH(
+   MSG_MEDIA_LAYOUT_ICON_TILE,
+   "Rounded Tile"
+   )
+MSG_HASH(
    MSG_MEDIA_LAYOUT_BUTTON_COLOR,
    "Button Color"
    )
@@ -30020,6 +30096,34 @@ MSG_HASH(
    "Auto-Hide"
    )
 MSG_HASH(
+   MSG_EDIT_TRACKER_WIDGET,
+   "Edit Leaderboard and Progress"
+   )
+MSG_HASH(
+   MSG_WIDGET_SCORE_COLOR,
+   "Score Color"
+   )
+MSG_HASH(
+   MSG_WIDGET_PROGRESS_COLOR,
+   "Progress Color"
+   )
+MSG_HASH(
+   MSG_EDIT_UNLOCK_WIDGET,
+   "Edit Achievement Popup"
+   )
+MSG_HASH(
+   MSG_WIDGET_UNLOCK_NAME_COLOR,
+   "Achievement Name Color"
+   )
+MSG_HASH(
+   MSG_EDIT_SCREENSHOT_WIDGET,
+   "Edit Screenshot Widget"
+   )
+MSG_HASH(
+   MSG_WIDGET_FILENAME_COLOR,
+   "Filename Color"
+   )
+MSG_HASH(
    MSG_EDIT_LOAD_WIDGET,
    "Edit Load Content Widget"
    )
@@ -30034,6 +30138,18 @@ MSG_HASH(
 MSG_HASH(
    MSG_EDIT_NOTIFICATION_STACK,
    "Edit Notification Stack"
+   )
+MSG_HASH(
+   MSG_EDIT_PLAYBACK_WIDGET,
+   "Edit Playback Indicators"
+   )
+MSG_HASH(
+   MSG_EDIT_STATUS_WIDGET,
+   "Edit Framerate / Memory Bar"
+   )
+MSG_HASH(
+   MSG_EDIT_STATS_WIDGET,
+   "Edit Statistics"
    )
 MSG_HASH(
    MSG_EDIT_CORE_MESSAGE,
@@ -32297,6 +32413,10 @@ MSG_HASH(
    "Classic"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_CLASSIC_MENU,
+   "Classic Menu"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_GRID_RECENT,
    "Recently Played"
    )
@@ -32311,6 +32431,94 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_SHOW_MORE,
    "Show More"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_EDIT_CLASSIC,
+   "Edit Classic Menu"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_CLASSIC_ICON_SIZE,
+   "Icon Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_CLASSIC_ROW_HEIGHT,
+   "Row Height"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_CLASSIC_HINT,
+   "Tap to show or hide. Drag or use < > to move."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_EDIT_HOME,
+   "Edit Home"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_EDIT_HINT,
+   "Select to show or hide. Use < > to move."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_ADVANCED_EDIT,
+   "Advanced Edit"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_HOME_THUMBNAIL_SIZE,
+   "Thumbnail Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_SPACING,
+   "Spacing"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_SLIDER,
+   "Slider"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_SIDEBAR_WIDTH,
+   "Sidebar Width"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_TILE_SIZE,
+   "Tile Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_ICON_SIZE,
+   "Icon Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_IMAGE_HEADER,
+   "Header"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_IMAGE_FOOTER,
+   "Footer"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_IMAGE_BUTTON,
+   "Button"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_ROW_HEIGHT,
+   "Row Height"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_MOVE_HINT,
+   "Tap to toggle. Drag or use Y to move. Select, right-click or hold for shape."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_BUTTON_SHAPE,
+   "Button Shape"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_SHAPE_CIRCLE,
+   "Circle"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_SHAPE_ROUNDED,
+   "Rounded Square"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_SHAPE_SQUARE,
+   "Square"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_ALL_GAMES,
@@ -33728,6 +33936,18 @@ MSG_HASH(
    "Remote RetroPad"
    )
 MSG_HASH(
+   MSG_CONFIRM_PORT_RESET,
+   "Reset all bindings for this port to their defaults?"
+   )
+MSG_HASH(
+   MSG_INPUT_PORT_TEST,
+   "Test Controller"
+   )
+MSG_HASH(
+   MSG_REMOTE_PAD_TEST,
+   "Test Controller (Player 1)"
+   )
+MSG_HASH(
    MSG_REMOTE_PAD_FIND,
    "Find Nearby Receivers"
    )
@@ -34691,6 +34911,10 @@ MSG_HASH(
    "Failed saving config to"
    )
 MSG_HASH(
+   MSG_FAILED_TO_SAVE,
+   "Failed to save"
+   )
+MSG_HASH(
    MSG_FAILED_TO_ACCEPT_INCOMING_SPECTATOR,
    "Failed to accept incoming spectator."
    )
@@ -34789,6 +35013,26 @@ MSG_HASH(
 MSG_HASH(
    MSG_FAILED_TO_SAVE_SRAM,
    "Failed to save SRAM"
+   )
+MSG_HASH(
+   MSG_SAVE_WRITE_RECOVERED_TO,
+   "Couldn't save %s; your progress is in %s."
+   )
+MSG_HASH(
+   MSG_SAVE_RECOVERED_FROM,
+   "%s continues from the progress that couldn't be saved last time."
+   )
+MSG_HASH(
+   MSG_SAVE_RECOVERED_NOT_USED,
+   "%s has changed since. The progress that couldn't be saved is still in %s."
+   )
+MSG_HASH(
+   MSG_STATE_KEPT,
+   "The share doesn't answer. State kept on this device for now."
+   )
+MSG_HASH(
+   MSG_SAVE_NAME_NOT_FOR_SMB,
+   "Saves and states can't be stored on the SMB share under this content's name. Rename the content file."
    )
 MSG_HASH(
    MSG_FAILED_TO_LOAD_SRAM,
@@ -34991,6 +35235,22 @@ MSG_HASH(
    "No usable layouts are ticked in Next Layout Includes"
    )
 MSG_HASH(
+   MSG_GAME_LAYOUTS_SAVED,
+   "Layout saved for this game."
+   )
+MSG_HASH(
+   MSG_GAME_LAYOUTS_SAVE_FAILED,
+   "Could not save this game's layout."
+   )
+MSG_HASH(
+   MSG_GAME_LAYOUTS_REMOVED,
+   "This game's layout removed."
+   )
+MSG_HASH(
+   MSG_GAME_LAYOUTS_REMOVE_FAILED,
+   "Could not remove this game's layout."
+   )
+MSG_HASH(
    MSG_HW_RENDERED_MUST_USE_POSTSHADED_RECORDING,
    "Libretro core is hardware rendered. Must use post-shaded recording as well."
    )
@@ -35181,6 +35441,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_RECORDING_TERMINATED_DUE_TO_RESIZE,
    "Recording terminated due to resize."
+   )
+MSG_HASH(
+   MSG_RECORDING_STOPPED_BY_ERROR,
+   "Recording stopped by an error, it may be incomplete."
    )
 MSG_HASH(
    MSG_RECORDING_GAME_ONLY_UNSUPPORTED,
@@ -35768,7 +36032,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MSG_FIRST_RUN_DOWNLOAD_PROMPT,
-   "Some of RetroArch's downloadable files (menu assets, controller profiles, core info, databases) are missing.\n\nDownload them now? This needs an internet connection.\n\nThey can be updated later from the Online Updater."
+   "Some downloadable files are missing.\n\nDownload them now? This needs an internet connection.\n\nThey can be updated later from the Online Updater."
    )
 MSG_HASH(
    MSG_CORE_SIGNING_TEST_KEY,
@@ -43293,6 +43557,94 @@ MSG_HASH(
 MSG_HASH(
    MSG_OVERLAY_EDIT_LED_OPACITY,
    "LED Opacity"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_OPTIONS,
+   "Core Options"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_PAD,
+   "Port %u Button Remaps"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_PARAMS,
+   "Shader Parameters"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_SHARE,
+   "Share via QR"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_PASTE,
+   "Paste QR"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_SCAN,
+   "Scan QR with Camera"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_INVITE,
+   "Share Netplay Invitation via QR"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_JOIN_PASTE,
+   "Find Room from Pasted QR"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_JOIN_SCAN,
+   "Find Room with QR Camera Scan"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_FOUND,
+   "Room selected. Check the host and game before joining."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_MISSING,
+   "No unique match. Refresh the room list and check lobby filters."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_DIAG,
+   "Share System Summary via QR"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_HELP,
+   "OK to copy the QR image. Tap or press Back to close."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_WAIT,
+   "Waiting for QR input. Back to cancel."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_ERROR,
+   "Cannot share this profile. Check the active settings and QR size."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_INVALID,
+   "Incompatible QR. Check the profile type, core or shader chain."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_CONFIRM,
+   "Apply %u changes to %s?"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_MORE,
+   "and %u more"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_SAME,
+   "These settings already match."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_UNDO,
+   "Undo Last QR Import"
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_CHANGED,
+   "Settings have changed. QR import undo is no longer available."
+   )
+MSG_HASH(
+   MSG_PROFILE_QR_APPLIED,
+   "QR profile applied."
    )
 MSG_HASH(
    MSG_OVERLAY_QR_OPTIONS,

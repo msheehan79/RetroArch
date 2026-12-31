@@ -39,6 +39,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <utime.h>
+#include <unistd.h>
 #include <ctype.h>
 #include <unistd.h>
 
@@ -47,7 +50,7 @@
 #include <streams/file_stream.h>
 
 /* Set to N to fail the driver's Nth allocation from here on, counting
- * malloc and strdup together.  Zero fails none. */
+ * malloc, realloc and strdup together.  Zero fails none. */
 static unsigned fail_alloc = 0;
 
 static bool alloc_fails(void)
@@ -60,12 +63,18 @@ static void *test_malloc(size_t size)
    return alloc_fails() ? NULL : malloc(size);
 }
 
+static void *test_realloc(void *p, size_t size)
+{
+   return alloc_fails() ? NULL : realloc(p, size);
+}
+
 static char *test_strdup(const char *s)
 {
    return alloc_fails() ? NULL : strdup(s);
 }
 
 #define malloc test_malloc
+#define realloc test_realloc
 #define strdup test_strdup
 
 /* Parts of 5 MiB, the least S3 takes, so a multipart upload is 11 MiB
@@ -103,6 +112,12 @@ typedef struct
    int         complete_status[2];
    const char *complete_body;
    unsigned    completes;
+   /* from this part on, counted from 1, so many get part_status */
+   unsigned    part_fails;
+   unsigned    part_failing;
+   int         part_status;
+   /* one sent whole gets this */
+   int         put_status;
 } script_t;
 
 /* The version run_op()'s upload names */
@@ -199,7 +214,18 @@ static void serve(script_t *script, run_t *run)
          }
       }
       else if (!strcmp(req.method, "PUT") && strstr(req.url, "partNumber="))
-         resp.headers = etag;
+      {
+         if (     script->part_failing
+               && (unsigned)atoi(strstr(req.url, "partNumber=") + 11) >= script->part_fails)
+         {
+            script->part_failing--;
+            resp.status = script->part_status;
+         }
+         else
+            resp.headers = etag;
+      }
+      else if (!strcmp(req.method, "PUT") && !is_copy(&req) && script->put_status)
+         resp.status = script->put_status;
       else if (is_copy(&req))
       {
          if (script->copy_status)
@@ -425,6 +451,130 @@ static void answer(int status, const char *body)
    req.cb(NULL, &resp, req.user_data, NULL);
 }
 
+/* One that was to be new and is there is found by its backup, and stays */
+static void test_new_is_there(const char *tmp)
+{
+   cloud_sync_version_t v;
+   unsigned             i;
+   run_t                run;
+
+   for (i = 0; i < 3; i++)
+   {
+      RFILE *rfile = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+      config_get_ptr()->bools.cloud_sync_destructive = false;
+      memset(&run, 0, sizeof(run));
+      memset(&v, 0, sizeof(v));
+      v.known = i < 2;
+      if (i == 1)
+         strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+      CHECK(s3_update("saves/a.srm", rfile, &v, on_done, &run), "%u: must start", i);
+      CHECK(stub_has_pending && is_copy(&stub_pending), "%u: backed up first", i);
+      answer(201, NULL);
+      if (i)
+      {
+         CHECK(stub_has_pending && !strcmp(stub_pending.method, "PUT") && !is_copy(&stub_pending), "%u: replaced", i);
+         answer(201, NULL);
+         CHECK(!stub_has_pending && run.calls == 1 && run.success && !v.refused, "%u: done", i);
+      }
+      else
+         CHECK(!stub_has_pending && run.calls == 1 && !run.success && v.refused && !v.known,
+               "%u: another's is left there", i);
+      filestream_close(rfile);
+   }
+}
+
+/* The request pending gets no answer */
+static void no_answer(void)
+{
+   stub_request_t req = stub_pending;
+   CHECK(stub_has_pending, "a request must be pending");
+   stub_has_pending = false;
+   req.cb(NULL, NULL, req.user_data, NULL);
+}
+
+static bool to_trial(const char *method)
+{
+   return stub_has_pending && !strcmp(stub_pending.method, method)
+       && strstr(stub_pending.url, "/" CLOUD_SYNC_TRIAL_NAME) != NULL;
+}
+
+/* A file that is new to a server is not backed up once that is known to
+ * refuse one it has, which is found out once and by its refusal alone */
+static void test_new_files(const char *tmp)
+{
+   /* What the two uploads of the trial are answered, 0 for not at all */
+   static const struct { int first, again; bool refuses; } c[] = {
+      { 201, 412, true }, { 412, -1, true }, { 200, 412, true },
+      { 201, 201, false }, { 201, 204, false }, { 201, 409, false },
+      { 201, 500, false }, { 201, 0, false }, { 403, -1, false },
+      { 409, -1, false }, { 501, -1, false }, { 0, -1, false } };
+   cloud_sync_version_t v;
+   unsigned             i, n;
+   run_t                run;
+
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+      config_get_ptr()->bools.cloud_sync_destructive = false;
+      stub_has_pending        = false;
+      stub_pending.overlapped = false;
+      /* five that are new, the fifth with the trial, and after it one that
+       * is new, one that is not and one nothing is known of */
+      for (n = 0; n < 8; n++)
+      {
+         bool   keeps = n < 4 || n > 5 || !c[i].refuses;
+         RFILE *rfile = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         memset(&run, 0, sizeof(run));
+         memset(&v, 0, sizeof(v));
+         v.known = n != 7;
+         if (n == 6)
+            strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+         CHECK(s3_update("saves/a.srm", rfile, &v, on_done, &run), "%u, %u: must start", i, n);
+         if (n == 4)
+         {
+            CHECK(to_trial("PUT") && !stub_pending.body_len
+                  && strstr(stub_pending.headers, "If-None-Match: *\r\n"), "%u: tried, got %s %s",
+                  i, stub_pending.method, stub_pending.url);
+            if (c[i].first)
+            {
+               answer(c[i].first, NULL);
+               if (c[i].again >= 0)
+               {
+                  CHECK(to_trial("PUT") && strstr(stub_pending.headers, "If-None-Match: *\r\n"), "%u: and again", i);
+                  if (c[i].again)
+                     answer(c[i].again, NULL);
+                  else
+                     no_answer();
+               }
+               if (c[i].again)
+               {
+                  CHECK(to_trial("DELETE") && !strstr(stub_pending.headers, "If-"), "%u: nothing is left, got %s",
+                        i, stub_pending.method);
+                  answer(204, NULL);
+               }
+            }
+            else
+               no_answer();
+         }
+         CHECK(!to_trial("PUT") && !to_trial("DELETE"), "%u, %u: no trial", i, n);
+         if (keeps)
+         {
+            CHECK(stub_has_pending && is_copy(&stub_pending), "%u, %u: backed up first, got %s", i, n, stub_pending.method);
+            answer(n > 5 ? 201 : 404, NULL);
+         }
+         CHECK(stub_has_pending && !strcmp(stub_pending.method, "PUT") && !is_copy(&stub_pending)
+               && strstr(stub_pending.url, "/saves/a.srm") && !run.calls
+               && (n > 5 || strstr(stub_pending.headers, "If-None-Match: *\r\n")),
+               "%u, %u: the upload, got %s %s", i, n, stub_pending.method, stub_pending.url);
+         answer(201, NULL);
+         CHECK(!stub_has_pending && run.calls == 1 && run.success, "%u, %u: done", i, n);
+         filestream_close(rfile);
+      }
+   }
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+}
+
 /* What counts as "no such object": for a read, success with no file, on
  * which cloud sync takes the server for empty; for a delete, done. */
 static void test_missing_or_failed(const char *tmp)
@@ -562,6 +712,119 @@ static void md5_of(const char *path, char *out)
       fclose(f);
    MD5_Final(digest, &md5);
    cloud_sync_md5_hex(out, digest);
+}
+
+/* What a run asked, a letter for each: Initiate, a part's number, Complete,
+ * Delete of the parts, Whole */
+static const char *asked(const run_t *run)
+{
+   static char s[MAX_STEPS + 1];
+   unsigned    i;
+   for (i = 0; i < run->steps; i++)
+   {
+      const char *u = run->req[i].url;
+      const char *n = strstr(u, "partNumber=");
+      s[i] = n ? n[11] : strstr(u, "?uploads=") ? 'I'
+         : !strstr(u, "?uploadId=") ? 'W'
+         : !strcmp(run->req[i].method, "DELETE") ? 'D' : 'C';
+   }
+   s[i] = '\0';
+   return s;
+}
+
+/* Cut off, the parts stay there, and the next sync sends the others */
+static void test_multipart_noted(const char *big)
+{
+   static const struct
+   {
+      unsigned    fails, failing;
+      int         status;
+      const char *first;     /* what is asked, then and in the next sync */
+      bool        ok;
+      int         then;      /* what a part gets then, once */
+      const char *next;
+   } c[] = {
+      /* no answer, once or for good */
+      { 2, 1,  -1, "I1223C", true, 0, "I123C" },
+      { 2, 99, -1, "I1222", false, 0, "23C" },
+      { 1, 99, -1, "I111",  false, 0, "123C" },
+      { 3, 99, -1, "I12333", false, 0, "3C" },
+      { 3, 99, 503, "I123", false, 0, "3C" },
+      /* the server says no */
+      { 2, 99, 403, "I12D", false, 0, "I123C" },
+      /* by then it has let go of them */
+      { 3, 99, -1, "I12333", false, 404, "3I123C" }
+   };
+   char                 dir[96], md5[33];
+   char                *note;
+   unsigned             i;
+   cloud_sync_version_t v;
+
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   snprintf(dir, sizeof(dir), "%s_notes", big);
+   path_mkdir(dir);
+   strlcpy(s3_state_get_ptr()->notes, dir, sizeof(s3_state_get_ptr()->notes));
+   note = s3_note_path("saves/big.srm");
+   md5_of(big, md5);
+   run_version = &v;
+   for (i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+   {
+      script_t script = {0};
+      run_t    run;
+      memset(&v, 0, sizeof(v));
+      strlcpy(v.have, md5, sizeof(v.have));
+      script.part_fails   = c[i].fails;
+      script.part_failing = c[i].failing;
+      script.part_status  = c[i].status;
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(!strcmp(asked(&run), c[i].first), "noted %u: asked %s, wanted %s", i, asked(&run), c[i].first);
+      CHECK(run.calls == 1 && run.success == c[i].ok, "noted %u: reported", i);
+      memset(&script, 0, sizeof(script));
+      memset(&v, 0, sizeof(v));
+      strlcpy(v.have, md5, sizeof(v.have));
+      script.part_fails   = 1;
+      script.part_failing = c[i].then ? 1 : 0;
+      script.part_status  = c[i].then;
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(!strcmp(asked(&run), c[i].next), "noted %u: then asked %s, wanted %s", i, asked(&run), c[i].next);
+      CHECK(run.calls == 1 && run.success && !strcmp(v.md5, md5), "noted %u: it is there, \"%s\"", i, v.md5);
+      CHECK(!path_is_valid(note), "noted %u: and no note", i);
+   }
+
+   /* One that is sent whole goes in parts once it was cut off */
+   {
+      script_t script = {0};
+      run_t    run;
+      memset(&v, 0, sizeof(v));
+      strlcpy(v.have, md5, sizeof(v.have));
+      s3_note_whole("saves/big.srm", &v, BIG_SIZE);
+      run_op(false, "saves/big.srm", true, &script, &run, big);
+      CHECK(!strcmp(asked(&run), "I123C") && run.success, "whole: asked %s", asked(&run));
+      CHECK(!path_is_valid(note), "whole: and no note");
+   }
+
+   /* A note of a week ago goes, and what it is of */
+   for (i = 0; i < 2; i++)
+   {
+      run_t          run;
+      script_t       script = {0};
+      struct utimbuf t;
+      memset(&run, 0, sizeof(run));
+      cloud_sync_note_write(note, "saves/big.srm", md5, 5, i ? "-\n" : "up7\n");
+      t.actime = t.modtime = time(NULL) - 8 * 24 * 60 * 60;
+      utime(note, &t);
+      stub_has_pending = false;
+      cloud_sync_note_old(dir, S3_NOTE_PREFIX, s3_multipart_forget);
+      CHECK(!path_is_valid(note) && stub_has_pending == !i, "old %u", i);
+      if (stub_has_pending)
+         CHECK(!strcmp(stub_pending.method, "DELETE") && strstr(stub_pending.url, "?uploadId=up7"),
+               "old: %s %s", stub_pending.method, stub_pending.url);
+      serve(&script, &run);
+   }
+   free(note);
+   run_version = NULL;
+   s3_state_get_ptr()->notes[0] = '\0';
+   rmdir(dir);
 }
 
 /* A file past the multipart threshold goes up in parts, each streamed
@@ -716,6 +979,30 @@ static void test_multipart_streamed(const char *big)
             "multipart fallback: the single PUT names the version");
       run_version = NULL;
    }
+}
+
+/* One sent in parts is backed up all the same: it is the last request that
+ * has the condition */
+static void test_new_in_parts(const char *big)
+{
+   cloud_sync_version_t v;
+   run_t                run;
+   RFILE               *rfile = filestream_open(big, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+   config_get_ptr()->bools.cloud_sync_destructive = false;
+   s3_state_get_ptr()->refuses = CLOUD_SYNC_REFUSES;
+   memset(&run, 0, sizeof(run));
+   memset(&v, 0, sizeof(v));
+   v.known = true;
+   CHECK(s3_update("saves/big.srm", rfile, &v, on_done, &run), "must start");
+   CHECK(stub_has_pending && is_copy(&stub_pending), "backed up first, got %s %s",
+         stub_pending.method, stub_pending.url);
+   answer(500, NULL);
+   CHECK(!stub_has_pending && run.calls == 1 && !run.success, "and not sent without");
+   if (rfile)
+      filestream_close(rfile);
+   use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
 }
 
 /* An upload of nothing still goes up, with the empty payload hash */
@@ -950,7 +1237,7 @@ static void test_version_condition(const char *tmp)
       memset(&resp, 0, sizeof(resp)); resp.status = st; resp.headers = h; \
       resp.data = (char*)b; resp.len = strlen(b); \
       req.cb(NULL, &resp, req.user_data, NULL); } while (0)
-#define READ(path, st, h) do { stub_has_pending = false; memset(&v, 0xff, sizeof(v)); \
+#define READ(path, st, h) do { stub_has_pending = false; memset(&v, 0xff, sizeof(v)); v.keep = false; \
       v.refused = v.same = false; v.have[0] = '\0'; \
       s3_read(path, tmp, &v, on_read, NULL); REPLY(st, h, ""); } while (0)
 #define PUT(path, ver) do { memset(&run, 0, sizeof(run)); stub_has_pending = false; \
@@ -1433,6 +1720,47 @@ static void test_regions(void)
    }
 }
 
+/* Whichever allocation fails, no request goes without its condition */
+static void test_condition_out_of_memory(const char *tmp)
+{
+   cloud_sync_version_t v;
+   unsigned             i, n, sent = 0, not_sent = 0;
+   run_t                run;
+
+   for (i = 0; i < 3; i++)
+      for (n = 1; n <= 40; n++)
+      {
+         bool   started;
+         RFILE *rfile = i < 2 ? filestream_open(tmp, RETRO_VFS_FILE_ACCESS_READ,
+               RETRO_VFS_FILE_ACCESS_HINT_NONE) : NULL;
+         use_endpoint("https://bucket.s3.us-east-1.amazonaws.com/retroarch/");
+         config_get_ptr()->bools.cloud_sync_destructive = true;
+         stub_has_pending = false;
+         memset(&run, 0, sizeof(run));
+         memset(&v, 0, sizeof(v));
+         v.known = true;
+         if (i)
+            strlcpy(v.etag, "\"v1\"", sizeof(v.etag));
+         fail_alloc = n;
+         started    = i < 2 ? s3_update("saves/a.srm", rfile, &v, on_done, &run)
+            : s3_free("saves/a.srm", &v, on_done, &run);
+         fail_alloc = 0;
+         CHECK(started == stub_has_pending && !run.calls, "%u, %u: started %d", i, n, started);
+         if (stub_has_pending)
+         {
+            sent++;
+            CHECK(strstr(stub_pending.headers, i ? "If-Match: \"v1\"\r\n" : "If-None-Match: *\r\n"),
+                  "%u, allocation %u failed: sent without its condition", i, n);
+            answer(200, NULL);
+         }
+         else
+            not_sent++;
+         if (rfile)
+            filestream_close(rfile);
+      }
+   CHECK(sent && not_sent > 3, "%u sent, %u not", sent, not_sent);
+}
+
 int main(void)
 {
    char  tmp[64];
@@ -1455,8 +1783,11 @@ int main(void)
    test_backup_names_differ();
    test_copy_fails(tmp);
    test_missing_or_failed(tmp);
+   test_new_files(tmp);
+   test_new_is_there(tmp);
    test_no_backup_wanted(tmp);
    test_names_out_of_memory(tmp);
+   test_condition_out_of_memory(tmp);
 
    snprintf(big, sizeof(big), "%s.big", tmp);
    if ((f = fopen(big, "wb")))
@@ -1467,6 +1798,8 @@ int main(void)
       fclose(f);
    }
    test_multipart_streamed(big);
+   test_multipart_noted(big);
+   test_new_in_parts(big);
    remove(big);
 
    snprintf(big, sizeof(big), "%s.empty", tmp);

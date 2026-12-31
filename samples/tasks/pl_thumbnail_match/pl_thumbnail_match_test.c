@@ -33,6 +33,7 @@
 #include <encodings/crc32.h>
 #include <features/features_cpu.h>
 #include <formats/rjson.h>
+#include <memmap.h>
 #include <queues/task_queue.h>
 #include <vfs/vfs_implementation.h>
 
@@ -99,12 +100,13 @@ static int counted_scan_step(libretrodb_scan_t *scan, unsigned max_records,
 static bool fail_adds;
 static bool fail_sets;
 static size_t failing_results_add(gfx_thumbnail_results_t *t,
-      const char *content_path, const char *label, const char *crc32,
-      const char *system)
+      const char *content_path, size_t path_len, const char *label,
+      size_t label_len, const char *crc32, const char *system)
 {
    if (fail_adds)
       return (size_t)-1;
-   return gfx_thumbnail_results_add(t, content_path, label, crc32, system);
+   return gfx_thumbnail_results_add_prefixes(t, content_path, path_len,
+         label, label_len, crc32, system);
 }
 static bool failing_results_set(gfx_thumbnail_results_t *t, size_t rec,
       unsigned type, const char *name)
@@ -113,17 +115,34 @@ static bool failing_results_set(gfx_thumbnail_results_t *t, size_t rec,
       return false;
    return gfx_thumbnail_results_set(t, rec, type, name);
 }
+/* Make any later read of a retired cache page fail immediately. */
+static size_t retired_bytes;
+static bool refuse_reserve;
+static void *cache_reserve(size_t size)
+{
+   return refuse_reserve ? NULL : memreserve(size);
+}
+static void cache_decommit(void *base, size_t size, bool strict)
+{
+   (void)strict;
+   retired_bytes += size;
+   memdecommit(base, size, true);
+}
+#define memreserve cache_reserve
+#define memdecommit cache_decommit
 #define encoding_crc32 counted_crc32
 #define libretrodb_scan_step counted_scan_step
-#define gfx_thumbnail_results_add failing_results_add
+#define gfx_thumbnail_results_add_prefixes failing_results_add
 #define gfx_thumbnail_results_set failing_results_set
 #define malloc oom_malloc
 #include "../../../tasks/task_pl_thumbnail_match.c"
 #undef malloc
 #undef gfx_thumbnail_results_set
-#undef gfx_thumbnail_results_add
+#undef gfx_thumbnail_results_add_prefixes
 #undef libretrodb_scan_step
 #undef encoding_crc32
+#undef memreserve
+#undef memdecommit
 
 #define FIX "fixture"
 
@@ -387,7 +406,7 @@ static void lane_inline_notes(void)
    memset(large, 'x', sizeof(large) - 1);
    large[sizeof(large) - 1] = '\0';
    oom_hits = 0;
-   oom_size = GFX_THUMB_RESULTS_BLOCK;
+   oom_size = sizeof(*t->blocks) + GFX_THUMB_RESULTS_BLOCK;
    CHECK(!gfx_thumbnail_results_set(t, 0, 0, large) && oom_hits == 1,
          "failed string growth leaves inline notes in place");
    oom_size = 0;
@@ -416,10 +435,12 @@ static void lane_lazy_results_sort(void)
       }
       /* One record past the point where the merge fits in the tail. */
       for (i = 0; i < 33; i++)
-         CHECK(gfx_thumbnail_results_add(t, pass && i == 32 ? "a" : "b",
+         CHECK(gfx_thumbnail_results_add(t, pass && i == 31 ? "a" : "b",
                   "Game", "", "Sys") == i, "add lazy result %u", i);
       CHECK(gfx_thumbnail_results_set(t, 0, 0, "first.png"), "set first result");
       oom_hits = 0;
+      /* Leave the string block one byte short of a full merge. */
+      t->blocks->used = t->blocks->size - 33 * sizeof(*t->recs) + 1;
       oom_size = 33 * sizeof(*t->recs);
       CHECK(gfx_thumbnail_results_sort_step(t) && !t->scratch && !oom_hits,
             "scan without merge allocation");
@@ -440,6 +461,34 @@ static void lane_lazy_results_sort(void)
       gfx_thumbnail_results_free(t);
    }
    {
+      gfx_thumbnail_results_t *t = stepped_table(33);
+      size_t bytes = 33 * sizeof(gfx_thumb_result_t);
+      if (!t)
+      {
+         CHECK(false, "allocate string tail table");
+         return;
+      }
+      t->blocks->used = t->blocks->size - bytes;
+      t->blocks->data[t->blocks->used - 1] = 'x';
+      oom_hits = 0;
+      oom_size = bytes;
+      CHECK(gfx_thumbnail_results_sort_step(t) && !t->scratch
+            && t->sort.dst == t->blocks->data + t->blocks->used,
+            "merge into the exact-fit string tail");
+      gfx_thumbnail_results_sort(t);
+      CHECK(t->sorted && !oom_hits && !t->scratch
+            && t->blocks->data[t->blocks->used - 1] == 'x'
+            && gfx_thumbnail_results_set(t, 0, 0, "after.png")
+            && string_is_equal(t->recs[0].names[0], "after.png"),
+            "reuse the borrowed space for strings after sorting");
+      gfx_thumbnail_results_free(t);
+      t = stepped_table(33);
+      CHECK(t && gfx_thumbnail_results_sort_step(t) && !t->scratch
+            && t->sort.moved && !oom_hits, "cancel string tail merge");
+      gfx_thumbnail_results_free(t);
+      oom_size = 0;
+   }
+   {
       gfx_thumbnail_results_t *t = stepped_table(32);
       oom_hits = 0;
       oom_size = 32 * sizeof(gfx_thumb_result_t);
@@ -455,6 +504,52 @@ static void lane_lazy_results_sort(void)
             "cancel borrowed merge");
       gfx_thumbnail_results_free(t);
       oom_size = 0;
+   }
+}
+
+/* With capacity 8192 the unused records hold two, one or no arrays
+ * of path/record pairs. Force the owned allocation to fail before any
+ * record moves, then retry and check stable order across a long cycle.
+ * The last table exercises direct merging for repeated paths. */
+static void lane_indirect_results(void)
+{
+   static const size_t counts[] = { 5000, 6400, 8192, 32768 };
+   unsigned pass;
+   for (pass = 0; pass < 4; pass++)
+   {
+      size_t i;
+      size_t n = counts[pass];
+      gfx_thumbnail_results_t *t = gfx_thumbnail_results_new();
+      if (!t)
+      {
+         CHECK(false, "allocate indirect results table");
+         return;
+      }
+      for (i = 0; i < n; i++)
+         if (gfx_thumbnail_results_add(t, i ? "a" : "b", "Game", "", "Sys") != i)
+            break;
+      CHECK(i == n, "fill indirect results");
+      if (i != n)
+      {
+         gfx_thumbnail_results_free(t);
+         continue;
+      }
+      gfx_thumbnail_results_set(t, 1, 0, "first.png");
+      gfx_thumbnail_results_set(t, n - 1, 0, "last.png");
+      oom_hits = 0;
+      oom_size = n * ((pass == 1 || pass == 2)
+            ? pass * 2 * sizeof(void*) : sizeof(*t->recs));
+      gfx_thumbnail_results_sort(t);
+      CHECK(oom_hits == (pass != 0) && t->sorted == !pass && !t->sorting
+            && (!pass || !strcmp(t->recs[0].key[0], "b")),
+            "borrow available arrays and preserve records on failure %u", pass);
+      oom_size = 0;
+      gfx_thumbnail_results_sort(t);
+      CHECK(t->sorted && !t->scratch && !strcmp(t->recs[n - 1].key[0], "b")
+            && string_is_equal(t->recs[0].names[0], "first.png")
+            && string_is_equal(t->recs[n - 2].names[0], "last.png"),
+            "stable rotation across steps %u", pass);
+      gfx_thumbnail_results_free(t);
    }
 }
 
@@ -1127,6 +1222,7 @@ static void count_leftovers(retro_task_t *task, retro_time_t took)
    if (     task->handler == task_pl_thumbnail_match_handler && m
          && m->status == PL_THUMB_MATCH_DONE
          && (     m->dir || m->index || m->want || m->hits
+               || m->query || m->writer || m->out
                || (m->lend && !(m->flags & PL_THUMB_MATCH_FLAG_THEN_RESOLVE))
                || m->rdbs || m->system_art || m->scratch || m->scan))
       leftovers++;
@@ -1937,7 +2033,7 @@ static void lane_download_note(void)
    gfx_thumbnail_results_set_other_regions(true);
    gfx_thumbnail_results_open("/p/dl.lpl");
    oom_hits = 0;
-   oom_size = sizeof(struct gtm_pool) + GTM_POOL_BLOCK;
+   oom_size = sizeof(struct gtm_pool) + GTM_POOL_FIRST;
    counted_size = sizeof(struct gtm_parse)
          + 2 * (sizeof(struct gtm_query_slot) + sizeof(size_t)
                + sizeof(uint16_t) + 2);
@@ -2129,6 +2225,121 @@ static void lane_hidden_table(void)
    gfx_thumbnail_results_deinit();
    if (failures == had)
       fprintf(stderr, "[pass] hidden table name\n");
+}
+
+/* Start from the writer's exact output, then change one byte in the
+ * first or second chunk. The matching prefix must reach disk too. */
+static void lane_cache_prefix(void)
+{
+   char *original = NULL;
+   unsigned pass;
+   fixture_init();
+   for (pass = 0; pass < 4; pass++)
+   {
+      pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+      size_t peak = 0;
+      unsigned i;
+      char *after;
+      CHECK(m, "allocate prefix fixture");
+      if (!m)
+         break;
+      playlist_config_set_path(&m->playlist_config, pl_path);
+      strlcpy(m->cache_path, cache_path, sizeof(m->cache_path));
+      m->flags = PL_THUMB_MATCH_FLAG_RESOLVE;
+      if (pass)
+      {
+         if (pass < 3)
+         {
+            size_t pos = (pass - 1) * PL_THUMB_MATCH_CHUNK + 100;
+            original[pos] ^= 1;
+            CHECK(write_text(cache_path, original), "change cache chunk %u", pass);
+            original[pos] ^= 1;
+         }
+         pl_thumb_match_cache_open(m);
+         while (m->status == PL_THUMB_MATCH_CACHE_READ)
+            pl_thumb_match_cache_read(m);
+      }
+      m->results = gfx_thumbnail_results_new();
+      for (i = 0; i < 4096; i++)
+         if (gfx_thumbnail_results_add(m->results, "Game.zip", "Game", "", SYS) != i)
+            break;
+      CHECK(i == 4096, "fill prefix fixture");
+      m->status = PL_THUMB_MATCH_SERIALIZE;
+      while (m->status != PL_THUMB_MATCH_DONE)
+      {
+         size_t bytes;
+         pl_thumb_match_step(m, NULL);
+         bytes = m->writer ? rjsonwriter_count_memory_buffer(m->writer) : 0;
+         if (bytes > peak)
+            peak = bytes;
+      }
+      CHECK(!!(m->flags & PL_THUMB_MATCH_FLAG_CHANGED) == (pass != 3),
+            "unchanged cache detection %u", pass);
+      if (pass == 1 || pass == 2)
+         CHECK(peak < pass * PL_THUMB_MATCH_CHUNK + 1024,
+               "stream after mismatch %u: %u bytes buffered", pass, (unsigned)peak);
+      pl_thumb_match_deinit(m);
+      free(m);
+      after = read_cache();
+      if (!pass)
+      {
+         original = after;
+         CHECK(original && strlen(original) > 3 * PL_THUMB_MATCH_CHUNK,
+               "multi-chunk cache");
+         if (!original || strlen(original) <= 3 * PL_THUMB_MATCH_CHUNK)
+            break;
+      }
+      else
+      {
+         CHECK(after && !strcmp(original, after), "identical output %u", pass);
+         free(after);
+      }
+   }
+   free(original);
+}
+
+/* Cancel an explicit save between batches, with the old cache still
+ * in place and the writer ready to reuse its buffer. */
+static void lane_cancel_batch(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   char *label = (char*)malloc(PL_THUMB_MATCH_CHUNK + 1);
+   char *old;
+   unsigned steps = 0;
+   CHECK(m && label, "allocate batch fixture");
+   if (!m || !label)
+   {
+      free(label);
+      free(m);
+      return;
+   }
+   fixture_init();
+   CHECK(write_text(cache_path, "original"), "seed cache before save");
+   playlist_config_set_path(&m->playlist_config, pl_path);
+   strlcpy(m->cache_path, cache_path, sizeof(m->cache_path));
+   filestream_atomic_temp_name(m->path, sizeof(m->path), cache_path);
+   m->flags = PL_THUMB_MATCH_FLAG_SAVE;
+   m->status = PL_THUMB_MATCH_SERIALIZE;
+   m->notes = gfx_thumbnail_results_new();
+   memset(label, 'x', PL_THUMB_MATCH_CHUNK);
+   label[PL_THUMB_MATCH_CHUNK] = 0;
+   CHECK(gfx_thumbnail_results_add(m->notes, "a", label, "", SYS) == 0
+         && gfx_thumbnail_results_set(m->notes, 0, 0, "art.png"),
+         "one note spans two writes");
+   free(label);
+   while (steps++ < 16 && m->status != PL_THUMB_MATCH_DONE
+         && !(m->file && m->status == PL_THUMB_MATCH_SERIALIZE))
+      pl_thumb_match_step(m, NULL);
+   CHECK(m->file && m->writer && !m->out && path_is_valid(m->path)
+         && !rjsonwriter_count_memory_buffer(m->writer),
+         "reuse the drained buffer before writing the footer");
+   pl_thumb_match_fail(m);
+   old = read_cache();
+   CHECK(old && !strcmp(old, "original") && !path_is_valid(m->path),
+         "cancel between batches removes only the temporary file");
+   free(old);
+   pl_thumb_match_deinit(m);
+   free(m);
 }
 
 /* Quitting cancels every task; a write cut short leaves no file. */
@@ -3486,7 +3697,7 @@ static void lane_engine_oom(void)
    gfx_thumbnail_results_deinit();
    oom_hits  = 0;
    leftovers = 0;
-   oom_size  = sizeof(struct gtm_pool) + GTM_POOL_BLOCK;
+   oom_size  = sizeof(struct gtm_pool) + GTM_POOL_FIRST;
    push("");
    run(ONE_ITEM);
    oom_size = 0;
@@ -3582,6 +3793,8 @@ static size_t last_t1_moved;
 static unsigned save_items;
 static unsigned save_sorting;
 static size_t most_save_recs;
+static size_t most_stream_bytes;
+static size_t stream_crc_bytes;
 static const void *last_save;
 static size_t last_save_pos;
 
@@ -3605,6 +3818,13 @@ static void measure_item(retro_task_t *task, retro_time_t took)
    if (task->handler != task_pl_thumbnail_match_handler || !m)
       return;
    count_leftovers(task, took);
+   if (m->writer && !(m->flags & PL_THUMB_MATCH_FLAG_CACHE_FOUND))
+   {
+      size_t bytes = rjsonwriter_count_memory_buffer(m->writer);
+      if (bytes > most_stream_bytes)
+         most_stream_bytes = bytes;
+      stream_crc_bytes += crc_item;
+   }
    index_moves = sort_delta(m->index && m->index->sorting ? m->index : NULL,
          m->index ? &m->index->work.sort : NULL,
          &last_index, &last_index_moved);
@@ -3649,7 +3869,7 @@ static void measure_item(retro_task_t *task, retro_time_t took)
    }
    if (!(m->flags & PL_THUMB_MATCH_FLAG_RESOLVE))
       return;
-   if (m->status > PL_THUMB_MATCH_RESOLVE && m->lend)
+   if (m->status > PL_THUMB_MATCH_RESOLVE && (m->lend || m->query))
       kept_playlist++;
    if (     m->status > PL_THUMB_MATCH_RDB
          && (m->want || m->rdbs || m->system_art || m->scan))
@@ -3737,6 +3957,7 @@ static void lane_bounded(void)
    config->capacity = BIG_ENTRIES;
    playlist_config_set_path(config, big_pl);
    most_moves  = most_sum = most_reads = 0;
+   most_stream_bytes = stream_crc_bytes = 0;
    all_moves   = all_sum  = all_reads  = 0;
    index_items = t1_items = 0;
    kept_playlist = kept_rdbs = kept_hits = leftovers = 0;
@@ -3779,6 +4000,12 @@ static void lane_bounded(void)
          save_sorting);
    CHECK(most_moves <= GFX_THUMBNAIL_MATCH_SORT_STEP,
          "one item moved %u records", (unsigned)most_moves);
+   /* The fixture's records are under 1 KiB. Only the record crossing
+    * the chunk boundary may extend the writer beyond one chunk. */
+   CHECK(most_stream_bytes >= PL_THUMB_MATCH_CHUNK
+         && most_stream_bytes < PL_THUMB_MATCH_CHUNK + 1024 && !stream_crc_bytes,
+         "stream new caches and saves: %u buffered, %u summed",
+         (unsigned)most_stream_bytes, (unsigned)stream_crc_bytes);
    CHECK(most_sum <= PL_THUMB_MATCH_CHUNK, "one item summed %u bytes",
          (unsigned)most_sum);
    CHECK(most_reads <= PL_THUMB_MATCH_RECORDS, "one item read %u rdb records",
@@ -3793,7 +4020,7 @@ static void lane_bounded(void)
    CHECK(index_items > 2 && t1_items > 4,
          "sorted in steps: %u index items, %u T1 items",
          index_items, t1_items);
-   CHECK(!kept_playlist, "the playlist outlived the resolve for %u items",
+   CHECK(!kept_playlist, "the playlist or query outlived the resolve for %u items",
          kept_playlist);
    CHECK(!kept_rdbs, "the want list outlived the rdb pass for %u items",
          kept_rdbs);
@@ -3882,6 +4109,57 @@ static void lane_lend(void)
    free(config);
    if (failures == had)
       fprintf(stderr, "[pass] lend\n");
+}
+
+static void lane_cache_pages(void)
+{
+   static const char header[] = "{\"version\":\"1\",\"regions\":\"strict\",\"items\":[";
+   static const char row[] = "{\"path\":\"a.nes\",\"label\":\"A\\u0020B\","
+      "\"crc32\":\"1234\",\"system\":\"NES\",\"Named_Snaps\":\"art.png\"},";
+   size_t n = 16384;
+   size_t len = sizeof(header) - 1 + n * (sizeof(row) - 1) + 1;
+   char *data = (char*)malloc(len + 1);
+   size_t i;
+   unsigned pass;
+   CHECK(data, "allocate large cache fixture");
+   if (!data)
+      return;
+   memcpy(data, header, sizeof(header) - 1);
+   for (i = 0; i < n; i++)
+      memcpy(data + sizeof(header) - 1 + i * (sizeof(row) - 1), row, sizeof(row) - 1);
+   memcpy(data + len - 2, "]}", 3);
+   path_mkdir(FIX);
+   CHECK(write_text(FIX "/pages.thumbs", data), "write large cache");
+   for (pass = 0; pass < 2; pass++)
+   {
+      pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+      CHECK(m, "allocate cache reader");
+      if (!m)
+         break;
+      retired_bytes = 0;
+      refuse_reserve = pass != 0;
+      strlcpy(m->cache_path, FIX "/pages.thumbs", sizeof(m->cache_path));
+      m->results = gfx_thumbnail_results_new();
+      pl_thumb_match_cache_open(m);
+      while (m->status == PL_THUMB_MATCH_CACHE_READ)
+         pl_thumb_match_cache_read(m);
+      while (m->status == PL_THUMB_MATCH_CACHE_PARSE)
+         pl_thumb_match_cache_parse(m);
+      CHECK(m->cache_crc == encoding_crc32(0, (const uint8_t*)data, len)
+            && !m->buf && !m->json && gfx_thumbnail_results_count(m->results) == n
+            && string_is_equal(gfx_thumbnail_results_find(m->results,
+                  "a.nes", "A B", "NES", 0), "art.png"), "large cache contents");
+      if (pass)
+         CHECK(!retired_bytes, "heap fallback owns all cache pages");
+      else if (mempagesize() && mempagesize() <= PL_THUMB_MATCH_CHUNK)
+         CHECK(retired_bytes >= len / 2 && retired_bytes < len,
+               "release consumed input during parse");
+      refuse_reserve = false;
+      pl_thumb_match_deinit(m);
+      free(m);
+   }
+   filestream_delete(FIX "/pages.thumbs");
+   free(data);
 }
 
 static void lane_cache_lend(void)
@@ -4201,7 +4479,7 @@ static void lane_lazy_index(void)
    oom_hits = 0;
    oom_size = (limit + 1) * sizeof(struct gtm_rec);
    if (idx && idx->pool)
-      idx->pool->used = GTM_POOL_BLOCK - oom_size + 1;
+      idx->pool_used = idx->pool_capacity;
    CHECK(idx && gfx_thumbnail_match_index_finalize_step(idx)
          && idx->sorting && !idx->scratch && !oom_hits
          && !gfx_thumbnail_match_index_add(idx, "Late.png")
@@ -4212,33 +4490,39 @@ static void lane_lazy_index(void)
    oom_size = 0;
    gfx_thumbnail_match_index_free(idx);
 
-   /* A sorted directory needs no record merge. A final article can
-    * still move a name to the front of the loose order. */
+   /* Leading articles sort last by title but first in loose order.
+    * Eight fit the insertion path, nine require a merge. */
    {
       unsigned pass;
-      for (pass = 0; pass < 2; pass++)
+      for (pass = 0; pass < 4; pass++)
       {
+         unsigned count = pass >= 2 ? 400 : 300 + pass;
+         unsigned articles = !pass ? 0 : pass == 3 ? 8 : 9;
          idx = gfx_thumbnail_match_index_new();
-         for (i = 0; idx && i < 300; i++)
+         for (i = 0; idx && i < count - articles; i++)
          {
             char name[32];
             snprintf(name, sizeof(name), "Game%04u.png", i);
             CHECK(gfx_thumbnail_match_index_add(idx, name), "ordered name %u", i);
          }
-         if (pass)
-            CHECK(idx && gfx_thumbnail_match_index_add(idx, "The Alpha.png"),
-                  "add final article");
+         for (i = 0; i < articles; i++)
+         {
+            char name[32];
+            snprintf(name, sizeof(name), "The Alpha%u.png", i);
+            CHECK(gfx_thumbnail_match_index_add(idx, name), "article %u", i);
+         }
          if (idx && idx->pool)
-            idx->pool->used = GTM_POOL_BLOCK;
+            idx->pool_used = idx->pool_capacity;
          oom_hits = counted_allocations = 0;
-         oom_size = (300 + pass) * sizeof(struct gtm_rec);
-         counted_size = (300 + pass) * sizeof(const struct gtm_rec*);
+         oom_size = count * sizeof(struct gtm_rec);
+         counted_size = count * sizeof(const struct gtm_rec*);
          gfx_thumbnail_match_index_finalize(idx);
-         CHECK(idx && idx->finalized && idx->count == 300 + pass
-               && !oom_hits && counted_allocations == pass
+         CHECK(idx && idx->finalized && idx->count == count
+               && !oom_hits && counted_allocations == (pass == 2)
                && (!pass || (idx->by_loose
-                     && !strcmp(idx->by_loose[0]->name, "The Alpha.png"))),
-               "only the loose merge needs pointer storage");
+                     && !strcmp(idx->by_loose[0]->name, "The Alpha0.png")
+                     && !strcmp(idx->by_loose[articles]->name, "Game0000.png"))),
+               "loose sort storage for %u names with %u articles", count, articles);
          oom_size = counted_size = 0;
          gfx_thumbnail_match_index_free(idx);
       }
@@ -4249,10 +4533,10 @@ static void lane_lazy_index(void)
    oom_hits = 0;
    oom_size = i * sizeof(struct gtm_rec);
    if (idx && idx->pool)
-      idx->pool->used = GTM_POOL_BLOCK - oom_size - i * sizeof(*idx->by_loose);
+      idx->pool_used = idx->pool_capacity - oom_size - i * sizeof(*idx->by_loose);
    CHECK(idx && gfx_thumbnail_match_index_finalize_step(idx)
          && !oom_hits && idx->borrowed_scratch && !idx->owns_loose
-         && idx->scratch == (char*)(idx->pool + 1) + idx->pool->used
+         && idx->scratch == (char*)(idx->pool + 1) + idx->pool_used
          && (char*)idx->scratch + oom_size == (char*)idx->by_loose,
          "both sort buffers fit exactly in the pool tail");
    gfx_thumbnail_match_index_finalize(idx);
@@ -4270,12 +4554,12 @@ static void lane_lazy_index(void)
    idx = near_full_index(1);
    oom_hits = 0;
    oom_size = i * sizeof(const struct gtm_rec*);
-   if (idx && idx->pool && idx->pool->used <= GTM_POOL_BLOCK - oom_size)
-      idx->pool->used = GTM_POOL_BLOCK - oom_size;
+   if (idx && idx->pool && idx->pool_used <= idx->pool_capacity - oom_size)
+      idx->pool_used = idx->pool_capacity - oom_size;
    gfx_thumbnail_match_index_finalize(idx);
    CHECK(idx && !oom_hits && idx->finalized && idx->count == i
          && idx->pool && !idx->owns_loose
-         && (void*)idx->by_loose == (char*)(idx->pool + 1) + idx->pool->used
+         && (void*)idx->by_loose == (char*)(idx->pool + 1) + idx->pool_used
          && !strcmp(idx->by_loose[0]->name, "Full0.png"),
          "loose order fits exactly in the string pool tail");
    oom_size = 0;
@@ -4285,7 +4569,7 @@ static void lane_lazy_index(void)
    oom_hits = 0;
    oom_size = i * sizeof(const struct gtm_rec*);
    if (idx && idx->pool)
-      idx->pool->used = GTM_POOL_BLOCK - oom_size + 1;
+      idx->pool_used = idx->pool_capacity - oom_size + 1;
    CHECK(idx && !gfx_thumbnail_match_index_finalize_step(idx)
          && oom_hits == 1 && idx->finalized && !idx->count && !idx->scratch,
          "loose order allocation fails when pool is one byte short");
@@ -4298,7 +4582,7 @@ static void lane_lazy_index(void)
    oom_size = i * sizeof(const struct gtm_rec*);
    name_table = idx ? idx->names : NULL;
    if (idx && idx->pool)
-      idx->pool->used = GTM_POOL_BLOCK;
+      idx->pool_used = idx->pool_capacity;
    if (sizeof(const struct gtm_rec*) == 2 * sizeof(uint32_t))
    {
       gfx_thumbnail_match_index_finalize(idx);
@@ -4408,6 +4692,12 @@ static void lane_query_cut(void)
    const char label[] = "Game";
    char buf[5] = "xxxx";
    const char path[] = "roms/Game";
+   const char member[] = "pack.zip#A.B/Game";
+   char archive[32];
+   CHECK(!strcmp(pl_thumb_match_stem(member, archive, sizeof(archive)), "A.B/Game")
+         && !strcmp(pl_thumb_match_stem("pack.zip#A.B/Game.rom", archive,
+               sizeof(archive)), "A.B/Game"),
+         "ignore dots in archive member directories");
    CHECK(pl_thumb_match_stem(path, buf, sizeof(buf)) == path + 5
          && !strcmp(buf, "xxxx"), "borrow extensionless basename");
    CHECK(!strcmp(pl_thumb_match_stem("Game.zip", buf, sizeof(buf)), "Game")
@@ -4422,6 +4712,52 @@ static void lane_query_cut(void)
          && !strcmp(buf, "Gam"), "cut terminates the retained prefix");
    CHECK(pl_thumb_match_cut(label, buf, 1) == buf && !buf[0],
          "one byte holds only the terminator");
+}
+
+static void lane_borrowed_stem(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   playlist_lend_row_t row = {0};
+   pl_thumb_match_entry_t entry = {0};
+   char *systems[] = { (char*)"Sys" };
+   const char *found;
+   CHECK(m != NULL, "allocate stem matcher");
+   if (!m)
+      return;
+   row.path = "roms/Game.zip";
+   entry.row = &row;
+   entry.rec = PL_THUMB_MATCH_NONE;
+   m->entries = &entry;
+   m->entry_count = 1;
+   m->systems = systems;
+   m->index = gfx_thumbnail_match_index_new();
+   m->results = gfx_thumbnail_results_new();
+   CHECK(m->index && m->results
+         && gfx_thumbnail_match_index_add_types(m->index, "Game (USA).png", 1),
+         "borrowed stem fixture");
+   gfx_thumbnail_match_index_finalize(m->index);
+   pl_thumb_match_resolve(m);
+   found = gfx_thumbnail_results_find(m->results, row.path, "Game", "Sys", 0);
+   CHECK(found && !strcmp(found, "Game (USA).png")
+         && m->query && m->query->parses[0].parsed.query_stem == row.path + 5
+         && !m->stem[0], "borrow filename and store only its stem");
+   {
+      char long_path[NAME_MAX_LENGTH + 16];
+      memset(long_path, 'x', sizeof(long_path));
+      long_path[sizeof(long_path) - 1] = 0;
+      row.path = long_path;
+      row.label = "Game";
+      entry.rec = PL_THUMB_MATCH_NONE;
+      m->pos = 0;
+      pl_thumb_match_resolve(m);
+      found = gfx_thumbnail_results_find(m->results, row.path, "Game", "Sys", 0);
+      CHECK(found && !strcmp(found, "Game (USA).png") && !m->stem[0],
+            "borrow a truncated query stem but keep the full result path");
+   }
+   gfx_thumbnail_match_query_free(m->query);
+   gfx_thumbnail_match_index_free(m->index);
+   gfx_thumbnail_results_free(m->results);
+   free(m);
 }
 
 static void lane_query_slots(void)
@@ -4514,6 +4850,7 @@ static void lane_exact_queries(void)
    gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
    if (!idx || !q || !gfx_thumbnail_match_query_set(q, names, 4, true)
          || !gfx_thumbnail_match_index_add_types(idx, "First.png", 1)
+         || !gfx_thumbnail_match_index_add_types(idx, "First (USA).png", 8)
          || !gfx_thumbnail_match_index_add_types(idx, "A_B.v1.png", 2))
    {
       CHECK(false, "exact query fixture");
@@ -4557,6 +4894,21 @@ static void lane_exact_queries(void)
          "parse the deferred stem for another artwork type");
    CHECK(q->parses[1].parsed.query_stem == q->parses[1].stem
          && !strcmp(q->parses[1].stem, "A_B.v1"), "own scrubbed query");
+   {
+      unsigned type;
+      const char *matches[GFX_THUMBNAIL_MATCH_TYPES];
+      gfx_thumbnail_match_query_find_types(idx, q, matches);
+      CHECK(matches[0] && matches[1] && !matches[2] && matches[3],
+            "batch includes exact, fallback, missing and tagged artwork");
+      for (type = 0; type < GFX_THUMBNAIL_MATCH_TYPES; type++)
+      {
+         gfx_thumbnail_match_query_find(idx, q, 1u << type, &found);
+         CHECK(found == matches[type], "batch agrees with independent lookup");
+      }
+      gfx_thumbnail_match_query_find_types(NULL, q, matches);
+      CHECK(!matches[0] && !matches[1] && !matches[2] && !matches[3],
+            "empty index clears previous matches");
+   }
    CHECK(gfx_thumbnail_match_query_set(q, names, 1, true)
          && !gfx_thumbnail_match_query_is_exact(q, 1, "A_B.v1.png"),
          "reset discards old query slots");
@@ -4728,12 +5080,12 @@ static void lane_lazy_crc_sort(void)
    pl_thumb_match_want_sort(&m);
    CHECK(m.status == PL_THUMB_MATCH_RDB && !oom_hits && !m.scratch
          && !m.sort.moved, "ordered CRCs need no merge storage");
-   want[31] = want[0];
+   want[30] = want[0];
    pl_thumb_match_sort_begin(&m, want, 32, 63, sizeof(*want),
          pl_thumb_match_want_cmp, PL_THUMB_MATCH_WANT_SORT);
    pl_thumb_match_want_sort(&m);
    CHECK(m.status == PL_THUMB_MATCH_WANT_SORT && !oom_hits && !m.scratch,
-         "late inversion yields before allocation");
+         "unsorted suffix yields before allocation");
    pl_thumb_match_want_sort(&m);
    CHECK(m.status == PL_THUMB_MATCH_DONE && oom_hits == 1 && !m.scratch,
          "deferred allocation failure stops resolve");
@@ -4905,13 +5257,16 @@ int main(void)
    lane_folder_paths();
    lane_exact_queries();
    lane_query_cut();
+   lane_borrowed_stem();
    lane_query_slots();
    lane_lazy_index();
    lane_inline_notes();
    lane_lazy_results_sort();
+   lane_indirect_results();
    lane_query_growth();
    lane_history_system();
    lane_cache_lend();
+   lane_cache_pages();
    lane_names();
    lane_table();
    lane_table_edges();
@@ -4926,6 +5281,8 @@ int main(void)
    lane_resolve(true);
    lane_changes();
    lane_deleted();
+   lane_cache_prefix();
+   lane_cancel_batch();
    lane_cancel_write();
    lane_forget_race();
    lane_portable();

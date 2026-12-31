@@ -49,13 +49,20 @@ RETRO_BEGIN_DECLS
  *
  * @have is the MD5, in hex, of a file the caller has already, or empty:
  * a read may answer that the server's is that file (@same, with no file
- * handed over) where it can tell without sending it.
+ * handed over) where it can tell without sending it. For an update it is
+ * that of the file to send, as far as the caller knows.
  *
  * @md5 is that of the file a read hands over, where its driver took it
  * as the file came (CLOUD_SYNC_DRIVER_FLG_HASHES), and empty otherwise:
  * the file need not be read again for it. After an update it is that of
  * the file as it was sent, or as the server says it has it, which can be
- * another than it was before: it may have been written to meanwhile. */
+ * another than it was before: it may have been written to meanwhile.
+ *
+ * @keep asks a read to go on from what is in its file, left by an earlier
+ * one of the version named here, if any is, and to leave there what it got
+ * when it fails; the caller sees to a file that is of no use. Where it did
+ * go on, @resumed, only the hash of the whole tells that the parts belong
+ * together, and @md5 may be empty. */
 typedef struct
 {
    char etag[160];
@@ -64,6 +71,8 @@ typedef struct
    bool known;
    bool refused;
    bool same;
+   bool keep;
+   bool resumed;
 } cloud_sync_version_t;
 
 /* Backups are named by the second. A name that is taken is left alone
@@ -71,6 +80,30 @@ typedef struct
 #define CLOUD_SYNC_BACKUP_NAMES 9
 
 typedef void (*cloud_sync_complete_handler_t)(void *user_data, const char *path, bool success, RFILE *file);
+
+/* Whether an HTTP server refuses (412) a file sent on condition that it
+ * has none (If-None-Match: *). One that does needs no backup made ahead of
+ * a file that is new to it: there is nothing to replace, or the upload is
+ * refused. Not all do, nor say so, and it is tried: an empty file is sent
+ * twice, among the backups, once there were enough new files in a sync for
+ * that to be worth its requests. */
+enum cloud_sync_refuses
+{
+   CLOUD_SYNC_REFUSES_UNTRIED = 0,
+   CLOUD_SYNC_REFUSES_NOT,    /* or it is being tried */
+   CLOUD_SYNC_REFUSES
+};
+#define CLOUD_SYNC_TRIAL_NAME  "deleted/cloudsync-trial"
+#define CLOUD_SYNC_TRIAL_AFTER 4
+
+/* The requests of it */
+enum cloud_sync_trial
+{
+   CLOUD_SYNC_TRIAL_FIRST = 0,
+   CLOUD_SYNC_TRIAL_AGAIN,
+   CLOUD_SYNC_TRIAL_REMOVE,
+   CLOUD_SYNC_TRIAL_DONE
+};
 
 typedef struct cloud_sync_driver
 {
@@ -98,6 +131,10 @@ typedef struct cloud_sync_driver
     * success with none where the server has no files. All or nothing: a
     * list with a file missing is a failure. */
    bool (*cloud_sync_list)(const char *file, cloud_sync_complete_handler_t cb, void *user_data);
+   /* Files that a sync has under way at a time; 0 is five. A transfer ends
+    * and the next begins on a frame, so what is not limited by the link is
+    * by this */
+   unsigned transfers;
 } cloud_sync_driver_t;
 
 /* The driver's calls block on the network until they are done and
@@ -115,6 +152,10 @@ typedef struct cloud_sync_driver
  * one to begin that has to ask the user something says that the server was
  * heard before it does: then it is not, and may call back on another. */
 #define CLOUD_SYNC_DRIVER_FLG_TELLS    (1 << 3)
+/* An update to where there is to be no file is refused if there is one,
+ * whatever the server does, unless cloud_sync_destructive is on: the backup
+ * made ahead of it finds the file. */
+#define CLOUD_SYNC_DRIVER_FLG_FINDS    (1 << 4)
 
 /* Whether @name is one a driver gives the copy it keeps of a file,
  * beside it: <name>-<yymmdd-hhmmss>, or that and -2 to
@@ -158,6 +199,17 @@ static INLINE void cloud_sync_stat_version(cloud_sync_version_t *v,
          v->md5, size, mtime, (unsigned)nsec);
 }
 
+/* Whether a file has the size and time of that version. It can be another
+ * still: a time in whole seconds does not tell two writes apart. */
+static INLINE bool cloud_sync_stat_alike(const cloud_sync_version_t *v,
+      uint64_t size, uint64_t mtime, uint32_t nsec)
+{
+   char s[64];
+   snprintf(s, sizeof(s), ":%" PRIu64 ":%" PRIu64 ".%09u",
+         size, mtime, (unsigned)nsec);
+   return strlen(v->etag) > 32 && !strcmp(v->etag + 32, s);
+}
+
 /* Whether a file is still that version by size and time alone. Not that
  * it is another when not: a time can change by itself, and one in whole
  * seconds does not tell two writes apart. Then its MD5, the first 32 of
@@ -165,10 +217,7 @@ static INLINE void cloud_sync_stat_version(cloud_sync_version_t *v,
 static INLINE bool cloud_sync_stat_same(const cloud_sync_version_t *v,
       uint64_t size, uint64_t mtime, uint32_t nsec)
 {
-   char s[64];
-   snprintf(s, sizeof(s), ":%" PRIu64 ":%" PRIu64 ".%09u",
-         size, mtime, (unsigned)nsec);
-   return nsec && strlen(v->etag) > 32 && !strcmp(v->etag + 32, s);
+   return nsec && cloud_sync_stat_alike(v, size, mtime, nsec);
 }
 
 typedef struct
@@ -177,6 +226,13 @@ typedef struct
 } cloud_sync_driver_state_t;
 
 cloud_sync_driver_state_t *cloud_sync_state_get_ptr(void);
+
+/* Whether the driver finds a file in the place of a new one itself
+ * (CLOUD_SYNC_DRIVER_FLG_FINDS): the server need not be asked first. */
+bool cloud_sync_finds(void);
+
+/* cloud_sync_driver_t::transfers, of the driver in use */
+int cloud_sync_transfers(void);
 
 /* For a driver that tells (CLOUD_SYNC_DRIVER_FLG_TELLS), before it calls
  * back: a call failed for having waited all there is to wait

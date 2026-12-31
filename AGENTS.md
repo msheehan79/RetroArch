@@ -152,6 +152,16 @@ writing the code:
   file, run `tools/ci_local.py which` on it and run the samples it
   lists.
 
+- For Windows driver changes, match the guards on state, calls and
+  cleanup to the implementation included by Griffin. A Windows version
+  check alone can enable desktop APIs on UWP or Xbox. Check UWP imports
+  against the shipped library and declare the exact SDK return type and
+  calling convention when app headers omit a prototype.
+- Build and link the affected UWP Release x64 solution before pushing.
+  Include ANGLE when its path changes. Treat C4013, C4047 and C4018 as
+  failures, including signed conditional expressions compared with
+  unsigned values. Report missing workloads and any substitute checks.
+
 ### Legacy compilers and optimization safety
 
 - Preserve the fallback paths for GCC 2.x and Visual C++ 2005 (VC8).
@@ -163,6 +173,12 @@ writing the code:
   promotion, const qualifiers at API boundaries, initialization and
   unused helpers in builds where features are off. Fix the cause without
   globally disabling diagnostics or discarding const from read-only data.
+- Bound element counts before multiplying by element size. Include headers,
+  padding and terminators in the object-size limit (PTRDIFF_MAX on GCC).
+  Checking only for size_t wraparound can still permit oversized malloc
+  calls. Check borrowed buffers and heap fallbacks together. Compile the
+  affected release configuration with optimization and allocation-size
+  warnings enabled, including MinGW for Windows changes.
 - VC8 Griffin treats C4018 and C4090 as errors. Match both branches of a
   conditional loop bound to the counter type. For a mutable callback
   context that walks read-only data, pass a cursor struct instead of
@@ -397,7 +413,18 @@ The runner image moves under the tree: Ubuntu releases bring new Mesa, Wine, ffm
 - System headers can change dialect: newer SPA headers declare variables in `for` loops, and mingw-w64 13 hides APIs newer than the `_WIN32_WINNT` a build targets. Resolve newer Windows APIs at runtime; do not depend on what an SDK happens to declare.
 - Start an X server with `xvfb-run -a`, or on a display number no other step of the job uses.
 - With threads, assert only states that cannot have moved on yet: a load queued on a worker may already be finished when the next line runs.
-- Sanitizer builds at `-O0` have larger stack frames than optimised ones, and they grow with the compiler. A function close to the frame limit (2 KiB in libretro-common, 4 KiB elsewhere) is split; the limit is not raised.
+- For GL2 and GLSL changes, use the shared framebuffer wrappers in
+  gfx/common/gl2_framebuffer.h. The PowerPC build uses the macOS 10.5 SDK
+  and needs EXT framebuffer names and ARB float formats. Check both the
+  driver and shader as separate translation units against legacy headers.
+  Keep desktop macOS guards separate from iOS and GLES.
+- Keep stack frames within 2 KiB in libretro-common and 4 KiB elsewhere,
+  including samples and test fixtures. Run the affected target with CI's
+  optimization level, sanitizers and frame warnings enabled. ASan redzones
+  and inlined helpers can exceed the limit even at `-O2`. Check callers
+  when changing a shared struct or inline helper. Reuse caller scratch,
+  split large frames or move large fixtures off the stack. Do not raise
+  the limit or suppress the warning.
 
 ## Never commit build output
 
@@ -441,6 +468,26 @@ source and inspect the matching workflow run steps. Build and run the affected
 regressions with their workflow flags and auxiliary targets, including strict
 C89, sanitizers, cross compilation and GPU validation where applicable.
 A sample's default target is not a substitute for its workflow's commands.
+
+- For libretro-common scratch buffers and inlined helpers, measure the
+  optimized callers with `python3 tools/stack_budget.py` on Linux and
+  both MinGW widths. Check vector tails and chunk boundaries when resizing.
+- Classify every new sample executable, including secondary Makefile
+  targets, in RUN_TARGETS or NORUN_TARGETS. Run it under the same flags
+  as CI for runnable targets. Link isolated share drivers after changing
+  cloud callbacks.
+- For Metal shader changes, run the AIR verifier and compare native
+  rendering with emitted Metal source on a Mac. Include zero-width
+  bitfields and matrix operations when touching those emitters. Report
+  native validation separately from LLVM verification.
+- For bit-exact audio, test split and whole buffers with and without FMA
+  on capable hardware. Compare filter state as well as output samples.
+- In threaded graphics tests, drain queued work before resetting or
+  reading worker counters. Count completed draws for texture reuse tests.
+  Keep synchronization in the harness and preserve the original thresholds.
+- For legacy ports, check math calls against the target C library and
+  size pointer copies from the object being copied. Compile affected
+  shared code with Clang's `-Werror=sizeof-pointer-memaccess`.
 
 Changes to a shared structure, function or ownership contract also require
 updating every source-extracting fixture and isolated backend harness that

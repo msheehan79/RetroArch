@@ -55,6 +55,8 @@
 #include "../../gfx/gfx_animation.h"
 #include "../../gfx/gfx_display.h"
 #include "../../gfx/gfx_thumbnail.h"
+#include "../../gfx/gfx_thumbnail_results.h"
+#include <streams/file_stream.h>
 #include <streams/image_texture_file.h>
 
 #include "../../config.def.h"
@@ -227,18 +229,21 @@ enum OZONE_TEXTURE
 {
    OZONE_TEXTURE_RETROARCH = 0,
    OZONE_TEXTURE_CURSOR_BORDER,
+#ifdef HAVE_LIBNX
+   OZONE_TEXTURE_SWITCH,
+#endif
    OZONE_TEXTURE_LAST
 };
 
 enum OZONE_THEME_TEXTURES
 {
-#ifdef HAVE_LIBNX
-   OZONE_THEME_TEXTURE_SWITCH,
-#endif
    OZONE_THEME_TEXTURE_CHECK,
 
    OZONE_THEME_TEXTURE_CURSOR_NO_BORDER,
    OZONE_THEME_TEXTURE_CURSOR_STATIC,
+#ifdef HAVE_LIBNX
+   OZONE_THEME_TEXTURE_SWITCH,
+#endif
 
    OZONE_THEME_TEXTURE_LAST
 };
@@ -395,7 +400,8 @@ enum
    OZONE_ENTRIES_ICONS_TEXTURE_STATE_STACK,
    OZONE_ENTRIES_ICONS_TEXTURE_REPLAY,
    OZONE_ENTRIES_ICONS_TEXTURE_FILE_BROWSER,
-   OZONE_ENTRIES_ICONS_TEXTURE_LAST
+   OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST,
+   OZONE_ENTRIES_ICONS_TEXTURE_LAST = OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST + MENU_QR_ICON_COUNT
 };
 
 enum ozone_pending_thumbnail_type
@@ -502,6 +508,7 @@ typedef struct ozone_cover
    char sublabel[NAME_MAX_LENGTH];
    bool current_content;
    bool ticker_selected;
+   bool requested;
 } ozone_cover_t;
 
 /* If you change this struct, also change ozone_alloc_node.
@@ -633,6 +640,23 @@ enum ozone_handle_flags2
 
 #include "ozone_home_types.h"
 
+typedef struct ozone_classic_state
+{
+   unsigned hidden, scale[3];
+   unsigned char order[32];
+} ozone_classic_state_t;
+
+typedef struct ozone_classic
+{
+   ozone_classic_state_t history[24];
+   unsigned at, last, available, count, selection, first, pointer;
+   unsigned char slots[32];
+   char labels[32][96];
+   int base_icon, base_height, base_spacing;
+   int x, top, row, width, visible, press, arrow;
+   bool open, advanced, dragged, refresh;
+} ozone_classic_t;
+
 struct ozone_handle
 {
    menu_input_pointer_t pointer; /* retro_time_t alignment */
@@ -716,8 +740,12 @@ struct ozone_handle
       gfx_thumbnail_t camera;  /* Settings > Camera > Preview */
       float stream_delay;
       enum ozone_pending_thumbnail_type pending;
+#ifdef HAVE_NETWORKING
+      retro_time_t preview_after;
+      bool preview_waiting;
+#endif
    } thumbnails;
-   gfx_surface_t *textures[OZONE_THEME_TEXTURE_LAST];
+   gfx_surface_t *textures[OZONE_TEXTURE_LAST];
    gfx_surface_t *icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_LAST];
    bool borrowed_icon[OZONE_ENTRIES_ICONS_TEXTURE_LAST];
    bool borrowed_home[OZ_HOME_COUNT];
@@ -791,6 +819,7 @@ struct ozone_handle
     * VIDEO_SCALE_PACK's layout. */
    unsigned last_dims;
    unsigned entries_height;
+
    unsigned entry_search_size; /* Zero for incomplete layouts */
    unsigned theme_dynamic_cursor_state; /* 0 -> 1 -> 0 -> 1 [...] */
    unsigned selection_core_name_lines;
@@ -977,6 +1006,7 @@ struct ozone_handle
    bool cover_sublabels;
    bool cover_list_enabled;
    bool cover_load_visible;
+   int stick_column_width;
    bool cover_list;
    bool old_cover_list;
    bool old_grouped;
@@ -985,7 +1015,12 @@ struct ozone_handle
    unsigned cover_thumbnail_type;
    size_t cover_first;
    size_t cover_end;
+#ifdef HAVE_NETWORKING
+   retro_time_t cover_settled, cover_download_after;
+   float cover_scroll_y;
+#endif
    ozone_home_t home;
+   ozone_classic_t classic_editor;
    gfx_thumbnail_path_data_t *cover_path;
    bool font_unicode;
    /* frame() drew a message box or the keyboard last time: frame()'s
@@ -2480,6 +2515,10 @@ static uintptr_t ozone_entries_icon_get_texture(
       unsigned type,
       bool active)
 {
+#ifdef HAVE_RQR
+   if (type >= MENU_SETTING_QR_SHARE && type <= MENU_SETTING_QR_UNDO)
+      return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST + type - MENU_SETTING_QR_SHARE];
+#endif
    switch (enum_idx)
    {
       case MENU_ENUM_LABEL_CONTENT_SHOW_ADD_ENTRY:
@@ -2545,6 +2584,7 @@ static uintptr_t ozone_entries_icon_get_texture(
       case MENU_ENUM_LABEL_REMAP_FILE_SAVE_CORE:
       case MENU_ENUM_LABEL_REMAP_FILE_SAVE_CONTENT_DIR:
       case MENU_ENUM_LABEL_REMAP_FILE_SAVE_GAME:
+      case MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_SAVE:
       case MENU_ENUM_LABEL_SAVE_CURRENT_CONFIG_OVERRIDE_CORE:
       case MENU_ENUM_LABEL_SAVE_CURRENT_CONFIG_OVERRIDE_CONTENT_DIR:
       case MENU_ENUM_LABEL_SAVE_CURRENT_CONFIG_OVERRIDE_GAME:
@@ -2564,6 +2604,7 @@ static uintptr_t ozone_entries_icon_get_texture(
       case MENU_ENUM_LABEL_RESTART_CONTENT:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_RESTART_CONTENT:
          return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_RELOAD];
+      case MENU_ENUM_LABEL_VALUE_OZONE_EDIT_CLASSIC:
       case MENU_ENUM_LABEL_RENAME_ENTRY:
          return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_RENAME];
       case MENU_ENUM_LABEL_RESUME_CONTENT:
@@ -2810,8 +2851,19 @@ static uintptr_t ozone_entries_icon_get_texture(
       case MENU_ENUM_LABEL_SETTINGS_SHOW_INPUT:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CONTROLS:
       case MENU_ENUM_LABEL_UPDATE_AUTOCONFIG_PROFILES:
+#ifdef HAVE_REMOTE_RETROPAD
+      case MSG_INPUT_PORT_TEST:
+      case MSG_REMOTE_PAD_TEST:
+#endif
+      case MENU_ENUM_LABEL_INPUT_PORT_SETUP_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_MAPPING_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_PERIPHERAL_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_BEHAVIOR_SETTINGS:
       case MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS:
       case MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS:
+      case MENU_ENUM_LABEL_INPUT_PORT_ANALOG:
+      case MENU_ENUM_LABEL_INPUT_PORT_OPTIONS:
+      case MENU_ENUM_LABEL_INPUT_PORT_PERIPHERALS:
       case MENU_ENUM_LABEL_INPUT_CONTROLLERS:
       case MENU_ENUM_LABEL_INPUT_PLAYS_AS:
       case MENU_ENUM_LABEL_INPUT_USER_1_BINDS:
@@ -2911,6 +2963,7 @@ static uintptr_t ozone_entries_icon_get_texture(
       case MENU_ENUM_LABEL_REMAP_FILE_REMOVE_CORE:
       case MENU_ENUM_LABEL_REMAP_FILE_REMOVE_CONTENT_DIR:
       case MENU_ENUM_LABEL_REMAP_FILE_REMOVE_GAME:
+      case MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_REMOVE:
       case MENU_ENUM_LABEL_REMOVE_CURRENT_CONFIG_OVERRIDE_CORE:
       case MENU_ENUM_LABEL_REMOVE_CURRENT_CONFIG_OVERRIDE_CONTENT_DIR:
       case MENU_ENUM_LABEL_REMOVE_CURRENT_CONFIG_OVERRIDE_GAME:
@@ -3742,13 +3795,12 @@ static void ozone_make_theme_surfaces(void)
 }
 
 static const char *OZONE_THEME_TEXTURES_FILES[OZONE_THEME_TEXTURE_LAST] = {
+   "check.png",
+   "cursor_noborder.png",
+   "cursor_static.png",
 #ifdef HAVE_LIBNX
    "switch.png",
 #endif
-   "check.png",
-
-   "cursor_noborder.png",
-   "cursor_static.png"
 };
 
 static const char *OZONE_TAB_TEXTURES_FILES[OZONE_TAB_TEXTURE_LAST] = {
@@ -3765,7 +3817,7 @@ static const char *OZONE_TAB_TEXTURES_FILES[OZONE_TAB_TEXTURE_LAST] = {
    "database.png"   /* EXPLORE_TAB */
 };
 
-static const char *OZONE_TEXTURES_FILES[OZONE_TEXTURE_LAST] = {
+static const char *OZONE_TEXTURES_FILES[] = {
    "retroarch.png",
    "cursor_border.png"
 };
@@ -3907,10 +3959,86 @@ static void ozone_entries_icon_path(unsigned i, void *ud, char *buf,
          ozone_entries_icon_texture_path(i), len);
 }
 
+/* The cursor slices use an 80px canvas, with an 8px transparent margin
+ * and a 3px rim. The list paints its animated rim separately, while
+ * the keyboard uses one complete texture. */
+static uint32_t ozone_theme_rgb(const float *color, bool rgba)
+{
+   unsigned r = (unsigned)(color[0] * 255 + 0.5f);
+   unsigned g = (unsigned)(color[1] * 255 + 0.5f);
+   unsigned b = (unsigned)(color[2] * 255 + 0.5f);
+   return rgba ? r | (g << 8) | (b << 16) : (r << 16) | (g << 8) | b;
+}
+
+static void ozone_theme_icon(uint32_t *pixels, const ozone_theme_t *theme,
+      unsigned icon, bool rgba)
+{
+   bool check = icon == OZONE_THEME_TEXTURE_CHECK;
+   bool rim = icon == OZONE_THEME_TEXTURE_CURSOR_STATIC;
+   int size = check ? 64 : 80;
+   uint32_t fill = ozone_theme_rgb(check ? theme->text_selected
+         : theme->selection, rgba);
+   int x, y;
+   for (y = 0; y < size; y++)
+   {
+      uint32_t border = 0;
+      if (rim)
+      {
+         float rgb[3];
+         float t = (float)y / (size - 1);
+         unsigned c;
+         for (c = 0; c < 3; c++)
+            rgb[c] = theme->cursor_border_0[c] * (1 - t)
+                  + theme->cursor_border_1[c] * t;
+         border = ozone_theme_rgb(rgb, rgba);
+      }
+      for (x = 0; x < size; x++)
+      {
+         /* Four samples per axis in eighth-pixel units. */
+         unsigned hits = 0;
+         uint32_t color = fill;
+         int i, j;
+         for (j = 1; j < 8; j += 2)
+            for (i = 1; i < 8; i += 2)
+            {
+               int u = x * 8 + i;
+               int v = y * 8 + j;
+               if (check)
+               {
+                  int dx = u - 32 * 8;
+                  int dy = v - 32 * 8;
+                  /* Cut the two square-ended strokes out of the disc. */
+                  bool tick = u < 24 * 8
+                        ? u + v >= 46 * 8 && v - u >= 20 * 8 && v - u <= 26 * 8
+                        : u - v <= 34 * 8 && u + v >= 68 * 8 && u + v <= 74 * 8;
+                  if (!tick && dx * dx + dy * dy <= 248 * 248)
+                     hits++;
+               }
+               else
+               {
+                  int dx = MAX(0, abs(u - 40 * 8) - 28 * 8);
+                  int dy = MAX(0, abs(v - 40 * 8) - 28 * 8);
+                  int d = dx * dx + dy * dy;
+                  if (d <= 8 * 8)
+                     hits++;
+                  else if (rim && d <= 32 * 32)
+                  {
+                     color = border;
+                     hits++;
+                  }
+               }
+            }
+         *pixels++ = color | (((hits * 255 + 8) / 16) << 24);
+      }
+   }
+}
+
 static void ozone_load_theme_textures(ozone_handle_t *ozone,
       ozone_theme_t *theme)
 {
    char theme_path[NAME_MAX_LENGTH];
+   unsigned i;
+   struct texture_image img = {0};
    bool supports_rgba;
 #ifdef HAVE_THREADS
    ozone_theme_t *pending_theme = (ozone_theme_t*)ozone_exchange_ptr(
@@ -3924,12 +4052,29 @@ static void ozone_load_theme_textures(ozone_handle_t *ozone,
    theme->loaded = true;
    supports_rgba = gfx_surface_wants_rgba();
 
-   fill_pathname_join_special(theme_path, ozone->png_path,
-         theme->name, sizeof(theme_path));
+   if (config_get_ptr()->bools.ozone_custom_icons)
+   {
+      fill_pathname_join_special(theme_path, ozone->png_path,
+            theme->name, sizeof(theme_path));
+      gfx_surface_submit_named_now(theme->textures, OZONE_THEME_TEXTURE_LAST,
+            gfx_display_texture_filter(), ozone_theme_texture_path,
+            theme_path, supports_rgba);
+   }
 
-   gfx_surface_submit_named_now(theme->textures, OZONE_THEME_TEXTURE_LAST,
-         gfx_display_texture_filter(), ozone_theme_texture_path,
-         theme_path, supports_rgba);
+   /* A partial custom pack can replace just one of the three. */
+   img.supports_rgba = supports_rgba;
+   for (i = 0; i <= OZONE_THEME_TEXTURE_CURSOR_STATIC; i++)
+   {
+      gfx_surface_t *surface = theme->textures[i];
+      if (!surface || surface->handle || surface->inflight)
+         continue;
+      if (!img.pixels && !(img.pixels = (uint32_t*)malloc(80 * 80 * sizeof(uint32_t))))
+         break;
+      img.width = img.height = i == OZONE_THEME_TEXTURE_CHECK ? 64 : 80;
+      ozone_theme_icon(img.pixels, theme, i, supports_rgba);
+      menu_icon_submit(surface, &img, 0);
+   }
+   free(img.pixels);
 }
 
 static void ozone_sidebar_collapse_end(void *userdata)
@@ -5782,6 +5927,7 @@ static ozone_cover_t *ozone_alloc_cover(void)
    /* The ticker establishes its starting position on first selection. */
    cover->ticker_selected = false;
    cover->current_content = false;
+   cover->requested = false;
    cover->sublabel[0] = '\0';
    return cover;
 }
@@ -7117,7 +7263,7 @@ static int ozone_get_sublabel_max_width(ozone_handle_t *ozone,
       unsigned video_info_width, unsigned entry_padding, int *indent)
 {
    int gutter = ozone->dimensions.entry_icon_size + ozone->dimensions.entry_icon_padding;
-   int sublabel_max_width = video_info_width
+   int sublabel_max_width = video_info_width - ozone->stick_column_width
          - (entry_padding * 2)
          - (ozone->dimensions.entry_icon_padding * 2);
 
@@ -7315,6 +7461,10 @@ static void ozone_compute_entries_position(ozone_handle_t *ozone,
          }
       }
 
+      if (!OZONE_NODE_SUBLABEL_LINES(node) && ozone->classic_editor.base_height
+            && ozone->dimensions.entry_spacing > ozone->classic_editor.base_spacing)
+         OZONE_NODE_ADD_HEIGHT(node,
+               ozone->dimensions.entry_spacing - ozone->classic_editor.base_spacing);
       node->position_y       = ozone->entries_height;
       ozone->entries_height += OZONE_NODE_HEIGHT(node);
    }
@@ -7785,6 +7935,16 @@ static bool ozone_slider_row(menu_rows_t *list, size_t i)
    return cbs && cbs->setting && menu_setting_slider_id((enum msg_hash_enums)cbs->setting->enum_idx);
 }
 
+/* Keep Left in the settings pane when the row can adjust its value.
+ * Sliders may also be backed by shader parameters without a setting. */
+static bool ozone_row_handles_left(menu_rows_t *list, size_t i)
+{
+   const menu_file_list_cbs_t *cbs = list && i < list->size
+         ? (const menu_file_list_cbs_t*)list->list[i].actiondata : NULL;
+   return (cbs && cbs->setting && cbs->setting->actions
+         && cbs->setting->actions->left) || ozone_slider_row(list, i);
+}
+
 /* Interpolate only the displayed position across a key repeat interval.
  * Sample the previous segment before retargeting on rapid reversals. */
 static float ozone_shader_thumb(ozone_handle_t *ozone, unsigned type, float value)
@@ -7916,11 +8076,15 @@ static void ozone_draw_entries(
    size_t y                          = ozone->dimensions.header_height
          + ozone->dimensions.spacer_1px
          + ozone->dimensions.entry_padding_vertical;
-   size_t first_entry                = old_list || (ozone->flags & OZONE_FLAG_EMPTY_PLAYLIST)
+   bool empty_search                 = entries_end == 1 && (old_list
+         ? ozone->entries_old[0].entry.type : selection_buf->list[0].type) == FILE_TYPE_CORE_EMPTY;
+   bool centered_message             = empty_search || (ozone->flags & OZONE_FLAG_EMPTY_PLAYLIST);
+   size_t first_entry                = old_list || centered_message
          ? 0 : entries_end;
    size_t first_y                    = y;
    float sidebar_offset              = ozone->sidebar_offset;
    unsigned entry_width              = video_width
+         - (old_list ? 0 : ozone->stick_column_width)
          - (unsigned)ozone->dimensions_sidebar_width
          - ozone->sidebar_offset
          - entry_padding * 2
@@ -8052,7 +8216,7 @@ static void ozone_draw_entries(
                   ? &ozone->entries_old[i].node : NULL)
             : (ozone_node_t*)selection_buf->list[i].userdata;
 
-      if (!node || (ozone->flags & OZONE_FLAG_EMPTY_PLAYLIST))
+      if (!node || centered_message)
          goto border_iterate;
 
       if (entry_selected)
@@ -8147,7 +8311,7 @@ border_iterate:
    }
 
    /* Slider focus follows the thumb. */
-   if ((old_list || !ozone_slider_row(selection_buf,
+   if (!empty_search && (old_list || !ozone_slider_row(selection_buf,
                hover_y ? ozone->pointer_entries_selection : selection)) &&
          !(ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR)
          && !(ozone->home.panes.width && ozone->home.panes.focus))
@@ -8164,7 +8328,7 @@ border_iterate:
             mymat);
 
    /* Old */
-   if ((old_list || !ozone_slider_row(selection_buf, selection_old))
+   if (!empty_search && (old_list || !ozone_slider_row(selection_buf, selection_old))
          && !(ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR_OLD)
          && !(ozone->home.panes.width && ozone->home.panes.focus))
       ozone_draw_cursor(
@@ -8218,7 +8382,7 @@ border_iterate:
       const char *entry_rich_label = NULL;
       const char *entry_value      = NULL;
       bool entry_selected          = false;
-      bool focused                 = !old_list && !cursor_in_sidebar
+      bool focused                 = !empty_search && !old_list && !cursor_in_sidebar
             && i == (hover_y ? ozone->pointer_entries_selection : selection);
       /* Keep iconless settings in the same column as their neighbours,
        * including when the previous page slides out. */
@@ -8264,7 +8428,7 @@ border_iterate:
          ticker.spacer               = (ozone->font_unicode) ? OZONE_TICKER_SPACER : NULL;
       }
 
-      entry_selected = selection == i;
+      entry_selected = !empty_search && selection == i;
       show_sublabel  = menu_show_sublabels && (!menu_current_sel_only
             || (!cursor_in_sidebar && entry_selected));
 
@@ -8484,12 +8648,14 @@ border_iterate:
             gfx_animation_ticker_view(&ticker, &draw_label);
       }
 
-      if (ozone->flags & OZONE_FLAG_EMPTY_PLAYLIST)
+      if (centered_message)
       {
          /* Note: This entry can never be selected, so ticker_x_offset
           * is irrelevant here (i.e. this text will never scroll) */
          unsigned text_width = font_driver_get_message_width(ozone->fonts.entries_label.font, draw_label, strlen(draw_label), 1.0f);
          x_offset            = (video_info_width - (unsigned)ozone->dimensions_sidebar_width - entry_padding * 2) / 2 - (text_width / 2) - (60 * scale_factor);
+         if (empty_search)
+            x_offset += (int)sidebar_offset / 2;
          y                   = (video_info_height / 2) - (60 * scale_factor);
       }
 
@@ -8520,7 +8686,9 @@ border_iterate:
                   e->enum_idx, entry_path, entry_label ? entry_label : "",
                   e->type, entry_selected);
 
-      if (menu_core_art_row(e->type))
+      if (empty_search)
+         texture = icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_INFO];
+      else if (menu_core_art_row(e->type))
       {
          uintptr_t system_icon = GFX_SURFACE_HANDLE(node->icon);
          texture = system_icon ? system_icon : icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_CORE];
@@ -8802,6 +8970,20 @@ border_iterate:
          }
       }
 
+      if (entry_selected && !old_list && !cursor_in_sidebar
+            && menu_setting_has_input_preview(e->enum_idx))
+      {
+         /* Follow the same sidebar and transition offsets as the value. */
+         int edge = (int)ozone->dimensions_sidebar_width + x_offset
+               + entry_padding + (int)entry_width;
+         int right = (int)video_width - (int)ozone->animations.thumbnail_bar_position;
+         if (right > edge)
+            menu_stick_preview_draw(p_disp, userdata, video_dims, right,
+                  ozone->dimensions.header_height,
+                  VIDEO_SCALE_H(video_dims) - ozone->dimensions.footer_height,
+                  (int)((float)y + scroll_y + button_height * 0.5f),
+                  right - edge, NULL);
+      }
       if (diagram_width && slider >= 0.0f && slider <= 1.0f)
          ozone_draw_slider(ozone, p_disp, userdata, video_dims, mymat, e,
                (int)(ozone->dimensions_sidebar_width + entry_padding + entry_width)
@@ -10548,10 +10730,12 @@ OZONE_NOINLINE static void ozone_draw_fullscreen_thumbnails(
       float separator_color[16];
       int view_width                    = (int)video_width;
       const gfx_media_view_t *media_view = menu_media_view(&ozone->media);
-      int view_top                      = media_view->statusbars_hidden ? 0
+      int view_top                      = (media_view->statusbars_hidden ||
+            (media_view->image && (media_view->layout.image_hidden_bars & 1))) ? 0
             : ozone->dimensions.header_height + ozone->dimensions.spacer_1px;
       int view_height                   = (int)video_height - view_top
-            - (media_view->statusbars_hidden ? 0 : ozone->dimensions.footer_height);
+            - ((media_view->statusbars_hidden || (media_view->image &&
+               (media_view->layout.image_hidden_bars & 2))) ? 0 : ozone->dimensions.footer_height);
       int thumbnail_padding             = media_view->statusbars_hidden ? 0
             : ozone->dimensions.fullscreen_thumbnail_padding;
       int frame_width                   = (int)((float)thumbnail_padding / 4.0f);
@@ -10756,27 +10940,29 @@ draw_background:
                frame_color,
                ozone->animations.fullscreen_thumbnail_alpha);
 
-         gfx_display_draw_quad(
-               p_disp,
-               userdata,
-               video_dims,
-               0,
-               ozone->dimensions.header_height,
-               VIDEO_SCALE_PACK(view_width, ozone->dimensions.spacer_1px),
-               video_dims,
-               separator_color,
-               NULL);
+         if (!media_view->image || !(media_view->layout.image_hidden_bars & 1))
+            gfx_display_draw_quad(
+                  p_disp,
+                  userdata,
+                  video_dims,
+                  0,
+                  ozone->dimensions.header_height,
+                  VIDEO_SCALE_PACK(view_width, ozone->dimensions.spacer_1px),
+                  video_dims,
+                  separator_color,
+                  NULL);
 
-         gfx_display_draw_quad(
-               p_disp,
-               userdata,
-               video_dims,
-               0,
-               video_height - ozone->dimensions.footer_height,
-               VIDEO_SCALE_PACK(view_width, ozone->dimensions.spacer_1px),
-               video_dims,
-               separator_color,
-               NULL);
+         if (!media_view->image || !(media_view->layout.image_hidden_bars & 2))
+            gfx_display_draw_quad(
+                  p_disp,
+                  userdata,
+                  video_dims,
+                  0,
+                  video_height - ozone->dimensions.footer_height,
+                  VIDEO_SCALE_PACK(view_width, ozone->dimensions.spacer_1px),
+                  video_dims,
+                  separator_color,
+                  NULL);
       }
 
       /* Draw thumbnails */
@@ -11731,6 +11917,24 @@ static enum menu_action ozone_more_input(ozone_handle_t *ozone,
    return MENU_ACTION_NOOP;
 }
 
+#ifdef HAVE_HOME_PLACEMENT
+static bool ozone_media_edit_open(ozone_handle_t *ozone)
+{
+   gfx_media_controls_t *controls = &ozone->media.controls;
+   if (!(ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)
+         || (!controls->target.image && !controls->target.user)
+         || ozone->more_open || menu_media_controls_settings_active(&ozone->media)
+         || config_get_ptr()->bools.kiosk_mode_enable)
+      return false;
+   gfx_media_controls_cancel(controls);
+   if (controls->target.image)
+      menu_image_placement_open();
+   else
+      return menu_media_placement_open(NULL, NULL, 0, 0, 0) == 0;
+   return true;
+}
+#endif
+
 static enum menu_action ozone_parse_menu_entry_action(
       ozone_handle_t *ozone,
       bool menu_navigation_wraparound_enable,
@@ -11765,6 +11969,11 @@ static enum menu_action ozone_parse_menu_entry_action(
       return MENU_ACTION_NOOP;
    }
 
+#ifdef HAVE_HOME_PLACEMENT
+   if (action == MENU_ACTION_INFO && ozone->media.controls.target.image
+         && ozone_media_edit_open(ozone))
+      return MENU_ACTION_NOOP;
+#endif
    if ((ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)
          && menu_media_controls_action(&ozone->media, action,
             menu_driver_get_current_time()))
@@ -12665,7 +12874,11 @@ static enum menu_action ozone_parse_menu_entry_action(
 }
 
 /* Menu entry action callback */
+#ifdef HAVE_NETWORKING
+#include "../../tasks/tasks_internal.h"
+#endif
 #include "ozone_home.h"
+#include "ozone_classic.h"
 
 static int ozone_menu_entry_action(
       void *userdata,
@@ -12682,6 +12895,11 @@ static int ozone_menu_entry_action(
    /* Process input action */
    enum menu_action new_action;
    size_t new_selection;
+   if (ozone->classic_editor.open)
+   {
+      ozone_classic_input(&ozone->classic_editor, action);
+      return 0;
+   }
    /* Commit a dock press once, only while the same shortcut is selected. */
    if (ozone->home.dock_press_time)
    {
@@ -12701,7 +12919,7 @@ static int ozone_menu_entry_action(
                menu_driver_get_current_time() - h->dock_press_time < OZ_DOCK_PRESS)
             return 0;
          h->dock_press_time = 0;
-         return ozone_home_activate_now(ozone, false);
+         return ozone_home_activate_now(ozone, MENU_ENUM_LABEL_RUN);
       }
    }
    /* Switch lists at full opacity, before any row is used for input. */
@@ -12737,7 +12955,25 @@ static int ozone_menu_entry_action(
     * Only follow the original request while still idle on that tab. */
    if (ozone->home.pending_path)
    {
-      if (action != MENU_ACTION_NOOP || ozone->depth != 1
+      if (ozone->home.pending_action == MENU_ENUM_LABEL_DELETE_PLAYLIST
+            || ozone->home.pending_action == MENU_ENUM_LABEL_PLAYLIST_MANAGER_REFRESH_PLAYLIST)
+      {
+         if (action != MENU_ACTION_NOOP || settings->bools.kiosk_mode_enable
+               || ozone->categories_selection_ptr || ozone->depth > 2
+               || (ozone->depth == 1 && !(menu_st->flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH)))
+            ozone_home_cancel_pending(&ozone->home);
+         else if (ozone->depth == 2 && !playlist_init_cached_pending())
+            return ozone_home_manager_ready(ozone);
+      }
+      else if (ozone->home.return_depth && action != MENU_ACTION_NOOP
+            && ozone->depth == 1 && !settings->uints.menu_ozone_main_menu_layout
+            && ozone->categories_selection_ptr == ozone->home.pending_tab)
+      {
+         /* Consume the interruption before it reaches the hidden playlist. */
+         ozone_home_restore_game(ozone);
+         return 0;
+      }
+      else if (action != MENU_ACTION_NOOP || ozone->depth != 1
             || ozone->categories_selection_ptr != ozone->home.pending_tab
             || ozone->more_open || settings->uints.menu_ozone_main_menu_layout)
          ozone_home_cancel_pending(&ozone->home);
@@ -12746,7 +12982,7 @@ static int ozone_menu_entry_action(
          char *path = ozone->home.pending_path;
          ozone->home.pending_path = NULL;
          return ozone_home_dispatch(ozone, OZ_HOME_RECENT, 0, path,
-               ozone->home.pending_options);
+               ozone->home.pending_action);
       }
    }
    if (ozone->more_open)
@@ -12757,6 +12993,8 @@ static int ozone_menu_entry_action(
    }
    if (!settings->uints.menu_ozone_main_menu_layout && !ozone->more_open)
    {
+      if (ozone->home.context.count)
+         return ozone_home_context_input(ozone, action);
       /* A pop can restore the Home root before the next render
        * rebuilds its tiles. Never pass a second Back to Classic. */
       if (action == MENU_ACTION_CANCEL && !ozone->home.active
@@ -12788,7 +13026,7 @@ static int ozone_menu_entry_action(
       ozone->wheel_notches = 0;
       ozone->entries_coasting = p->coasting = false;
       if (action == MENU_ACTION_CANCEL || (action == MENU_ACTION_LEFT &&
-               (p->focus || !ozone_slider_row(MENU_LIST_GET_SELECTION(menu_st->entries.list, 0), i))))
+               (p->focus || !ozone_row_handles_left(MENU_LIST_GET_SELECTION(menu_st->entries.list, 0), i))))
       {
          ozone->flags &= ~OZONE_FLAG_CURSOR_MODE;
          if (action == MENU_ACTION_LEFT && p->focus)
@@ -12853,6 +13091,24 @@ static int ozone_menu_entry_action(
     * raises must place the selection, not keep an old view. */
    ozone->preserve_scroll_on_compute = false;
 
+   if (new_action == MENU_ACTION_OK && ozone_home_root(ozone)
+         && !settings->bools.kiosk_mode_enable)
+   {
+      menu_rows_t *rows = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      if (new_selection < rows->size && (int)new_selection == ozone_home_row(rows, OZ_CLASSIC_EDIT))
+      {
+         ozone_classic_t *e = &ozone->classic_editor;
+         e->open = true;
+         e->advanced = false;
+         e->at = e->last = e->selection = e->first = 0;
+         e->press = -1;
+         e->pointer = ozone->pointer.pos;
+         ozone_classic_read(e->history, settings);
+         ozone_classic_index(e);
+         return 0;
+      }
+   }
+
    if (new_selection != selection)
    {
       /* Selection has changed - must update
@@ -12870,6 +13126,8 @@ static int ozone_menu_entry_action(
             && !ozone_is_current_entry_settings(new_selection);
       int result = generic_menu_entry_action(userdata, entry_ptr,
             new_selection, new_action);
+      if (ozone->home.return_depth && !ozone->home.pending_path)
+         ozone_home_restore_game(ozone);
       if (check_right && menu_st->selection_ptr == new_selection && ozone->home.panes.width)
          ozone_start_cursor_wiggle(ozone, MENU_ACTION_RIGHT);
       return result;
@@ -13121,6 +13379,7 @@ static void ozone_free(void *data)
       free(ozone->cover_path);
       ozone->cover_path = NULL;
       menu_media_controls_cancel(&ozone->media);
+      menu_media_controls_free_extras(&ozone->media);
       ozone_free_context_textures(ozone);
 
       video_coord_array_free(&ozone->fonts.footer.raster_block.carr);
@@ -13163,6 +13422,10 @@ static void ozone_update_thumbnail_image(void *data)
    ozone->thumbnails_left_status_prev  = ozone->thumbnails.left.status;
    ozone->thumbnails_right_status_prev = ozone->thumbnails.right.status;
    ozone->thumbnails.pending           = OZONE_PENDING_THUMBNAIL_NONE;
+#ifdef HAVE_NETWORKING
+   ozone->thumbnails.preview_waiting = false;
+   ozone->thumbnails.preview_after = menu_driver_get_current_time() + 250000;
+#endif
    gfx_thumbnail_cancel_pending_requests();
 
    if (!(ozone->flags & OZONE_FLAG_SKIP_THUMBNAIL_RESET))
@@ -13210,6 +13473,46 @@ static void ozone_refresh_thumbnail_image(void *data, size_t i,
 
    if (!ozone || menu_media_controls_settings_active(&ozone->media))
       return;
+
+   /* A preview may finish after navigation. Do not clear the new
+    * selection's textures or invalidate the entire cover list. */
+   if (reason == MENU_THUMBNAIL_REFRESH_PREVIEW
+         && (ozone->home.active || !menu_st->thumbnail_path_data
+            || menu_st->thumbnail_path_data->playlist_index != i))
+      return;
+
+   if (reason == MENU_THUMBNAIL_REFRESH_COVER)
+   {
+      menu_rows_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      size_t j;
+      for (j = ozone->cover_first; list && j < ozone->cover_end && j < list->size; j++)
+         if (list->list[j].entry_idx == i)
+         {
+            ozone_node_t *node = (ozone_node_t*)list->list[j].userdata;
+            if (node && node->cover && node->cover->image.status == GFX_THUMBNAIL_STATUS_MISSING)
+               gfx_thumbnail_reset(&node->cover->image);
+         }
+      return;
+   }
+
+   if (reason == MENU_THUMBNAIL_REFRESH_GRID)
+   {
+      ozone_home_t *h = &ozone->home;
+      unsigned j;
+      if (h->active && h->grid && !h->browser.lists && h->covers)
+         for (j = 0; j < h->count; j++)
+            if (h->tiles[j].id == OZ_HOME_RECENT && h->tiles[j].index == i)
+            {
+               unsigned slot = ozone_cover_slot(h, j);
+               if (h->covers[slot].status == GFX_THUMBNAIL_STATUS_MISSING)
+               {
+                  gfx_thumbnail_reset(&h->covers[slot]);
+                  h->attempts[slot] = 0;
+               }
+               break;
+            }
+      return;
+   }
 
    if (ozone->home.active && reason == MENU_THUMBNAIL_REFRESH_CONTENT)
    {
@@ -13733,6 +14036,9 @@ static void ozone_set_layout(
    }
 
    ozone_fit_columns(ozone, VIDEO_SCALE_W(ozone->last_dims));
+   ozone->classic_editor.base_height = ozone->dimensions.entry_height;
+   ozone->classic_editor.base_icon = ozone->dimensions.entry_icon_size;
+   ozone->classic_editor.base_spacing = ozone->dimensions.entry_spacing;
 
    /* Cache footer text labels
     * > Fonts have been (re)initialised, so need
@@ -13851,7 +14157,7 @@ static void ozone_reset_layout_and_textures(void *data)
    menu_media_icons_init(&ozone->media);
    work->scratch = menu_tile_icons_init_reuse(&ozone->browser_icons);
    if (settings->bools.ozone_custom_icons)
-      gfx_surface_submit_named_now(ozone->textures, OZONE_TEXTURE_LAST,
+      gfx_surface_submit_named_now(ozone->textures, ARRAY_SIZE(OZONE_TEXTURES_FILES),
             gfx_display_texture_filter(), ozone_texture_path, ozone, supports_rgba);
    else
    {
@@ -13860,6 +14166,20 @@ static void ozone_reset_layout_and_textures(void *data)
       ozone_upload_mask(&ozone->textures[OZONE_TEXTURE_CURSOR_BORDER],
             OZONE_SHAPE_BORDER, supports_rgba, &work->scratch, 0, NULL);
    }
+
+#ifdef HAVE_LIBNX
+   if (work->scratch)
+   {
+      struct texture_image img = {0};
+      ozone_switch_mask(work->scratch);
+      img.pixels = work->scratch;
+      img.width = OZONE_ICON_SIZE;
+      img.height = OZONE_ICON_SIZE * 28 / 64;
+      img.supports_rgba = supports_rgba;
+      menu_icon_submit(gfx_surface_still(&ozone->textures[OZONE_TEXTURE_SWITCH],
+            gfx_display_texture_filter()), &img, 0);
+   }
+#endif
 
    /* Sidebar textures */
    if (settings->bools.ozone_custom_icons)
@@ -13921,7 +14241,7 @@ static void ozone_context_reset(void *data, bool is_threaded)
       ozone_detach_icons(ozone);
       if (settings->bools.ozone_custom_icons)
          gfx_surface_submit_named_now_with_work(ozone->icons_textures,
-               OZONE_ENTRIES_ICONS_TEXTURE_LAST, gfx_display_texture_filter(),
+               OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST, gfx_display_texture_filter(),
                ozone_entries_icon_path, ozone, work.supports_rgba,
                ozone_reset_layout_and_textures, &work);
       else
@@ -13935,9 +14255,12 @@ static void ozone_context_reset(void *data, bool is_threaded)
 #endif
       }
       ozone_generate_icons(ozone->icons_textures,
-            OZONE_ENTRIES_ICONS_TEXTURE_LAST, false, work.supports_rgba, &work.scratch,
+            OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST, false, work.supports_rgba, &work.scratch,
             settings->bools.ozone_custom_icons ? NULL : ozone);
 
+#ifdef HAVE_RQR
+      menu_qr_icons_load(ozone->icons_textures + OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST);
+#endif
       /* Horizontal list */
       ozone_context_reset_horizontal_list(ozone, &work.scratch);
       ozone_bind_core_icons(ozone, MENU_LIST_GET_SELECTION(menu_state_get_ptr()->entries.list, 0),
@@ -14058,7 +14381,7 @@ static void ozone_context_destroy(void *data)
    ozone->more_count = 0;
 
    ozone_home_cancel_pending(&ozone->home);
-   ozone_home_clear(&ozone->home);
+   ozone_home_suspend(&ozone->home);
    ozone->home.active = false;
    /* Signal the render path to stop using textures/fonts.
     * Under threaded video, ozone_frame() may be mid-render on
@@ -14197,12 +14520,29 @@ static bool ozone_wheel_scroll(void *data, int notches)
    if (!ozone)
       return false;
 
+   if (ozone->classic_editor.open)
+   {
+      ozone_classic_input(&ozone->classic_editor, notches > 0 ? MENU_ACTION_DOWN : MENU_ACTION_UP);
+      return true;
+   }
    if (ozone->home.active && ozone_home_root(ozone))
    {
+      if (ozone->home.context.count)
+      {
+         ozone_home_context_input(ozone, notches > 0 ? MENU_ACTION_DOWN : MENU_ACTION_UP);
+         return true;
+      }
       if (ozone->home.dock_press_time)
          return true;
       if (ozone->home.grid && !ozone->home.browser.popup)
-         ozone->home.browser.scroll_rows += notches;
+      {
+         ozone_grid_t *b = &ozone->home.browser;
+         if (VIDEO_POS_X(ozone->pointer.pos) < b->source_w
+               && VIDEO_POS_Y(ozone->pointer.pos) >= b->source_y)
+            ozone_grid_source_scroll(b, notches);
+         else
+            b->scroll_rows += notches;
+      }
       else
          ozone_home_move(&ozone->home, notches, false);
       return true;
@@ -14347,6 +14687,10 @@ static void ozone_update_covers(ozone_handle_t *ozone,
    gfx_thumbnail_cover_batch_t batch;
    struct image_png_batch png_batch;
    bool refresh;
+#ifdef HAVE_NETWORKING
+   size_t candidate = list->size;
+   bool download = false;
+#endif
    bool initial_range = ozone->cover_load_visible
          || ozone->cover_first == ozone->cover_end;
    bool requests_cancelled = false;
@@ -14403,6 +14747,21 @@ static void ozone_update_covers(ozone_handle_t *ozone,
       memset(&png_batch, 0, sizeof(png_batch));
       batch.png_batch = &png_batch;
    }
+#ifdef HAVE_NETWORKING
+   /* Local streams include prefetch rows. Only schedule transfers once
+    * the viewport has settled and a visible row has missed locally. */
+   if (batch.network_on_demand)
+   {
+      if (initial_range || refresh || ozone->cover_scroll_y != ozone->animations.scroll_y)
+         ozone->cover_settled = batch.frame_time + 250000;
+      ozone->cover_scroll_y = ozone->animations.scroll_y;
+      download = thumbnail_type && batch.frame_time >= ozone->cover_settled &&
+            batch.frame_time >= ozone->cover_download_after;
+      batch.network_on_demand = false;
+      if (!batch.load_now)
+         batch.initial = false;
+   }
+#endif
    selection      = ozone_cover_selection(ozone, list);
    for (i = first; i < end; i++)
    {
@@ -14415,10 +14774,12 @@ static void ozone_update_covers(ozone_handle_t *ozone,
       if (!node)
          continue;
       if (node->cover && refresh)
+      {
          gfx_thumbnail_reset(&node->cover->image);
+         node->cover->requested = false;
+      }
       if (!node->cover && !(node->cover = ozone_alloc_cover()))
          continue;
-      if (initial_range || refresh)
       {
          float y = top + node->position_y + ozone->animations.scroll_y;
          visible = y < bottom
@@ -14432,7 +14793,23 @@ static void ozone_update_covers(ozone_handle_t *ozone,
             active_content, active_core, default_core);
       gfx_thumbnail_process_cover(&batch, list->list[i].entry_idx,
             &node->cover->image, visible);
+#ifdef HAVE_NETWORKING
+      if (download && visible && !node->cover->requested
+            && node->cover->image.status == GFX_THUMBNAIL_STATUS_MISSING
+            && ((i == selection && !(ozone->flags & OZONE_FLAG_CURSOR_IN_SIDEBAR))
+               || (candidate == list->size && batch.frame_time - ozone->cover_settled >= 500000)))
+         candidate = i;
+#endif
    }
+#ifdef HAVE_NETWORKING
+   if (candidate < list->size)
+   {
+      ozone_node_t *node = (ozone_node_t*)list->list[candidate].userdata;
+      node->cover->requested = task_try_cover_thumbnail_download(ozone->cover_path->system,
+            playlist, list->list[candidate].entry_idx, thumbnail_type);
+      ozone->cover_download_after = batch.frame_time + 100000;
+   }
+#endif
    if (batch.png_batch)
       image_png_batch_release(batch.png_batch);
 }
@@ -14534,6 +14911,7 @@ static void ozone_render(void *data,
 
    if (!ozone)
       return;
+
 
    if (menu_tiles_update(&ozone->media, dims,
             (ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS),
@@ -14719,6 +15097,9 @@ static void ozone_render(void *data,
       video_driver_monitor_reset();
    }
 
+   ozone_classic_update(ozone, menu_st, settings);
+   entries_end = (unsigned)MENU_LIST_GET_SELECTION(menu_list, 0)->size;
+
    /* Reset thumbnail bar when starting/closing content */
    if (((ozone->flags & OZONE_FLAG_LIBRETRO_RUNNING) > 0) != runloop_content_loaded())
    {
@@ -14731,6 +15112,40 @@ static void ozone_render(void *data,
             ozone->flags &= ~(OZONE_FLAG_WANT_THUMBNAIL_BAR | OZONE_FLAG_FULLSCREEN_THUMBNAILS_AVAILABLE);
          else
             ozone->flags |=  (OZONE_FLAG_WANT_THUMBNAIL_BAR | OZONE_FLAG_FULLSCREEN_THUMBNAILS_AVAILABLE);
+      }
+   }
+
+   /* Closing content can replace Quick Menu with the hidden launch
+    * list after the running flag changes. Wait for the switch to settle. */
+   if (ozone->home.grid && ozone->home.return_depth && !ozone->home.return_count)
+   {
+      if (runloop_content_loaded())
+         ozone->home.grid_game_running = true;
+      else if (ozone->home.grid_game_running && !runloop_is_content_switching())
+      {
+         ozone->home.return_depth = 3;
+         ozone_home_restore_game(ozone);
+      }
+   }
+
+   /* Reserve a column before measuring rows. Keep the same width
+    * across the analog settings so moving between them does not
+    * repeatedly rewrap the list. */
+   {
+      int column = 0;
+      if (menu_pad_column() || menu_setting_has_input_preview(menu_st->stick_preview.id))
+      {
+         int available = (int)VIDEO_SCALE_W(dims) - 2 * ozone_get_entries_padding(ozone)
+               - (int)ozone->animations.thumbnail_bar_position;
+         if (available > 0)
+            column = menu_pad_column() ? available / 3 : MIN(available / 5, (int)VIDEO_SCALE_H(dims) / 4);
+      }
+      if (column != ozone->stick_column_width)
+      {
+         ozone->stick_column_width = column;
+         ozone->flags |= OZONE_FLAG_NEED_COMPUTE;
+         if (ozone->flags & OZONE_FLAG_CURSOR_MODE)
+            ozone->preserve_scroll_on_compute = true;
       }
    }
 
@@ -14776,6 +15191,13 @@ static void ozone_render(void *data,
    ozone->media.settings_user = ozone;
    ozone->media.settings_hide = ozone_media_settings_hide;
    ozone->media.settings_show = ozone_media_settings_show;
+#ifdef HAVE_HOME_PLACEMENT
+   ozone->media.native_edit_button = true;
+   ozone->media.image_layout = menu_image_placement_layout;
+   ozone->media.image_editing = menu_image_placement_active();
+   menu_grid_sidebar_capture(ozone->home.active && ozone->home.grid &&
+         ozone->home.browser.source_w && !ozone->home.browser.popup);
+#endif
    ozone->media.statusbar_height = ozone->dimensions.footer_height;
    menu_media_controls_thumbnail(&ozone->media, &ozone->thumbnails.left,
          &ozone->thumbnails.right,
@@ -14784,7 +15206,7 @@ static void ozone_render(void *data,
             && !menu_input_dialog_get_display_kb(),
          VIDEO_SCALE_W(dims),
          VIDEO_SCALE_H(dims),
-         ozone->more_open ? NULL : &ozone->pointer,
+         ozone->more_open || menu_grid_captures_pointer() ? NULL : &ozone->pointer,
          menu_driver_get_current_time());
 
    /* y_accel is measured per frame; normalise it to px per
@@ -14926,6 +15348,11 @@ static void ozone_render(void *data,
    }
 
    /* Process pointer input, if required */
+   if (ozone->classic_editor.open)
+   {
+      ozone_classic_pointer(ozone);
+      pointer_enabled = false;
+   }
    if (pointer_enabled && !ozone->home.active)
    {
       bool pointer_in_sidebar, last_pointer_in_sidebar;
@@ -14942,6 +15369,7 @@ static void ozone_render(void *data,
             + ozone->sidebar_offset
             + entry_padding;
       float entry_width             = VIDEO_SCALE_W(dims)
+            - ozone->stick_column_width
             - ozone->dimensions_sidebar_width
             - ozone->sidebar_offset
             - entry_padding * 2
@@ -15354,6 +15782,18 @@ static void ozone_render(void *data,
       unsigned gfx_thumbnail_upscale_threshold = settings->uints.gfx_thumbnail_upscale_threshold;
       bool network_on_demand_thumbnails        = settings->bools.network_on_demand_thumbnails;
 
+#ifdef HAVE_NETWORKING
+      enum ozone_pending_thumbnail_type pending = ozone->thumbnails.pending;
+      bool defer = network_on_demand_thumbnails && playlist && menu_st->thumbnail_path_data
+            && (ozone->flags & OZONE_FLAG_IS_PLAYLIST)
+            && !(ozone->flags2 & (OZONE_FLAG2_SELECTION_CORE_IS_VIEWER |
+                  OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS));
+      /* Keep the normal local stream delay. Only a settled selection
+       * needs a network task, even when both previews are missing. */
+      if (defer)
+         network_on_demand_thumbnails = false;
+#endif
+
       /* Search and temporary ordering can move a game to another row. */
       if (ozone->flags & OZONE_FLAG_IS_EXPLORE_LIST)
          selection = menu_st->thumbnail_path_data
@@ -15412,6 +15852,47 @@ static void ozone_render(void *data,
             break;
       }
 
+#ifdef HAVE_NETWORKING
+      if (defer && ozone->thumbnails.pending == OZONE_PENDING_THUMBNAIL_NONE)
+      {
+         const gfx_thumbnail_path_data_t *paths = menu_st->thumbnail_path_data;
+         unsigned right = 0, left = 0;
+         if ((pending & OZONE_PENDING_THUMBNAIL_RIGHT)
+               && ozone->thumbnails.right.status == GFX_THUMBNAIL_STATUS_MISSING)
+            right = gfx_thumbnail_resolve_type(paths->playlist_right_mode,
+                  settings->uints.gfx_thumbnails);
+         if ((pending & OZONE_PENDING_THUMBNAIL_LEFT)
+               && ozone->thumbnails.left.status == GFX_THUMBNAIL_STATUS_MISSING)
+            left = gfx_thumbnail_resolve_type(paths->playlist_left_mode,
+                  settings->uints.menu_left_thumbnails);
+         if (right || left)
+         {
+            retro_time_t now = menu_driver_get_current_time();
+            if (now < ozone->thumbnails.preview_after)
+               ozone->thumbnails.pending = pending;
+            else if (task_visible_thumbnail_pending())
+            {
+               ozone->thumbnails.preview_waiting = true;
+               ozone->thumbnails.preview_after = now + 100000;
+               ozone->thumbnails.pending = pending;
+            }
+            else if (ozone->thumbnails.preview_waiting)
+            {
+               /* A different view or playlist may have saved this same
+                * artwork. Recheck only missing panels once after it finishes. */
+               ozone->thumbnails.preview_waiting = false;
+               if (right)
+                  gfx_thumbnail_reset(&ozone->thumbnails.right);
+               if (left)
+                  gfx_thumbnail_reset(&ozone->thumbnails.left);
+               ozone->thumbnails.pending = pending;
+            }
+            else if (selection < playlist_size(playlist))
+               task_push_missing_previews(paths->system, playlist,
+                     (unsigned)selection, right, left);
+         }
+      }
+#endif
       if (ozone->thumbnails.left.status  != GFX_THUMBNAIL_STATUS_UNKNOWN)
          ozone->thumbnails_left_status_prev  = ozone->thumbnails.left.status;
       if (ozone->thumbnails.right.status != GFX_THUMBNAIL_STATUS_UNKNOWN)
@@ -15456,6 +15937,32 @@ static uint64_t ozone_header_ticker_index(ozone_handle_t *ozone,
    /* Hold the beginning for two character steps at the configured speed. */
    return index > delay ? index - delay : 0;
 }
+
+#ifdef HAVE_HOME_PLACEMENT
+static int ozone_media_edit_top(const ozone_handle_t *ozone,
+      const gfx_media_layout_t *layout)
+{
+   return (layout->image_hidden_bars & 1) ? 0
+         : ozone->dimensions.header_height + ozone->dimensions.spacer_1px;
+}
+
+static bool ozone_media_edit_hit(const ozone_handle_t *ozone, int x, int y)
+{
+   int top = ozone_media_edit_top(ozone, &ozone->media.controls.layout);
+   return x >= 0 && x < 120 * ozone->last_scale_factor
+         && y >= top && y < top + (int)ozone->dimensions.header_height;
+}
+
+static bool ozone_media_edit_visible(const ozone_handle_t *ozone)
+{
+   const gfx_media_view_t *view = menu_media_view(&ozone->media);
+   return (ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)
+         && (view->image || view->visible) && !view->statusbars_hidden
+         && !view->settings_preview && !menu_grid_captures_pointer()
+         && !menu_image_placement_active() && !ozone->more_open
+         && !config_get_ptr()->bools.kiosk_mode_enable;
+}
+#endif
 
 OZONE_NOINLINE static void ozone_draw_header(
       ozone_handle_t *ozone,
@@ -15617,10 +16124,10 @@ OZONE_NOINLINE static void ozone_draw_header(
       if (powerstate.battery_enabled)
       {
          float icon_width = 35 * scale_factor;
-         float text_offset = ozone->dimensions.entry_spacing * 2.5f;
+         float text_offset = ozone->classic_editor.base_spacing * 2.5f;
          int text_width = font_driver_get_message_width(ozone->fonts.time.font,
                msg, msg_len, 1.0f);
-         timedate_offset  = header_margin + icon_width + text_offset + ozone->dimensions.entry_spacing * 3;
+         timedate_offset  = header_margin + icon_width + text_offset + ozone->classic_editor.base_spacing * 3;
          status_row_size += timedate_offset;
          if (text_width > 0)
          {
@@ -15680,7 +16187,7 @@ OZONE_NOINLINE static void ozone_draw_header(
    if (timedate_enable)
    {
       float icon_width     = 35 * scale_factor;
-      float text_offset    = ozone->dimensions.entry_spacing * 3.0f;
+      float text_offset    = ozone->classic_editor.base_spacing * 3.0f;
       size_t timedate_len;
       const char *timedate = menu_display_timedate(
             video_info->menu.timedate_style,
@@ -16274,7 +16781,8 @@ static void ozone_draw_footer(
 
    /* A combination consumes both directions even when its controls
     * overflow. Measure after Press to Find has taken its space. */
-   ozone->footer_labels.page_navigation.show = !empty_browser && !combo
+   ozone->footer_labels.page_navigation.show = !menu_core_enable
+         && !empty_browser && !combo
          && ozone_footer_pages_fit(ozone, footer_margin, legend_width,
                icon_padding_small, icon_padding)
          && !(check_reset ? is_setting : ozone_is_current_entry_settings(selection));
@@ -16728,8 +17236,10 @@ draw_footer:
       }
    }
 #ifdef HAVE_LIBNX
-   else if (ozone->theme->name && !ozone->footer_labels.page_navigation.show)
+   else if (!ozone->footer_labels.page_navigation.show)
    {
+      uintptr_t custom = ozone->theme->name
+            ? GFX_SURFACE_HANDLE(ozone->theme->textures[OZONE_THEME_TEXTURE_SWITCH]) : 0;
       if (dispctx)
       {
          gfx_display_blend_begin(dispctx, userdata);
@@ -16740,12 +17250,12 @@ draw_footer:
                   video_dims,
                   69 * scale_factor,
                   30 * scale_factor,
-                  GFX_SURFACE_HANDLE(ozone->theme->textures[OZONE_THEME_TEXTURE_SWITCH]),
+                  custom ? custom : GFX_SURFACE_HANDLE(ozone->textures[OZONE_TEXTURE_SWITCH]),
                   footer_margin,
                   video_height - ozone->dimensions.footer_height / 2 - 15 * scale_factor,
                   0.0f,
                   1.0f,
-                  ozone->pure_white,
+                  custom ? ozone->pure_white : ozone->theme->entries_icon,
                   mymat);
          gfx_display_blend_end(dispctx, userdata);
       }
@@ -17362,9 +17872,13 @@ setup_transform:
    mymat = gfx_display_icon_mvp(p_disp, userdata);
 
    /* Header, footer */
-   if (!menu_media_view(&ozone->media)->statusbars_hidden)
+   if (!menu_media_view(&ozone->media)->statusbars_hidden
+         && !(ozone->home.active && ozone->home.editing_canvas))
    {
-      if (!ozone->home.active || !ozone->home.grid)
+      const gfx_media_view_t *viewer = menu_media_view(&ozone->media);
+      unsigned hidden = viewer->image && (ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)
+            ? viewer->layout.image_hidden_bars : 0;
+      if (!(hidden & 1) && (!ozone->home.active || !ozone->home.grid))
          ozone_draw_header(ozone,
             icons_tex,
             fallback_logo,
@@ -17377,7 +17891,8 @@ setup_transform:
             timedate_enable,
             mymat);
 
-      ozone_draw_footer(ozone,
+      if (!(hidden & 2))
+         ozone_draw_footer(ozone,
             icons_tex,
             menu_st,
             p_disp,
@@ -17435,40 +17950,65 @@ setup_transform:
                   - ozone->dimensions.footer_height
                   - ozone->dimensions.spacer_1px));
 
-   /* Current list */
-   ozone_draw_entries(ozone, icons_tex,
-         p_disp,
-         p_anim,
-         video_info,
-         userdata,
-         VIDEO_SCALE_PACK(video_width, video_height),
-         (unsigned)ozone->selection,
-         (unsigned)ozone->selection_old,
-         MENU_LIST_GET_SELECTION(menu_list, 0),
-         ozone->animations.list_alpha,
-         ozone->animations.scroll_y,
-         (ozone->flags & OZONE_FLAG_IS_PLAYLIST) ? true : false,
-         false,
-         mymat
-         );
-
-   /* Old list */
-   if (ozone->flags & OZONE_FLAG_DRAW_OLD_LIST)
+#ifdef HAVE_REMOTE_RETROPAD
+   if (menu_pad_visible() && menu_pad_testing())
+      menu_pad_draw(p_disp, userdata, video_info->dims, ozone->fonts.footer.font,
+            0, video_width,
+            ozone->dimensions.header_height, video_height - ozone->dimensions.footer_height);
+   else
+#endif
+   {
+      /* Current list */
       ozone_draw_entries(ozone, icons_tex,
             p_disp,
             p_anim,
             video_info,
             userdata,
             VIDEO_SCALE_PACK(video_width, video_height),
-            (unsigned)ozone->selection_old_list,
-            (unsigned)ozone->selection_old_list,
-            NULL,
+            (unsigned)ozone->selection,
+            (unsigned)ozone->selection_old,
+            MENU_LIST_GET_SELECTION(menu_list, 0),
             ozone->animations.list_alpha,
-            ozone->scroll_old,
-            (ozone->flags & OZONE_FLAG_IS_PLAYLIST_OLD) ? true : false,
-            true,
+            ozone->animations.scroll_y,
+            (ozone->flags & OZONE_FLAG_IS_PLAYLIST) ? true : false,
+            false,
             mymat
-      );
+            );
+
+      /* Old list */
+      if (ozone->flags & OZONE_FLAG_DRAW_OLD_LIST)
+         ozone_draw_entries(ozone, icons_tex,
+               p_disp,
+               p_anim,
+               video_info,
+               userdata,
+               VIDEO_SCALE_PACK(video_width, video_height),
+               (unsigned)ozone->selection_old_list,
+               (unsigned)ozone->selection_old_list,
+               NULL,
+               ozone->animations.list_alpha,
+               ozone->scroll_old,
+               (ozone->flags & OZONE_FLAG_IS_PLAYLIST_OLD) ? true : false,
+               true,
+               mymat
+         );
+
+#ifdef HAVE_REMOTE_RETROPAD
+      if (menu_pad_column() && !menu_pad_binding() && !(ozone->flags & OZONE_FLAG_DRAW_OLD_LIST))
+      {
+         int right = (int)video_width - (int)ozone->animations.thumbnail_bar_position;
+         menu_pad_draw(p_disp, userdata, video_info->dims, ozone->fonts.footer.font,
+               right - ozone->stick_column_width, right, ozone->dimensions.header_height,
+               video_height - ozone->dimensions.footer_height);
+      }
+      else if (menu_pad_visible() && !menu_pad_binding() && !(ozone->flags & OZONE_FLAG_DRAW_OLD_LIST))
+         menu_pad_draw(p_disp, userdata, video_info->dims, ozone->fonts.footer.font,
+            0, video_width,
+               (int)ozone->dimensions.header_height + ozone->dimensions.spacer_1px
+               + ozone->dimensions.entry_padding_vertical + (int)ozone->entries_height
+               + (int)ozone->animations.scroll_y, video_height - ozone->dimensions.footer_height);
+#endif
+   }
 
    /* Thumbnail bar */
    if (     ozone->show_thumbnail_bar
@@ -17522,6 +18062,11 @@ flush_first_layer:
       font_flush(VIDEO_SCALE_PACK(video_width,
             video_height), &ozone->fonts.sidebar);
    }
+
+   if (ozone->classic_editor.open && coverage == OZONE_COVERS_NONE)
+      ozone_classic_draw(ozone, p_disp, userdata, video_info->dims, mymat);
+   if (ozone->home.active && ozone->home.context.count && coverage == OZONE_COVERS_NONE)
+      ozone_home_draw_context(ozone, p_disp, userdata, video_info->dims, mymat);
 
    if (settings_alpha > 0.0f)
       gfx_display_draw_quad(p_disp, userdata, video_info->dims, 0, 0,
@@ -17604,6 +18149,10 @@ flush_first_layer:
                label,
                str);
       }
+#ifdef HAVE_REMOTE_RETROPAD
+      else if (menu_pad_binding())
+         menu_pad_prompt(p_disp, userdata, video_info->dims, ozone->fonts.entries_label.font);
+#endif
       else if (video_info->menu.msgbox)
          ozone_draw_messagebox(ozone,
                video_info,
@@ -17630,7 +18179,39 @@ flush_first_layer:
       ozone->animations.messagebox_alpha = 0.0f;
    }
 
-   menu_grid_gpu(p_disp, userdata, video_info->dims, MENU_GRID_OZONE, ozone->fonts.entries_label.font);
+   {
+      menu_grid_palette_t palette;
+      palette.background = menu_grid_rgb(ozone->theme->background);
+      palette.text       = ozone->theme->text_rgba >> 8;
+      palette.accent     = ozone->theme->text_selected_rgba >> 8;
+      palette.check      = GFX_SURFACE_HANDLE(ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_CHECKMARK]);
+      menu_grid_gpu(p_disp, userdata, video_info->dims, MENU_GRID_OZONE, ozone->fonts.entries_label.font, &palette);
+#ifdef HAVE_HOME_PLACEMENT
+      if (ozone_media_edit_visible(ozone))
+      {
+         float tint[16];
+         ozone_home_tint(tint, palette.accent);
+         gfx_display_blend_begin(p_disp->dispctx, userdata);
+         ozone_home_glyph(ozone, p_disp, userdata, video_info->dims, mymat,
+               OZ_HOME_EDIT, 60 * ozone->last_scale_factor,
+               ozone_media_edit_top(ozone, &menu_media_view(&ozone->media)->layout)
+                  + ozone->dimensions.header_height / 2,
+               60 * ozone->last_scale_factor, tint);
+         gfx_display_blend_end(p_disp->dispctx, userdata);
+      }
+      if (menu_core_grid_selection_visible() && !config_get_ptr()->bools.kiosk_mode_enable
+            && !menu_grid_placement_active())
+      {
+         int bar = MAX(12, (int)video_height / 16);
+         float tint[16];
+         ozone_home_tint(tint, palette.accent);
+         gfx_display_blend_begin(p_disp->dispctx, userdata);
+         ozone_home_glyph(ozone, p_disp, userdata, video_info->dims, mymat,
+               OZ_HOME_EDIT, video_width - bar, bar + bar/2, bar * 2/3, tint);
+         gfx_display_blend_end(p_disp->dispctx, userdata);
+      }
+#endif
+   }
 
    /* Cursor */
    if (     (ozone->flags & OZONE_FLAG_SHOW_CURSOR)
@@ -17639,6 +18220,10 @@ flush_first_layer:
       bool cursor_visible = (video_fullscreen || mouse_grabbed) && menu_mouse_enable;
 
       gfx_display_set_alpha(ozone->pure_white, 1.0f);
+#ifdef HAVE_HOME_PLACEMENT
+      if (menu_grid_placement_resize_cursor())
+         cursor_visible = false;
+#endif
       if (cursor_visible)
          gfx_display_draw_cursor(p_disp,
                userdata,
@@ -18015,7 +18600,8 @@ static void ozone_populate_entries(
       return;
 
    ozone->home.active = false;
-   ozone_home_clear(&ozone->home);
+   if (!ozone->home.return_depth)
+      ozone_home_clear(&ozone->home);
    if (ozone->core_icons_pending)
    {
       uint32_t *scratch = NULL;
@@ -18398,7 +18984,7 @@ static void ozone_toggle(void *userdata, bool menu_on)
 
    ozone->home.active = false;
    ozone_home_cancel_pending(&ozone->home);
-   ozone_home_clear(&ozone->home);
+   ozone_home_suspend(&ozone->home);
    if (menu_on && ozone->omarchy_active)
       ozone_omarchy_reload();
 
@@ -18923,6 +19509,23 @@ static int ozone_pointer_down(void *userdata, unsigned x, unsigned y,
    if (!ozone)
       return -1;
 
+   if (ozone->classic_editor.open)
+   {
+      ozone_classic_t *e = &ozone->classic_editor;
+      e->press = ozone_classic_hit(e, x, y);
+      e->arrow = ozone_classic_arrow(e, x);
+      e->dragged = false;
+      return 0;
+   }
+   if (ozone->home.context.count)
+   {
+      ozone_home_context_t *p = &ozone->home.context;
+      p->press = ozone_home_context_hit(p, x, y);
+      p->pressed_arrow = ozone_home_edit_arrow(p, x);
+      if (p->press >= 0)
+         p->selection = (unsigned)p->press;
+      return 0;
+   }
    ozone_home_cancel_pending(&ozone->home);
    if (ozone->home.dock_press_time || ozone->home.settings_fading_out)
       return 0;
@@ -18931,11 +19534,19 @@ static int ozone_pointer_down(void *userdata, unsigned x, unsigned y,
          && y < VIDEO_SCALE_H(ozone->last_dims) - ozone->dimensions.footer_height)
    {
       ozone_grid_t *b = &ozone->home.browser;
-      b->tracking = ozone->home.grid && !b->popup
+      ozone_home_t *h = &ozone->home;
+      b->tracking = !h->grid
+            ? h->count > h->columns && h->columns && (int)y >= h->top
+               && (int)y < h->top + h->size
+            : !b->popup
+            && ((int)x >= b->source_w || (int)y < b->source_y)
             && (int)y >= ozone->home.top && (int)y < b->bottom;
       b->scrolling = false;
       /* A touch that stops a glide must not launch the tile underneath. */
-      ozone->home.dragged = b->tracking && b->destination != b->position;
+      h->dragged = b->tracking && (h->grid
+            ? b->destination != b->position : h->scroll != h->first);
+      if (!h->grid && h->dragged)
+         ozone_home_snap(h, 0.0f);
       b->drag_pixels = 0;
       b->sample_time = menu_driver_get_current_time();
       if (b->tracking)
@@ -18944,6 +19555,25 @@ static int ozone_pointer_down(void *userdata, unsigned x, unsigned y,
          b->destination = b->position;
       }
       ozone->home.press = ozone_home_hit(&ozone->home, x, y);
+      b->source_drag = h->grid && !b->popup && b->source_w &&
+            h->press >= OZ_GRID_CHOICE;
+      if (b->source_drag)
+      {
+         int height = b->source_h * (int)b->visible_sources;
+         int thumb = ozone_source_thumb(b);
+         int travel = height - thumb;
+         int local = (int)y - b->source_y;
+         int start = (int)(travel * b->source_pos / MAX(1, ozone_source_limit(b)));
+         b->source_thumb = ozone_source_limit(b) && (int)x >= b->source_w - MAX(6, b->source_h / 5);
+         h->dragged = b->source_thumb || fabsf(b->source_target - b->source_pos) > 0.02f;
+         if (b->source_thumb && travel > 0 && (local < start || local >= start + thumb))
+         {
+            float pos = (local - thumb / 2) * (float)ozone_source_limit(b) / travel;
+            b->source_pos = MAX(0.0f, MIN((float)ozone_source_limit(b), pos));
+         }
+         b->source_start = b->source_target = b->source_pos;
+         b->source_speed = 0.0f;
+      }
       ozone->home.press_pos = VIDEO_POS_PACK(x, y);
       return 0;
    }
@@ -19023,10 +19653,37 @@ static int ozone_pointer_up(void *userdata,
    if (!ozone)
       return -1;
 
+   if (ozone->classic_editor.open)
+   {
+      ozone_classic_release(&ozone->classic_editor, x, y);
+      return 0;
+   }
+   if (ozone->home.context.count)
+   {
+      ozone_home_context_t *p = &ozone->home.context;
+      int press = p->press;
+      int arrow = ozone_home_edit_arrow(p, x);
+      p->press = -1;
+      if ((gesture == MENU_INPUT_GESTURE_TAP || gesture == MENU_INPUT_GESTURE_SHORT_PRESS)
+            && press == ozone_home_context_hit(p, x, y))
+      {
+         if (press == -2)
+            return ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+         if (press >= 0)
+         {
+            if (arrow != p->pressed_arrow)
+               return 0;
+            p->selection = (unsigned)press;
+            return ozone_home_context_input(ozone, arrow < 0 ? MENU_ACTION_LEFT
+                  : arrow > 0 ? MENU_ACTION_RIGHT : MENU_ACTION_OK);
+         }
+      }
+      return 0;
+   }
    if (ozone->home.dock_press_time || ozone->home.settings_fading_out)
       return 0;
    if (ozone->home.active && ozone_home_root(ozone)
-         && (ozone->home.browser.tracking || ozone->home.press >= 0 || ((ozone->home.grid || y >= (unsigned)ozone->dimensions.header_height)
+         && (ozone->home.browser.source_drag || ozone->home.browser.tracking || ozone->home.press >= 0 || ((ozone->home.grid || y >= (unsigned)ozone->dimensions.header_height)
                && y < height - ozone->dimensions.footer_height)))
       return ozone_home_release(ozone, x, y, gesture);
 
@@ -19127,6 +19784,15 @@ static int ozone_pointer_up(void *userdata,
       return 0;
    }
 
+#ifdef HAVE_HOME_PLACEMENT
+   if ((ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)
+         && (ozone->media.controls.target.image || ozone->media.controls.visible)
+         && !ozone->media.controls.statusbars_hidden
+         && gesture == MENU_INPUT_GESTURE_TAP
+         && ozone_media_edit_hit(ozone, x, y)
+         && ozone_media_edit_open(ozone))
+      return 0;
+#endif
    if ((ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)
          && menu_media_controls_release(&ozone->media, x, y,
             menu_driver_get_current_time()))

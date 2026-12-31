@@ -26,10 +26,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <sys/types.h>
 
 #include <libretro.h>
 #include <retro_common_api.h>
+#include <retro_inline.h>
 
 #include <boolean.h>
 
@@ -224,6 +226,8 @@ size_t path_parent_dir(char *s, size_t len);
  * Note: The current working dir might not be what you expect,
  *       e.g. on Android it is "/"
  *       Use of fill_pathname_resolve_relative() should be preferred
+ * Note: A URL (smb://server/share/...) stays one: "." and ".." are
+ *       resolved below its server, on every platform
  **/
 char *path_resolve_realpath(char *s, size_t len, bool resolve_symlinks);
 
@@ -318,6 +322,26 @@ bool path_is_absolute(const char *path);
  */
 size_t fill_pathname(char *s, const char *in_path,
       const char *replace, size_t len);
+
+/**
+ * fill_pathname_aside:
+ * @s                  : output path
+ * @in_path            : input path
+ * @n                  : which aside name, 1 to 99
+ * @len                : size of output path
+ *
+ * Writes aside name @n of @in_path into @s: "<in_path>.prev", then
+ * "<in_path>.2.prev" ... "<in_path>.99.prev". A file is moved aside to
+ * the first that does not exist: one already there may be all that is
+ * left of an interrupted write. strlen(@in_path) +
+ * PATH_ASIDE_SUFFIX_SIZE bytes always hold the name.
+ *
+ * @return Length of the name, or 0 when @n is out of range or the name
+ * does not fit.
+ **/
+#define PATH_ASIDE_SUFFIX_SIZE sizeof(".99.prev")
+size_t fill_pathname_aside(char *s, const char *in_path, unsigned n,
+      size_t len);
 
 /**
  * fill_dated_filename:
@@ -777,6 +801,55 @@ bool path_is_character_special(const char *path);
 int path_stat(const char *path);
 
 bool path_is_valid(const char *path);
+
+/**
+ * path_presence:
+ * @path               : path
+ *
+ * As path_is_valid(), for a caller about to take a missing file's
+ * place: path_is_valid() is false for a network share that does not
+ * answer, too.
+ *
+ * @return 1 if @path is there, 0 if it is not, -1 if its share did
+ * not say.
+ */
+int path_presence(const char *path);
+
+/**
+ * path_is_quiet:
+ * @path               : path
+ *
+ * Whether @path is on a network share whose server has left the last
+ * connections unanswered. For the next seconds reads of it fail at
+ * once; path_presence() and writes ask it all the same, and wait.
+ */
+bool path_is_quiet(const char *path);
+
+/**
+ * path_is_unanswered:
+ * @path               : path
+ *
+ * Whether the server of the share @path is on let the last two waits
+ * for it run out, seconds ago: one alone may have been a connection
+ * that broke. For one of many that is not worth a wait of its own: the
+ * logs, lists and settings written as a game is left.
+ */
+bool path_is_unanswered(const char *path);
+
+/* path_presence() for one that only loads, and could not: -1 at once
+ * for a server that has just not answered. */
+static INLINE int path_presence_soon(const char *path)
+{
+   return path_is_unanswered(path) ? -1 : path_presence(path);
+}
+
+/* A path on a share that RetroArch's own client reaches: a file there
+ * that cannot be read may be sound. */
+static INLINE bool path_is_share(const char *path)
+{
+   return path && (   !strncmp(path, "smb://", 6)
+                   || !strncmp(path, "nfs://", 6));
+}
 
 /**
  * path_set_private:

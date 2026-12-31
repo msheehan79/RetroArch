@@ -29,7 +29,9 @@
  *    per run as the grant allows, at least one, instead of reading every
  *    synced directory in one run, and lists what dir_paths_new() listed:
  *    nested and hidden files, ignored names left out, two roots; a root
- *    that cannot be read still stops the sync;
+ *    that cannot be read still stops the sync, and so does one whose
+ *    listing breaks off, while a folder in it is left alone;
+ *  - an ignored name on the server only is not fetched;
  *  - pushed on the task queue and run to its end, the sync releases
  *    everything it held (LeakSanitizer): the state used to be left
  *    behind by every sync, because it was freed from a callback that
@@ -41,11 +43,44 @@
 #include <string.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include <rthreads/rthreads.h>
 #include <retro_timers.h>
+#include <retro_dirent.h>
+#include <vfs/vfs_implementation.h>
 
+#ifdef OLD_ASIDES
+#define retro_vfs_rename_leaves_aside_impl() true
+#endif
+
+/* Breaks a folder's listing off at the entry called cut_name. */
+static const char  *cut_name;
+static struct RDIR *cut_dir;
+
+static int test_readdir(struct RDIR *rdir)
+{
+   if (!retro_readdir(rdir))
+      return 0;
+   if (!cut_name || strcmp(retro_dirent_get_name(rdir), cut_name))
+      return 1;
+   cut_dir = rdir;
+   return 0;
+}
+
+static bool test_dirent_error(struct RDIR *rdir)
+{
+   if (!cut_dir || rdir != cut_dir)
+      return retro_dirent_error(rdir);
+   cut_dir = NULL;
+   return true;
+}
+
+#define retro_readdir(rdir)      test_readdir(rdir)
+#define retro_dirent_error(rdir) test_dirent_error(rdir)
 #include "../../../tasks/task_cloudsync.c"
+#undef retro_readdir
+#undef retro_dirent_error
 #include "../../sample_fixture.h"
 
 /* The locked hand-over (TASK_CLOUDSYNC_FORCE_LOCK, or a backend with no
@@ -117,6 +152,12 @@ static void write_file(const char *path, size_t size, unsigned seed);
 /* Nonzero: a fetch writes half its bytes and then reports failure, as
  * a transfer cut off part-way. */
 static int fetch_fail;
+/* What a fetch was asked, and whether it says to have gone on from what
+ * was there; that many times, with other bytes each time */
+static char fetch_file[256];
+static int  fetch_kept;
+static int  fetch_saves;
+static int  fetch_resumes;
 
 static void fetch_thread(void *data)
 {
@@ -147,6 +188,17 @@ bool cloud_sync_read(const char *path, const char *file,
       transfers++;
       return false;
    }
+   if (string_starts_with(path, "saves/"))
+   {
+      strlcpy(fetch_file, file, sizeof(fetch_file));
+      fetch_kept = version && version->keep;
+      fetch_saves++;
+   }
+   if (fetch_resumes)
+   {
+      fetch_resumes--;
+      version->resumed = true;
+   }
    job->cb = cb;
    job->ud = user_data;
    strlcpy(job->key,  path, sizeof(job->key));
@@ -159,12 +211,47 @@ bool cloud_sync_read(const char *path, const char *file,
    sthread_detach(t);
    return true;
 }
+/* Set, an upload is under way until upload_finish(); unset, it is an
+ * unexpected transfer. */
+#define UPLOADS_MAX 16
+static int uploads_hold;
+static struct
+{
+   cloud_sync_complete_handler_t cb;
+   void  *ud;
+   RFILE *file;
+   char   key[64];
+} uploads[UPLOADS_MAX];
+static unsigned uploads_started, uploads_finished;
+
 bool cloud_sync_update(const char *path, RFILE *file,
       cloud_sync_version_t *version, cloud_sync_complete_handler_t cb, void *user_data)
-{ (void)path; (void)file; (void)cb; (void)user_data; transfers++; return false; }
+{
+   (void)version;
+   if (!uploads_hold || uploads_started == UPLOADS_MAX)
+   {
+      transfers++;
+      return false;
+   }
+   uploads[uploads_started].cb   = cb;
+   uploads[uploads_started].ud   = user_data;
+   uploads[uploads_started].file = file;
+   strlcpy(uploads[uploads_started].key, path, sizeof(uploads[0].key));
+   uploads_started++;
+   return true;
+}
+
+/* The oldest one under way */
+static void upload_finish(int ok)
+{
+   unsigned i = uploads_finished++;
+   uploads[i].cb(uploads[i].ud, uploads[i].key, ok != 0, uploads[i].file);
+}
 bool cloud_sync_free(const char *path, cloud_sync_version_t *version, cloud_sync_complete_handler_t cb,
       void *user_data)
 { (void)path; (void)cb; (void)user_data; transfers++; return false; }
+bool cloud_sync_finds(void) { return false; }
+int cloud_sync_transfers(void) { return 5; }
 bool cloud_sync_list(const char *file, cloud_sync_complete_handler_t cb,
       void *user_data)
 { (void)file; (void)cb; (void)user_data; return false; }
@@ -259,6 +346,15 @@ static void list_add(cloud_manifest_t *list, const char *key, const char *path,
    size_t idx = list->size;
    cloud_manifest_append(list, path, key, NULL);
    list->list[idx].hash = hash;
+}
+
+static int in_manifest(cloud_manifest_t *list, const char *key)
+{
+   size_t i;
+   for (i = 0; list && i < list->size; i++)
+      if (!strcmp(list->list[i].key, key))
+         return 1;
+   return 0;
 }
 
 /* A sync at the diff with @n files of @size bytes, all unchanged on the
@@ -403,6 +499,151 @@ static void fetch_lane(void)
    task_cloud_sync_cleanup(task);
    free(task->title);
    free(task);
+}
+
+/* A leftover aside on the server only: kept there, never fetched. */
+static void server_aside_lane(const char *key)
+{
+   task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
+   retro_task_t            *task = task_init();
+   char     path[128];
+   unsigned i;
+
+   st->dirlist                 = test_roots(dir, NULL);
+   st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->destructive             = true;
+   strlcpy(st->dir_core_assets, dir, sizeof(st->dir_core_assets));
+   retro_atomic_int_init(&st->waiting, 0);
+   retro_atomic_int_init(&st->phase, (int)CLOUD_SYNC_PHASE_DIFF);
+   list_add(st->server_manifest, key, NULL, strdup("0123456789abcdef"));
+
+   task_cloud_sync_task_setup(task, st, "Cloud Sync in progress");
+   grant = 3; transfers = 0; fetch_size = 0;
+   for (i = 0; i < 5000 && (task_cloud_sync_phase_get(st) == CLOUD_SYNC_PHASE_DIFF
+            || task_cloud_sync_waiting_get(st) > 0); i++)
+      task_cloud_sync_task_handler(task);
+   task_cloud_sync_fold_manifest_adds(st);
+   snprintf(path, sizeof(path), "%s/%s", dir, key + STRLEN_CONST("saves/"));
+   check("server aside: not fetched",
+         transfers == 0 && st->downloads == 0 && access(path, F_OK) != 0);
+   check("server aside: kept in the server manifest",
+         in_manifest(st->updated_server_manifest, key));
+
+   unlink(path);
+   task_cloud_sync_cleanup(task);
+   free(task->title);
+   free(task);
+}
+
+/* A fetch that is cut off, and one that went on from what that left */
+static void partial_lane(void)
+{
+   static const char hash[] = "0123456789abcdef0123456789abcdef";
+   unsigned i, k;
+   for (k = 0; k < 3; k++)
+   {
+      task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
+      retro_task_t            *task = task_init();
+      char path[300], part[340];
+
+      snprintf(path, sizeof(path), "%s/p.state", dir);
+      snprintf(part, sizeof(part), "%s.01234567.rafetching", path);
+      st->dirlist                 = test_roots(dir, NULL);
+      st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+      st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+      st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+      st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+      st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+      strlcpy(st->dir_core_assets, dir, sizeof(st->dir_core_assets));
+      retro_atomic_int_init(&st->waiting, 0);
+      retro_atomic_int_init(&st->phase, (int)CLOUD_SYNC_PHASE_DIFF);
+      list_add(st->server_manifest, "saves/p.state", NULL, strdup(hash));
+      task_cloud_sync_task_setup(task, st, "Cloud Sync in progress");
+      grant         = 50;
+      transfers     = 0;
+      /* a small one is not kept */
+      fetch_size    = k == 1 ? 1000 : 300 * 1024;
+      fetch_fail    = k < 2;
+      fetch_resumes = k == 2;
+      fetch_saves   = 0;
+      retro_atomic_int_init(&fetches_reported, 0);
+      for (i = 0; i < 5000 && (task_cloud_sync_phase_get(st) == CLOUD_SYNC_PHASE_DIFF
+               || task_cloud_sync_waiting_get(st) > 0); i++)
+      {
+         task_cloud_sync_task_handler(task);
+         retro_sleep(1);
+      }
+      for (i = 0; i < 1000 && retro_atomic_load_acquire_int(&fetches_reported)
+               < (k < 2 ? 1 : 3); i++)
+         retro_sleep(1);
+      task_cloud_sync_fold_manifest_adds(st);
+      if (k < 2)
+      {
+         check("partial: named for the hash it is to have, and to be kept",
+               fetch_kept && !strcmp(fetch_file, part));
+         check(k ? "partial: a small one goes" : "partial: what came is left there",
+               (path_get_size(part) == (k ? -1 : 150 * 1024)) && st->failures);
+         unlink(part);
+      }
+      else
+      {
+         char *h = hash_of(path);
+         check("partial: one that is not what it is to be is fetched whole",
+               fetch_saves == 2 && !fetch_kept && h && strcmp(h, hash));
+         check("partial: and then taken for what it is, nothing left beside it",
+               path_get_size(part) == -1 && st->downloads == 1
+               && in_manifest(st->updated_server_manifest, "saves/p.state"));
+         free(h);
+         unlink(path);
+      }
+      fetch_fail = 0;
+      fetch_size = 0;
+      task_cloud_sync_cleanup(task);
+      free(task->title);
+      free(task);
+   }
+}
+
+/* A partial is there for a week as long as the server has the file */
+static void leftover_lane(void)
+{
+   static const char *const names[] = {
+      "a.state.01234567.rafetching",  /* as the server's */
+      "a.state.89abcdef.rafetching",  /* another version */
+      "b.state.01234567.rafetching",  /* no such file */
+      "a.state.rafetching" };
+   static const int days[]  = { 0, 2, 8 };
+   static const int left[3] = { 15, 1, 0 };
+   unsigned i, k;
+   for (k = 0; k < 3; k++)
+   {
+      int is = 0;
+      task_cloud_sync_state_t st;
+      memset(&st, 0, sizeof(st));
+      st.server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+      list_add(st.server_manifest, "saves/a.state", NULL,
+            strdup("0123456789abcdef0123456789abcdef"));
+      for (i = 0; i < 4; i++)
+      {
+         char path[300], key[64];
+         struct utimbuf t;
+         snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+         snprintf(key, sizeof(key), "saves/%s", names[i]);
+         write_file(path, 10, 1);
+         t.actime = t.modtime = time(NULL) - days[k] * 86400;
+         utime(path, &t);
+         task_cloud_sync_drop_unfinished(&st, path, key);
+         if (access(path, F_OK) == 0)
+            is |= 1 << i;
+         unlink(path);
+      }
+      check("leftovers: gone with their age, one of use after a week", is == left[k]);
+      cloud_manifest_free(st.server_manifest);
+   }
 }
 
 /* A local save the server has a newer copy of; the fetch is under way
@@ -568,6 +809,17 @@ static void walk_lane(void)
    snprintf(path, sizeof(path), "%s/.dot.srm", a);           write_file(path, 4, 1);
    snprintf(path, sizeof(path), "%s/core2/p.srm.rafetching", a); write_file(path, 4, 1);
    snprintf(path, sizeof(path), "%s/core2/p.srm.tmp", a);        write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/p.srm.prev", a);       write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/p.srm.2.prev", a);     write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/p.srm.old", a);        write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/p.srm.old2", a);       write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/p.srm.old17", a);      write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/Game.old.srm", a);     write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/x.oldy", a);           write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/x.old2a", a);          write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/x.old1", a);           write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/x.old02", a);          write_file(path, 4, 1);
+   snprintf(path, sizeof(path), "%s/core2/notes.old2024", a);    write_file(path, 4, 1);
    snprintf(path, sizeof(path), "%s/.DS_Store", b);          write_file(path, 4, 1);
 
    nkeys = reference_keys(a, "saves", keys, 0);
@@ -592,9 +844,27 @@ static void walk_lane(void)
    check("walk: the same files dir_paths_new() lists, hidden ones too", same);
    for (i = 0; same && i < nkeys; i++)
       if (     strstr(keys[i], ".rafetching") || strstr(keys[i], ".DS_Store")
-            || strstr(keys[i], ".tmp"))
+            || strstr(keys[i], ".tmp") || strstr(keys[i], ".prev"))
          same = 0;
    check("walk: ignored names left out", same);
+#ifdef OLD_ASIDES
+   check("walk: .old, .old2 and .old17 left out",
+            !in_manifest(st->current_manifest, "saves/core2/p.srm.old")
+         && !in_manifest(st->current_manifest, "saves/core2/p.srm.old2")
+         && !in_manifest(st->current_manifest, "saves/core2/p.srm.old17"));
+#else
+   check("walk: .old, .old2 and .old17 synced where no rename makes them",
+            in_manifest(st->current_manifest, "saves/core2/p.srm.old")
+         && in_manifest(st->current_manifest, "saves/core2/p.srm.old2")
+         && in_manifest(st->current_manifest, "saves/core2/p.srm.old17"));
+#endif
+   check("walk: other names with .old in them synced",
+            in_manifest(st->current_manifest, "saves/core2/Game.old.srm")
+         && in_manifest(st->current_manifest, "saves/core2/x.oldy")
+         && in_manifest(st->current_manifest, "saves/core2/x.old2a")
+         && in_manifest(st->current_manifest, "saves/core2/x.old1")
+         && in_manifest(st->current_manifest, "saves/core2/x.old02")
+         && in_manifest(st->current_manifest, "saves/core2/notes.old2024"));
    task_cloud_sync_cleanup(task);
    free(task->title);
    free(task);
@@ -618,6 +888,34 @@ static void walk_lane(void)
    walk_run(st, task);
    check("walk: an unreadable root stops the sync",
          task_cloud_sync_phase_get(st) == CLOUD_SYNC_PHASE_END && st->failures);
+   task_cloud_sync_cleanup(task);
+   free(task->title);
+   free(task);
+
+   /* so does one whose listing breaks off */
+   st       = walk_state(a, NULL);
+   task     = task_init();
+   cut_name = ".dot.srm";
+   walk_run(st, task);
+   check("walk: a root listed part-way stops the sync",
+         task_cloud_sync_phase_get(st) == CLOUD_SYNC_PHASE_END && st->failures);
+   task_cloud_sync_cleanup(task);
+   free(task->title);
+   free(task);
+
+   /* a folder in it: what it holds is out of the diff's reach */
+   st       = walk_state(a, NULL);
+   task     = task_init();
+   cut_name = "notes.old2024";
+   walk_run(st, task);
+   cut_name = NULL;
+   check("walk: a folder listed part-way is left alone",
+            task_cloud_sync_phase_get(st) == CLOUD_SYNC_PHASE_DIFF
+         && st->failures && st->unread->size == 1
+         && !strcmp(st->unread->list[0].key, "saves/core2/")
+         && !task_cloud_sync_key_in_scope(st, "saves/core2/notes.old2024")
+         && task_cloud_sync_key_in_scope(st, "saves/core1/f0000.srm")
+         && in_manifest(st->current_manifest, "saves/core1/f0000.srm"));
    task_cloud_sync_cleanup(task);
    free(task->title);
    free(task);
@@ -689,6 +987,81 @@ static void queue_run(int ends)
    unlink(path);
    snprintf(path, sizeof(path), "%s/manifest.local.tmp", dir);
    unlink(path);
+}
+
+/* Large files, one that the server has already among them, and small ones,
+ * all uploads left under way by the server. */
+static void large_lane(void)
+{
+   /* L: 1 MiB, new; S: the same, synced already; s: small, new */
+   static const char files[] = "LLSssLLsL";
+   task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
+   retro_task_t            *task = task_init();
+   char     path[256], key[32];
+   unsigned i;
+
+   st->dirlist                 = test_roots(dir, NULL);
+   st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   strlcpy(st->dir_core_assets, dir, sizeof(st->dir_core_assets));
+   retro_atomic_int_init(&st->waiting, 0);
+   retro_atomic_int_init(&st->phase, (int)CLOUD_SYNC_PHASE_DIFF);
+   for (i = 0; i < sizeof(files) - 1; i++)
+   {
+      size_t size = files[i] == 's' ? 1000 : CS_LARGE_FILE;
+      snprintf(key,  sizeof(key),  "saves/l%u.srm", i);
+      snprintf(path, sizeof(path), "%s/l%u.srm", dir, i);
+      write_file(path, size, i);
+      list_add(st->current_manifest, key, path, NULL);
+      st->current_manifest->list[i].bytes = size;
+      if (files[i] == 'S')
+      {
+         list_add(st->server_manifest, key, NULL, hash_of(path));
+         list_add(st->local_manifest,  key, NULL, hash_of(path));
+      }
+   }
+
+   task_cloud_sync_task_setup(task, st, "Cloud Sync in progress");
+   grant           = 100;
+   transfers       = 0;
+   uploads_hold    = 1;
+   uploads_started = uploads_finished = 0;
+#define LARGE_RUN() for (i = 0; i < 200; i++) task_cloud_sync_task_handler(task)
+   LARGE_RUN();
+   check("large uploads: two under way, small ones next to them",
+         uploads_started == 4 && st->large == 2);
+   upload_finish(1);
+   LARGE_RUN();
+   check("large uploads: one through, the next starts",
+         uploads_started == 5 && st->large == 2);
+   upload_finish(0);
+   LARGE_RUN();
+   check("large uploads: one failed, likewise, and what follows it",
+         uploads_started == 7 && st->large == 2);
+   while (uploads_finished < uploads_started)
+   {
+      upload_finish(1);
+      LARGE_RUN();
+   }
+#undef LARGE_RUN
+   check("large uploads: every one is sent, and none left counted",
+         uploads_started == 8 && !st->large
+         && task_cloud_sync_phase_get(st) != CLOUD_SYNC_PHASE_DIFF);
+   uploads_hold = 0;
+
+   for (i = 0; i < sizeof(files) - 1; i++)
+   {
+      snprintf(path, sizeof(path), "%s/l%u.srm", dir, i);
+      unlink(path);
+   }
+   snprintf(path, sizeof(path), "%s/manifest.local", dir);
+   unlink(path);
+   task_cloud_sync_cleanup(task);
+   free(task->title);
+   free(task);
 }
 
 static void queue_lane(void)
@@ -796,7 +1169,14 @@ int main(void)
    fetch_keep_lane(0,
          "fetch: a download cut off part-way leaves the save as it was",
          "fetch: ... and is fetched again next sync");
+   partial_lane();
+   leftover_lane();
    walk_lane();
+   server_aside_lane("saves/x.srm.prev");
+#ifdef OLD_ASIDES
+   server_aside_lane("saves/x.srm.old2");
+#endif
+   large_lane();
    queue_lane();
    begin_lane();
    followup_lane();

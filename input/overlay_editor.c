@@ -7,12 +7,13 @@
 #include <streams/image_texture_file.h>
 #ifdef HAVE_RPNG
 #include <formats/rpng.h>
-#include <streams/file_stream.h>
 #endif
+#include <streams/file_stream.h>
 #include <queues/task_queue.h>
 #include <string/rstrtod.h>
 
 #include "overlay_editor.h"
+#include "common/overlay_contact.h"
 #include "overlay_v2_motion.h"
 #include "../led/led_defines.h"
 #include "overlay_v2_art.h"
@@ -52,7 +53,7 @@ static const char *editor_selection_path(bool remote)
 {
 #ifdef HAVE_REMOTE_RETROPAD
    if (remote)
-      return config_get_ptr()->paths.remote_pad_overlay;
+      return config_remote_overlay_path();
 #endif
    return config_overlay_path();
 }
@@ -825,6 +826,67 @@ static float editor_reach(unsigned index, const char *suffix, float fallback)
    return *s ? (float)rstrtod(s, NULL) : fallback;
 }
 
+static unsigned editor_lab_mask(const char *desc)
+{
+   static const char *const names[] = {
+      "b", "y", "select", "start", "up", "down", "left", "right",
+      "a", "x", "l", "r", "l2", "r2", "l3", "r3"
+   };
+   unsigned mask = 0;
+   for (;;)
+   {
+      unsigned i;
+      size_t len = strcspn(desc, "|,");
+      for (i = 0; i < ARRAY_SIZE(names); i++)
+         if (strlen(names[i]) == len && !strncmp(desc, names[i], len))
+            break;
+      if (i == ARRAY_SIZE(names))
+         return 0;
+      mask |= 1u << i;
+      if (desc[len] != '|')
+         return mask;
+      desc += len + 1;
+   }
+}
+
+void overlay_editor_lab_binding(unsigned index, struct overlay_lab_binding *binding)
+{
+   const char *desc = editor_desc(index, "");
+   bool abxy = !strncmp(desc, "abxy_area,", 10);
+   memset(binding, 0, sizeof(*binding));
+   if (abxy || !strncmp(desc, "dpad_area,", 10))
+   {
+      static const char *const keys[] = { "_up", "_down", "_left", "_right" };
+      static const char *const face[] = { "x", "b", "y", "a" };
+      unsigned sensitivity;
+      float *b = binding->bounds;
+      unsigned i;
+      if (!overlay_editor_bounds(index, false, b, b+1, b+2, b+3) || b[2] <= 0 || b[3] <= 0)
+         return;
+      binding->area = true;
+      binding->method = config_overlay_area_method(abxy, &sensitivity);
+      input_overlay_get_eightway_slope_limits(sensitivity,
+            &binding->low, &binding->high);
+      for (i = 0; i < 4; i++)
+      {
+         const char *value = editor_desc(index, keys[i]);
+         binding->directions[i] = editor_lab_mask(*value ? value : abxy ? face[i] : keys[i]+1);
+      }
+   }
+   else
+      binding->mask = editor_lab_mask(desc);
+}
+
+bool overlay_editor_lab_box(unsigned index, float box[4], bool *radial)
+{
+   const char *desc = editor_desc(index, "");
+   const char *shape = editor_component(desc, 3);
+   if (!shape || !strncmp(shape, "none,", 5) || !strncmp(desc, "nul,", 4) || editor_led(index))
+      return false;
+   *radial = !strncmp(shape, "radial,", 7);
+   return overlay_editor_hitbox(index, box, box+1, box+2, box+3);
+}
+
 bool overlay_editor_hitbox(unsigned index, float *cx, float *cy, float *w, float *h)
 {
    float rx, ry, left, right, up, down;
@@ -1562,7 +1624,7 @@ bool overlay_editor_selection_style(unsigned index, const bool *marked, unsigned
          prop == OVERLAY_EDIT_OPACITY;
    unsigned mode;
    bool finish = prop == OVERLAY_EDIT_FINISH;
-   unsigned modes = finish ? OVERLAY_FINISH_COUNT : OVERLAY_GRADIENT_COUNT;
+   unsigned modes = finish ? (unsigned)OVERLAY_FINISH_COUNT : (unsigned)OVERLAY_GRADIENT_COUNT;
    bool changed = false;
    if (!editor_doc || editor_saving || editor_gesture ||
          count != overlay_editor_count() || index >= count ||
@@ -1810,6 +1872,12 @@ static int editor_stick_value(unsigned index, unsigned field)
    return n >= (unsigned)editor_stick_fields[field].min &&
           n <= (unsigned)editor_stick_fields[field].max
       ? (int)n : editor_stick_fields[field].initial;
+}
+
+bool overlay_editor_stick_right(unsigned index)
+{
+   return index < overlay_editor_count() &&
+         !strncmp(editor_desc(index, ""), "analog_right,", 13);
 }
 
 void overlay_editor_stick(unsigned index, struct overlay_stick_settings *s, float *saturation)
@@ -3582,7 +3650,7 @@ const char *overlay_editor_value(unsigned index, enum overlay_editor_property pr
       int n = editor_stick_value(index, prop - OVERLAY_EDIT_STICK_DEADZONE);
       if (prop == OVERLAY_EDIT_GRIP_BUTTON)
       {
-         bool right = !strncmp(editor_desc(index, ""), "analog_right,", 13);
+         bool right = overlay_editor_stick_right(index);
          if (n == OVERLAY_GRIP_OFF)
             return "Off";
          if (n == OVERLAY_GRIP_SHOULDER)
@@ -4063,8 +4131,7 @@ static void editor_activate(const char *path, bool remote)
 #ifdef HAVE_REMOTE_RETROPAD
    if (remote)
    {
-      settings_t *settings = config_get_ptr();
-      configuration_set_string(settings, settings->paths.remote_pad_overlay, path);
+      config_set_remote_overlay_path(path);
       return;
    }
 #endif
@@ -4154,6 +4221,43 @@ static void editor_written(retro_task_t *task, void *data, void *user_data,
    free(save);
 }
 
+/* A key taken away comes back with the file it was included from. Then
+ * the preset is written whole, without its includes. */
+static bool editor_detach_includes(void)
+{
+   const struct overlay_editor_change *change;
+   const struct config_entry_list *entry;
+   config_file_t *doc;
+
+   if (!editor_doc->includes)
+      return true;
+   for (change = editor_original; change; change = change->next)
+      if (change->value && !config_get_entry(editor_doc, change->key))
+         break;
+   if (!change)
+      return true;
+   if (!(doc = config_file_new_alloc()))
+      return false;
+   for (entry = editor_doc->entries; entry; entry = entry->next)
+   {
+      const struct config_entry_list *set;
+      /* The first of a key counts */
+      if (     !entry->key || !entry->value
+            || config_get_entry(editor_doc, entry->key) != entry)
+         continue;
+      config_set_string(doc, entry->key, entry->value);
+      if (     !(set = config_get_entry(doc, entry->key))
+            || strcmp(set->value, entry->value))
+      {
+         config_file_free(doc);
+         return false;
+      }
+   }
+   config_file_free(editor_doc);
+   editor_doc = doc;
+   return true;
+}
+
 static bool editor_queue_save(bool copy)
 {
    struct overlay_editor_write *save;
@@ -4188,7 +4292,7 @@ static bool editor_queue_save(bool copy)
    else
       strlcpy(save->path, editor_origin, sizeof(save->path));
    save->selection = strdup(editor_selection_path(save->remote));
-   if (!save->selection || !*save->path || !(task = task_init()))
+   if (!save->selection || !*save->path || !editor_detach_includes() || !(task = task_init()))
    {
       free(save->selection);
       free(save);

@@ -29,6 +29,7 @@
 
 #include "../../../configuration.h"
 #include "../../../gfx/gfx_widgets.h"
+#include "../../../input/remote_retropad_bar.h"
 #include "../../../gfx/gfx_display.h"
 #include "../../../gfx/gfx_animation.h"
 #include <compat/strl.h>
@@ -106,6 +107,12 @@ void test_volume_quad(int x, int y, unsigned w, unsigned h, const float *color)
       }
 }
 
+static bool tracker_preview;
+static unsigned tracker_position = 5;
+static unsigned unlock_preview;
+static unsigned shot_position;
+static bool shot_preview;
+
 static void pump(int frames)
 {
    int i;
@@ -120,6 +127,17 @@ static void pump(int frames)
       memset(&video_info, 0, sizeof(video_info));
       video_info.disp_userdata    = &s_disp;
       video_info.widgets_userdata = dispwidget_get_ptr();
+      video_info.widget_tracker_preview = tracker_preview;
+      video_info.widget_tracker_position = tracker_position;
+      video_info.widget_tracker_score_color = 0x179abc;
+      video_info.widget_tracker_progress_color = 0x987654;
+      video_info.widget_unlock_preview = unlock_preview;
+      video_info.widget_unlock_title_color = 0x123456;
+      video_info.widget_unlock_name_color = 0xabcdef;
+      video_info.widget_shot_placing = shot_preview;
+      video_info.widget_shot_position = shot_position;
+      video_info.widget_shot_title_color = 0x888888;
+      video_info.widget_shot_name_color = 0x3478ef;
       video_info.widget_volume_preview = volume_preview;
       video_info.widget_volume_placing = volume_sample != 0;
       video_info.widget_notification_placing = stack_count != 0;
@@ -616,6 +634,9 @@ static void test_progress_labels(bool alternative)
 {
    retro_task_t task;
    disp_widget_msg_t *widget;
+   extern unsigned error_measures;
+   extern bool wide_error_label;
+   float error_x;
    char title[] = "Progress";
    int i;
 
@@ -671,6 +692,18 @@ static void test_progress_labels(bool alternative)
       text_record_reset();
       pump(1);
       CHECK(y_of("Long translated error") >= 0, "full translated error label");
+      error_x = text_record_x(1);
+      error_measures = 0;
+      text_record_reset();
+      pump(1);
+      CHECK(!error_measures, "unchanged error label reuses metrics");
+      wide_error_label = true;
+      text_record_reset();
+      pump(1);
+      CHECK(y_of("Wide translated error") >= 0
+            && text_record_x(1) == error_x + (alternative ? 0 : 64),
+            "compact error label reserves translated pixel width");
+      wide_error_label = false;
    }
    gfx_widgets_deinit(false);
 }
@@ -775,6 +808,42 @@ static void test_stack_preview(void)
    gfx_widgets_deinit(false);
 }
 
+static void test_remote_bar_labels(void)
+{
+   extern bool alternate_edit_label;
+   extern unsigned remote_measures;
+   video_frame_info_t info;
+   if (!widgets_up())
+   {
+      CHECK(false, "remote bar widget init");
+      return;
+   }
+   pump(1);
+   memset(&info, 0, sizeof(info));
+   info.disp_userdata = &s_disp;
+   info.widgets_userdata = dispwidget_get_ptr();
+   info.dims = VIDEO_SCALE_PACK(1920, 1080);
+   info.remote_pad_bar = REMOTE_BAR_OPEN | REMOTE_BAR_CONNECTED;
+   remote_measures = 0;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   info.remote_pad_bar |= REMOTE_BAR_EDIT << REMOTE_BAR_FOCUS_SHIFT;
+   gfx_widgets_frame(&info);
+   CHECK(remote_measures == 1 && y_of("Edit") >= 0,
+         "focus change reuses remote bar metrics");
+   alternate_edit_label = true;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(remote_measures == 2 && y_of("Modify") >= 0,
+         "remote bar follows language changes");
+   gfx_widgets_iterate(&s_disp, s_settings, info.dims, false,
+         "/tmp/nonexistent-assets", "alternate.ttf", false);
+   gfx_widgets_frame(&info);
+   CHECK(remote_measures == 3, "font reload refreshes remote bar metrics");
+   alternate_edit_label = false;
+   gfx_widgets_deinit(false);
+}
+
 static void test_status_handoff(void)
 {
    extern char stub_status[NAME_MAX_LENGTH];
@@ -809,7 +878,9 @@ static void test_status_length(void)
    dispgfx_widget_t *widgets;
    extern unsigned borrowed_pause_draws;
    extern unsigned status_measures, pause_measures;
+   float saved_line_height;
    extern bool alternate_pause_label;
+   char long_line[NAME_MAX_LENGTH + 2];
    const char label[] = "60 FPS";
    if (!widgets_up())
    {
@@ -835,6 +906,86 @@ static void test_status_length(void)
    gfx_widgets_frame(&info);
    CHECK(pause_measures == 1, "pause label reuses width");
    CHECK(status_measures == 1, "unchanged panel reuses width");
+   {
+      int saved_width = widgets->status_text_width;
+      unsigned saved_height = widgets->simple_widget_height;
+      widgets->simple_widget_height = 30;
+      info.widget_status_position = 2;
+      widgets->status_text_width = 1918 - 2 * widgets->simple_widget_padding;
+      text_record_reset();
+      gfx_widgets_frame(&info);
+      CHECK(y_of("Paused") > y_of(label), "wide centered bar clears pause label");
+      widgets->status_text_width = saved_width;
+      text_record_reset();
+      gfx_widgets_frame(&info);
+      CHECK(y_of("Paused") == y_of(label), "short centered bar leaves pause at top");
+      info.widget_playback_position = 6;
+      info.widget_status_position = 6;
+      info.widget_playback_color = 0x123456;
+      text_record_reset();
+      gfx_widgets_frame(&info);
+      CHECK(y_of("Paused") == y_of(label) - 30, "bottom indicator clears status");
+      CHECK(last_measured_color == 0x123456ff, "playback text tint");
+      info.fps_show = false;
+      info.widget_playback_placing = true;
+      {
+         static const char *const modes[] = { "Paused", "Fast forward", "Rewind", "Slow motion" };
+         unsigned mode;
+         for (mode = 0; mode < 4; mode++)
+         {
+            info.widget_preview_sample = mode;
+            text_record_reset();
+            gfx_widgets_frame(&info);
+            CHECK(text_record_count() == 1 && y_of(modes[mode]) > 540 &&
+                  text_record_x(0) < 960, "playback preview overrides live pause");
+         }
+      }
+      info.widget_playback_placing = false;
+      info.widget_preview_sample = 0;
+      info.video_st_flags |= VIDEO_FLAG_WIDGETS_FASTMOTION;
+      text_record_reset();
+      gfx_widgets_frame(&info);
+      CHECK(text_record_count() == 2 && text_record_x(0) < text_record_x(1),
+            "left playback indicators grow inward");
+      info.widget_playback_position = 3;
+      text_record_reset();
+      gfx_widgets_frame(&info);
+      CHECK(text_record_count() == 2 && text_record_x(0) > text_record_x(1),
+            "right playback indicators grow inward");
+      info.video_st_flags = VIDEO_FLAG_WIDGETS_PAUSED;
+      widgets->simple_widget_height = saved_height;
+   }
+   info.widget_status_position = 7;
+   info.widget_status_placing = true;
+   info.fps_show = false;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(y_of("FPS:  60.00 || MEM: 128.00/4096.00MB") > 540, "status sample at bottom");
+   info.widget_preview_sample = 1;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(y_of("FPS:  60.00") > 540, "FPS-only preview");
+   info.widget_preview_sample = 2;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(y_of("MEM: 128.00/4096.00MB") > 540, "memory-only preview");
+   CHECK(widgets->status_preview_width[0] > widgets->status_preview_width[2] &&
+         widgets->status_preview_width[2] > widgets->status_preview_width[1],
+         "each preview has its own measured width");
+   info.widget_status_placing = false;
+   /* The recording font has no line metrics of its own. */
+   saved_line_height = widgets->gfx_widget_fonts.regular.line_height;
+   widgets->gfx_widget_fonts.regular.line_height = 24;
+   info.widget_stats_placing = true;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(y_of("Audio: 48000 Hz") > y_of("Video: 1920 x 1080"), "statistics lines");
+   widgets->gfx_widget_fonts.regular.line_height = saved_line_height;
+   info.widget_stats_placing = false;
+   info.fps_show = true;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(y_of(label) > 540 && status_measures == 1, "live status cache survives preview");
    gfx_widgets_update_status(widgets, "59 FPS", sizeof(label) - 1);
    gfx_widgets_frame(&info);
    CHECK(status_measures == 2, "same-length edit refreshes width");
@@ -849,6 +1000,20 @@ static void test_status_length(void)
    CHECK(pause_measures == 3 && y_of("Pause") >= 0,
          "language change refreshes pause text and width");
    alternate_pause_label = false;
+
+   memset(long_line, 'x', sizeof(long_line) - 1);
+   long_line[sizeof(long_line) - 1] = 0;
+   gfx_widgets_update_status(widgets, long_line, sizeof(long_line) - 1);
+   widgets->status_text_width = 123;
+   long_line[NAME_MAX_LENGTH - 1] = 'z';
+   gfx_widgets_update_status(widgets, long_line, sizeof(long_line) - 1);
+   CHECK(widgets->status_text_width == 123,
+         "truncated suffix preserves status width");
+   long_line[NAME_MAX_LENGTH - 2] = 'y';
+   gfx_widgets_update_status(widgets, long_line, sizeof(long_line) - 1);
+   CHECK(!widgets->status_text_width
+         && widgets->gfx_widgets_status_text[NAME_MAX_LENGTH - 2] == 'y',
+         "last visible character refreshes status width");
    gfx_widgets_update_status(widgets, "", 0);
    gfx_widgets_deinit(false);
 }
@@ -1013,7 +1178,8 @@ static void test_notification_burst(void)
 static void test_leaderboard_updates(void)
 {
    extern bool stub_badge_pending;
-   extern unsigned leaderboard_measures;
+   extern unsigned leaderboard_measures, score_measures, progress_measures;
+   extern bool narrow_score_digit;
    video_frame_info_t info = {0};
    char progress[] = "1/10";
    unsigned i;
@@ -1023,19 +1189,94 @@ static void test_leaderboard_updates(void)
       return;
    }
    pump(1);
+   {
+      char score[] = "01:23.45";
+      score_measures = 0;
+      gfx_widgets_set_leaderboard_display(1, score);
+      score[0] = 'X';
+      text_record_reset();
+      pump(1);
+      CHECK(text_record_count() == 1 && y_of("01:23.45") >= 0,
+            "tabular score uses one draw and owns producer text");
+      gfx_widgets_set_leaderboard_display(2, "222");
+      gfx_widgets_set_leaderboard_display(3, "333");
+      gfx_widgets_set_leaderboard_display(4, "444");
+      gfx_widgets_set_leaderboard_display(5, "555");
+      gfx_widgets_set_leaderboard_display(2, NULL);
+      gfx_widgets_set_leaderboard_display(3, "345");
+      text_record_reset();
+      pump(1);
+      CHECK(text_record_count() == 3 && y_of("345") >= 0 && y_of("444") >= 0
+            && y_of("01:23.45") >= 0 && score_measures == 1,
+            "score replacement and middle removal preserve remaining rows");
+      narrow_score_digit = true;
+      gfx_widget_leaderboard_display.layout(dispwidget_get_ptr(), false, NULL, NULL);
+      text_record_reset();
+      pump(1);
+      CHECK(y_of("1") >= 0 && y_of("01:23.45") < 0 && score_measures == 2,
+            "proportional digits retain individual centering after layout");
+      narrow_score_digit = false;
+      dispwidget_get_ptr()->gfx_widget_fonts.regular.metrics_generation++;
+      text_record_reset();
+      pump(1);
+      CHECK(y_of("01:23.45") >= 0 && score_measures == 3,
+            "font generation refreshes visible score widths");
+      gfx_widgets_clear_leaderboard_displays();
+      pump(1);
+      CHECK(!gfx_widget_leaderboard_display.visible(), "clear releases all visible scores");
+      for (i = 0; i < 32; i++)
+         gfx_widgets_set_leaderboard_display(1, "123456789012345678901234567890");
+      text_record_reset();
+      pump(1);
+      CHECK(y_of("12345678901234567890123") >= 0, "burst preserves bounded score length");
+      gfx_widget_leaderboard_display.context_destroy();
+      CHECK(!gfx_widget_leaderboard_display.visible(), "context loss retires retained score");
+   }
+   progress_measures = 0;
    gfx_widget_set_achievement_progress("12345", progress);
    progress[0] = 'X';
    text_record_reset();
    pump(1);
    CHECK(y_of("1/10") >= 0, "progress owns producer text");
+   gfx_widgets_set_leaderboard_display(12, "456");
+   tracker_preview = true;
+   for (tracker_position = 0; tracker_position < 6; tracker_position++)
+   {
+      float score, progress_y;
+      text_record_reset();
+      pump(1);
+      score = y_of("01:23.45");
+      progress_y = y_of("7/10");
+      CHECK(score >= 0 && progress_y >= 0 && text_record_count() == 2,
+            "tracker preview hides live rows");
+      CHECK(tracker_position < 3 ? score >= 90 && score < progress_y
+            : score > progress_y && score < 1080, "tracker stack grows inward");
+      CHECK((unsigned)(text_record_x(0) / 640) == tracker_position % 3,
+            "tracker preview column");
+      CHECK(last_measured_color == 0x987654ff, "preview progress color");
+   }
+   tracker_position = 5;
+   i = score_measures;
+   gfx_widget_leaderboard_display.layout(dispwidget_get_ptr(), false, NULL, NULL);
+   text_record_reset();
+   pump(1);
+   CHECK(score_measures == i + 1 && y_of("01:23.45") >= 0,
+         "tracker preview refreshes its measurements on layout");
+   tracker_preview = false;
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("456") > y_of("1/10") && y_of("1/10") >= 0, "live rows survive preview");
+   gfx_widgets_clear_leaderboard_displays();
    stub_badge_pending = true;
    gfx_widget_set_achievement_progress("54321", "2/10");
    text_record_reset();
    pump(1);
    CHECK(y_of("1/10") >= 0 && y_of("2/10") < 0, "pending badge keeps visible caption");
+   CHECK(!progress_measures, "waiting progress text is not measured");
    stub_badge_pending = false;
    text_record_reset();
    pump(1);
+   CHECK(progress_measures == 1, "committed progress measured once");
    CHECK(y_of("2/10") >= 0, "badge resolution commits waiting caption");
 
    /* Publish the replacement after iterate but before the old frame expires. */
@@ -1052,6 +1293,7 @@ static void test_leaderboard_updates(void)
    gfx_widget_set_achievement_progress(NULL, NULL);
    pump(1);
    CHECK(!gfx_widget_leaderboard_display.visible(), "burst followed by clear");
+   CHECK(progress_measures == 1, "superseded burst skips all width queries");
 
    leaderboard_measures = 0;
    gfx_widget_set_cheevos_set_loading(true);
@@ -1090,6 +1332,26 @@ static void test_achievement_queue(void)
       return;
    }
    pump(1);
+   for (unlock_preview = 1; unlock_preview <= 6; unlock_preview++)
+   {
+      int n;
+      float y;
+      text_record_reset();
+      pump(1);
+      y = y_of("First Steps");
+      CHECK(unlock_preview <= 3 ? y >= 90 && y < 540 : y >= 540 && y <= 1080,
+            "achievement preview respects toolbar and top/bottom setting");
+      for (n = 0; n < text_record_count(); n++)
+         if (string_is_equal(text_record_text(n), "First Steps"))
+         {
+            float x = text_record_x(n);
+            CHECK(x >= 0 && x < 1920 && (int)(x / 640) == (int)((unlock_preview - 1) % 3),
+                  "achievement preview follows horizontal anchor");
+         }
+      CHECK(last_measured_color == 0xabcdefff, "achievement preview name color");
+      CHECK(!gfx_widget_achievement_popup.visible(), "preview does not enqueue unlocks");
+   }
+   unlock_preview = 0;
    memset(subtitle, 'a', sizeof(subtitle) - 1);
    subtitle[sizeof(subtitle) - 1] = 0;
    stub_reject_animation = true;
@@ -1110,6 +1372,17 @@ static void test_achievement_queue(void)
       CHECK(y_of(expected) >= 0, "queued unlock keeps FIFO order and caller text");
       CHECK(last_measured_draw_len == (i == 2 ? sizeof(subtitle) - 1 : 7),
             "achievement subtitle keeps its original length");
+      if (!i)
+      {
+         unlock_preview = 4;
+         text_record_reset();
+         pump(1);
+         CHECK(y_of("First Steps") >= 0 && y_of(expected) < 0, "preview masks live unlock");
+         unlock_preview = 0;
+         text_record_reset();
+         pump(1);
+         CHECK(y_of(expected) >= 0, "preview preserves live unlock");
+      }
       CHECK(timer.cb, "rejected slide still starts achievement timer");
       if (timer.cb)
          timer.cb(timer.userdata);
@@ -1167,6 +1440,22 @@ static void test_screenshot_handoff(void)
    font->line_height = 24;
    font->glyph_width = 10;
    stub_shot_submits = stub_shot_tickers = 0;
+   shot_preview = true;
+   for (shot_position = 1; shot_position <= 3; shot_position++)
+   {
+      float y;
+      text_record_reset();
+      pump(1);
+      y = y_of("RetroArch.png");
+      CHECK(y >= 90 && y < 1080 && (shot_position == 1 ? y < 190 :
+            shot_position == 2 ? y > 490 && y < 590 : y >= 984),
+            "screenshot preview respects toolbar and vertical anchors");
+      CHECK(last_measured_color == 0x3478efff, "screenshot preview filename color");
+   }
+   CHECK(!stub_shot_submits && !gfx_widget_screenshot.visible(),
+         "preview needs no screenshot request");
+   shot_preview = false;
+   shot_position = 3;
    settings->uints.notification_show_screenshot_flash = NOTIFICATION_SHOW_SCREENSHOT_FLASH_NORMAL;
    settings->bools.notification_show_screenshot = false;
    stub_animation_attempts = 0;
@@ -1190,7 +1479,7 @@ static void test_screenshot_handoff(void)
    caption[0] = 'X';
    text_record_reset();
    pump(1);
-   CHECK(stub_shot_submits == 1 && y_of("First slot") >= 0,
+   CHECK(stub_shot_submits == 1 && y_of("First slot") >= 888 && last_measured_color == TEXT_COLOR_INFO,
          "burst retains latest caption independently of caller");
    gfx_widget_screenshot_taken(NULL, "Next slot", "delayed");
    text_record_reset();
@@ -1201,8 +1490,18 @@ static void test_screenshot_handoff(void)
       stub_shot_next->decoding = false;
    text_record_reset();
    pump(1);
-   CHECK(y_of("Next slot") >= 0 && y_of("First slot") < 0 && !stub_shot_tickers,
+   CHECK(y_of("Next slot") >= 984 && y_of("First slot") < 0 && !stub_shot_tickers,
          "ready slot swaps caption without short-text ticker");
+   shot_preview = true;
+   shot_position = 1;
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("RetroArch.png") >= 90 && y_of("Next slot") < 0, "preview hides live shot");
+   shot_preview = false;
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("Next slot") >= 0 && y_of("Next slot") < 96 && stub_shot_submits == 2,
+         "live shot survives the preview without reloading");
    memset(long_name, 'a', sizeof(long_name) - 1);
    long_name[sizeof(long_name) - 1] = 0;
    gfx_widget_state_slot_show(NULL, long_name, "ready");
@@ -1365,9 +1664,10 @@ static void test_libretro_message(void)
 
 static void test_volume_icons(void)
 {
-   extern bool stub_capture_icons;
-   extern unsigned stub_icon_count, stub_icon_files;
+   extern bool stub_capture_icons, stub_decline_pause;
+   extern unsigned stub_icon_count, stub_icon_files, stub_icon_pixels;
    extern unsigned stub_icon_ink[MENU_WIDGETS_ICON_LAST];
+   stub_icon_pixels = 0;
    stub_capture_icons = true;
    if (!widgets_up())
    {
@@ -1382,14 +1682,80 @@ static void test_volume_icons(void)
          stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MIN] < stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MED] &&
          stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MED] < stub_icon_ink[MENU_WIDGETS_ICON_VOLUME_MAX],
          "volume icons add waves with gain");
+   CHECK(stub_icon_pixels == MENU_WIDGETS_ICON_LAST * 256u * 256u,
+         "full HD keeps native icon resolution");
    gfx_widget_volume_update_and_show(-3.0f, false);
    pump(1);
    CHECK(stub_icon_count == MENU_WIDGETS_ICON_LAST, "volume change reuses icons");
    dispwidget_get_ptr()->active = true;
+   stub_icon_pixels = 0;
+   dispwidget_get_ptr()->last_video_dims = VIDEO_SCALE_PACK(1280, 720);
+   gfx_widgets_reload_assets();
+   CHECK(stub_icon_pixels == MENU_WIDGETS_ICON_LAST * 128u * 128u,
+         "720p uses half-size icon uploads");
+   stub_icon_pixels = 0;
+   dispwidget_get_ptr()->last_video_dims = VIDEO_SCALE_PACK(480, 854);
+   gfx_widgets_reload_assets();
+   CHECK(stub_icon_pixels == MENU_WIDGETS_ICON_LAST * 64u * 64u,
+         "portrait icon size follows the short edge");
+   dispwidget_get_ptr()->active = false;
+   CHECK(stub_icon_count == 3 * MENU_WIDGETS_ICON_LAST && !stub_icon_files,
+         "asset reload regenerates shared icons once");
+   stub_icon_pixels = 0;
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(1280, 720), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(480, 854), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(480, 854), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   CHECK(!stub_icon_pixels, "transient growth does not start an upload batch");
+   stub_decline_pause = true;
+   {
+      unsigned i;
+      for (i = 0; i < MENU_WIDGETS_ICON_LAST + 2; i++)
+      {
+         unsigned before = stub_icon_count;
+         pump(1);
+         CHECK(stub_icon_count <= before + 1, "resize upgrades at most one icon per frame");
+      }
+   }
+   stub_decline_pause = false;
+   pump(3);
+   CHECK(stub_icon_pixels == (MENU_WIDGETS_ICON_LAST - 1) * 256u * 256u &&
+         !stub_icon_files, "declined upgrade waits for a new layout");
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(1920, 1081), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   pump(MENU_WIDGETS_ICON_LAST + 2);
+   CHECK(stub_icon_pixels == MENU_WIDGETS_ICON_LAST * 256u * 256u,
+         "next resize retries only the declined icon");
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(640, 480), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   pump(3);
+   CHECK(stub_icon_count == 4 * MENU_WIDGETS_ICON_LAST && !stub_icon_files,
+         "shrinking and restoring the window reuses the larger icons");
+   dispwidget_get_ptr()->active = true;
+   dispwidget_get_ptr()->last_video_dims = VIDEO_SCALE_PACK(640, 480);
    gfx_widgets_reload_assets();
    dispwidget_get_ptr()->active = false;
-   CHECK(stub_icon_count == 2 * MENU_WIDGETS_ICON_LAST && !stub_icon_files,
-         "asset reload regenerates shared icons once");
+   pump(2);
+   CHECK(stub_icon_count == 5 * MENU_WIDGETS_ICON_LAST + 1,
+         "first full-size icon uploaded");
+   stub_icon_pixels = 0;
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(1280, 720), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(1280, 720), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   CHECK(stub_icon_pixels == 128u * 128u,
+         "unfinished batch follows the smaller window");
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(640, 480), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   gfx_widgets_iterate(&s_disp, s_settings, VIDEO_SCALE_PACK(640, 480), false,
+         "/tmp/nonexistent-assets", NULL, false);
+   CHECK(stub_icon_pixels == 128u * 128u,
+         "returning to compact size cancels outstanding uploads");
+   pump(2);
+   CHECK(stub_icon_pixels == 128u * 128u + 256u * 256u,
+         "growth resumes one upload at a time before teardown");
    gfx_widgets_deinit(false);
    stub_capture_icons = false;
 }
@@ -1518,6 +1884,7 @@ int main(void)
    test_plain_message(false);
    test_plain_message(true);
    test_stack_preview();
+   test_remote_bar_labels();
    test_status_handoff();
    test_status_length();
    test_progress_priority();

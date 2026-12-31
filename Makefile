@@ -197,8 +197,11 @@ ifeq ($(HAVE_CXX), 1)
    ifeq ($(CXX_BUILD), 1)
       LINK = $(CXX)
       CFLAGS   := $(CXXFLAGS) -xc++
-      CFLAGS   += -DCXX_BUILD
-      CXXFLAGS += -DCXX_BUILD
+      # retro_atomic.h's plain types, as the C build has: a struct that
+      # holds one is still plain data.
+      CXX_BUILD_DEFINES := -DCXX_BUILD -DRETRO_ATOMIC_FORCE_GCC_NEW
+      CFLAGS   += $(CXX_BUILD_DEFINES)
+      CXXFLAGS += $(CXX_BUILD_DEFINES)
    else ifeq ($(NEED_CXX_LINKER),1)
       LINK = $(CXX)
    else
@@ -599,6 +602,19 @@ PYTHON ?= python3
 pyrowave-assets:
 	$(PYTHON) tools/pyrowave_shaders.py --output $(OBJDIR)/pyrowave/exported/rpyrowave_shaders.h --export-glsl $(PYROWAVE_ASSET_DIR) --export-spirv $(PYROWAVE_ASSET_DIR) --export-hlsl $(PYROWAVE_ASSET_DIR)
 .PHONY: pyrowave-assets
+
+# Package only the compiled native joypad drivers into a fresh staging
+# directory. Keep this separate from install to preserve user overrides.
+GAMEPAD_SOURCE ?= media/autoconfig
+GAMEPAD_DEST ?= $(OBJDIR)/autoconfig
+GAMEPAD_BACKENDS := $(patsubst input/drivers_joypad/%_joypad.o,%,\
+   $(filter input/drivers_joypad/%_joypad.o,$(OBJ)))
+GAMEPAD_DRIVERS ?= $(sort $(filter dinput hid linuxraw mfi parport qnx sdl2 sdl3 udev winraw x xinput,\
+   $(subst xinput_hybrid,xinput,$(GAMEPAD_BACKENDS))))
+.PHONY: pack-gamepads
+pack-gamepads:
+	$(PYTHON) tools/pack_gamepads.py "$(GAMEPAD_SOURCE)" "$(GAMEPAD_DEST)" $(GAMEPAD_DRIVERS)
+
 
 ifeq ($(HAVE_PYROWAVE),1)
 include Makefile.pyrowave

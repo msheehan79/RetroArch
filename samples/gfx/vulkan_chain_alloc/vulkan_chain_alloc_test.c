@@ -276,6 +276,58 @@ static void test_scanline_band(struct vulkan_filter_chain *chain)
 /* A pass whose fragment stage can discard draws to a target cleared to
  * transparent black, as glcore and D3D clear theirs; one that writes
  * every pixel keeps the cheaper don't-care load. */
+/* A movie's planes are read where that is less work than its conversion,
+ * for the reads of each pass at the size it draws */
+static void test_planes_pay(const struct vulkan_filter_chain_create_info *info)
+{
+   extern unsigned test_frame_reads[2], test_frame_counts;
+   static const struct { unsigned first, later, linear, source, shown, pays; } at[] = {
+      { 1, 0, 0,  640,  640, 1 }, { 1, 0, 1,  640,  640, 0 },
+      { 1, 0, 1, 1280,  640, 1 }, { 1, 0, 0,  640, 1920, 0 },
+      { 4, 0, 0,  640,  640, 0 }, { 4, 0, 0, 1280,  640, 1 },
+      { 0, 1, 0, 1280, 1920, 0 }, { 0, 0, 1,  640, 1920, 1 } };
+   static struct video_shader preset;
+   unsigned i, j, counted;
+   struct vulkan_filter_chain *chain = slang_chain_new(info);
+   CHECK(chain != NULL, "a chain for a movie");
+   if (!chain)
+      return;
+   preset.passes               = PASSES;
+   chain->common.shader_preset = &preset;
+   for (i = 0; i < sizeof(at) / sizeof(at[0]); i++)
+   {
+      unsigned source = VIDEO_SCALE_PACK(at[i].source, at[i].source * 9 / 16);
+      unsigned shown  = VIDEO_SCALE_PACK(at[i].shown, at[i].shown * 9 / 16);
+      chain->common.frame_linear = at[i].linear != 0;
+      chain->common.frame_wrap   = SLANG_RECT_WRAP_EDGE;
+      preset.pass[0].mipmap      = false;
+      test_frame_reads[0]        = at[i].first;
+      test_frame_reads[1]        = at[i].later;
+      for (j = 0; j < chain->pass_count; j++)
+      {
+         chain->passes[j]->frame_counted = false;
+         chain->pass_info[j].scale_type_x = chain->pass_info[j].scale_type_y
+            = GLSLANG_FILTER_CHAIN_SCALE_VIEWPORT;
+         chain->pass_info[j].scale_x      = chain->pass_info[j].scale_y = 1.0f;
+      }
+      counted = test_frame_counts;
+      CHECK(vulkan_filter_chain_planes_pay(chain, source, shown)
+            == (at[i].pays != 0), "movie %u read the dearer way", i);
+      vulkan_filter_chain_planes_pay(chain, shown, source);
+      CHECK(test_frame_counts == counted + PASSES,
+            "a pass's reads counted more than once");
+      chain->common.frame_wrap   = SLANG_RECT_WRAP_BORDER;
+      CHECK(!vulkan_filter_chain_planes_pay(chain, source, shown),
+            "planes for a wrap they are not read with");
+      chain->common.frame_wrap   = SLANG_RECT_WRAP_EDGE;
+      preset.pass[0].mipmap      = true;
+      CHECK(!vulkan_filter_chain_planes_pay(chain, source, shown),
+            "planes for a pass that wants mipmaps");
+   }
+   chain->common.shader_preset = NULL;
+   slang_chain_free(chain);
+}
+
 static void test_discard_clears(void)
 {
    /* header; OpConstant %t %c 252 (an operand that looks like OpKill);
@@ -940,6 +992,85 @@ static void VKAPI_CALL mock_copy_to_image(VkCommandBuffer c, VkBuffer b,
 
 /* A lent preset's LUT that a pass reads: no file read, submit or fence
  * wait for it in the finalize */
+/* A viewer's chain of the preset @from was made from holds the same image
+ * and neither reads, submits nor waits, a planar one included. Until a
+ * frame has recorded @from's upload (@ready) that is held by both as well:
+ * it outlives this chain, and is recorded once, by whichever draws first,
+ * here in the last round. One that samples the LUT otherwise takes
+ * nothing. */
+static void share_luts_with(const struct vulkan_filter_chain_create_info *info,
+      struct vulkan_filter_chain *from, struct video_shader *lent,
+      slang_texture_semantic_meta *read, bool ready)
+{
+   static struct video_shader other;
+   unsigned i;
+   for (i = 0; i < (ready ? 2u : 3u); i++)
+   {
+      slang_texture_semantic_array *luts;
+      struct vulkan_filter_chain_create_info beside = *info;
+      struct vulkan_filter_chain *chain;
+      unsigned reads   = lut_reads;
+      unsigned submits0 = submits;
+      int objects      = live_objects;
+      bool share       = i != 1;
+      bool draws       = i == 2;
+      bool loaded;
+      beside.beside    = from;
+      other            = *lent;
+      if (!share)
+         other.lut[0].wrap = RARCH_WRAP_MIRRORED_REPEAT;
+      if (!(chain = slang_chain_new(&beside)))
+      {
+         CHECK(false, "a chain beside");
+         return;
+      }
+      chain->common.preset_lent   = true;
+      chain->common.shader_preset = &other;
+      chain->common.frame_planar  = true;
+      luts       = &chain->passes[0]->reflection.semantic_textures[
+         SLANG_TEXTURE_SEMANTIC_USER];
+      luts->data = read;
+      luts->size = 1;
+      CHECK(vulkan_filter_chain_load_luts(&beside, chain, &other), "named");
+      loaded = slang_chain_load_luts(chain);
+      CHECK(loaded == share, "a planar chain's LUTs: %d, not %d", loaded, share);
+      CHECK(lut_reads == reads && submits == submits0,
+            "a planar chain read or uploaded a LUT");
+      CHECK((chain->common.luts[0].image == from->common.luts[0].image) == share
+            && (!share || (!strcmp(chain->common.luts[0].id, "ScreenLut")
+                  && chain->common.luts[0].id != from->common.luts[0].id
+                  && chain->common.luts[0].texture.texture.view
+                     == from->common.luts[0].view)),
+            "the wrong image was shared");
+      CHECK(chain->luts_unrecorded == (share && !ready),
+            "a shared upload is pending: %d", chain->luts_unrecorded);
+      if (draws)
+      {
+         unsigned index = chain->current_sync_index;
+         slang_chain_record_luts(chain, (VkCommandBuffer)(uintptr_t)0x7000);
+         CHECK(lut_copies == 1 && !chain->luts_unrecorded,
+               "recorded once, into the first frame that draws it");
+         CHECK(   chain->common.luts[0].shared->buffer.buffer
+                  == VK_NULL_HANDLE
+               && chain->deferred_calls[index].size == 1,
+               "its staging buffer handed to that frame's slot");
+         slang_chain_notify_sync_index(chain, (index + 1) % INDICES);
+         CHECK(chain->deferred_calls[index].size == 1,
+               "kept while another slot comes round");
+         slang_chain_notify_sync_index(chain, index);
+         CHECK(!chain->deferred_calls[index].size,
+               "freed when its own slot comes round");
+      }
+      luts->data = NULL;
+      luts->size = 0;
+      slang_chain_free(chain);
+      /* the staging buffer went with the one that recorded it */
+      CHECK(draws ? live_objects < objects : live_objects == objects,
+            "the chain beside took %d objects with it",
+            objects - live_objects);
+   }
+}
+
 static void test_lent_luts(const struct vulkan_filter_chain_create_info *info)
 {
    static struct video_shader lent;
@@ -1000,21 +1131,15 @@ static void test_lent_luts(const struct vulkan_filter_chain_create_info *info)
          "submits and %u fence waits", submits, fence_waits);
    CHECK(chain->luts_unrecorded && !lut_copies,
          "a lent preset's LUT recorded before a frame draws it");
+   share_luts_with(info, chain, &lent, &read, false);
    {
       unsigned index = chain->current_sync_index;
       slang_chain_record_luts(chain, (VkCommandBuffer)(uintptr_t)0x7000);
-      CHECK(lut_copies == 1 && !chain->luts_unrecorded,
-            "recorded once, into the first frame that draws it");
-      CHECK(   chain->common.luts[0].buffer.buffer == VK_NULL_HANDLE
-            && chain->deferred_calls[index].size == 1,
-            "its staging buffer handed to that frame's slot");
-      slang_chain_notify_sync_index(chain, (index + 1) % INDICES);
-      CHECK(chain->deferred_calls[index].size == 1,
-            "kept while another slot comes round");
-      slang_chain_notify_sync_index(chain, index);
-      CHECK(!chain->deferred_calls[index].size,
-            "freed when its own slot comes round");
+      CHECK(lut_copies == 1 && !chain->luts_unrecorded
+            && !chain->deferred_calls[index].size,
+            "recorded again, after the chain that shared it");
    }
+   share_luts_with(info, chain, &lent, &read, true);
    luts->data = NULL;
    luts->size = 0;
    slang_chain_free(chain);
@@ -1036,7 +1161,7 @@ static void test_lent_create_failed(
    lent.passes = 1;
    /* stubs.c's name maps refuse each name, as a duplicate alias is */
    strlcpy(lent.pass[0].alias, "Same", sizeof(lent.pass[0].alias));
-   CHECK(!vulkan_filter_chain_create_deferred_lent(info, &lent,
+   CHECK(!vulkan_filter_chain_create_deferred_lent(info, &lent, NULL,
             GLSLANG_FILTER_CHAIN_LINEAR, &passes),
          "a lent preset whose alias map fails");
    CHECK(submission_waits == waits, "a failed lent create waited %u times "
@@ -1773,6 +1898,125 @@ static void test_build_pipelines(
    slock_free(build_lock);
 }
 
+/* A chain made beside one of the same preset: its pass with the same
+ * stages and format takes that one's pipeline, which goes with the last
+ * chain that holds it; one with another format gets its own, and with @k
+ * so does a final pass for another target */
+static void test_share_pipelines(
+      const struct vulkan_filter_chain_create_info *info, unsigned k)
+{
+   unsigned i, j;
+   struct vulkan_filter_chain_create_info beside = *info;
+   struct vulkan_filter_chain *c[2];
+   struct slang_blob *vs = slang_blob_adopt_words((uint32_t*)calloc(4, 4), 4);
+   struct slang_blob *fs = slang_blob_adopt_words((uint32_t*)calloc(4, 4), 4);
+   build_lock                = slock_new();
+   build_cond                = scond_new();
+   vkCreateShaderModule      = mock_build_module;
+   vkDestroyShaderModule     = mock_build_module_gone;
+   vkCreateGraphicsPipelines = mock_build_pipeline;
+   vkDestroyPipeline         = mock_destroy_pipeline;
+   c[0]          = slang_chain_new(info);
+   beside.beside = c[0];
+   c[1]          = slang_chain_new(&beside);
+   CHECK(c[0] && c[1] && vs && fs, "chains to share pipelines");
+   if (!c[0] || !c[1])
+      return;
+   for (j = 0; j < 2; j++)
+      for (i = 0; i < PASSES; i++)
+      {
+         struct slang_pass *pass = c[j]->passes[i];
+         slang_pass_set_blob(pass, VK_SHADER_STAGE_VERTEX_BIT, slang_blob_ref(vs));
+         slang_pass_set_blob(pass, VK_SHADER_STAGE_FRAGMENT_BIT, slang_blob_ref(fs));
+         pass->final_pass            = i == PASSES - 1;
+         pass->swapchain_render_pass = (VkRenderPass)(uintptr_t)(0x7100 + j * k);
+         if (pass->final_pass)
+            continue;
+         pass->framebuffer = (struct slang_framebuffer*)calloc(1,
+               sizeof(*pass->framebuffer));
+         pass->framebuffer->render_pass = (VkRenderPass)(uintptr_t)(0x7000 + i);
+         /* the second chain's second pass draws into a format of its own */
+         pass->framebuffer->format      = i && j
+            ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+      }
+   retro_atomic_int_init(&build_modules, 0);
+   build_fail          = 0;
+   pipelines_destroyed = 0;
+   for (j = 0; j < 2; j++)
+   {
+      int want     = j ? PASSES - 2 + k : PASSES;
+      /* one built alone waits for no second */
+      build_inside = want == 1;
+      retro_atomic_int_init(&build_calls, 0);
+      CHECK(slang_chain_build_pipelines(c[j]), "pipelines beside");
+      CHECK(retro_atomic_load_acquire_int(&build_calls) == want,
+            "chain %u built %d pipelines, not %d", j,
+            retro_atomic_load_acquire_int(&build_calls), want);
+   }
+   CHECK(c[1]->passes[0]->pipeline == c[0]->passes[0]->pipeline,
+         "the same pass does not share its pipeline");
+   CHECK((c[1]->passes[PASSES - 1]->pipeline
+            == c[0]->passes[PASSES - 1]->pipeline) == !k,
+         "a final pass for %s target", k ? "another" : "the same");
+   for (j = 0; j < 2; j++)
+      for (i = 0; i < PASSES - 1; i++)
+      {
+         free(c[j]->passes[i]->framebuffer);
+         c[j]->passes[i]->framebuffer = NULL;
+      }
+   slang_chain_free(c[0]);
+   CHECK(pipelines_destroyed == PASSES - 2 + k,
+         "%u pipelines went with the first chain", pipelines_destroyed);
+   slang_chain_free(c[1]);
+   CHECK(pipelines_destroyed == 2 * PASSES - 2 + k,
+         "%u pipelines went with both chains", pipelines_destroyed);
+   slang_blob_unref(vs);
+   slang_blob_unref(fs);
+   scond_free(build_cond);
+   slock_free(build_lock);
+}
+
+/* A chain given another target makes its final pass's pipeline again,
+ * against it, and keeps every other */
+static void test_retarget(const struct vulkan_filter_chain_create_info *info)
+{
+   unsigned i;
+   struct vulkan_filter_chain_swapchain_info target = info->swapchain;
+   struct vulkan_filter_chain *chain = slang_chain_new(info);
+   CHECK(chain != NULL, "a chain to retarget");
+   if (!chain)
+      return;
+   vkCreateShaderModule      = mock_create_module;
+   vkDestroyShaderModule     = mock_destroy_module;
+   vkCreateGraphicsPipelines = mock_create_pipelines;
+   vkDestroyPipeline         = mock_destroy_pipeline;
+   chain->alias_initialized  = true;
+   for (i = 0; i < PASSES; i++)
+      chain->passes[i]->pipeline = (VkPipeline)(uintptr_t)(0xa000 + i);
+   chain->passes[PASSES - 1]->final_pass = true;
+   pipelines_made = pipelines_destroyed = modules_made = 0;
+
+   CHECK(vulkan_filter_chain_update_swapchain_info(chain, &target)
+         && !pipelines_made && !pipelines_destroyed,
+         "the same target: %d pipelines made", pipelines_made);
+
+   target.format      = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   target.render_pass = (VkRenderPass)(uintptr_t)0xb000;
+   CHECK(vulkan_filter_chain_update_swapchain_info(chain, &target),
+         "another target");
+   CHECK(pipelines_made == 1 && pipelines_destroyed == 1
+         && made_against == target.render_pass && !modules_made,
+         "another target: %d pipelines made, %d destroyed", pipelines_made,
+         pipelines_destroyed);
+   for (i = 0; i < PASSES - 1; i++)
+      CHECK(chain->passes[i]->pipeline == (VkPipeline)(uintptr_t)(0xa000 + i),
+            "another target: pass %u was built again", i);
+   CHECK(chain->swapchain_info.render_pass == target.render_pass
+         && chain->swapchain_info.format == target.format,
+         "another target: not kept");
+   slang_chain_free(chain);
+}
+
 int main(void)
 {
    VkPhysicalDeviceMemoryProperties props;
@@ -1838,6 +2082,7 @@ int main(void)
    CHECK(submission_waits == k + 1, "used planar cleanup skipped submission retirement");
    info.frame_planar = false;
 
+   test_planes_pay(&info);
    test_discard_clears();
    test_share_targets();
    chain = slang_chain_new(&info);
@@ -1855,6 +2100,9 @@ int main(void)
    test_lent_create_failed(&info);
    test_again(&info);
    test_build_pipelines(&info);
+   test_share_pipelines(&info, 0);
+   test_share_pipelines(&info, 1);
+   test_retarget(&info);
    /* No pass here reads sensors: none counted, none borrowed */
    CHECK(!test_sensor_readers && !test_sensor_borrows,
          "sensors: %d readers left, %u borrows", test_sensor_readers,

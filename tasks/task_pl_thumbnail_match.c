@@ -21,6 +21,7 @@
 #include <encodings/crc32.h>
 #include <file/file_path.h>
 #include <formats/rjson.h>
+#include <memmap.h>
 #include <queues/task_queue.h>
 #include <retro_dirent.h>
 #include <retro_miscellaneous.h>
@@ -42,6 +43,7 @@
 
 /* Bytes read or written per work item */
 #define PL_THUMB_MATCH_CHUNK     65536
+#define PL_THUMB_MATCH_RELEASE   (4 * PL_THUMB_MATCH_CHUNK)
 #define PL_THUMB_MATCH_MAX_CACHE (64 * 1024 * 1024)
 #define PL_THUMB_MATCH_VERSION   "1"
 #define PL_THUMB_MATCH_NONE      ((size_t)-1)
@@ -64,7 +66,9 @@ enum pl_thumb_match_status
    PL_THUMB_MATCH_RESOLVE,
    PL_THUMB_MATCH_SORT,
    PL_THUMB_MATCH_SERIALIZE,
+   PL_THUMB_MATCH_CHECK_PREFIX,
    PL_THUMB_MATCH_SUM,
+   PL_THUMB_MATCH_FLUSH,
    PL_THUMB_MATCH_WRITE,
    PL_THUMB_MATCH_DONE
 };
@@ -85,7 +89,8 @@ enum pl_thumb_match_flags
    PL_THUMB_MATCH_FLAG_SUMMED        = (1 << 6),
    /* Writes a pushed-out playlist's notes beside its table */
    PL_THUMB_MATCH_FLAG_SAVE          = (1 << 7),
-   PL_THUMB_MATCH_FLAG_OTHER_REGIONS = (1 << 8)
+   PL_THUMB_MATCH_FLAG_OTHER_REGIONS = (1 << 8),
+   PL_THUMB_MATCH_FLAG_RESERVED      = (1 << 9)
 };
 
 #ifdef HAVE_LIBRETRODB
@@ -144,10 +149,11 @@ typedef struct pl_thumb_match
    RFILE *file;
    char *buf;
    const char *out;
-   /* Cache parsing finishes before playlist anchor collection begins. */
+   /* Cache parsing, playlist anchor collection and writing run in order. */
    union
    {
       const char *item[4];
+      int dir_offset[GFX_THUMBNAIL_RESULT_TYPES + 1];
 #ifdef HAVE_LIBRETRODB
       const pl_thumb_match_anchor_t *anchors[4];
 #endif
@@ -209,6 +215,8 @@ typedef struct pl_thumb_match
    size_t pos;
    size_t item_rec;
    uint32_t cache_crc;
+   /* Cumulative CRCs at 64 KiB, 128 KiB, ... through 64 MiB. */
+   uint32_t prefix_crc[11];
    uint32_t out_crc;
    unsigned cur_system;
    unsigned cur_type;
@@ -218,6 +226,8 @@ typedef struct pl_thumb_match
    enum pl_thumb_match_status status;
    uint16_t flags;
    uint8_t item_keys;
+   uint8_t prefix_count;
+   uint8_t prefix_index;
    bool version_ok;
    bool regions_ok;
    bool listed;        /* a record is serialized */
@@ -240,17 +250,22 @@ static void pl_thumb_match_folder_path(pl_thumb_match_t *m,
          sizeof(m->path) - m->folder_offset);
 }
 
+#define PL_THUMB_KEY_PATH   "path"
+#define PL_THUMB_KEY_LABEL  "label"
+#define PL_THUMB_KEY_CRC    "crc32"
+#define PL_THUMB_KEY_SYSTEM "system"
+
 static const char *const pl_thumb_match_keys[4] =
 {
-   "path",
-   "label",
-   "crc32",
-   "system"
+   PL_THUMB_KEY_PATH,
+   PL_THUMB_KEY_LABEL,
+   PL_THUMB_KEY_CRC,
+   PL_THUMB_KEY_SYSTEM
 };
 
 static bool pl_thumb_match_push(const playlist_config_t *config,
       const char *dir_thumbnails, const char *dir_database, uint16_t flags,
-      uint32_t cache_crc, pl_thumb_match_core_t *cores, size_t core_count,
+      const pl_thumb_match_t *load, pl_thumb_match_core_t *cores, size_t core_count,
       playlist_lend_t *lend, gfx_thumbnail_results_save_t *save);
 
 static void pl_thumb_match_cores_free(pl_thumb_match_core_t *cores,
@@ -272,7 +287,8 @@ static void pl_thumb_match_close(pl_thumb_match_t *m)
 {
    if (!m->file)
       return;
-   if (m->status == PL_THUMB_MATCH_WRITE)
+   /* A temporary output can stay open between serialized batches. */
+   if (m->writer)
       filestream_commit_atomic(m->file, m->cache_path, false);
    else
       filestream_close(m->file);
@@ -339,6 +355,8 @@ static void pl_thumb_match_drop_playlist(pl_thumb_match_t *m)
    if (m->parse)
       playlist_parse_abort(m->parse);
    m->parse = NULL;
+   gfx_thumbnail_match_query_free(m->query);
+   m->query = NULL;
    playlist_lend_free(m->lend);
    m->lend  = NULL;
    free(m->entries);
@@ -373,6 +391,44 @@ static void pl_thumb_match_fail(pl_thumb_match_t *m)
    m->status  = PL_THUMB_MATCH_DONE;
 }
 
+static void pl_thumb_match_drop_cache(pl_thumb_match_t *m)
+{
+   if (m->flags & PL_THUMB_MATCH_FLAG_RESERVED)
+   {
+      memrelease(m->buf, m->buf_len);
+      m->flags &= ~PL_THUMB_MATCH_FLAG_RESERVED;
+   }
+   else
+      free(m->buf);
+   m->buf = NULL;
+}
+
+/* Large loads can give back the pages behind the parser while the
+ * table grows. A resolve only needs one chunk for its checksum. */
+static char *pl_thumb_match_cache_buffer(pl_thumb_match_t *m, size_t size)
+{
+   if (m->flags & PL_THUMB_MATCH_FLAG_RESOLVE)
+      size = size > PL_THUMB_MATCH_CHUNK ? PL_THUMB_MATCH_CHUNK : size;
+   else if (size >= 4 * PL_THUMB_MATCH_RELEASE)
+   {
+      size_t page = mempagesize();
+      if (page && !(PL_THUMB_MATCH_RELEASE % page))
+      {
+         char *buf = (char*)memreserve(size);
+         if (buf)
+         {
+            if (memcommit(buf, size))
+            {
+               m->flags |= PL_THUMB_MATCH_FLAG_RESERVED;
+               return buf;
+            }
+            memrelease(buf, size);
+         }
+      }
+   }
+   return (char*)malloc(size);
+}
+
 /* A load ends here; a resolve goes on to the playlist. */
 static void pl_thumb_match_cache_done(pl_thumb_match_t *m)
 {
@@ -381,8 +437,7 @@ static void pl_thumb_match_cache_done(pl_thumb_match_t *m)
       filestream_close(m->file);
       m->file = NULL;
    }
-   free(m->buf);
-   m->buf    = NULL;
+   pl_thumb_match_drop_cache(m);
    m->status = (m->flags & PL_THUMB_MATCH_FLAG_RESOLVE)
       ? PL_THUMB_MATCH_PLAYLIST : PL_THUMB_MATCH_DONE;
 }
@@ -398,12 +453,9 @@ static void pl_thumb_match_cache_open(pl_thumb_match_t *m)
    }
    m->flags |= PL_THUMB_MATCH_FLAG_CACHE_FOUND;
    size      = filestream_get_size(m->file);
-   /* A resolve only sums it, through one chunk */
    if (     size <= 0
          || size > PL_THUMB_MATCH_MAX_CACHE
-         || !(m->buf = (char*)malloc((m->flags & PL_THUMB_MATCH_FLAG_RESOLVE)
-               && size > PL_THUMB_MATCH_CHUNK
-               ? PL_THUMB_MATCH_CHUNK : (size_t)size)))
+         || !(m->buf = pl_thumb_match_cache_buffer(m, (size_t)size)))
    {
       pl_thumb_match_cache_done(m);
       return;
@@ -428,6 +480,10 @@ static void pl_thumb_match_cache_read(pl_thumb_match_t *m)
       m->cache_crc = encoding_crc32(m->cache_crc, (const uint8_t*)dst,
             (size_t)got);
       m->buf_pos  += (size_t)got;
+      /* A short read can skip a boundary. The full CRC still applies. */
+      if (m->prefix_count < sizeof(m->prefix_crc) / sizeof(m->prefix_crc[0])
+            && m->buf_pos == ((size_t)PL_THUMB_MATCH_CHUNK << m->prefix_count))
+         m->prefix_crc[m->prefix_count++] = m->cache_crc;
       if (m->buf_pos < m->buf_len)
          return;
    }
@@ -442,6 +498,7 @@ static void pl_thumb_match_cache_read(pl_thumb_match_t *m)
       pl_thumb_match_cache_done(m);
       return;
    }
+   m->buf_pos = 0; /* First page still committed during parsing. */
    m->depth  = 0;
    m->member = -1;
    m->status = PL_THUMB_MATCH_CACHE_PARSE;
@@ -496,9 +553,23 @@ static int pl_thumb_match_cache_token(pl_thumb_match_t *m)
          m->member = 5 + GFX_THUMBNAIL_RESULT_TYPES;
       else if (m->depth == 3)
       {
+         /* The parser advances in place. Earlier values have already
+          * been copied to the table. Never retire the current key. */
+         if ((m->flags & PL_THUMB_MATCH_FLAG_RESERVED) && !m->item_keys)
+         {
+            const char *key = rjson_get_lent_string(m->json, NULL);
+            if (key && (size_t)(key - m->buf) >= m->buf_pos + PL_THUMB_MATCH_RELEASE)
+            {
+               memdecommit(m->buf + m->buf_pos, PL_THUMB_MATCH_RELEASE, false);
+               m->buf_pos += PL_THUMB_MATCH_RELEASE;
+            }
+         }
          for (i = 0; i < 4; i++)
             if (string_is_equal(str, pl_thumb_match_keys[i]))
+            {
                m->member = 1 + (int)i;
+               return 0;
+            }
          if ((i = gfx_thumbnail_result_type_of(str))
                < GFX_THUMBNAIL_RESULT_TYPES)
             m->member = 5 + (int)i;
@@ -541,8 +612,7 @@ static void pl_thumb_match_cache_parse(pl_thumb_match_t *m)
    m->json = NULL;
    /* The results table owns the strings. Drop the cache before sort
     * scratch is allocated. */
-   free(m->buf);
-   m->buf = NULL;
+   pl_thumb_match_drop_cache(m);
    if (r < 0)
    {
       gfx_thumbnail_results_free(m->results);
@@ -1390,17 +1460,41 @@ static const char *pl_thumb_match_cut(const char *s, char *buf, size_t len)
    return buf;
 }
 
-/* Match fill_pathname's truncation before extension removal. Borrow
- * unmodified names and copy only the stem for ordinary files. */
-static const char *pl_thumb_match_stem(const char *path, char *buf, size_t len)
+/* Keep the path length before the menu truncates the basename and
+ * removes its extension. Only archive members can still contain paths. */
+static const char *pl_thumb_match_stem_prefix(const char *path, char *buf,
+      size_t size, size_t *len, size_t *path_len)
 {
-   const char *base = pl_thumb_match_cut(path_basename(path), buf, len);
-   const char *dot  = strrchr(path_basename(base), '.');
-   if (!dot)
+   const char *base = path_basename(path);
+   const char *dot;
+   bool member = base != path && base[-1] == '#';
+   *len = strlen(base);
+   *path_len = (size_t)(base - path) + *len;
+   if (*len >= size)
+   {
+      *len = size - 1;
+      if (!member && !memchr(base, '.', *len))
+         return base;
+      memcpy(buf, base, *len);
+      buf[*len] = '\0';
+      base = buf;
+   }
+   dot = strrchr(member ? path_basename(base) : base, '.');
+   if (dot)
+      *len = dot - base;
+   return base;
+}
+
+/* Manual artwork selection needs a terminated stem for its notes. */
+static const char *pl_thumb_match_stem(const char *path, char *buf, size_t size)
+{
+   size_t len, path_len;
+   const char *base = pl_thumb_match_stem_prefix(path, buf, size, &len, &path_len);
+   if (!base[len])
       return base;
    if (base != buf)
-      memcpy(buf, base, dot - base);
-   buf[dot - base] = '\0';
+      memcpy(buf, base, len);
+   buf[len] = '\0';
    return buf;
 }
 
@@ -1408,6 +1502,7 @@ static const char *pl_thumb_match_stem(const char *path, char *buf, size_t len)
  * queries are parsed once. */
 static void pl_thumb_match_resolve(pl_thumb_match_t *m)
 {
+   size_t lengths[3], stem_len, label_len, path_len;
    const char *queries[3];
    const char *label;
    const char *stem;
@@ -1415,7 +1510,7 @@ static void pl_thumb_match_resolve(pl_thumb_match_t *m)
    unsigned stem_idx;
    unsigned query_count;
    unsigned type;
-   unsigned types;
+   const char *matches[GFX_THUMBNAIL_MATCH_TYPES];
    pl_thumb_match_entry_t *e;
 
    if (m->pos >= m->entry_count)
@@ -1427,56 +1522,66 @@ static void pl_thumb_match_resolve(pl_thumb_match_t *m)
    if (e->system != m->cur_system)
       return;
    /* The file name without its extension, as the menu's label */
-   stem = pl_thumb_match_stem(e->row->path, m->stem, sizeof(m->stem));
-   label      = !string_is_empty(e->row->label)
-      ? pl_thumb_match_cut(e->row->label, m->name, sizeof(m->name)) : stem;
-   /* Share equal queries while preserving the first occurrence and
-    * both exact artwork checks. */
-   if (label != stem && string_is_equal(label, stem))
+   stem = pl_thumb_match_stem_prefix(e->row->path, m->stem,
+         sizeof(m->stem), &stem_len, &path_len);
+   label = e->row->label;
+   if (string_is_empty(label))
+   {
       label = stem;
+      label_len = stem_len;
+   }
+   else if ((label_len = strlen(label)) >= sizeof(m->name))
+      label_len = sizeof(m->name) - 1;
 #ifdef HAVE_LIBRETRODB
    queries[0] = pl_thumb_match_t1(m, e);
-   if (queries[0] && !string_is_equal(queries[0], label))
-      label_idx = 1;
+   if (queries[0])
+   {
+      lengths[0] = strlen(queries[0]);
+      if (lengths[0] != label_len || memcmp(queries[0], label, label_len))
+         label_idx = 1;
+   }
 #endif
    queries[label_idx] = label;
+   lengths[label_idx] = label_len;
    query_count = label_idx + 1;
-   if (label == stem)
+   if (label_len == stem_len && (label == stem || !memcmp(label, stem, stem_len)))
       stem_idx = label_idx;
-   else if (label_idx && string_is_equal(queries[0], stem))
+   else if (label_idx && lengths[0] == stem_len && !memcmp(queries[0], stem, stem_len))
       stem_idx = 0;
    else
    {
       stem_idx = query_count;
+      lengths[query_count] = stem_len;
       queries[query_count++] = stem;
    }
    if (     (!m->query && !(m->query = gfx_thumbnail_match_query_new()))
-         || !gfx_thumbnail_match_query_set_unique(m->query, queries, query_count,
+         || !gfx_thumbnail_match_query_set_prefixes(m->query, queries, lengths, query_count,
                (m->flags & PL_THUMB_MATCH_FLAG_OTHER_REGIONS) != 0))
    {
       pl_thumb_match_fail(m);
       return;
    }
-   types = gfx_thumbnail_match_index_types(m->index);
+   gfx_thumbnail_match_query_find_types(m->index, m->query, matches);
    for (type = 0; type < GFX_THUMBNAIL_RESULT_TYPES; type++)
    {
-      const char *found = NULL;
-      if (     !(types & (1u << type))
-            || gfx_thumbnail_match_query_find(m->index, m->query,
-                  1u << type, &found) != GFX_THUMBNAIL_MATCH_FOUND
-            || !found
+      const char *found = matches[type];
+      if (     !found
             || gfx_thumbnail_match_query_is_exact(m->query, label_idx, found)
             || (stem_idx != label_idx &&
                 gfx_thumbnail_match_query_is_exact(m->query, stem_idx, found)))
          continue;
-      if (     e->rec == PL_THUMB_MATCH_NONE
-            && (e->rec = gfx_thumbnail_results_add(m->results,
-                  pl_thumb_match_cut(e->row->path, m->path, sizeof(m->path)),
-                  label, e->row->crc32 ? e->row->crc32 : "", m->systems[e->system]))
-               == PL_THUMB_MATCH_NONE)
+      if (e->rec == PL_THUMB_MATCH_NONE)
       {
-         pl_thumb_match_fail(m);
-         return;
+         if (path_len >= sizeof(m->path))
+            path_len = sizeof(m->path) - 1;
+         e->rec = gfx_thumbnail_results_add_prefixes(m->results,
+               e->row->path, path_len, label, label_len,
+               e->row->crc32, m->systems[e->system]);
+         if (e->rec == PL_THUMB_MATCH_NONE)
+         {
+            pl_thumb_match_fail(m);
+            return;
+         }
       }
       if (!gfx_thumbnail_results_set(m->results, e->rec, type, found))
       {
@@ -1494,19 +1599,9 @@ static void pl_thumb_match_sort(pl_thumb_match_t *m)
    m->status = PL_THUMB_MATCH_SERIALIZE;
 }
 
-static void pl_thumb_match_raw(rjsonwriter_t *w, const char *s)
-{
-   rjsonwriter_raw(w, s, (int)strlen(s));
-}
-
-static void pl_thumb_match_member(rjsonwriter_t *w, const char *name,
-      const char *value)
-{
-   pl_thumb_match_raw(w, ", ");
-   rjsonwriter_add_string(w, name);
-   pl_thumb_match_raw(w, ": ");
-   rjsonwriter_add_string(w, value);
-}
+/* Only fixed JSON syntax and literal keys go through this macro.
+ * Values still need the writer's string escaping. */
+#define PL_THUMB_RAW(w, s) rjsonwriter_raw(w, "" s, (int)STRLEN_CONST(s))
 
 /* Leaves out a note's names its own table covers, as lookup does.
  * Returns how many are left. */
@@ -1545,7 +1640,8 @@ static bool pl_thumb_match_any_uncovered(const pl_thumb_match_t *m)
    return false;
 }
 
-/* One record per call, into memory, so unchanged bytes are not written.
+/* One record per call. Keep the output only while it can still match
+ * the existing cache. A mismatching prefix allows streaming the rest.
  * A save's notes come first: the load's sort keeps them first for their
  * entry, so its find meets them before the table's names. */
 static void pl_thumb_match_serialize(pl_thumb_match_t *m)
@@ -1555,6 +1651,8 @@ static void pl_thumb_match_serialize(pl_thumb_match_t *m)
    const char *key[4];
    const char *names[GFX_THUMBNAIL_RESULT_TYPES];
    size_t notes = gfx_thumbnail_results_count(m->notes);
+   bool compare = (m->flags & (PL_THUMB_MATCH_FLAG_CACHE_FOUND
+         | PL_THUMB_MATCH_FLAG_CHANGED)) == PL_THUMB_MATCH_FLAG_CACHE_FOUND;
 
    if (!m->writer)
    {
@@ -1565,11 +1663,31 @@ static void pl_thumb_match_serialize(pl_thumb_match_t *m)
          m->status = PL_THUMB_MATCH_DONE;
          return;
       }
-      pl_thumb_match_raw(m->writer, "{\n  \"version\": ");
-      rjsonwriter_add_string(m->writer, PL_THUMB_MATCH_VERSION);
-      pl_thumb_match_raw(m->writer, ",\n  \"regions\": ");
+      /* Encode the four artwork keys once in the idle name buffer.
+       * Keep dynamic filenames on the normal string escaping path. */
+      m->pending.dir_offset[0] = 0;
+      for (i = 0; i < GFX_THUMBNAIL_RESULT_TYPES; i++)
+      {
+         PL_THUMB_RAW(m->writer, ", ");
+         rjsonwriter_add_string(m->writer, gfx_thumbnail_result_type_dir(i));
+         PL_THUMB_RAW(m->writer, ": ");
+         m->pending.dir_offset[i + 1] = rjsonwriter_count_memory_buffer(m->writer);
+      }
+      {
+         const char *keys = rjsonwriter_get_memory_buffer(m->writer, &_len);
+         if (!keys || (size_t)_len > sizeof(m->name))
+         {
+            m->status = PL_THUMB_MATCH_DONE;
+            return;
+         }
+         memcpy(m->name, keys, _len);
+         rjsonwriter_erase_memory_buffer(m->writer, 0);
+      }
+      m->buf_pos = 0;
+      PL_THUMB_RAW(m->writer, "{\n  \"version\": \"" PL_THUMB_MATCH_VERSION
+            "\",\n  \"regions\": ");
       rjsonwriter_add_string(m->writer, pl_thumb_match_regions(m));
-      pl_thumb_match_raw(m->writer, ",\n  \"items\": [");
+      PL_THUMB_RAW(m->writer, ",\n  \"items\": [");
       return;
    }
    if (m->pos < notes + gfx_thumbnail_results_count(m->results))
@@ -1585,60 +1703,104 @@ static void pl_thumb_match_serialize(pl_thumb_match_t *m)
             return;
          }
       }
-      pl_thumb_match_raw(m->writer, m->listed ? ",\n    {" : "\n    {");
+      if (m->listed)
+         PL_THUMB_RAW(m->writer, ",\n    {\"" PL_THUMB_KEY_PATH "\": ");
+      else
+         PL_THUMB_RAW(m->writer, "\n    {\"" PL_THUMB_KEY_PATH "\": ");
       m->listed = true;
-      rjsonwriter_add_string(m->writer, pl_thumb_match_keys[0]);
-      pl_thumb_match_raw(m->writer, ": ");
       rjsonwriter_add_string(m->writer, key[0]);
-      for (i = 1; i < 4; i++)
-         pl_thumb_match_member(m->writer, pl_thumb_match_keys[i], key[i]);
+      PL_THUMB_RAW(m->writer, ", \"" PL_THUMB_KEY_LABEL "\": ");
+      rjsonwriter_add_string(m->writer, key[1]);
+      PL_THUMB_RAW(m->writer, ", \"" PL_THUMB_KEY_CRC "\": ");
+      rjsonwriter_add_string(m->writer, key[2]);
+      PL_THUMB_RAW(m->writer, ", \"" PL_THUMB_KEY_SYSTEM "\": ");
+      rjsonwriter_add_string(m->writer, key[3]);
       for (i = 0; i < GFX_THUMBNAIL_RESULT_TYPES; i++)
          if (names[i])
-            pl_thumb_match_member(m->writer,
-                  gfx_thumbnail_result_type_dir(i), names[i]);
-      pl_thumb_match_raw(m->writer, "}");
+         {
+            int start = m->pending.dir_offset[i];
+            rjsonwriter_raw(m->writer, m->name + start,
+                  m->pending.dir_offset[i + 1] - start);
+            rjsonwriter_add_string(m->writer, names[i]);
+         }
+      PL_THUMB_RAW(m->writer, "}");
       m->pos++;
-      return;
+      if (compare)
+      {
+         if (m->prefix_index >= m->prefix_count
+               || rjsonwriter_count_memory_buffer(m->writer)
+                  < (PL_THUMB_MATCH_CHUNK << m->prefix_index))
+            return;
+         m->status = PL_THUMB_MATCH_CHECK_PREFIX;
+      }
+      else
+      {
+         if (rjsonwriter_count_memory_buffer(m->writer) < PL_THUMB_MATCH_CHUNK)
+            return;
+         m->status = PL_THUMB_MATCH_FLUSH;
+      }
    }
-   pl_thumb_match_raw(m->writer, "\n  ]\n}\n");
+   else
+   {
+      PL_THUMB_RAW(m->writer, "\n  ]\n}\n");
+      m->status = compare ? PL_THUMB_MATCH_SUM : PL_THUMB_MATCH_WRITE;
+   }
    if (!(m->out = rjsonwriter_get_memory_buffer(m->writer, &_len)))
    {
+      pl_thumb_match_close(m);
       m->status = PL_THUMB_MATCH_DONE;
       return;
    }
+   if (!compare && !m->file)
+   {
+      if (!m->listed)
+      {
+         m->status = PL_THUMB_MATCH_DONE;
+         return;
+      }
+      m->flags |= PL_THUMB_MATCH_FLAG_CHANGED;
+   }
    m->buf_len = (size_t)_len;
-   m->buf_pos = 0;
-   m->status  = PL_THUMB_MATCH_SUM;
+   if (!compare)
+      m->buf_pos = 0;
 }
+
+#undef PL_THUMB_RAW
 
 /* The new bytes' crc, a chunk per call */
 static void pl_thumb_match_sum(pl_thumb_match_t *m)
 {
-   bool same;
-   size_t want = m->buf_len - m->buf_pos;
+   bool prefix = m->status == PL_THUMB_MATCH_CHECK_PREFIX;
+   size_t end = prefix ? (size_t)PL_THUMB_MATCH_CHUNK << m->prefix_index
+         : m->buf_len;
+   size_t want = end - m->buf_pos;
 
    if (want > PL_THUMB_MATCH_CHUNK)
       want = PL_THUMB_MATCH_CHUNK;
    m->out_crc = encoding_crc32(m->out_crc,
          (const uint8_t*)m->out + m->buf_pos, want);
-   if ((m->buf_pos += want) < m->buf_len)
+   if ((m->buf_pos += want) < end)
       return;
-   if (m->flags & PL_THUMB_MATCH_FLAG_SAVE)
-      same = false;
-   else if (m->flags & PL_THUMB_MATCH_FLAG_CACHE_FOUND)
-      same = (m->out_crc == m->cache_crc);
-   else
-      same = !gfx_thumbnail_results_count(m->results);
-   if (!same)
-      m->flags |= PL_THUMB_MATCH_FLAG_CHANGED;
-   /* Not for a playlist deleted meanwhile */
-   if (same || !path_is_valid(m->playlist_config.path))
+   if (prefix)
+   {
+      if (m->out_crc == m->prefix_crc[m->prefix_index++])
+      {
+         /* The next append can move the buffer. Keep only the offset. */
+         m->out = NULL;
+         m->status = PL_THUMB_MATCH_SERIALIZE;
+         return;
+      }
+      m->status = PL_THUMB_MATCH_FLUSH;
+   }
+   else if (m->out_crc == m->cache_crc)
    {
       m->status = PL_THUMB_MATCH_DONE;
       return;
    }
+   else
+      m->status = PL_THUMB_MATCH_WRITE;
+   m->flags |= PL_THUMB_MATCH_FLAG_CHANGED;
    m->buf_pos = 0;
-   m->status  = PL_THUMB_MATCH_WRITE;
 }
 
 /* Temporary file, a chunk per call, renamed into place. */
@@ -1649,7 +1811,8 @@ static void pl_thumb_match_write(pl_thumb_match_t *m)
    if (!m->file)
    {
       /* A read-only folder keeps the table in memory only */
-      if (!(m->file = filestream_open_atomic(m->cache_path)))
+      if (!path_is_valid(m->playlist_config.path)
+            || !(m->file = filestream_open_atomic(m->cache_path)))
          m->status = PL_THUMB_MATCH_DONE;
       return;
    }
@@ -1666,6 +1829,15 @@ static void pl_thumb_match_write(pl_thumb_match_t *m)
       filestream_commit_atomic(m->file, m->cache_path, false);
       m->file   = NULL;
       m->status = PL_THUMB_MATCH_DONE;
+      return;
+   }
+   if (m->status == PL_THUMB_MATCH_FLUSH)
+   {
+      /* All writes borrowed the writer's buffer. Reuse it only after
+       * the last byte of this batch has reached the temporary file. */
+      m->out = NULL;
+      rjsonwriter_erase_memory_buffer(m->writer, 0);
+      m->status = PL_THUMB_MATCH_SERIALIZE;
       return;
    }
    /* Nor for one deleted while this was written */
@@ -1731,14 +1903,26 @@ static void pl_thumb_match_step(pl_thumb_match_t *m, nbio_budget_t *b)
       case PL_THUMB_MATCH_SERIALIZE:
          pl_thumb_match_serialize(m);
          break;
+      case PL_THUMB_MATCH_CHECK_PREFIX:
       case PL_THUMB_MATCH_SUM:
          pl_thumb_match_sum(m);
          break;
+      case PL_THUMB_MATCH_FLUSH:
       case PL_THUMB_MATCH_WRITE:
          pl_thumb_match_write(m);
          break;
       default:
          break;
+   }
+}
+
+static void pl_thumb_match_drop_writer(pl_thumb_match_t *m)
+{
+   if (m->writer)
+   {
+      rjsonwriter_free(m->writer);
+      m->writer = NULL;
+      m->out    = NULL;
    }
 }
 
@@ -1751,16 +1935,14 @@ static void pl_thumb_match_deinit(pl_thumb_match_t *m)
    pl_thumb_match_drop_folder(m);
    if (m->json)
       rjson_free(m->json);
-   if (m->writer)
-      rjsonwriter_free(m->writer);
+   pl_thumb_match_drop_writer(m);
    pl_thumb_match_drop_playlist(m);
-   gfx_thumbnail_match_query_free(m->query);
    for (i = 0; i < m->system_count; i++)
       free(m->systems[i]);
    if (m->systems != &m->first_system)
       free(m->systems);
    pl_thumb_match_cores_free(m->cores, m->core_count);
-   free(m->buf);
+   pl_thumb_match_drop_cache(m);
    gfx_thumbnail_results_free(m->results);
    gfx_thumbnail_results_free(m->notes);
 }
@@ -1773,7 +1955,10 @@ static void task_pl_thumbnail_match_handler(retro_task_t *task)
    if (!m || (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
    {
       if (m)
+      {
          pl_thumb_match_fail(m);
+         pl_thumb_match_drop_writer(m);
+      }
       task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
       return;
    }
@@ -1783,7 +1968,11 @@ static void task_pl_thumbnail_match_handler(retro_task_t *task)
       pl_thumb_match_step(m, &b);
    task_nbio_slice_close(&b);
    if (m->status == PL_THUMB_MATCH_DONE)
+   {
+      /* The install callback needs the table, not the serialized cache. */
+      pl_thumb_match_drop_writer(m);
       task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+   }
 }
 
 static void pl_thumb_match_refresh(const char *playlist_path)
@@ -1850,7 +2039,7 @@ static void pl_thumb_match_drain(bool allow_non_png, retro_task_t *self)
             | (allow_non_png ? PL_THUMB_MATCH_FLAG_ALLOW_NON_PNG : 0)
             | (gfx_thumbnail_results_other_regions()
                ? PL_THUMB_MATCH_FLAG_OTHER_REGIONS : 0)),
-            0, NULL, 0, NULL, &save);
+            NULL, NULL, 0, NULL, &save);
 }
 
 /* Matched under a region rule the store has dropped since. A push for
@@ -1869,7 +2058,7 @@ static void pl_thumb_match_rematch(pl_thumb_match_t *m)
                     ? PL_THUMB_MATCH_FLAG_THEN_RESOLVE : 0)
                  | (gfx_thumbnail_results_other_regions()
                     ? PL_THUMB_MATCH_FLAG_OTHER_REGIONS : 0)),
-         0, m->cores, m->core_count, m->lend, NULL);
+         NULL, m->cores, m->core_count, m->lend, NULL);
    m->cores      = NULL;
    m->core_count = 0;
    m->lend       = NULL;
@@ -1916,7 +2105,7 @@ static void pl_thumb_match_install(pl_thumb_match_t *m)
                                   | PL_THUMB_MATCH_FLAG_CACHE_FOUND))
                     | PL_THUMB_MATCH_FLAG_RESOLVE
                     | PL_THUMB_MATCH_FLAG_SUMMED),
-            m->cache_crc, m->cores, m->core_count, m->lend, NULL);
+            m, m->cores, m->core_count, m->lend, NULL);
       m->cores      = NULL;
       m->core_count = 0;
       m->lend       = NULL;
@@ -1952,7 +2141,7 @@ static void task_pl_thumbnail_match_cleanup(retro_task_t *task)
  * save needs no @config: it never reads the playlist. */
 static bool pl_thumb_match_push(const playlist_config_t *config,
       const char *dir_thumbnails, const char *dir_database, uint16_t flags,
-      uint32_t cache_crc, pl_thumb_match_core_t *cores, size_t core_count,
+      const pl_thumb_match_t *load, pl_thumb_match_core_t *cores, size_t core_count,
       playlist_lend_t *lend, gfx_thumbnail_results_save_t *save)
 {
    size_t _len;
@@ -2000,7 +2189,12 @@ static bool pl_thumb_match_push(const playlist_config_t *config,
       m->status   = (flags & PL_THUMB_MATCH_FLAG_SUMMED)
          ? PL_THUMB_MATCH_PLAYLIST : PL_THUMB_MATCH_CACHE_OPEN;
    m->flags       = flags;
-   m->cache_crc   = cache_crc;
+   if (load)
+   {
+      m->cache_crc    = load->cache_crc;
+      m->prefix_count = load->prefix_count;
+      memcpy(m->prefix_crc, load->prefix_crc, sizeof(m->prefix_crc));
+   }
    m->cores       = cores;
    m->core_count  = core_count;
    m->lend        = lend;
@@ -2171,7 +2365,7 @@ bool task_push_pl_thumbnail_match(const playlist_config_t *playlist_config,
          lend = playlist_lend(playlist);
    }
    return pl_thumb_match_push(playlist_config, dir_thumbnails,
-         dir_database, flags, 0, cores, core_count, lend, NULL);
+         dir_database, flags, NULL, cores, core_count, lend, NULL);
 }
 
 bool task_pl_thumbnail_match_note_downloads(const char *playlist_path,

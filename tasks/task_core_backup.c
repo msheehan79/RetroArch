@@ -141,10 +141,6 @@ typedef struct core_backup_handle
     * streams: the platform's own primitive, so on Linux and APFS no
     * byte passes through the transfer buffer.  NULL otherwise. */
    struct retro_vfs_copy_handle *copy;
-   /* Transfer buffer, allocated once.  CORE_BACKUP_CHUNK_SIZE is far
-    * too large to sit on the stack of a task handler, which may be
-    * running on the task thread. */
-   uint8_t *buffer;
    /* Resumable CRC accumulator, so hashing a core is spread across
     * ticks instead of consuming a whole stream in one call. */
    uint32_t crc_accumulator;
@@ -165,6 +161,7 @@ typedef struct core_backup_handle
    enum core_backup_status status;
    bool crc_match;
    bool success;
+   bool partial;      /* the backup file is begun, and not whole yet */
 #ifdef HAVE_CORE_SIGNATURES
    /* A checked restore: the store as the push saw it (NULL: today's
     * restore), the folder it stages in, and for Install and Trust the
@@ -216,12 +213,6 @@ static void core_backup_handle_release_io(core_backup_handle_t *backup_handle)
    {
       core_backup_list_free(backup_handle->backup_list);
       backup_handle->backup_list = NULL;
-   }
-
-   if (backup_handle->buffer)
-   {
-      free(backup_handle->buffer);
-      backup_handle->buffer = NULL;
    }
 }
 
@@ -771,6 +762,7 @@ static void task_core_backup_handler(retro_task_t *task)
             }
 
             /* Open backup file */
+            backup_handle->partial     = true;
 #if defined(HAVE_COMPRESSION)
             backup_handle->backup_file = intfstream_open_rzip_file(
                   backup_handle->backup_path, RETRO_VFS_FILE_ACCESS_WRITE);
@@ -822,6 +814,7 @@ static void task_core_backup_handler(retro_task_t *task)
             nbio_budget_t budget;
             bool failed_read     = false;
             bool failed_write    = false;
+            bool written;
 
             if (backup_handle->copy)
             {
@@ -837,6 +830,7 @@ static void task_core_backup_handler(retro_task_t *task)
                else if (status == RETRO_VFS_COPY_DONE)
                {
                   backup_handle->success = true;
+                  backup_handle->partial = false;
 #ifdef HAVE_CORE_SIGNATURES
                   core_install_copy_sig(backup_handle->core_path,
                         backup_handle->backup_path);
@@ -851,25 +845,13 @@ static void task_core_backup_handler(retro_task_t *task)
                break;
             }
 
-            if (!backup_handle->buffer)
-            {
-               if (!(backup_handle->buffer = (uint8_t*)malloc(
-                           CORE_BACKUP_CHUNK_SIZE)))
-               {
-                  RARCH_ERR("[Core Backup] Failed to allocate transfer buffer.\n");
-                  task_free_error(task);
-                  task_set_error(task, strdup("Failed to allocate transfer buffer."));
-                  backup_handle->status = CORE_BACKUP_END;
-                  break;
-               }
-            }
-
             /* Transfer quanta while the shared I/O window allows */
             task_nbio_slice_open(&budget);
             while (task_nbio_slice_within_budget(&budget, 0, 0))
             {
-               data_read = intfstream_read(backup_handle->core_file,
-                     backup_handle->buffer, CORE_BACKUP_CHUNK_SIZE);
+               const uint8_t *span;
+               data_read = intfstream_read_chunk(backup_handle->core_file,
+                     CORE_BACKUP_CHUNK_SIZE, &span);
 
                if (data_read < 0)
                {
@@ -883,7 +865,7 @@ static void task_core_backup_handler(retro_task_t *task)
                   break;
 
                data_written = intfstream_write(backup_handle->backup_file,
-                     backup_handle->buffer, data_read);
+                     span, data_read);
 
                if (data_written != data_read)
                {
@@ -921,13 +903,26 @@ static void task_core_backup_handler(retro_task_t *task)
                free(backup_handle->core_file);
                backup_handle->core_file   = NULL;
 
-               /* Close backup file */
-               intfstream_flush(backup_handle->backup_file);
-               intfstream_close(backup_handle->backup_file);
+               /* Close backup file: the last of it may only be
+                * written now */
+               written = intfstream_flush(backup_handle->backup_file) == 0;
+               if (intfstream_close(backup_handle->backup_file) != 0)
+                  written = false;
                free(backup_handle->backup_file);
                backup_handle->backup_file = NULL;
 
+               if (!written)
+               {
+                  RARCH_ERR("[Core Backup] Failed to write to core backup file: \"%s\".\n",
+                        backup_handle->backup_path);
+                  task_free_error(task);
+                  task_set_error(task, strdup("Failed to write to core backup file."));
+                  backup_handle->status = CORE_BACKUP_END;
+                  break;
+               }
+
                backup_handle->success = true;
+               backup_handle->partial = false;
 #ifdef HAVE_CORE_SIGNATURES
                core_install_copy_sig(backup_handle->core_path,
                      backup_handle->backup_path);
@@ -1125,7 +1120,12 @@ task_finished:
     * thread, where menu flags are written.  The handle itself is
     * released by task_core_backup_cleanup(). */
    if (backup_handle)
+   {
       core_backup_handle_release_io(backup_handle);
+      /* Left there it would be listed, and restored, as a backup */
+      if (backup_handle->partial)
+         filestream_delete(backup_handle->backup_path);
+   }
    if (task)
       task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 }
@@ -1758,8 +1758,7 @@ static void task_core_restore_handler(retro_task_t *task)
                         RETRO_VFS_FILE_ACCESS_WRITE,
                         RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 #ifdef HAVE_CORE_SIGNATURES
-                  /* Its bytes pass through the transfer buffer: hashed
-                   * there, not read back for the check */
+                  /* Hash each span after the write, before the next read. */
                   if (backup_handle->core_file && backup_handle->trust)
                      core_install_check_stream_init(&backup_handle->check);
 #endif
@@ -1796,11 +1795,13 @@ static void task_core_restore_handler(retro_task_t *task)
          break;
       case CORE_RESTORE_ITERATE:
          {
+            size_t carry         = 0;
             int64_t data_read    = 0;
             int64_t data_written = 0;
             nbio_budget_t budget;
             bool failed_read     = false;
             bool failed_write    = false;
+            bool written;
 
             if (backup_handle->copy)
             {
@@ -1837,25 +1838,16 @@ static void task_core_restore_handler(retro_task_t *task)
                break;
             }
 
-            if (!backup_handle->buffer)
-            {
-               if (!(backup_handle->buffer = (uint8_t*)malloc(
-                           CORE_BACKUP_CHUNK_SIZE)))
-               {
-                  RARCH_ERR("[Core Restore] Failed to allocate transfer buffer.\n");
-                  task_free_error(task);
-                  task_set_error(task, strdup("Failed to allocate transfer buffer."));
-                  backup_handle->status = CORE_RESTORE_END;
-                  break;
-               }
-            }
-
-            /* Same windowed quanta as the backup handler */
+            /* A decoded span ends at the rzip chunk boundary. Allow
+             * one more span within the same byte budget so a short
+             * tail does not spend a tick by itself. Even tiny chunks
+             * get a budget check after at most two reads. */
             task_nbio_slice_open(&budget);
-            while (task_nbio_slice_within_budget(&budget, 0, 0))
+            while (carry || task_nbio_slice_within_budget(&budget, 0, 0))
             {
-               data_read = intfstream_read(backup_handle->backup_file,
-                     backup_handle->buffer, CORE_BACKUP_CHUNK_SIZE);
+               const uint8_t *span;
+               data_read = intfstream_read_chunk(backup_handle->backup_file,
+                     carry ? carry : CORE_BACKUP_CHUNK_SIZE, &span);
 
                if (data_read < 0)
                {
@@ -1869,7 +1861,7 @@ static void task_core_restore_handler(retro_task_t *task)
                   break;
 
                data_written = intfstream_write(backup_handle->core_file,
-                     backup_handle->buffer, data_read);
+                     span, data_read);
 
                if (data_written != data_read)
                {
@@ -1879,8 +1871,11 @@ static void task_core_restore_handler(retro_task_t *task)
 #ifdef HAVE_CORE_SIGNATURES
                if (backup_handle->check.streamed)
                   core_install_check_stream(&backup_handle->check,
-                        backup_handle->buffer, (size_t)data_written);
+                        span, (size_t)data_written);
 #endif
+               carry = !carry && data_read < CORE_BACKUP_CHUNK_SIZE
+                     && intfstream_is_compressed(backup_handle->backup_file)
+                     ? CORE_BACKUP_CHUNK_SIZE - (size_t)data_read : 0;
             }
             task_nbio_slice_close(&budget);
 
@@ -1912,11 +1907,23 @@ static void task_core_restore_handler(retro_task_t *task)
                free(backup_handle->backup_file);
                backup_handle->backup_file = NULL;
 
-               /* Close core file */
-               intfstream_flush(backup_handle->core_file);
-               intfstream_close(backup_handle->core_file);
+               /* Close core file: the last of it may only be
+                * written now */
+               written = intfstream_flush(backup_handle->core_file) == 0;
+               if (intfstream_close(backup_handle->core_file) != 0)
+                  written = false;
                free(backup_handle->core_file);
                backup_handle->core_file   = NULL;
+
+               if (!written)
+               {
+                  RARCH_ERR("[Core Restore] Failed to write to core file: \"%s\".\n",
+                        backup_handle->core_path);
+                  task_free_error(task);
+                  task_set_error(task, strdup("Failed to write to core file."));
+                  backup_handle->status = CORE_RESTORE_END;
+                  break;
+               }
 
 #ifdef HAVE_CORE_SIGNATURES
                if (core_restore_to_check(backup_handle))

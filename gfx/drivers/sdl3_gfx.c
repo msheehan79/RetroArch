@@ -1060,8 +1060,7 @@ static void sdl3_render_ui(sdl3_video_t *vid, const char *msg,
    widgets_active = video_info->widgets_active;
 #endif
 
-   /* Statistics are suppressed while the menu is alive - the menu
-    * drivers own the screen. */
+   /* An active menu supplies its own visibility decision below. */
    show_stats = video_info->statistics_show
          && stat_text && stat_text[0] != '\0' && !menu_is_alive;
 
@@ -1085,7 +1084,7 @@ static void sdl3_render_ui(sdl3_video_t *vid, const char *msg,
 
 #ifdef HAVE_MENU
    if (menu_is_alive)
-      menu_driver_frame(true, video_info);
+      show_stats = menu_driver_frame_before_texture(true, video_info);
 #endif
 
    /* RGUI renders into vid->menu.tex; composite it over the game
@@ -3034,7 +3033,22 @@ static video_poke_interface_t sdl3_video_poke_interface = {
 #else
    NULL, /* menu_mem_alloc */
 #endif
-   0 /* menu_mem_pitch_align */
+   0, /* menu_mem_pitch_align */
+   false, /* texture_lend_per_write */
+   NULL, /* driver_pacing_set */
+   NULL, /* driver_pacing_wait */
+   NULL, /* driver_pacing_mark */
+   NULL, /* prepare_import_texture */
+   NULL, /* frame_mem_map */
+   NULL, /* present_immediate */
+   NULL, /* hw_context_destroyed */
+   NULL, /* get_last_present_frame */
+   NULL, /* read_viewport_begin */
+   NULL, /* load_menu_masks */
+   NULL, /* record_acquire */
+   NULL, /* grow_view_count */
+   false, /* shader_off_posts */
+   true  /* views_grow_posts */
 };
 
 static void sdl3_gfx_poke_interface(void *data, const video_poke_interface_t **iface)

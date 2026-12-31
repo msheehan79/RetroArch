@@ -1,6 +1,10 @@
 /* Exercises the shipping footer layout and pointer dispatch.
  * Build RetroArch without Qt, then run ./build.sh from this directory. */
 #include "../../../menu/drivers/ozone.c"
+#ifdef HAVE_REMOTE_RETROPAD
+#include "../../../menu/drivers/menu_pad_raster.h"
+#include "../../../menu/menu_cbs.h"
+#endif
 #include "../../../input/input_keymaps.h"
 
 #include <stdio.h>
@@ -83,7 +87,32 @@ static void check_icon_masks(void)
    unsigned i, previous_fill = 0;
    CHECK(ozone_entry_shape(OZONE_ENTRIES_ICONS_TEXTURE_MUSIC) == OZONE_TAB_TEXTURE_MUSIC,
          "music header uses the sidebar note");
-   for (i = 0; i < OZONE_ENTRIES_ICONS_TEXTURE_LAST; i++)
+#ifdef HAVE_RQR
+   /* QR artwork comes from the shared generator. Check the slot mapping. */
+   {
+      uintptr_t icons[OZONE_ENTRIES_ICONS_TEXTURE_LAST] = {0};
+      for (i = 0; i < MENU_QR_ICON_COUNT; i++)
+      {
+         icons[OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST + i] = 100 + i;
+         CHECK(ozone_entries_icon_get_texture(NULL, icons, MSG_UNKNOWN, "", "",
+               MENU_SETTING_QR_SHARE + i, false) == 100 + i, "shared QR action icon");
+      }
+#ifdef HAVE_REMOTE_RETROPAD
+      {
+         menu_file_list_cbs_t scan = {0}, show = {0}, profile = {0};
+         scan.enum_idx = MSG_REMOTE_PAD_SCAN;
+         show.enum_idx = MSG_REMOTE_PAD_SHOW;
+         profile.enum_idx = MSG_PROFILE_QR_SCAN;
+         CHECK(!menu_cbs_init_bind_ok(&scan, "", "remote_pad_scan", MENU_SETTING_QR_SCAN, 0, "", 0)
+               && !menu_cbs_init_bind_ok(&show, "", "127.0.0.1:1234", MENU_SETTING_QR_SHARE, 0, "", 0)
+               && !menu_cbs_init_bind_ok(&profile, "", "", MENU_SETTING_QR_SCAN, 0, "", 0)
+               && scan.action_ok != show.action_ok && scan.action_ok != profile.action_ok
+               && show.action_ok != profile.action_ok, "receiver QR icons keep pairing actions");
+      }
+#endif
+   }
+#endif
+   for (i = 0; i < OZONE_ENTRIES_ICONS_TEXTURE_QR_FIRST; i++)
    {
       if (i == OZONE_ENTRIES_ICONS_TEXTURE_POINTER)
          continue;
@@ -267,6 +296,22 @@ static void check_icon_masks(void)
       edge = buffer[1 + (132 / step) * OZONE_ICON_SIZE + 24 / step] >> 24;
       CHECK(edge > 0 && edge < 64, "Atari ST tape keyboard softens the key edges");
    }
+   ozone_switch_mask(buffer + 1);
+#define SWITCH_ALPHA(x,y) (buffer[1 + ((y) * OZONE_ICON_SIZE + (x)) * (OZONE_ICON_SIZE / 64)] >> 24)
+   CHECK(!SWITCH_ALPHA(0,0) && SWITCH_ALPHA(32,2) == 255
+         && !SWITCH_ALPHA(32,14) && SWITCH_ALPHA(32,26) == 255
+         && !SWITCH_ALPHA(32,28), "Switch rounded body and open screen");
+   CHECK(!SWITCH_ALPHA(6,6) && !SWITCH_ALPHA(58,18)
+         && SWITCH_ALPHA(6,16) == 255 && SWITCH_ALPHA(58,8) == 255,
+         "Switch staggered sticks and button centres");
+   for (i = 0; i < 4; i++)
+   {
+      int x = i == 0 ? -3 : i == 1 ? 3 : 0;
+      int y = i == 2 ? -3 : i == 3 ? 3 : 0;
+      CHECK(!SWITCH_ALPHA(6+x,16+y) && !SWITCH_ALPHA(58+x,8+y),
+            "Switch button cutouts");
+   }
+#undef SWITCH_ALPHA
    ozone_sidebar_mask(buffer + 1, OZONE_SHAPE_BORDER, OZONE_ICON_SIZE);
    CHECK(buffer[1 + OZONE_ICON_SIZE / 2] == 0xffffffu
          && buffer[1 + OZONE_ICON_SIZE * (OZONE_ICON_SIZE / 8) + OZONE_ICON_SIZE / 2] == 0xffffffffu
@@ -416,6 +461,33 @@ static void check_unicode_headers(ozone_handle_t *ozone)
       CHECK(string_is_equal(names.list[3].alt, "x"),
             "XMB strips the last visible extension after clipping");
       menu_rows_deinitialize(&names);
+   }
+   {
+      static const char *const paths[] = {
+         "Microsoft - Xbox.lpl", "Commodore - 64.lpl", "Atari - ST.lpl",
+         "Nintendo - Wii.lpl", "Nintendo - Nintendo Entertainment System.lpl",
+         "Nintendo - Super Nintendo Entertainment System.lpl",
+         "Sega - Mega Drive - Genesis.lpl"
+      };
+      static const char *const sorted[] = {
+         "64", "Mega Drive - Genesis", "Nintendo Entertainment System",
+         "ST", "Super Nintendo Entertainment System", "Wii", "Xbox"
+      };
+      unsigned mode;
+      for (mode = 0; mode < 2; mode++)
+      {
+         menu_rows_t names = {0};
+         for (i = 0; i < ARRAY_SIZE(paths); i++)
+         {
+            menu_rows_append(&names, paths[i], "", 0, 0, 0);
+            menu_displaylist_set_playlist_name(&names, i, true, mode != 0);
+         }
+         menu_rows_sort_on_alt(&names);
+         for (i = 0; i < ARRAY_SIZE(sorted); i++)
+            CHECK(string_is_equal(names.list[i].alt, sorted[i]),
+                  "playlist truncation removes only the prefix and sorts by visible text");
+         menu_rows_deinitialize(&names);
+      }
    }
    lists.menu_stack = &stack_ptr;
    lists.menu_stack_size = 1;
@@ -3182,6 +3254,532 @@ static void check_home_dock_press(ozone_handle_t *ozone)
       retroarch_config_deinit();
 }
 
+static void check_classic_edit(ozone_handle_t *ozone)
+{
+   ozone_classic_t *e = &ozone->classic_editor;
+   ozone_classic_state_t saved, restored;
+   settings_t *settings;
+   menu_rows_t rows = {0};
+   static const enum msg_hash_enums ids[] = {
+      MENU_ENUM_LABEL_CORE_LIST, MENU_ENUM_LABEL_LOAD_CONTENT_LIST,
+      MENU_ENUM_LABEL_INFORMATION_LIST, OZ_CLASSIC_EDIT
+   };
+   unsigned i;
+   bool init = !config_get_ptr();
+   bool kiosk;
+   if (init)
+      retroarch_config_init();
+   settings = config_get_ptr();
+   kiosk = settings->bools.kiosk_mode_enable;
+   settings->bools.kiosk_mode_enable = false;
+   ozone_classic_read(&saved, settings);
+   memset(ozone, 0, sizeof(*ozone));
+   ozone_classic_defaults(e->history);
+   ozone_classic_write(e->history, settings);
+   for (i = 0; i < ARRAY_SIZE(ids); i++)
+   {
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)calloc(1, sizeof(*cbs));
+      cbs->enum_idx = ids[i];
+      menu_rows_append(&rows, "Row", "row", MENU_SETTING_ACTION, 0, i);
+      rows.list[i].actiondata = cbs;
+   }
+   ozone_classic_arrange(e, &rows);
+   ozone_classic_index(e);
+   CHECK(e->count == 3 && ozone_classic_marked(&rows), "Classic keeps its recovery row");
+   e->open = true;
+   e->row = 40;
+   e->width = 400;
+   e->visible = 3;
+   e->press = 0;
+   ozone_classic_release(e, 40, 180);
+   CHECK(e->selection == 2 && e->at == 1 && !e->history[1].hidden,
+         "dragging Classic rows moves without toggling");
+   ozone_classic_input(e, MENU_ACTION_OK);
+   e->selection = e->count + OZ_CLASSIC_UNDO;
+   ozone_classic_input(e, MENU_ACTION_OK);
+   CHECK(e->at == 1 && !e->history[e->at].hidden, "undo keeps the previous move");
+   e->selection = e->count + OZ_CLASSIC_REDO;
+   ozone_classic_input(e, MENU_ACTION_OK);
+   CHECK(e->history[e->at].hidden, "redo restores hidden command");
+   e->selection = e->count + OZ_CLASSIC_MODE;
+   ozone_classic_input(e, MENU_ACTION_OK);
+   ozone_classic_input(e, MENU_ACTION_RIGHT);
+   CHECK(e->advanced && e->history[e->at].scale[0] == 110 &&
+         settings->uints.ozone_classic_icon_size == 100, "preview leaves saved settings unchanged");
+   e->selection = 3 + OZ_CLASSIC_APPLY;
+   ozone_classic_input(e, MENU_ACTION_OK);
+   ozone_classic_read(&restored, settings);
+   CHECK(!e->open && e->refresh && restored.scale[0] == 110, "Classic Apply saves sizes");
+   e->history[0] = restored;
+   e->at = e->last = 0;
+   ozone_classic_arrange(e, &rows);
+   ozone_classic_index(e);
+   CHECK(rows.size == 3 && e->count == 3 && ozone_classic_marked(&rows) &&
+         ozone_home_row(&rows, ids[1]) == 0 && rows.list[0].entry_idx == 1 &&
+         ozone_home_row(&rows, ids[0]) < 0, "hidden rows are editable and actions follow moves");
+   e->advanced = false;
+   e->selection = e->count + OZ_CLASSIC_RESET;
+   ozone_classic_input(e, MENU_ACTION_OK);
+   CHECK(!e->history[e->at].hidden && e->history[e->at].scale[0] == 100,
+         "Reset restores Classic defaults");
+   ozone_classic_input(e, MENU_ACTION_CANCEL);
+   CHECK(!e->at && e->history[0].hidden == restored.hidden && e->history[0].scale[0] == 110,
+         "Cancel discards the reset");
+   for (i = 0; i < 3; i++)
+   {
+      static const enum msg_hash_enums tail[] = {
+         MENU_ENUM_LABEL_RESTART_RETROARCH, MENU_ENUM_LABEL_QUIT_RETROARCH,
+         MENU_ENUM_LABEL_SHOW_WIMP
+      };
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)calloc(1, sizeof(*cbs));
+      cbs->enum_idx = tail[i];
+      menu_rows_append(&rows, "Row", "row", MENU_SETTING_ACTION, 0, i);
+      rows.list[rows.size - 1].actiondata = cbs;
+   }
+   ozone_classic_defaults(e->history);
+   ozone_classic_arrange(e, &rows);
+   CHECK(ozone_classic_marked(&rows) && ozone_home_row(&rows, OZ_CLASSIC_EDIT) + 1 ==
+         ozone_home_row(&rows, MENU_ENUM_LABEL_RESTART_RETROARCH),
+         "Classic editor precedes Restart and remains discoverable");
+   CHECK(ozone_home_row(&rows, MENU_ENUM_LABEL_SHOW_WIMP) + 1 ==
+         ozone_home_row(&rows, OZ_CLASSIC_EDIT), "Desktop precedes Classic editor");
+   menu_rows_deinitialize(&rows);
+   ozone_classic_write(&saved, settings);
+   settings->bools.kiosk_mode_enable = kiosk;
+   if (init)
+      retroarch_config_deinit();
+}
+
+static void check_home_shortcuts(ozone_handle_t *ozone)
+{
+   bool init = !config_get_ptr();
+   settings_t *settings;
+   ozone_home_t *h = &ozone->home;
+   menu_rows_t rows = {0};
+   char saved[sizeof(settings->arrays.ozone_home_shortcuts)];
+   bool kiosk;
+   if (init)
+      retroarch_config_init();
+   settings = config_get_ptr();
+   kiosk = settings->bools.kiosk_mode_enable;
+   settings->bools.kiosk_mode_enable = false;
+   memcpy(saved, settings->arrays.ozone_home_shortcuts, sizeof(saved));
+   settings->arrays.ozone_home_shortcuts[0] = '\0';
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->last_dims = VIDEO_SCALE_PACK(1280, 720);
+   ozone->horizontal_list.size = 1;
+   ozone_home_build(ozone, &rows, settings);
+   CHECK(h->dock[h->shortcuts - 1].id == OZ_HOME_EDIT, "Home keeps Edit available");
+   {
+      unsigned old = settings->uints.ozone_home_thumbnail_size;
+      int base;
+      settings->uints.ozone_home_thumbnail_size = 100;
+      ozone_home_layout(ozone, ozone->last_dims);
+      base = h->size;
+      settings->uints.ozone_home_thumbnail_size = 60;
+      ozone_home_layout(ozone, ozone->last_dims);
+      CHECK(h->size < base && ozone_home_hit(h, h->left, h->top) == 0,
+            "small thumbnails retain their hit boxes");
+      settings->uints.ozone_home_thumbnail_size = 120;
+      ozone_home_layout(ozone, ozone->last_dims);
+      CHECK(h->size > base && h->top + h->size < h->dock_y,
+            "large thumbnails leave room for shortcuts");
+      settings->uints.ozone_home_thumbnail_size = old;
+   }
+   h->active = h->lower = true;
+   ozone_home_input(ozone, MENU_ACTION_SCAN, settings);
+   CHECK(h->context.editing && h->context.selection == 1, "Y edits the selected shortcut");
+   ozone_home_context_input(ozone, MENU_ACTION_LEFT);
+   ozone_home_context_input(ozone, MENU_ACTION_OK);
+   CHECK(h->dock[0].id != OZ_HOME_LIBRARY, "hide Playlists");
+   ozone_home_context_input(ozone, MENU_ACTION_DOWN);
+   ozone_home_context_input(ozone, MENU_ACTION_OK);
+   ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   ozone_home_build(ozone, &rows, settings);
+   CHECK(h->dock[0].id == OZ_HOME_LOAD && h->dock[0].index == INT_MAX,
+         "saved order and visibility survive without a classic Load row");
+   strlcpy(settings->arrays.ozone_home_shortcuts, "aabbcdefghi!",
+         sizeof(settings->arrays.ozone_home_shortcuts));
+   ozone_home_build(ozone, &rows, settings);
+   CHECK(h->shortcuts == 1 && h->dock[0].id == OZ_HOME_EDIT,
+         "duplicates and hiding every shortcut cannot lock out Edit");
+   settings->bools.kiosk_mode_enable = true;
+   ozone_home_build(ozone, &rows, settings);
+   CHECK(h->dock[h->shortcuts - 1].id == OZ_HOME_MENU && !ozone_home_edit(ozone, 0),
+         "kiosk ignores overrides and disables editing");
+   settings->bools.kiosk_mode_enable = kiosk;
+   memcpy(settings->arrays.ozone_home_shortcuts, saved, sizeof(saved));
+   ozone->horizontal_list.size = 0;
+   if (init)
+      retroarch_config_deinit();
+}
+
+#ifdef HAVE_HOME_PLACEMENT
+static void check_media_edit_pencil(ozone_handle_t *ozone)
+{
+   bool init = !config_get_ptr();
+   bool kiosk;
+   if (init)
+      retroarch_config_init();
+   kiosk = config_get_ptr()->bools.kiosk_mode_enable;
+   config_get_ptr()->bools.kiosk_mode_enable = false;
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->flags2 = OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS;
+   ozone->dimensions.header_height = 48;
+   ozone->dimensions.spacer_1px = 1;
+   ozone->last_scale_factor = 1.0f;
+   CHECK(!ozone_media_edit_visible(ozone), "no editor on an empty thumbnail");
+   ozone->media.controls.target.user = ozone;
+   ozone->media.controls.visible = true;
+   gfx_media_controls_publish(&ozone->media.controls, &ozone->media.mailbox);
+   gfx_media_receive_slot(&ozone->media.mailbox.slots);
+   CHECK(ozone_media_edit_visible(ozone) && ozone_media_edit_hit(ozone, 30, 72)
+         && !ozone_media_edit_hit(ozone, 30, 24), "playback pencil sits below the header");
+   config_get_ptr()->bools.kiosk_mode_enable = true;
+   CHECK(!ozone_media_edit_visible(ozone) && !ozone_media_edit_open(ozone),
+         "kiosk mode disables media editing");
+   config_get_ptr()->bools.kiosk_mode_enable = kiosk;
+   if (init)
+      retroarch_config_deinit();
+}
+#endif
+
+static void check_home_game_context(ozone_handle_t *ozone)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_input_pointer_hw_state_t saved = menu->input_pointer_hw_state;
+   enum menu_pointer_type type = menu->input_state.pointer.type;
+   menu_rows_t rows = {0};
+   unsigned layout;
+   ozone_home_t *h = &ozone->home;
+   bool init = !config_get_ptr();
+   if (init)
+      retroarch_config_init();
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->depth = 1;
+   /* No classic Playlists row or Favorites tab. */
+   ozone->horizontal_list.size = 1;
+   ozone_home_build(ozone, &rows, config_get_ptr());
+   CHECK(h->shortcuts && h->dock[0].id == OZ_HOME_LIBRARY,
+         "Home offers installed playlists independently of the classic row");
+   h->lower = true;
+   ozone_home_enter_grid(h);
+   CHECK(!h->browser.lists, "Playlists opens All Games");
+   h->lower = h->grid = false;
+   ozone_home_enter_grid(h);
+   CHECK(!h->browser.lists, "Show More opens All Games");
+   {
+      struct menu_row row = {0};
+      bool kiosk = config_get_ptr()->bools.kiosk_mode_enable;
+      row.path = (char*)"Test.lpl";
+      ozone->horizontal_list.list = &row;
+      h->active = h->browser.lists = true;
+      h->tiles[0].id = OZ_HOME_COLLECTION;
+      h->tiles[0].index = ozone->system_tab_end + 1;
+      config_get_ptr()->bools.kiosk_mode_enable = false;
+      ozone_home_input(ozone, MENU_ACTION_SCAN, config_get_ptr());
+      CHECK(h->context.count == 6, "Y opens playlist actions");
+      if (h->context.count == 6)
+      {
+         h->context.selection = 4;
+         ozone_home_context_input(ozone, MENU_ACTION_OK);
+         CHECK(h->context.count == 2 && !h->context.selection
+               && h->context.items[0] == OZ_GAME_BACK,
+               "delete requires confirmation and defaults to Back");
+         ozone_home_context_input(ozone, MENU_ACTION_OK);
+         CHECK(!h->context.count && h->browser.lists, "Back keeps the playlist");
+      }
+      ozone_home_clear(h);
+      CHECK(h->browser.lists, "returning from management keeps the Playlists tab");
+      config_get_ptr()->bools.kiosk_mode_enable = true;
+      CHECK(ozone_home_context_open(ozone, 0, config_get_ptr())
+            && h->context.count == 2, "kiosk allows only Open and Back");
+      ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+      config_get_ptr()->bools.kiosk_mode_enable = kiosk;
+      ozone->horizontal_list.list = NULL;
+      h->browser.lists = false;
+   }
+   ozone->horizontal_list.size = 0;
+   h->active = h->grid = true;
+   h->tiles[0].id = h->tiles[1].id = OZ_HOME_RECENT;
+   layout = config_get_ptr()->uints.menu_ozone_main_menu_layout;
+   config_get_ptr()->uints.menu_ozone_main_menu_layout = 0;
+   h->columns = h->count = h->page_size = 2;
+   h->pitch = h->size = 100;
+   h->browser.bottom = 100;
+   menu->input_state.pointer.type = MENU_POINTER_MOUSE;
+   menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(150, 40);
+   menu->input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_CANCEL;
+   ozone_home_input(ozone, MENU_ACTION_CANCEL, config_get_ptr());
+   CHECK(h->active && h->grid && h->tile == 1,
+         "right click targets the game under the mouse without leaving the grid");
+   menu->input_state.pointer.type = type;
+   menu->input_pointer_hw_state = saved;
+   CHECK(h->context.count, "right click opens the game menu");
+   ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   ozone_home_input(ozone, MENU_ACTION_SCAN, config_get_ptr());
+   CHECK(h->context.count && h->tile == 1, "Y opens actions for the focused game");
+   ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   rows.size = 1;
+   h->press = 0;
+   ozone->pointer.pos = VIDEO_POS_PACK(50, 40);
+   ozone->pointer.type = MENU_POINTER_TOUCHSCREEN;
+   ozone->pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+   ozone->pointer.press_duration = MENU_INPUT_PRESS_TIME_LONG;
+   ozone_home_update(ozone, &rows, config_get_ptr(), VIDEO_SCALE_PACK(800, 600), true);
+   CHECK(h->context.count && !h->tile && h->press < 0 && h->context.press < 0,
+         "holding a game opens its actions without arming a menu row");
+   ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   h->grid = false;
+   h->tiles[0].id = OZ_HOME_RESUME;
+   h->tile = 1;
+   ozone_home_input(ozone, MENU_ACTION_SCAN, config_get_ptr());
+   CHECK(h->context.count && h->context.items[0] == OZ_GAME_RUN,
+         "Y opens game actions on the Home carousel");
+   ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   h->press = 0;
+   ozone_home_update(ozone, &rows, config_get_ptr(), VIDEO_SCALE_PACK(800, 600), true);
+   CHECK(h->context.count && !h->tile && h->press < 0
+         && ozone_home_commands[h->context.items[0]].label == MENU_ENUM_LABEL_VALUE_RESUME_CONTENT,
+         "holding the running Home game offers Resume");
+   ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   h->tiles[0].id = OZ_HOME_LOAD;
+   CHECK(!ozone_home_context_open(ozone, 0, config_get_ptr()),
+         "Load Content is not a game");
+   {
+      struct menu_row row = {0};
+      rows.list = &row;
+      ozone->pointer.flags = 0;
+      ozone->reduce_motion = true;
+      ozone->tabs[1] = OZONE_SYSTEM_TAB_FAVORITES;
+      ozone->system_tab_end = 1;
+      ozone->dimensions.header_height = 44;
+      h->press = -1;
+      h->active = h->lower = true;
+      h->button = 0;
+      h->shortcuts = 1;
+      h->dock[0].id = OZ_HOME_FAVORITES;
+      ozone_home_activate(ozone, false);
+      ozone_home_update(ozone, &rows, config_get_ptr(), VIDEO_SCALE_PACK(800, 600), false);
+      CHECK(h->grid && !h->browser.lists && h->browser.filter
+            && h->browser.choices[h->browser.filter].kind == OZ_FILTER_FAVORITES,
+            "Home Favorites opens filtered All Games even with no playlists");
+      h->return_count = 5;
+      h->return_depth = 3;
+      h->pending_tab = ozone->categories_selection_ptr;
+      h->context.selection = 3;
+      h->active = false;
+      ozone->depth = 3;
+      ozone_home_update(ozone, &rows, config_get_ptr(), VIDEO_SCALE_PACK(800, 600), false);
+      ozone_home_restore_game(ozone);
+      CHECK(!h->active && !h->context.count && h->return_count == 5,
+            "Native game details keep the Home panel suspended");
+      ozone->depth = 1;
+      h->pending_path = strdup("Test.rom");
+      h->pending_action = MENU_ENUM_LABEL_INFORMATION;
+      {
+         struct menu_row_view pending_entry = {0};
+         ozone_menu_entry_action(ozone, &pending_entry, 0, MENU_ACTION_CANCEL);
+      }
+      CHECK(!h->pending_path, "Back cancels the pending game lookup");
+      CHECK(h->active && h->grid && h->browser.filter && !h->return_count
+            && h->context.count == 5 && h->context.selection == 3,
+            "Back restores the selected game action over Favorites");
+      ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+      CHECK(ozone_grid_hit(h, 160, h->browser.zoom_y) == OZ_GRID_FILTER
+            && ozone_grid_hit(h, 400, h->browser.zoom_y) == OZ_GRID_ZOOM
+            && ozone_grid_hit(h, 640, h->browser.zoom_y) == OZ_GRID_SORT,
+            "All Games toolbar targets follow their values");
+      h->return_depth = 2;
+      h->page_start = 18;
+      h->tile = 13;
+      h->active = false;
+      ozone->depth = 2;
+      ozone_home_suspend(h);
+      ozone_home_restore_game(ozone);
+      CHECK(!h->active && h->return_depth == 2 && h->grid && h->browser.filter,
+            "Quick Menu keeps the launching grid suspended");
+      ozone->depth = 1;
+      ozone_home_restore_game(ozone);
+      CHECK(h->active && h->grid && h->browser.filter && !h->return_depth
+            && !h->context.count && h->page_start == 18 && h->tile == 13,
+            "Back from gameplay restores the scrolled Favorites grid directly");
+      h->page_start = h->tile = 0;
+      h->browser.focus = OZ_GRID_FILTER;
+      ozone_grid_input(ozone, MENU_ACTION_RIGHT);
+      CHECK(h->browser.focus == OZ_GRID_SORT, "Right moves from filter to sort");
+      ozone->horizontal_list.size = 1;
+      ozone_home_grid_layout(ozone, VIDEO_SCALE_PACK(360, 800));
+      CHECK(h->browser.source_y == h->top
+            && ozone_grid_hit(h, 60, h->browser.zoom_y) == OZ_GRID_FILTER
+            && ozone_grid_hit(h, 300, h->browser.zoom_y) == OZ_GRID_SORT,
+            "Portrait toolbar leaves the sidebar aligned with the first game");
+      ozone->horizontal_list.size = 0;
+      ozone_grid_back(h);
+      CHECK(!h->grid && h->lower && !h->browser.filter,
+            "Back returns to the Home dock and clears the Favorites filter");
+   }
+   config_get_ptr()->uints.menu_ozone_main_menu_layout = layout;
+   ozone_home_clear(h);
+   if (init)
+      retroarch_config_deinit();
+}
+
+static void check_home_playlist_selection(ozone_handle_t *ozone)
+{
+   ozone_home_t *h = &ozone->home;
+   ozone_grid_t *b = &h->browser;
+   memset(ozone, 0, sizeof(*ozone));
+   h->columns = 4;
+   b->source_count = 8;
+   b->source_y = 150;
+   b->source_w = 120;
+   b->source_h = 30;
+   b->visible_sources = 3;
+   ozone_grid_input(ozone, MENU_ACTION_LEFT);
+   ozone_grid_input(ozone, MENU_ACTION_DOWN);
+   ozone_grid_input(ozone, MENU_ACTION_OK);
+   CHECK(b->selected == 1 && b->sources && b->sources[0],
+         "Left, Down and OK select the first playlist");
+   ozone_grid_control(ozone, ozone_grid_hit(h, 50, 225));
+   CHECK(b->selected == 2 && b->sources[0] && b->sources[1],
+         "a pointer can add a second playlist");
+   {
+      playlist_t *view = playlist_view_new();
+      struct playlist_entry entry = {0};
+      unsigned *order;
+      entry.path = (char*)"Halo";
+      CHECK(playlist_view_append(view, &entry, "Xbox"), "append first system");
+      entry.path = (char*)"Bayonetta";
+      CHECK(playlist_view_append(view, &entry, "Xbox 360"), "append second system");
+      entry.path = (char*)"Z";
+      entry.label = (char*)"Dark Souls";
+      CHECK(playlist_view_append(view, &entry, "Xbox 360"), "append labelled title");
+      ozone_grid_rebuild(h, view);
+      order = (unsigned*)b->order;
+      CHECK(!b->sort && order && b->matches == 3 && order[0] == 1
+            && order[1] == 2 && order[2] == 0, "system default merges selected titles A-Z");
+      b->sort = 2;
+      ozone_grid_rebuild(h, view);
+      order = (unsigned*)b->order;
+      CHECK(order && order[0] == 0 && order[1] == 2 && order[2] == 1,
+            "explicit descending order overrides the merged default");
+      b->sort = 0;
+      playlist_free(view);
+   }
+   ozone_grid_input(ozone, MENU_ACTION_OK);
+   CHECK(b->selected == 1 && b->sources[0] && !b->sources[1],
+         "OK removes only the focused playlist");
+   CHECK(!ozone_grid_effective_sort(b), "one playlist retains its native default");
+   ozone_grid_input(ozone, MENU_ACTION_DOWN);
+   ozone_source_tick(b, 100000, true);
+   CHECK(b->first_source == 1 && b->cursor == 3,
+         "the playlist cursor scrolls past the last visible row");
+   ozone_grid_source_scroll(b, -1);
+   ozone_source_tick(b, 150000, true);
+   h->press_pos = VIDEO_POS_PACK(50, 225);
+   b->source_drag = true;
+   b->sample_time = 150000;
+   ozone_source_drag(h, 210, 170000);
+   ozone_source_tick(b, 170000, false);
+   CHECK(b->source_offset == 15 && ozone_grid_hit(h, 50, 166) == OZ_GRID_CHOICE + 1
+         && b->selected == 1, "dragging moves hit regions without selecting a system");
+   ozone_source_drag(h, 225, 190000);
+   ozone_source_tick(b, 190000, false);
+   b->source_drag = b->scrolling = h->dragged = false;
+   ozone_grid_control(ozone, ozone_grid_hit(h, 50, 151));
+   CHECK(!b->selected && !b->sources, "All clears the playlist selection");
+   ozone_grid_input(ozone, MENU_ACTION_RIGHT);
+   CHECK(!b->focus, "Right returns to the games");
+
+   h->active = h->grid = true;
+   h->saved_tile = 2;
+   h->saved_lower = true;
+   b->tab_x = 200;
+   b->tab_w = 160;
+   b->tab_y = 48;
+   ozone_grid_control(ozone, ozone_grid_hit(h, 24, 24));
+   CHECK(!h->grid && h->tile == 2 && h->lower,
+         "top-left Back returns to the Home shortcut");
+   ozone_home_clear(h);
+}
+
+static void check_home_strip_drag(ozone_handle_t *ozone)
+{
+   ozone_home_t *h = &ozone->home;
+   retro_time_t *now = &menu_state_get_ptr()->current_time_us;
+   retro_time_t saved = *now;
+   int x, y, pitch, start;
+   bool init = !config_get_ptr();
+   if (init)
+      retroarch_config_init();
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->last_dims = VIDEO_SCALE_PACK(360, 800);
+   ozone->depth = 1;
+   ozone->pointer.type = MENU_POINTER_TOUCHSCREEN;
+   h->active = true;
+   h->count = 9;
+   h->shortcuts = 5;
+   *now = 1000000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   pitch = h->pitch;
+   x = h->left + pitch + h->size / 2;
+   y = h->top + h->size / 2;
+   start = ozone_home_tile_x(h, 1);
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   ozone->pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+   ozone->pointer.pos = VIDEO_POS_PACK(x - 2, y);
+   *now += 16000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   CHECK(!h->scroll && !h->dragged, "tap jitter moves Home");
+   ozone->pointer.pos = VIDEO_POS_PACK(x + 40, y);
+   *now += 16000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   CHECK(!h->scroll && h->dragged, "dragging past the first tile is clamped");
+   ozone->pointer.pos = VIDEO_POS_PACK(x + 30, y);
+   *now += 16000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   CHECK(ozone_home_tile_x(h, 1) == start - 10,
+         "reversing at an edge does not require retracing the overshoot");
+   ozone_home_release(ozone, x + 30, y, MENU_INPUT_GESTURE_SWIPE_RIGHT);
+   *now += 150000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   ozone->pointer.pos = VIDEO_POS_PACK(x - pitch, y);
+   *now += 32000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   CHECK(ozone_home_tile_x(h, 1) == start - pitch && h->dragged,
+         "portrait tiles follow the finger before release");
+   ozone->pointer.pos = VIDEO_POS_PACK(x - pitch + 20, y);
+   *now += 16000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   CHECK(ozone_home_tile_x(h, 1) == start - pitch + 20 && h->browser.velocity < 0,
+         "a reversal immediately changes direction");
+   *now += 300000;
+   ozone_home_release(ozone, x - pitch + 20, y, MENU_INPUT_GESTURE_SWIPE_LEFT);
+   CHECK(h->first == 1 && h->tile == 1 && !h->browser.tracking,
+         "a paused drag snaps once without stale momentum");
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   CHECK(h->dragged, "stopping a snap must consume the tap");
+   ozone_home_release(ozone, x, y, MENU_INPUT_GESTURE_TAP);
+   *now += 100000;
+   ozone_home_layout(ozone, ozone->last_dims);
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   *now += 40000;
+   ozone_home_release(ozone, x - pitch, y, MENU_INPUT_GESTURE_SWIPE_LEFT);
+   CHECK(h->first > 2 && h->first <= 4, "a quick flick has bounded momentum");
+   ozone->reduce_motion = true;
+   ozone_home_layout(ozone, ozone->last_dims);
+   start = h->first;
+   ozone_pointer_down(ozone, x - pitch, y, 0, NULL, NULL, 0);
+   *now += 30000;
+   ozone_home_release(ozone, x, y, MENU_INPUT_GESTURE_SWIPE_RIGHT);
+   CHECK(h->first == (unsigned)start - 1, "reduced motion skips the glide");
+   *now = saved;
+   if (init)
+      retroarch_config_deinit();
+}
+
 static void check_home_grid_scroll(ozone_handle_t *ozone)
 {
    ozone_home_t *h = &ozone->home;
@@ -3361,6 +3959,35 @@ static void check_slider_focus(ozone_handle_t *ozone)
    memset(ozone, 0, sizeof(*ozone));
 }
 
+#ifdef HAVE_REMOTE_RETROPAD
+static void check_pad_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t color)
+{
+   unsigned *runs = (unsigned*)ctx;
+   CHECK(x >= 0 && y >= 0 && x + w <= VIDEO_SCALE_W(dims)
+         && y + h <= VIDEO_SCALE_H(dims), "software pad stays in frame");
+   if (color == 0xff171c24)
+      (*runs)++;
+}
+
+static void check_pad_column_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t color)
+{
+   CHECK(x >= 210 && x + w <= 310, "port preview stays in the reserved column");
+   check_pad_rect(ctx, dims, x, y, w, h, color);
+}
+
+static void check_pad_label(void *ctx, unsigned dims, int x, int y,
+      int height, const char *text, uint32_t color)
+{
+   (void)ctx;
+   (void)color;
+   CHECK(text && *text && height > 0 && x >= 0 && y >= 0
+         && x < (int)VIDEO_SCALE_W(dims) && y < (int)VIDEO_SCALE_H(dims),
+         "software pad shoulder labels");
+}
+#endif
+
 int main(void)
 {
    static const unsigned widths[] = {320, 640, 1280, 1920};
@@ -3368,6 +3995,89 @@ int main(void)
    size_t i;
    if (!ozone)
       return 1;
+#ifdef HAVE_REMOTE_RETROPAD
+   {
+      struct menu_row_view entry;
+      MENU_ENTRY_INITIALIZE(entry);
+      entry.enum_idx = MSG_REMOTE_PAD_TEST;
+      {
+         struct gfx_mono_work *work = (struct gfx_mono_work*)malloc(sizeof(*work));
+         CHECK(work, "controller mask scratch");
+         for (i = 0; work && i < ARRAY_SIZE(menu_pad_layouts); i++)
+         {
+            const struct menu_pad_layout *p = &menu_pad_layouts[i];
+            CHECK(gfx_mono_outline(work, menu_pad_points + p->start, p->count),
+                  "controller shell rasterizes");
+            CHECK((work->pixels[p->left_y * 256 + p->left_x] >> 24) == 255
+                  && (work->pixels[p->right_y * 256 + p->right_x] >> 24) == 255
+                  && (work->pixels[p->face_y * 256 + p->face_x + p->pitch_x] >> 24) == 255,
+                  "sticks and face buttons have no baked-in holes");
+            if (i == MENU_PAD_PS4 || i == MENU_PAD_PS5)
+               CHECK(!(work->pixels[(p->cross_y - 10) * 256 + p->cross_x] >> 24),
+                     "PlayStation direction highlight shows through the shell");
+         }
+         free(work);
+         for (i = 0; i < ARRAY_SIZE(menu_pad_layouts); i++)
+         {
+            const struct menu_pad_layout *p = &menu_pad_layouts[i];
+            unsigned factor;
+            for (factor = 1; factor <= 6; factor++)
+            {
+               unsigned width = 256 * factor;
+               unsigned count = width * 208 * factor;
+               uint32_t *mask = (uint32_t*)calloc(count + 2, sizeof(*mask));
+               CHECK(mask && menu_pad_raster(p, mask + 1, factor)
+                     && !mask[0] && !mask[count + 1]
+                     && mask[1 + factor * (width * p->left_y + p->left_x)] == 0xffffffffu,
+                     "scaled shell fits its canvas and covers the left stick");
+               if (mask && menu_pad_touch_row(i, 80))
+               {
+                  unsigned tile = 44 * 26 * factor * factor;
+                  unsigned center = 1 + (13 * 44 * factor + 22) * factor;
+                  menu_pad_touch_mask(mask + 1, factor);
+                  CHECK(mask[center] && mask[center + tile]
+                        && mask[center + 2 * tile] && mask[center + 3 * tile]
+                        && !mask[1 + 22 * 44 * factor * factor]
+                        && !mask[0] && !mask[count + 1],
+                        "touchpad mask includes the panel and excludes the grips");
+               }
+               free(mask);
+            }
+         }
+      }
+      {
+         unsigned runs = 0;
+         menu_pad_software(&runs, VIDEO_SCALE_PACK(320, 240), 0, 320, 110, 210,
+               check_pad_rect, check_pad_label);
+         CHECK(runs, "compact software preview draws controls");
+         runs = 0;
+         menu_pad_software(&runs, VIDEO_SCALE_PACK(320, 240), 210, 310, 10, 230,
+               check_pad_column_rect, check_pad_label);
+         CHECK(runs, "port column draws controls");
+      }
+      menu_entry_action(&entry, 0, MENU_ACTION_OK);
+      CHECK(menu_pad_testing(), "Test Controller opens locally");
+      {
+         unsigned runs = 0;
+         menu_pad_software(&runs, VIDEO_SCALE_PACK(320, 240), 0, 320, 215, 210,
+               check_pad_rect, check_pad_label);
+         CHECK(runs, "full software test uses the entire frame");
+      }
+      menu_entry_action(&entry, 0, MENU_ACTION_DOWN);
+      menu_entry_action(&entry, 0, MENU_ACTION_OK);
+      CHECK(menu_pad_testing(),
+            "test consumes navigation and confirm");
+      menu_entry_action(&entry, 0, MENU_ACTION_CANCEL);
+      CHECK(!menu_pad_testing(), "Back ends testing on release");
+      memset(ozone, 0, sizeof(*ozone));
+      CHECK(string_is_equal(menu_button_default_label(RETRO_DEVICE_ID_JOYPAD_B,
+                  MENU_BUTTONS_XBOX), "A")
+            && string_is_equal(menu_button_default_label(RETRO_DEVICE_ID_JOYPAD_B,
+                  MENU_BUTTONS_NINTENDO), "B")
+            && string_is_equal(menu_button_default_label(RETRO_DEVICE_ID_JOYPAD_B,
+                  MENU_BUTTONS_PLAYSTATION), "Cross"), "south button follows controller");
+   }
+#endif
    check_settings_links();
    check_settings_groups();
    check_settings_spans(ozone);
@@ -3416,6 +4126,14 @@ int main(void)
    check_button_icons(ozone);
    check_home_return(ozone);
    check_home_dock_press(ozone);
+   check_classic_edit(ozone);
+   check_home_shortcuts(ozone);
+#ifdef HAVE_HOME_PLACEMENT
+   check_media_edit_pencil(ozone);
+#endif
+   check_home_game_context(ozone);
+   check_home_playlist_selection(ozone);
+   check_home_strip_drag(ozone);
    check_home_grid_scroll(ozone);
    check_slider_focus(ozone);
    free(ozone);

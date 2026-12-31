@@ -234,6 +234,104 @@ static void test_readdir_take(void)
    free(d.buf);
 }
 
+/* One READDIRPLUS entry list on @d as received, read from the start. */
+static void dir_page(struct rnfs_dir *d, struct reply *r)
+{
+   memset(d, 0, sizeof(*d));
+   d->buf     = r->mem;
+   d->buf_len = r->fill;
+}
+
+/* A READDIRPLUS entry named a.bin, without attributes or handle. */
+static void reply_entry(struct reply *r)
+{
+   reply_u32(r, 1);                     /* value_follows */
+   reply_u32(r, 0); reply_u32(r, 7);    /* fileid */
+   reply_u32(r, 5);
+   if (r->len - r->fill >= 8)
+   {
+      memcpy(r->mem + r->fill, "a.bin\0\0\0", 8);
+      r->fill += 8;
+   }
+   reply_u32(r, 0); reply_u32(r, 1);    /* cookie */
+   reply_u32(r, 0);                     /* no attributes */
+   reply_u32(r, 0);                     /* no handle */
+}
+
+/* A server would answer the second from what it told the first */
+static void test_first_request(void)
+{
+   struct rnfs_ctx *a = rnfs_new();
+   struct rnfs_ctx *b = rnfs_new();
+   CHECK(a && b && a->xid != b->xid, "two clients number their requests apart");
+   rnfs_free(a);
+   rnfs_free(b);
+}
+
+/* The end of a listing against a page that fails to arrive or comes
+ * malformed: only the end is not a read error. The context was never
+ * connected, so asking it for the next page fails at once. */
+static void test_readdir_pages(void)
+{
+   struct rnfs_ctx *c = rnfs_new();
+   struct rnfs_dir  d;
+   struct reply     r;
+   const struct rnfs_dirent *e;
+   if (!c)
+   {
+      CHECK(0, "context");
+      return;
+   }
+
+   /* an entry, then the list's end with eof set */
+   reply_init(&r, 40 + 8);
+   reply_entry(&r);
+   reply_u32(&r, 0); reply_u32(&r, 1);
+   dir_page(&d, &r);
+   e = rnfs_readdir(c, &d);
+   CHECK(e && !strcmp(e->name, "a.bin"), "entry is read");
+   CHECK(rnfs_readdir(c, &d) == NULL && rnfs_dir_ended(&d),
+         "the end of the listing is not an error");
+   free(r.mem);
+
+   /* an entry, then eof clear and the next page fails */
+   reply_init(&r, 40 + 8);
+   reply_entry(&r);
+   reply_u32(&r, 0); reply_u32(&r, 0);
+   dir_page(&d, &r);
+   e = rnfs_readdir(c, &d);
+   CHECK(e && !strcmp(e->name, "a.bin"), "first page is read");
+   CHECK(rnfs_readdir(c, &d) == NULL, "listing stops at the failed page");
+   CHECK(!rnfs_dir_ended(&d), "a failed page is a read error");
+   free(r.mem);
+
+   /* an entry cut inside its fileid */
+   reply_init(&r, 8);
+   reply_u32(&r, 1); reply_u32(&r, 0);
+   dir_page(&d, &r);
+   CHECK(rnfs_readdir(c, &d) == NULL && !rnfs_dir_ended(&d),
+         "an entry cut short is a read error");
+   free(r.mem);
+
+   /* the list's end with its eof word missing */
+   reply_init(&r, 4);
+   reply_u32(&r, 0);
+   dir_page(&d, &r);
+   CHECK(rnfs_readdir(c, &d) == NULL && !rnfs_dir_ended(&d),
+         "an end cut short is a read error");
+   free(r.mem);
+
+   /* a page cut inside its first value_follows */
+   reply_init(&r, 2);
+   reply_bytes(&r, 0, 2);
+   dir_page(&d, &r);
+   CHECK(rnfs_readdir(c, &d) == NULL && !rnfs_dir_ended(&d),
+         "a page cut short is a read error");
+   free(r.mem);
+
+   rnfs_free(c);
+}
+
 static void test_opaque_and_sequence(void)
 {
    static struct rnfs_ctx c;
@@ -787,7 +885,7 @@ static void test_write_ahead(void)
       {
          unsigned which = (unsigned)(t[i].order[k] - '1');
          int      bad   = which == 1 ? t[i].bad : 0;
-         s.xid = which;
+         s.xid = s.c->xid + which;
          script_reply(&s, bad == 2 ? 28 : bad == 3 ? 10052 : 0, 2);
          if (bad == 3)
          {
@@ -859,9 +957,9 @@ static void test_write_ahead(void)
       memset(&f, 0, sizeof(f));
       f.fh.len = 4;
       f.said   = 1;
-      s.xid = 1; script_wcc(&s, 0, 1, 2000, 71, 1000);
-      s.xid = 2; script_wcc(&s, i == 2 ? 28 : 0, i != 1, 2500, 72, 500);
-      s.xid = 0; script_wcc(&s, 0, 1, 1000, 70, 1000);
+      s.xid = s.c->xid + 1; script_wcc(&s, 0, 1, 2000, 71, 1000);
+      s.xid = s.c->xid + 2; script_wcc(&s, i == 2 ? 28 : 0, i != 1, 2500, 72, 500);
+      s.xid = s.c->xid; script_wcc(&s, 0, 1, 1000, 70, 1000);
       CHECK(rnfs_write_many(s.c, &f, data, 2500) == (i != 2), "over NFSv3");
       CHECK(f.offset == (i == 2 ? 0u : 2500u), "and where it is");
       if (i != 2)
@@ -954,10 +1052,12 @@ int main(void)
    test_dcache();
    test_write_ahead();
 #endif
+   test_first_request();
    test_nfs4_res();
    test_fattr();
    test_open_res();
    test_readdir_take();
+   test_readdir_pages();
    test_opaque_and_sequence();
    if (failures)
    {

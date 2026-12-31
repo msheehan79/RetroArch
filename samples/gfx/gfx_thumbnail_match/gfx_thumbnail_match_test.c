@@ -511,14 +511,15 @@ static void test_pool_boundary(void)
    idx->inline_used = sizeof(idx->inline_text) - 2;
    if (!gtm_pool_add(idx, "z", 1) || idx->pool
          || idx->inline_used != sizeof(idx->inline_text)
-         || !gtm_pool_add(idx, "a", 1) || !idx->pool)
+         || !gtm_pool_add(idx, "a", 1) || !idx->pool
+         || idx->pool_capacity != GTM_POOL_FIRST)
       goto fail;
    first = idx->pool;
-   first->used = GTM_POOL_BLOCK - 2;
+   idx->pool_used = idx->pool_capacity - 2;
    if (!gtm_pool_add(idx, "b", 1) || idx->pool != first
-         || first->used != GTM_POOL_BLOCK
+         || idx->pool_used != idx->pool_capacity
          || !gtm_pool_add(idx, "c", 1) || idx->pool->next != first
-         || idx->pool->used != 2)
+         || idx->pool_capacity != 20 * 1024 || idx->pool_used != 2)
       goto fail;
    /* The main key fits here alone. Both non-suffix strings must move
     * with it so the offsets remain valid after the block changes. */
@@ -528,14 +529,19 @@ static void test_pool_boundary(void)
       static const char stem[] = "Game II (Zulu Soft) (Alpha Soft)";
       gtm_parse_stem(&parsed, stem, sizeof(stem) - 1);
       first = idx->pool;
-      first->used = GTM_POOL_BLOCK - parsed.key_len - 1;
+      idx->pool_used = idx->pool_capacity - parsed.key_len - 1;
       if (!gtm_store_keys(idx, &rec, &parsed) || idx->pool->next != first
+            || idx->pool_capacity != 40 * 1024
             || rec.key != (const char*)(idx->pool + 1)
             || strcmp(rec.key, parsed.key)
             || strcmp(GTM_LOOSE(&rec), parsed.loose)
             || strcmp(GTM_IDENT(&rec), gtm_identity_key(&parsed)))
          goto fail;
    }
+   idx->pool_used = idx->pool_capacity;
+   if (!gtm_pool_add(idx, "d", 1) || idx->pool_capacity != GTM_POOL_BLOCK
+         || strcmp((const char*)(first + 1), "c"))
+      goto fail;
    gfx_thumbnail_match_index_free(idx);
    return;
 fail:
@@ -645,7 +651,7 @@ static void test_single(void)
                + (p->ident_len && !suffix ? p->ident_len + 1 : 0);
          if ((r->key + offset == GTM_LOOSE(r)) != shared
                || (idx->pool != NULL) != (used > sizeof(idx->inline_text))
-               || idx->inline_used + (idx->pool ? idx->pool->used : 0) != used
+               || idx->inline_used + (idx->pool ? idx->pool_used : 0) != used
                || (suffix && GTM_IDENT(r) != r->key + (p->key_len - p->ident_len))
                || strcmp(r->key, p->key) || strcmp(GTM_LOOSE(r), p->loose)
                || strcmp(GTM_IDENT(r), gtm_identity_key(p)))
@@ -1134,7 +1140,7 @@ static void test_sort(void)
       5 * GFX_THUMBNAIL_MATCH_SORT_STEP + 1 };
    size_t n;
    {
-      static struct sort_el a[GFX_THUMBNAIL_MATCH_SORT_STEP + 3];
+      static struct sort_el a[GFX_THUMBNAIL_MATCH_SORT_STEP + 5];
       static struct sort_el tmp[GTM_COUNT(a)];
       gfx_thumbnail_match_sort_t s;
       size_t i;
@@ -1160,12 +1166,56 @@ static void test_sort(void)
          failures++;
       }
       a[GTM_COUNT(a) - 1].key = 0;
+      gfx_thumbnail_match_sort_begin(&s, a, NULL, GTM_COUNT(a), sizeof(*a),
+            ordered_cmp);
+      while (!s.width && gfx_thumbnail_match_sort_step(&s)) {}
+      if (s.width == 1)
+      {
+         printf("[FAIL] final entry requested merge storage\n");
+         failures++;
+         s.dst = (char*)tmp;
+      }
+      for (;;)
+      {
+         size_t before = s.moved;
+         if (!gfx_thumbnail_match_sort_step(&s))
+            break;
+         if (s.moved - before > GFX_THUMBNAIL_MATCH_SORT_STEP)
+         {
+            printf("[FAIL] final entry exceeded its step budget\n");
+            failures++;
+            break;
+         }
+      }
+      if (a[3].seq != GTM_COUNT(a) - 1 || s.moved > GTM_COUNT(a))
+      {
+         printf("[FAIL] final entry did not move stably in place\n");
+         failures++;
+      }
+
+      /* Thirteen passes, including a pair pass spanning two steps. */
+      for (i = 0; i < GTM_COUNT(a); i++)
+         a[i].key = (unsigned)(GTM_COUNT(a) - i);
       gfx_thumbnail_match_sort_begin(&s, a, tmp, GTM_COUNT(a), sizeof(*a),
             ordered_cmp);
       while (gfx_thumbnail_match_sort_step(&s)) {}
-      if (a[3].seq != GTM_COUNT(a) - 1 || !s.moved)
+      for (i = 0; i < GTM_COUNT(a) && a[i].key == i + 1; i++) {}
+      if (i != GTM_COUNT(a) || s.moved > 13 * GTM_COUNT(a))
       {
-         printf("[FAIL] late inversion missed after ordered scan\n");
+         printf("[FAIL] odd merge pass count required a copy back\n");
+         failures++;
+      }
+
+      /* Two ordered halves in reverse order. */
+      for (i = 0; i < 64; i++)
+         a[i].key = (unsigned)i ^ 32;
+      ordered_comparisons = 0;
+      gfx_thumbnail_match_sort_begin(&s, a, tmp, 64, sizeof(*a), ordered_cmp);
+      while (gfx_thumbnail_match_sort_step(&s)) {}
+      for (i = 0; i < 64 && a[i].key == i; i++) {}
+      if (i != 64 || ordered_comparisons >= 6 * 32)
+      {
+         printf("[FAIL] disjoint runs did not merge in blocks\n");
          failures++;
       }
    }

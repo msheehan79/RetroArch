@@ -180,12 +180,16 @@ of the socket. Illumination starts at zero.
 
 Choose **Add Control** then **Twin Sticks** for two independent grips.
 Start a drag on the red inset to hold L2 or R2 while steering. Lift to
-release. Starting elsewhere on the grip gives movement only, even if
+release. A white dot on the inset lights while the button is held.
+Starting elsewhere on the grip gives movement only, even if
 you slide over the inset. Select each grip and open **Edit Button** then
 **Analog Settings** to change **Grip Button** (`_grip_button`). Choose the
 trigger (0, default), shoulder (1, L or R), or Off (2). The binding follows
 the selected analog output. **Test Stick** shows the held button beside
-the axis values. The separate buttons above the grips keep their bindings.
+the axis values. On a touchscreen, open **Test Stick** on either grip and
+drag both at once. The editor pairs the nearest other grip and shows the
+two plots in left-to-right order. Lift either finger to release just that
+grip. The separate buttons above the grips keep their bindings.
 
 Select a movable thumb and open **Shape** to switch between concentric
 rings, a dome, a cup, a dotted grip, a grooved rim, a notched cup or a
@@ -237,8 +241,14 @@ The white cross shows your input and the teal square shows the output.
 The dotted amber circle marks the deadzone. The D-pad lets you step
 through positions. Press Info to release a stepped position and preview
 the return. OK or Back ends the test.
-The preview uses the same recenter zone and elliptical pickup area as gameplay. It shows
-overlay output before any global or core-specific input processing.
+Touch uses the same recenter zone and elliptical pickup area as gameplay.
+
+You can also move the physical controller assigned to Port 1. Each preview
+uses its assigned left or right stick, including both at once for Twin Sticks.
+The physical stick must be enabled for menu navigation. Its readings include
+the controller deadzone and sensitivity before the preview applies the
+overlay settings. Press the matching shoulder or trigger to test a grip
+button. A touch drag takes priority on that grip until you lift your finger.
 
 ### Switches and selectors
 

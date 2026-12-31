@@ -281,7 +281,8 @@ enum
    XMB_TEXTURE_MONO_WIFI_SCAN,
    XMB_TEXTURE_MONO_WIFI_DISCONNECT,
    XMB_TEXTURE_GLYPH_FIRST,
-   XMB_TEXTURE_LAST = XMB_TEXTURE_GLYPH_FIRST + MENU_GLYPH_COUNT
+   XMB_TEXTURE_QR_FIRST = XMB_TEXTURE_GLYPH_FIRST + MENU_GLYPH_COUNT,
+   XMB_TEXTURE_LAST = XMB_TEXTURE_QR_FIRST + MENU_QR_ICON_COUNT
 };
 
 enum
@@ -724,6 +725,7 @@ typedef struct xmb_handle
    bool use_ps3_layout;
    bool last_use_ps3_layout;
    bool assets_missing;
+   bool use_monochrome;
 
    /* Favorites, History, Images, Music, Videos, user generated */
    bool is_playlist;
@@ -4794,13 +4796,11 @@ static struct xmb_mono_art *xmb_find_mono_art(xmb_handle_t *xmb,
 
 static void xmb_bind_core_art(xmb_handle_t *xmb, const menu_rows_t *list)
 {
-   unsigned theme = config_get_ptr()->uints.menu_xmb_theme;
    struct gfx_mono_work *work = NULL;
    uint32_t *scratch = NULL;
    bool rgba = gfx_surface_wants_rgba();
    size_t i;
-   if (theme != XMB_ICON_THEME_MONOCHROME
-         && theme != XMB_ICON_THEME_MONOCHROME_INVERTED)
+   if (!xmb->use_monochrome)
    {
       menu_core_art_bind(&xmb->core_art, list,
             xmb_set_core_platform, xmb_system_style());
@@ -4956,10 +4956,9 @@ static void xmb_context_reset_horizontal_list(xmb_handle_t *xmb)
    unsigned i;
    uint32_t *scratch = NULL;
    enum menu_art_style style = xmb_system_style();
-   unsigned theme = config_get_ptr()->uints.menu_xmb_theme;
-   bool need_mono = theme == XMB_ICON_THEME_MONOCHROME
-         || theme == XMB_ICON_THEME_MONOCHROME_INVERTED;
-   bool custom = theme == XMB_ICON_THEME_CUSTOM;
+   bool need_mono = xmb->use_monochrome;
+   bool custom = !need_mono
+         && config_get_ptr()->uints.menu_xmb_theme == XMB_ICON_THEME_CUSTOM;
    struct gfx_mono_work *mono = NULL;
    char iconpath[PATH_MAX_LENGTH];
    bool supports_rgba               = gfx_surface_wants_rgba();
@@ -5868,6 +5867,10 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
    /* Missing optional artwork falls through to the normal label
     * and entry type rules, including when another theme is active. */
    unsigned extra = XMB_TEXTURE_LAST;
+#ifdef HAVE_RQR
+   if (type >= MENU_SETTING_QR_SHARE && type <= MENU_SETTING_QR_UNDO)
+      return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_QR_FIRST + type - MENU_SETTING_QR_SHARE]);
+#endif
    switch (enum_idx)
    {
       case MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS:
@@ -6010,6 +6013,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_REMAP_FILE_SAVE_CORE:
       case MENU_ENUM_LABEL_REMAP_FILE_SAVE_CONTENT_DIR:
       case MENU_ENUM_LABEL_REMAP_FILE_SAVE_GAME:
+      case MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_SAVE:
       case MENU_ENUM_LABEL_SAVE_CURRENT_CONFIG_OVERRIDE_CORE:
       case MENU_ENUM_LABEL_SAVE_CURRENT_CONFIG_OVERRIDE_CONTENT_DIR:
       case MENU_ENUM_LABEL_SAVE_CURRENT_CONFIG_OVERRIDE_GAME:
@@ -6281,8 +6285,19 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_UPDATE_AUTOCONFIG_PROFILES:
       case MENU_ENUM_LABEL_INPUT_LIBRETRO_DEVICE:
       case MENU_ENUM_LABEL_INPUT_DEVICE_INDEX:
+#ifdef HAVE_REMOTE_RETROPAD
+      case MSG_INPUT_PORT_TEST:
+      case MSG_REMOTE_PAD_TEST:
+#endif
+      case MENU_ENUM_LABEL_INPUT_PORT_SETUP_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_MAPPING_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_PERIPHERAL_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_BEHAVIOR_SETTINGS:
       case MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS:
       case MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS:
+      case MENU_ENUM_LABEL_INPUT_PORT_ANALOG:
+      case MENU_ENUM_LABEL_INPUT_PORT_OPTIONS:
+      case MENU_ENUM_LABEL_INPUT_PORT_PERIPHERALS:
       case MENU_ENUM_LABEL_INPUT_CONTROLLERS:
       case MENU_ENUM_LABEL_INPUT_PLAYS_AS:
       case MENU_ENUM_LABEL_INPUT_USER_1_BINDS:
@@ -6397,6 +6412,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_REMAP_FILE_REMOVE_CORE:
       case MENU_ENUM_LABEL_REMAP_FILE_REMOVE_CONTENT_DIR:
       case MENU_ENUM_LABEL_REMAP_FILE_REMOVE_GAME:
+      case MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_REMOVE:
       case MENU_ENUM_LABEL_REMOVE_CURRENT_CONFIG_OVERRIDE_CORE:
       case MENU_ENUM_LABEL_REMOVE_CURRENT_CONFIG_OVERRIDE_CONTENT_DIR:
       case MENU_ENUM_LABEL_REMOVE_CURRENT_CONFIG_OVERRIDE_GAME:
@@ -7230,6 +7246,13 @@ XMB_NOINLINE static int xmb_draw_item(
          + xmb->icon_spacing_horizontal + xmb->margins_label_left
          + xmb->margins_setting_left + extra_margins_setting_left;
    text_right = width - MAX(8.0f, xmb->icon_size / 4.0f);
+   if (menu_pad_column() || menu_setting_has_input_preview(ctx->menu_st->stick_preview.id))
+   {
+      text_right -= menu_pad_column() ? width / 3 : width / 5;
+      value_x = MIN(value_x, label_x + MAX(0.0f, text_right - label_x) * 0.65f);
+      if (texture_switch)
+         value_x = MIN(value_x, text_right - xmb->icon_size);
+   }
    if ((xmb->is_playlist || xmb->is_explore_list)
          && !xmb->is_playlist_information && xmb->use_ps3_layout
          && xmb->show_thumbnails
@@ -7767,6 +7790,8 @@ XMB_NOINLINE static int xmb_draw_item(
       float switch_x = node->x + xmb->margins_screen_left
             + xmb->icon_spacing_horizontal + xmb->icon_size * 0.5f
             + xmb->margins_setting_left;
+      if (menu_pad_column() || menu_setting_has_input_preview(ctx->menu_st->stick_preview.id))
+         switch_x = value_x;
       if (i == current && menu_setting_has_fixed_diagram(entry))
       {
          float left = switch_x + xmb->icon_size + xmb->font_size * 0.75f;
@@ -10496,11 +10521,16 @@ static void xmb_context_reset_internal(xmb_handle_t *xmb,
    xmb_layout(xmb);
    xmb_detach_mono_icons(xmb);
    xmb->assets_missing = false;
-   if (menu_xmb_theme == XMB_ICON_THEME_MONOCHROME
-         || menu_xmb_theme == XMB_ICON_THEME_MONOCHROME_INVERTED)
+   /* Keep the configured theme so a reset can pick up newly installed
+    * artwork. Use the same fallback for tabs, playlists and cores. */
+   xmb->use_monochrome = menu_xmb_theme == XMB_ICON_THEME_MONOCHROME
+         || menu_xmb_theme == XMB_ICON_THEME_MONOCHROME_INVERTED
+         || !path_is_directory(iconpath);
+   if (xmb->use_monochrome)
    {
       xmb_reset_fonts(&work);
       xmb_load_monochrome(xmb, iconpath);
+      xmb->assets_missing = !xmb->textures.list[XMB_TEXTURE_MAIN_MENU];
    }
    else
    {
@@ -10509,9 +10539,10 @@ static void xmb_context_reset_internal(xmb_handle_t *xmb,
       gfx_surface_submit_named_with_work(xmb->textures.list, XMB_TEXTURE_MONO_FIRST,
             gfx_display_texture_filter(), xmb_texture_file_path, iconpath,
             gfx_surface_wants_rgba(), xmb_reset_fonts, &work);
-      if (!path_is_valid(iconpath))
-         xmb->assets_missing = true;
    }
+#ifdef HAVE_RQR
+   menu_qr_icons_load(xmb->textures.list + XMB_TEXTURE_QR_FIRST);
+#endif
    xmb_bind_tab_textures(xmb, menu_xmb_theme);
 
    xmb->allow_horizontal_animation = true;
@@ -13390,6 +13421,26 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
             GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL);
    }
 
+   if (!input_dialog_display_kb)
+      menu_stick_preview_draw(p_disp, userdata, video_info->dims,
+            video_width, video_height / 6, video_height * 5 / 6,
+            video_height / 2, video_width / 5, NULL);
+#ifdef HAVE_REMOTE_RETROPAD
+   if (menu_pad_visible() && !menu_pad_binding())
+   {
+      int w = VIDEO_SCALE_W(video_info->dims);
+      int h = VIDEO_SCALE_H(video_info->dims);
+      bool full = menu_pad_testing();
+      if (full)
+      {
+         float bg[16] = COLOR_HEX_TO_FLOAT(0x22262C, 1.0f);
+         gfx_display_draw_quad(p_disp, userdata, video_info->dims,
+               0, 0, video_info->dims, video_info->dims, bg, NULL);
+      }
+      menu_pad_draw(p_disp, userdata, video_info->dims, xmb->font2 ? xmb->font2 : xmb->font,
+            full ? 0 : w * 2 / 3, w, full ? 0 : h / 5, full ? h : h * 4 / 5);
+   }
+#endif
    if (input_dialog_display_kb)
    {
       const char *str             = menu_input_dialog_get_buffer();
@@ -13433,6 +13484,11 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                        && !input_dialog_display_kb ? 0.85f : 0.6f))))
          xmb_draw_dark_layer(xmb, p_disp, dispctx,
                userdata, video_info->dims, dark);
+#ifdef HAVE_REMOTE_RETROPAD
+      if (menu_pad_binding())
+         menu_pad_prompt(p_disp, userdata, video_info->dims, xmb->font);
+      else
+#endif
       if (xmb->font && *box)
          xmb_render_messagebox_internal(userdata, video_info, p_disp,
                dispctx,
@@ -13440,7 +13496,16 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                xmb, box, draw_caret, mymat);
    }
 
-   menu_grid_gpu(p_disp, userdata, video_info->dims, MENU_GRID_XMB, xmb->font);
+   {
+      menu_grid_palette_t palette;
+      const float *gradient = xmb_gradient_ident(color_theme);
+      palette.background = menu_grid_rgb(gradient + 8);
+      palette.text       = FONT_COLOR_RGBA(video_info->menu.font_color_red,
+            video_info->menu.font_color_green, video_info->menu.font_color_blue, 255) >> 8;
+      palette.accent     = menu_grid_rgb(gradient);
+      palette.check      = GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_CHECKMARK]);
+      menu_grid_gpu(p_disp, userdata, video_info->dims, MENU_GRID_XMB, xmb->font, &palette);
+   }
 
    /* Cursor image */
    if (cursor_visible && xmb->show_mouse)
@@ -13735,6 +13800,7 @@ static void xmb_free(void *data)
       gfx_animation_kill_by_tag(&tag);
       xmb_context_clear(xmb);
       menu_media_controls_cancel(&xmb->media);
+      menu_media_controls_free_extras(&xmb->media);
       xmb_free_textures(xmb);
       free(xmb->icon_paths);
       xmb_context_bg_destroy(xmb);
@@ -14303,8 +14369,8 @@ static int xmb_pointer_down(void *userdata,
 
    if (xmb->show_fullscreen_thumbnails && xmb->media.controls.target.user)
    {
-      gfx_media_controls_pointer(&xmb->media.controls, (int)x, (int)y,
-            true, true, menu_driver_get_current_time());
+      menu_media_controls_press(&xmb->media, (int)x, (int)y,
+            menu_driver_get_current_time());
       return 0;
    }
 

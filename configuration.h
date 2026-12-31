@@ -33,6 +33,7 @@
 
 #include "input/input_defines.h"
 #include "gfx/video_defines.h"
+#include "gfx/gfx_media_layout.h"
 #include "settings/widget_defaults.h"
 #include "led/led_defines.h"
 
@@ -158,7 +159,6 @@ typedef struct settings
 
       unsigned input_split_joycon[MAX_USERS];
       unsigned input_joypad_index[MAX_USERS];
-      unsigned input_device[MAX_USERS];
       unsigned input_mouse_index[MAX_USERS];
       /* The keyboard a port reads, where the input driver can tell
        * keyboards apart: 0 for all of them as one (the default), N
@@ -341,11 +341,25 @@ typedef struct settings
       unsigned video_fse_negotiation;
       unsigned video_hw_decode;
       unsigned screen_orientation;
+      unsigned widget_tracker_position;
+      unsigned widget_tracker_score_color;
+      unsigned widget_tracker_progress_color;
+      unsigned widget_unlock_title_color;
+      unsigned widget_unlock_name_color;
+      unsigned widget_shot_position;
+      unsigned widget_shot_title_color;
+      unsigned widget_shot_name_color;
       unsigned widget_load_position;
       unsigned widget_notification_position;
       unsigned widget_load_title_color;
       unsigned widget_load_system_color;
       unsigned widget_notification_color;
+      unsigned widget_playback_position;
+      unsigned widget_status_position;
+      unsigned widget_playback_color;
+      unsigned widget_status_color;
+      unsigned widget_stats_position;
+      unsigned widget_stats_color;
       unsigned widget_core_message_position;
       unsigned widget_core_message_color;
       unsigned widget_volume_position;
@@ -396,8 +410,11 @@ typedef struct settings
       unsigned menu_thumbnail_preview_threads;
       unsigned media_player_seek_seconds;
       unsigned media_player_controls_scale;
-      unsigned media_control_layout[16];
-      unsigned media_control_shortcut[3];
+      unsigned ozone_grid_slider;
+      unsigned ozone_image_layout[10];
+      unsigned media_control_layout[MEDIA_SLOT_COUNT];
+      unsigned media_control_appearance[MEDIA_SLOT_COUNT];
+      unsigned media_control_shortcut[MEDIA_SHORTCUTS];
       unsigned media_control_style;
       unsigned media_player_controls_timeout;
       unsigned media_player_statusbars;
@@ -424,6 +441,12 @@ typedef struct settings
       unsigned menu_materialui_thumbnail_view_portrait;
       unsigned menu_materialui_thumbnail_view_landscape;
       unsigned menu_materialui_landscape_layout_optimization;
+      unsigned ozone_home_thumbnail_size;
+      unsigned ozone_home_button_shapes;
+      unsigned ozone_classic_hidden;
+      unsigned ozone_classic_icon_size;
+      unsigned ozone_classic_row_height;
+      unsigned ozone_classic_spacing;
       unsigned menu_ozone_main_menu_layout;
       unsigned menu_ozone_header_icon;
       unsigned menu_ozone_header_separator;
@@ -436,6 +459,7 @@ typedef struct settings
       unsigned menu_rgui_aspect_ratio;
       unsigned menu_rgui_aspect_ratio_lock;
       unsigned menu_rgui_particle_effect;
+      unsigned menu_pix16_layout;
       unsigned menu_pix16_button_style;
       unsigned menu_pix16_transition;
       unsigned menu_pix16_background;
@@ -703,7 +727,8 @@ typedef struct settings
       float menu_rgui_particle_effect_speed;
       float menu_screensaver_animation_speed;
       float ozone_padding_factor;
-      float menu_ozone_grid_zoom;
+      /* All Games, Playlists, Core Downloader and Load Core. */
+      float ozone_grid_layout[4][3];
       float ozone_thumbnail_scale_factor;
       float ozone_font_scale_factor_global;
       float ozone_font_scale_factor_title;
@@ -748,7 +773,14 @@ typedef struct settings
       float input_analog_outer_deadzone;
       float input_analog_anti_deadzone;
       float input_analog_response_curve;
-      float input_axis_threshold;
+      float input_axis_threshold; /* Legacy fallback for unconfigured ports. */
+      float input_player_axis_threshold[MAX_USERS];
+      float input_player_analog_deadzone[MAX_USERS];
+      float input_player_analog_trigger_deadzone[MAX_USERS];
+      float input_player_analog_outer_deadzone[MAX_USERS];
+      float input_player_analog_anti_deadzone[MAX_USERS];
+      float input_player_analog_response_curve[MAX_USERS];
+      float input_player_analog_sensitivity[MAX_USERS];
       float input_analog_sensitivity;
       float input_sensor_accelerometer_sensitivity;
       float input_sensor_gyroscope_sensitivity;
@@ -906,6 +938,7 @@ typedef struct settings
       bool input_remap_sort_by_controller_enable;
       bool input_assign_ports_on_button_press;
       bool input_trigger_full_range;
+      bool input_player_trigger_full_range[MAX_USERS];
       bool input_autodetect_enable;
       bool input_sensors_enable;
 #ifdef ANDROID
@@ -1055,10 +1088,8 @@ typedef struct settings
       bool menu_rgui_full_width_layout;
       bool menu_rgui_transparency;
       bool menu_rgui_shadows;
-      bool menu_pix16_widescreen;
       bool menu_pix16_boot_screen;
       bool menu_pix16_start_screen;
-      bool menu_pix16_screen_asked;
       bool menu_pix16_reduced_motion;
       bool menu_rgui_inline_thumbnails;
       bool menu_rgui_swap_thumbnails;
@@ -1186,6 +1217,7 @@ typedef struct settings
       /* Network */
       bool network_buildbot_auto_extract_archive;
       bool keep_assets_in_zip;
+      bool core_updater_categories;
       bool network_buildbot_show_experimental_cores;
       bool network_on_demand_thumbnails;
       bool core_updater_auto_backup;
@@ -1304,6 +1336,9 @@ typedef struct settings
       bool savestate_file_compression;
       bool network_cmd_enable;
       bool mcp_server_enable;
+#ifdef HAVE_SWITCH_MTP
+      bool switch_mtp_enable;
+#endif
       bool stdin_cmd_enable;
       bool keymapper_enable;
       bool network_remote_enable;
@@ -1311,6 +1346,7 @@ typedef struct settings
       bool network_remote_first_sender;
       bool load_dummy_on_core_shutdown;
       bool core_option_category_enable;
+      bool load_core_categories;
       bool core_info_cache_enable;
       bool core_firmware_notification_enable;
       bool core_info_savestate_bypass;
@@ -1459,6 +1495,8 @@ typedef struct settings
       char cloud_sync_driver[32];
       char menu_driver[32];
       char menu_ozone_color_theme[32];
+      char ozone_home_shortcuts[32];
+      char ozone_classic_order[33];
       char cheevos_username[32];
       char cheevos_token[32];
       char cheevos_leaderboards_enable[32];
@@ -1721,6 +1759,9 @@ typedef struct settings
 
    uint8_t flags;
 
+   /* Owned by the live configuration. */
+   gfx_media_shortcut_t *media_extra;
+   unsigned media_extra_count;
 } settings_t;
 
 /* State slots run 0..999 at most; 'Save State: Slot Size' sets how
@@ -1960,24 +2001,44 @@ void config_set_video_screen_xr(unsigned screen,
 void config_set_video_menu_xr(const struct video_screen_xr *values);
 
 #ifdef HAVE_CONFIGFILE
+struct video_layout_set;
 struct video_screen_prefs;
 struct video_screen_shaders;
 /* $CONFIG/<library_name>/<library_name>.screens.cfg, $CONFIG as
  * overrides and core options find it, into @prefs, which the caller has
- * cleared: each valid entry marked set, the layout settings' under their
- * global keys; in_use when the file was there.
- * A Shader's path goes to @shaders as written; NULL @shaders: a path is
- * no entry. False with no file or no name. */
+ * cleared: each valid entry marked set, the default layout's under the
+ * global settings' keys and a display's under video_layout_display%u_;
+ * layouts_in_use when the file has a layout, in_use when it has a screen's
+ * key, valid or not. A Shader's path goes to @shaders as written; NULL
+ * @shaders: a path is no entry. False with no file or no name. */
 bool config_load_video_screen_prefs(const char *library_name,
       struct video_screen_prefs *prefs, struct video_screen_shaders *shaders);
 
-/* @prefs to that file when dirty: only the entries set, a File Shader
- * as its path in @shaders, making the core's directory first; with none
- * set, the file is removed. Clears dirty once written. True when that
- * was done; false when not dirty or it failed. */
+/* @prefs to that file when it or its layouts are dirty: only the entries
+ * set, a File Shader as its path in @shaders, making the core's directory
+ * first; with none set, the file is removed. Clears both once written.
+ * True when that was done; false when neither was dirty or it failed. */
 bool config_save_video_screen_prefs(const char *library_name,
       struct video_screen_prefs *prefs,
       const struct video_screen_shaders *shaders);
+
+/* $CONFIG/<library_name>/layouts/<game>.layouts.cfg into @set, which the
+ * caller has cleared: the layouts alone, under the keys they have in the
+ * core's file. False, @set still clear, without a usable value or a name. */
+bool config_load_video_game_layouts(const char *library_name,
+      const char *game, struct video_layout_set *set);
+
+/* @set to that file when dirty, creating its directory on write only.
+ * With nothing set, removes the file. Clears dirty on a successful write
+ * or removal, including confirmed absence. False on failure.
+ * Writing confirms <game>.layouts.cfg.tmp absent or unlinked and stages
+ * via fopen_utf8, requiring a native filesystem $CONFIG (including
+ * Android's ordinary native Config path); a $CONFIG backed by an Android
+ * Storage Access Framework document tree cannot confirm an absent .tmp or
+ * stage fopen_utf8 writes and fails closed (existing loose files there
+ * still load and remove). */
+bool config_save_video_game_layouts(const char *library_name,
+      const char *game, struct video_layout_set *set);
 #endif
 
 void config_set_defaults(settings_t *target);
@@ -2010,6 +2071,11 @@ void retroarch_config_deinit(void);
 #ifdef HAVE_OVERLAY
 const char *config_overlay_path(void);
 const char *config_overlay_directory(void);
+unsigned config_overlay_area_method(bool abxy, unsigned *sensitivity);
+#ifdef HAVE_NETWORKGAMEPAD
+const char *config_remote_overlay_path(void);
+void config_set_remote_overlay_path(const char *path);
+#endif
 void config_set_overlay_path(const char *path);
 #endif
 

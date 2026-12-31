@@ -27,6 +27,7 @@
 #include <boolean.h>
 #include <retro_miscellaneous.h>
 #include <file/file_path.h>
+#include <streams/file_stream.h>
 
 #include "../../../configuration.h"
 #include "../../../runloop.h"
@@ -69,6 +70,8 @@ video_driver_state_t *video_state_get_ptr(void) { return &test_video; }
 struct menu_state *menu_state_get_ptr(void) { return &test_menu; }
 bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data) { (void)state; (void)data; return true; }
 uint8_t content_get_flags(void) { return 0; }
+bool content_finish_tmp(const char *path, bool ok)
+{ return filestream_finish_atomic(path, ok) == 0; }
 
 /* RetroArch's path slots: one string per type, enough for the core. */
 static char test_paths[16][PATH_MAX_LENGTH];
@@ -427,11 +430,6 @@ unsigned menu_displaylist_build_list(menu_rows_t *list, settings_t *settings,
    }
    else if (type == DISPLAYLIST_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST)
       stub_list_add(list, "Strength", MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN);
-   else if (type == DISPLAYLIST_INPUT_SETTINGS_LIST)
-   {
-      stub_list_add(list, "Other", MENU_ENUM_LABEL_INPUT_TURBO_ENABLE);
-      stub_list_add(list, "Deadzone", MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE);
-   }
    else if (type == DISPLAYLIST_SHADER_PRESET_MANAGER)
    {
       stub_list_add(list, "Watch", MENU_ENUM_LABEL_SHADER_WATCH_FOR_CHANGES);
@@ -512,12 +510,14 @@ static rarch_setting_t *stub_controls_setting(enum msg_hash_enums enum_idx)
    stub_deadzone_setting.data.number.step = 0.01f;
    stub_deadzone_setting.detail.format = SETTING_FMT_2;
    stub_deadzone_setting.value.target.fraction = &stub_deadzone;
+   if (enum_idx == MENU_ENUM_LABEL_INPUT_PLAYER_ANALOG_DEADZONE + 1
+         || enum_idx == MENU_ENUM_LABEL_INPUT_PLAYER_ANALOG_TRIGGER_DEADZONE + 1)
+      return &stub_deadzone_setting;
    switch (enum_idx)
    {
       case MENU_ENUM_LABEL_INPUT_TURBO_ENABLE:     return &stub_turbo_setting;
       case MENU_ENUM_LABEL_INPUT_TURBO_PERIOD:     return &stub_period_setting;
       case MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN:      return &stub_gain_setting;
-      case MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE:  return &stub_deadzone_setting;
       default: break;
    }
    return NULL;

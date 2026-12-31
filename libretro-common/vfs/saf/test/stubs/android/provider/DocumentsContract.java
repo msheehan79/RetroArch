@@ -8,12 +8,15 @@ import java.util.List;
 
 public final class DocumentsContract
 {
+   public static boolean refuseDelete;
+
    public static final class Document
    {
       public static final String COLUMN_DOCUMENT_ID = "document_id";
       public static final String COLUMN_MIME_TYPE = "mime_type";
       public static final String COLUMN_DISPLAY_NAME = "_display_name";
       public static final String COLUMN_SIZE = "_size";
+      public static final String COLUMN_LAST_MODIFIED = "last_modified";
       public static final String MIME_TYPE_DIR = "vnd.android.document/directory";
    }
 
@@ -52,6 +55,8 @@ public final class DocumentsContract
 
    public static boolean deleteDocument(ContentResolver content, Uri documentUri) throws FileNotFoundException
    {
+      if (refuseDelete)
+         return false;
       content.provider.deleteDocument(documentUri);
       return true;
    }

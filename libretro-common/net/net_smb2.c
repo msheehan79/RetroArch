@@ -48,6 +48,7 @@
 #define SMB2_TREE_DISCONNECT  0x0004
 #define SMB2_CREATE           0x0005
 #define SMB2_CLOSE            0x0006
+#define SMB2_FLUSH            0x0007
 #define SMB2_READ             0x0008
 #define SMB2_WRITE            0x0009
 #define SMB2_IOCTL            0x000b
@@ -63,6 +64,7 @@
 #define STATUS_MORE_PROCESSING_REQUIRED 0xc0000016
 #define STATUS_END_OF_FILE              0xc0000011
 #define STATUS_NO_MORE_FILES            0x80000006
+#define STATUS_NO_SUCH_FILE             0xc000000f
 #define STATUS_OBJECT_NAME_NOT_FOUND    0xc0000034
 #define STATUS_OBJECT_NAME_COLLISION    0xc0000035
 #define STATUS_OBJECT_PATH_NOT_FOUND    0xc000003a
@@ -204,6 +206,8 @@ struct rsmb_ctx
    char    *domain;
    uint64_t session_id;
    uint8_t  cut;              /* rsmb_was_cut()'s */
+   uint8_t  timed_out;        /* rsmb_timed_out()'s */
+   size_t   sent;             /* about the largest request on its way */
    uint64_t previous;         /* PreviousSessionId: rsmb_set_previous() */
    uint64_t message_id;
    uint32_t tree_id;
@@ -284,15 +288,114 @@ static void rsmb_err(struct rsmb_ctx *c, const char *msg)
    strlcpy(c->error, msg, sizeof(c->error));
 }
 
+/* The octets of a path's name in a request */
+#define RSMB_NAME_MAX 2048
+
+static bool rsmb_utf8_step(const unsigned char **sp, uint32_t *out)
+{
+   const unsigned char *s = *sp;
+   unsigned char b0       = s[0];
+   uint32_t cp;
+
+   if (!b0)
+      return false;
+   if (b0 < 0x80)
+   {
+      *out = b0;
+      *sp  = s + 1;
+      return true;
+   }
+   if (b0 >= 0xc2 && b0 <= 0xdf)
+   {
+      if ((s[1] & 0xc0) != 0x80)
+         return false;
+      *out = ((uint32_t)(b0 & 0x1f) << 6) | (uint32_t)(s[1] & 0x3f);
+      *sp  = s + 2;
+      return true;
+   }
+   if (b0 >= 0xe0 && b0 <= 0xef)
+   {
+      if ((s[1] & 0xc0) != 0x80 || (s[2] & 0xc0) != 0x80)
+         return false;
+      cp = ((uint32_t)(b0 & 0x0f) << 12)
+         | ((uint32_t)(s[1] & 0x3f) << 6)
+         |  (uint32_t)(s[2] & 0x3f);
+      if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))
+         return false;
+      *out = cp;
+      *sp  = s + 3;
+      return true;
+   }
+   if (b0 >= 0xf0 && b0 <= 0xf4)
+   {
+      if (     (s[1] & 0xc0) != 0x80
+            || (s[2] & 0xc0) != 0x80
+            || (s[3] & 0xc0) != 0x80)
+         return false;
+      cp = ((uint32_t)(b0 & 0x07) << 18)
+         | ((uint32_t)(s[1] & 0x3f) << 12)
+         | ((uint32_t)(s[2] & 0x3f) << 6)
+         |  (uint32_t)(s[3] & 0x3f);
+      if (cp < 0x10000 || cp > 0x10ffff)
+         return false;
+      *out = cp;
+      *sp  = s + 4;
+      return true;
+   }
+   return false;
+}
+
+static int rsmb_path_octets(const char *path, size_t *out)
+{
+   const unsigned char *s = (const unsigned char*)path;
+   size_t n = 0;
+
+   if (!s)
+      return -1;
+   while (*s == '/' || *s == '\\')
+      s++;
+   while (*s)
+   {
+      uint32_t cp;
+      if (!rsmb_utf8_step(&s, &cp))
+         return -1;
+      n += cp >= 0x10000 ? 4 : 2;
+      if (n > RSMB_NAME_MAX)
+         return 0;
+   }
+   *out = n;
+   return 1;
+}
+
+bool rsmb_path_fits(const char *path)
+{
+   size_t n;
+   return rsmb_path_octets(path, &n) > 0;
+}
+
+/* Whether rsmb_utf16() has room for all of @path: cut, it would name
+ * another file */
+static bool rsmb_name_fits(struct rsmb_ctx *c, const char *path)
+{
+   size_t n;
+   int ok = rsmb_path_octets(path, &n);
+   if (ok > 0)
+      return true;
+   rsmb_err(c, ok < 0 ? "bad utf-8" : "name too long");
+   c->status = 0;
+   return false;
+}
+
 /* UTF-8 to UTF-16LE; returns octets written, or 0 for empty. Path
  * separators become backslashes when @path is set. */
 static size_t rsmb_utf16(const char *s, uint8_t *out, size_t cap, int path)
 {
+   const unsigned char *p = (const unsigned char*)s;
    size_t n = 0;
-   while (s && *s)
+   while (p && *p)
    {
-      uint32_t cp = utf8_walk(&s);
-      if (!cp)
+      uint32_t cp;
+      if (!rsmb_utf8_step(&p, &cp))
          break;
       if (path && cp == '/')
          cp = '\\';
@@ -403,46 +506,38 @@ static bool rsmb_cancelled(struct rsmb_ctx *c)
    return true;
 }
 
-/* Only cancellable operations use short waits. Keep the existing transport
- * path for streams and other callers without a cancellation callback. */
-static bool rsmb_transfer(struct rsmb_ctx *c, void *data, size_t len, bool send)
+static bool rsmb_stop(void *data)
 {
-   uint8_t *p = (uint8_t*)data;
-   retro_time_t deadline;
+   struct rsmb_ctx *c = (struct rsmb_ctx*)data;
+   return rsmb_cancelled(c) || c->fd < 0;
+}
+
+/* The timeout is of silence: a write of 1 MiB takes a slow link longer.
+ * Only cancellable operations use short waits. */
+static bool rsmb_transfer_once(struct rsmb_ctx *c, void *data, size_t len, bool send)
+{
    if (c->fd < 0)
       return false;
-   if (!c->cancelled)
-      return send
-         ? socket_send_all_blocking_with_timeout(c->fd, data, len,
-               (int)c->timeout * 1000, true)
-         : socket_receive_all_blocking_with_timeout(c->fd, data, len,
-               (int)c->timeout * 1000);
-   deadline = cpu_features_get_time_usec() + (retro_time_t)c->timeout * 1000000;
-   while (len)
-   {
-      ssize_t n;
-      bool error = false, ready = true;
-      int remaining;
-      if (rsmb_cancelled(c) || c->fd < 0)
-         return false;
-      n = send ? socket_send_all_nonblocking(c->fd, p, len, true)
-         : socket_receive_all_nonblocking(c->fd, &error, p, len);
-      if (n < 0 || error)
-         return false;
-      p += n;
-      len -= n;
-      if (!len)
-         return !rsmb_cancelled(c);
-      remaining = (int)((deadline - cpu_features_get_time_usec()) / 1000);
-      if (remaining <= 0)
-         return false;
-      if (remaining > 50)
-         remaining = 50;
-      if (!socket_wait(c->fd, send ? NULL : &ready,
-               send ? &ready : NULL, remaining))
-         return false;
-   }
-   return true;
+   if (!socket_transfer_moving(c->fd, data, len, send,
+            (int)c->timeout * 1000, c->sent, c->cancelled ? rsmb_stop : NULL, c))
+      return false;
+   return !rsmb_cancelled(c);
+}
+
+/* Notes a wait of the whole timeout: the caller hangs up, and one that
+ * dials again would wait as long. */
+static bool rsmb_transfer(struct rsmb_ctx *c, void *data, size_t len, bool send)
+{
+   bool ready = true;
+   if (rsmb_transfer_once(c, data, len, send))
+      return true;
+   /* One that was closed or refused has that to tell; one that was waited
+    * for in vain has nothing */
+   if (     c->fd >= 0
+         && socket_wait(c->fd, send ? NULL : &ready, send ? &ready : NULL, 0)
+         && !ready)
+      c->timed_out = 1;
+   return false;
 }
 
 /* Sends one NetBIOS-framed message. @msg lives in c->tx, which keeps
@@ -457,6 +552,7 @@ static int rsmb_send_raw(struct rsmb_ctx *c, const uint8_t *msg, size_t len)
    nb[1] = (uint8_t)(len >> 16);
    nb[2] = (uint8_t)(len >> 8);
    nb[3] = (uint8_t)len;
+   c->sent = len > c->sent / 2 ? len : c->sent / 2;
    if (!rsmb_transfer(c, nb, 4 + len, true))
    {
       rsmb_err(c, "send failed or timed out");
@@ -2062,7 +2158,8 @@ int rsmb_connect(struct rsmb_ctx *c, const char *server, const char *share)
       return -1;
    rsmb_disconnect(c);
    strlcpy(c->server, server, sizeof(c->server));
-   c->cut   = 0;
+   c->cut       = 0;
+   c->timed_out = 0;
    c->phase = RSMB_PHASE_RESOLVE;
    fd = socket_init((void**)&addr, c->port ? c->port : SMB2_PORT, server, SOCKET_TYPE_STREAM, AF_UNSPEC);
    if (fd < 0 || !addr)
@@ -2169,6 +2266,11 @@ void rsmb_disconnect(struct rsmb_ctx *c)
    rsmb_drop(c);
 }
 
+void rsmb_hang_up(struct rsmb_ctx *c)
+{
+   rsmb_drop(c);
+}
+
 void rsmb_free(struct rsmb_ctx *c)
 {
    if (!c)
@@ -2200,6 +2302,7 @@ unsigned    rsmb_get_sign_alg(const struct rsmb_ctx *c)
    return c->dialect == DIALECT_311 ? c->sign_alg : SIGN_AES_CMAC;
 }
 int         rsmb_get_fd(const struct rsmb_ctx *c)     { return c->fd; }
+int         rsmb_timed_out(const struct rsmb_ctx *c)  { return c->timed_out; }
 
 /* ---- files -------------------------------------------------------- */
 
@@ -2220,7 +2323,7 @@ static size_t rsmb_put_create(uint8_t *b, const char *path,
    smb_put32(b + 36, disposition);
    smb_put32(b + 40, options);
    smb_put16(b + 44, SMB2_HDR_SIZE + 56);
-   nlen = rsmb_utf16(path, b + 56, 2048, 1);
+   nlen = rsmb_utf16(path, b + 56, RSMB_NAME_MAX, 1);
    smb_put16(b + 46, (unsigned)nlen);
    if (!nlen)
       b[56] = 0;                             /* empty name: the share root */
@@ -2250,6 +2353,8 @@ static int rsmb_create(struct rsmb_ctx *c, const char *path,
    size_t   rlen;
    int      ret;
 
+   if (!rsmb_name_fits(c, path))
+      return -1;
    if (rsmb_call(c, rsmb_put_create(rsmb_begin(c, SMB2_CREATE), path,
                access, disposition, options), &r, &rlen, 0) != 0)
       return -1;
@@ -2334,6 +2439,8 @@ static int rsmb_touch(struct rsmb_ctx *c, const char *path, uint32_t access,
 {
    struct rsmb_chain ch;
    int               ret;
+   if (!rsmb_name_fits(c, path))
+      return -1;
    rsmb_chain_create(c, &ch, path, access, disposition, options, reply);
    rsmb_chain_close(c, &ch, NULL);
    if (rsmb_chain_run(c, &ch) != 0)
@@ -2391,6 +2498,8 @@ struct rsmb_file *rsmb_open_read(struct rsmb_ctx *c, const char *path,
       rsmb_err(c, "out of memory");
       goto done;
    }
+   if (!rsmb_name_fits(c, path))
+      goto done;
    /* as much as there are credits for beside the CREATE, and room for its
     * reply in the same frame */
    if (n > SMB2_MAX_IO && c->credits - 1 < (int)((n + SMB2_MAX_IO - 1) / SMB2_MAX_IO))
@@ -2832,20 +2941,44 @@ int rsmb_close_stat(struct rsmb_ctx *c, struct rsmb_file *f,
 
 /* A CLOSE whose reply is not waited for: a call skips it when it comes, as
  * it does any that is not its own */
-void rsmb_close_later(struct rsmb_ctx *c, struct rsmb_file *f)
+/* Its answer is passed over when it comes */
+static void rsmb_close_fid_later(struct rsmb_ctx *c, const uint8_t *fid)
 {
    uint64_t mid;
    unsigned charge;
-   if (!f)
-      return;
    if (c->credits > 1)
-      rsmb_send_msg(c, rsmb_put_close(rsmb_begin(c, SMB2_CLOSE), f->fid), 0,
+      rsmb_send_msg(c, rsmb_put_close(rsmb_begin(c, SMB2_CLOSE), fid), 0,
             &mid, &charge);
    else
-      rsmb_close_fid(c, f->fid);
+      rsmb_close_fid(c, fid);
+}
+
+void rsmb_close_later(struct rsmb_ctx *c, struct rsmb_file *f)
+{
+   if (!f)
+      return;
+   rsmb_close_fid_later(c, f->fid);
    rsmb_file_unlink(c, f);
    free(f->ra);
    free(f);
+}
+
+int rsmb_flush(struct rsmb_ctx *c, struct rsmb_file *f)
+{
+   uint8_t *b, *r;
+   size_t   rlen;
+   if (rsmb_write_wait(c) != 0)
+      return -1;
+   b = rsmb_begin(c, SMB2_FLUSH);
+   memset(b, 0, 24);
+   smb_put16(b, 24);
+   memcpy(b + 8, f->fid, 16);
+   if (rsmb_call(c, 24, &r, &rlen, 0) != 0 || c->status != STATUS_SUCCESS)
+   {
+      rsmb_err(c, "flush failed");
+      return -1;
+   }
+   return 0;
 }
 
 int rsmb_ftruncate(struct rsmb_ctx *c, struct rsmb_file *f, uint64_t size)
@@ -2938,7 +3071,7 @@ uint8_t *rsmb_put_begin(struct rsmb_ctx *c, const char *path, size_t len)
 {
    struct rsmb_chain *ch = &c->put;
    uint8_t           *b  = NULL;
-   if (len > RSMB_PUT_MAX || len > c->max_write)
+   if (len > RSMB_PUT_MAX || len > c->max_write || !rsmb_name_fits(c, path))
       return NULL;
    c->put_len = len;
    rsmb_chain_create(c, ch, path, SMB2_FILE_READ_ATTRIBUTES | SMB2_SYNCHRONIZE
@@ -3025,6 +3158,35 @@ static void rsmb_chain_set_info(struct rsmb_ctx *c, struct rsmb_chain *ch,
    memcpy(b + 32, info, len);
 }
 
+/* A folder with something in it opens for a delete on close, and is then
+ * left without a word: this has the server refuse it */
+int rsmb_rmdir(struct rsmb_ctx *c, const char *path)
+{
+   uint8_t           r[88];
+   uint8_t           info = 1;                   /* DeletePending */
+   struct rsmb_chain ch;
+   int               ret;
+
+   if (!rsmb_name_fits(c, path))
+      return -1;
+   do
+   {
+      rsmb_chain_create(c, &ch, path, SMB2_DELETE | SMB2_SYNCHRONIZE,
+            SMB2_FILE_OPEN, SMB2_FILE_DIRECTORY_FILE, r);
+      rsmb_chain_set_info(c, &ch, RSMB_RELATED, 13, &info, 1);
+      rsmb_chain_close(c, &ch, NULL);
+   } while ((ret = rsmb_chain_run(c, &ch)) > 0);
+   if (ret != 0)
+      return -1;
+   if ((ret = rsmb_created(c, ch.op[0].status, ch.op[0].len)) != 0)
+      return ret;
+   c->status = ch.op[1].status;
+   if (c->status == STATUS_SUCCESS)
+      return 0;
+   rsmb_err(c, "rmdir failed");
+   return -1;
+}
+
 int rsmb_rename(struct rsmb_ctx *c, const char *from, const char *to,
       int replace)
 {
@@ -3033,6 +3195,8 @@ int rsmb_rename(struct rsmb_ctx *c, const char *from, const char *to,
    struct rsmb_chain ch;
    int               ret;
 
+   if (!rsmb_name_fits(c, from) || !rsmb_name_fits(c, to))
+      return -1;
    while (*to == '/' || *to == '\\')
       to++;
    do
@@ -3044,7 +3208,7 @@ int rsmb_rename(struct rsmb_ctx *c, const char *from, const char *to,
       b    = rsmb_chain_add(c, &ch, SMB2_SET_INFO, 16, NULL, 0);
       memset(b + 32, 0, 20);
       b[32] = replace ? 1 : 0;                   /* ReplaceIfExists */
-      nlen = rsmb_utf16(to, b + 52, 2048, 1);
+      nlen = rsmb_utf16(to, b + 52, RSMB_NAME_MAX, 1);
       smb_put32(b + 48, (uint32_t)nlen);
       ch.op[1].body = rsmb_put_set_info(b, RSMB_RELATED,
             10 /* FileRenameInformation */, 20 + nlen);
@@ -3143,6 +3307,8 @@ int rsmb_copy(struct rsmb_ctx *c, const char *from, const char *to)
    uint32_t          sum      = 0;
    int               ret, doomed;
 
+   if (!rsmb_name_fits(c, from) || !rsmb_name_fits(c, to))
+      return -1;
    /* The file, and a key to it for the other one's request */
    do
    {
@@ -3204,6 +3370,9 @@ int rsmb_copy(struct rsmb_ctx *c, const char *from, const char *to)
 
    if (ret == 0)
    {
+      /* Ahead of what is waited for: it is to be closed once this is done,
+       * for another to take its place */
+      rsmb_close_fid_later(c, src + 64);
       /* It keeps the date of the first; that it cannot is no matter */
       memset(info, 0, sizeof(info));
       memcpy(info + 16, src + 24, 8);            /* LastWriteTime */
@@ -3226,9 +3395,9 @@ int rsmb_copy(struct rsmb_ctx *c, const char *from, const char *to)
       /* It answers, so it was the copy that it would not do */
       if (!doomed)
          rsmb_unlink(c, to);
+      rsmb_close_fid(c, src + 64);
       ret = -ENOSYS;
    }
-   rsmb_close_fid(c, src + 64);
    if (ret != 0)
       rsmb_err(c, "copy failed");
    return ret;
@@ -3301,7 +3470,9 @@ static int rsmb_query_dir(struct rsmb_ctx *c, struct rsmb_dir *d)
    smb_put16(b + 32, '*');
    if (rsmb_call(c, 34, &r, &rlen, 0) != 0)
       return -1;
-   if (c->status == STATUS_NO_MORE_FILES)
+   /* an empty folder may answer its first query with NO_SUCH_FILE */
+   if (     c->status == STATUS_NO_MORE_FILES
+         || (c->status == STATUS_NO_SUCH_FILE && !d->buf_len))
    {
       d->done = 1;
       return 0;
