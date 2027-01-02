@@ -102,6 +102,18 @@ int intfstream_close(intfstream_t *file)
    return result;
 }
 
+static char synced[PATH_MAX_LENGTH];
+static bool fail_sync;
+static char sync_list[1024];
+bool __wrap_path_sync(const char *path)
+{
+   size_t _len = strlcat(sync_list, path, sizeof(sync_list));
+   if (_len < sizeof(sync_list))
+      strlcpy(sync_list + _len, "\n", sizeof(sync_list) - _len);
+   strlcpy(synced, path, sizeof(synced));
+   return !fail_sync;
+}
+
 /* file_stream.c's, for the worker's save */
 int __real_filestream_finish_atomic_temp(const char *path,
       const char *temp_path, bool ok);
@@ -109,6 +121,12 @@ int __wrap_filestream_finish_atomic_temp(const char *path,
       const char *temp_path, bool ok)
 {
    int ret;
+   /* A save is on the disk before it takes the place of another */
+   if (ok && string_ends_with(path, ".srm"))
+   {
+      assert(!strcmp(synced, temp_path) && "a save was not synced");
+      *synced = '\0';
+   }
    if (strcmp(path, "unused.srm"))
       return __real_filestream_finish_atomic_temp(path, temp_path, ok);
    assert(!strcmp(temp_path, "unused.srm.tmp"));
@@ -328,6 +346,18 @@ static bool file_is(const char *path, int value)
       && bytes_are((const unsigned char*)buf, sizeof(mem0), value);
    free(buf);
    return ok;
+}
+
+/* As in tasks/task_save.c */
+bool content_finish_tmp(const char *path, bool ok)
+{
+   char tmp_path[PATH_MAX_LENGTH];
+   int ret;
+   assert(filestream_atomic_temp_name(tmp_path, sizeof(tmp_path), path));
+   ret = filestream_finish_atomic_temp(path, tmp_path, ok);
+   if (ret == 1 && path_is_valid(path))
+      filestream_delete(tmp_path);
+   return ret == 0;
 }
 
 static void remove_save_files(void)
@@ -807,6 +837,20 @@ static void test_recovery_loaded(void)
             && started_with(0x14) && !told_load);
    }
 
+   /* The disk did not take it: the save before it stays */
+   memset(mem0, 0x11, sizeof(mem0));
+   assert(filestream_write_file(T "/a.srm", mem0, sizeof(mem0)));
+   assert(started_with(0x11) && !told_load);
+   memset(mem0, 0x12, sizeof(mem0));
+   fail_sync    = true;
+   told_path[0] = '\0';
+   assert(!event_save_files(true, false, NULL, NULL) && *told_path);
+   fail_sync    = false;
+   assert(file_is(T "/a.srm", 0x11) && file_is(told_path, 0x12));
+   assert(!path_is_valid(T "/a.srm.tmp"));
+   assert(event_save_files(true, false, NULL, NULL)
+         && file_is(T "/a.srm", 0x12) && !path_is_valid(told_path));
+
    /* Another device saved meanwhile */
    session_not_saved(0x11, 0x12);
    memset(mem0, 0x21, sizeof(mem0));
@@ -1078,6 +1122,52 @@ static void test_saves_elsewhere(void)
    on_share = was_share;
 }
 
+static void put_dated(const char *path, int64_t mtime)
+{
+   FILE *f = fopen(path, "wb");
+   struct utimbuf t;
+   assert(f);
+   fputs("card", f);
+   fclose(f);
+   t.actime = t.modtime = (time_t)mtime;
+   assert(!utime(path, &t));
+}
+
+/* What the core has written in the session, and nothing else */
+static void test_sync_written(void)
+{
+   const char *dirs[4];
+   int64_t now = 1700000000;
+   dirs[0] = "sync_test/saves";
+   dirs[1] = NULL;
+   dirs[2] = "sync_test/saves";
+   dirs[3] = "sync_test/system/";
+   assert(path_mkdir("sync_test/saves/User/GC") && path_mkdir("sync_test/system"));
+   put_dated("sync_test/saves/old.srm", now - 100);
+   put_dated("sync_test/saves/User/GC/MemoryCardA.raw", now + 5);
+   put_dated("sync_test/system/Mcd001.ps2", now);
+   put_dated("sync_test/system/bios.bin", now - 3);
+   *sync_list = '\0';
+   savefile_sync_written(dirs, 4, now);
+   assert(!strcmp(sync_list,
+         "sync_test/saves/User/GC/MemoryCardA.raw\n"
+         "sync_test/system//Mcd001.ps2\n"));
+   *sync_list = '\0';
+   dirs[0] = "smb://host/saves";
+   dirs[2] = "sync_test/none";
+   savefile_sync_written(dirs, 3, 0);
+   assert(!*sync_list && !path_is_directory("sync_test/none"));
+   filestream_delete("sync_test/saves/old.srm");
+   filestream_delete("sync_test/saves/User/GC/MemoryCardA.raw");
+   filestream_delete("sync_test/system/Mcd001.ps2");
+   filestream_delete("sync_test/system/bios.bin");
+   filestream_delete("sync_test/saves/User/GC");
+   filestream_delete("sync_test/saves/User");
+   filestream_delete("sync_test/saves");
+   filestream_delete("sync_test/system");
+   filestream_delete("sync_test");
+}
+
 int main(void)
 {
    unsigned i;
@@ -1214,6 +1304,7 @@ int main(void)
    test_recovery_loaded();
    test_larger_save();
    test_saves_elsewhere();
+   test_sync_written();
    scond_free(io_cond);
    slock_free(io_lock);
    puts("autosave snapshot tests passed");

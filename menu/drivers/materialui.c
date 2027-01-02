@@ -4791,6 +4791,8 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
 #endif
       case MENU_ENUM_LABEL_VIDEO_ALLOW_ROTATE:
       case MENU_ENUM_LABEL_VIDEO_ROTATION:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_ROTATION:
+      case MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_ROTATION:
       case MENU_ENUM_LABEL_SCREEN_ORIENTATION:
          return MUI_TEXTURE_RESTART;
       case MENU_ENUM_LABEL_VIDEO_SOFT_FILTER:
@@ -4928,6 +4930,8 @@ static unsigned materialui_category_icon(enum msg_hash_enums id)
       case MENU_ENUM_LABEL_CRT_SWITCH_WRITE_EDID:
          return MUI_TEXTURE_SAVE_STATE;
 #endif
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SCALING:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_HDR:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
       case MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT:
       case MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_LAYOUT:
@@ -13912,6 +13916,7 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    bool cursor_visible            = video_info->menu_mouse_enable &&
          (video_info->fullscreen || video_info->input_driver_grab_mouse_state);
    gfx_animation_t *p_anim        = anim_get_ptr();
+   bool quick_dialog              = false;
 
    if (!mui)
       return;
@@ -13924,6 +13929,7 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    }
    if (menu_tiles_begin_frame())
    {
+      bool quick = menu_quick_active() || menu_quick_backdrop();
       mui->tile_theme.search_icon = GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_SEARCH]);
       mui->tile_theme.clear_icon = GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_CLOSE]);
       mui->tile_theme.play_backplate = GFX_SURFACE_HANDLE(mui->textures.tile_disc);
@@ -13941,10 +13947,14 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
       mui->tile_theme.draw_switch = config_get_ptr()->bools.menu_materialui_switch_icons &&
             GFX_SURFACE_HANDLE(mui->textures.selection) ? materialui_sort_switch : NULL;
       if (menu_tiles_draw_frame(video_info,
-               menu_quick_active() ? mui->font_data.list.font : mui->font_data.hint.font,
+               quick ? mui->font_data.list.font : mui->font_data.hint.font,
                GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_POINTER]), mui->cursor_size,
                &mui->tile_theme))
-         return;
+      {
+         if (!quick || !video_info->menu.msgbox || menu_quick_dialog_drawn())
+            return;
+         quick_dialog = true;
+      }
    }
    mui->changed_setting_color = video_info->menu.changed_setting_color;
    /* Keep automatic highlights within the Virtual Boy palette.
@@ -14016,6 +14026,9 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    font_driver_bind_block(mui->font_data.hint.font,
          &mui->font_data.hint.raster_block);
    mui->font_data.hint.raster_block.carr.coords.vertices = 0;
+
+   if (quick_dialog)
+      goto draw_confirmation;
 
    /* Single-click playlist button hold delay */
    if (     mui->transition_alpha_lock
@@ -14382,6 +14395,7 @@ draw_viewer:
    }
 
    /* Draw message box */
+draw_confirmation:
    if (video_info->menu.msgbox)
    {
       /* Darken screen */
@@ -16536,7 +16550,7 @@ static void materialui_reset_layout_and_masks(void *data)
          config_get_ptr(), work->is_threaded);
    mui->restore_reset_scroll = mui->reset_setting != MSG_UNKNOWN;
    materialui_context_bg_destroy(mui);
-   menu_quick_icons_init(&mui->tile_theme);
+   menu_quick_icons_defer(&mui->tile_theme, &mui->media, false);
 
    /* Reuse the direct batch canvas for round masks and keycaps.
     * Queued uploads retain their own pixels until completion. */

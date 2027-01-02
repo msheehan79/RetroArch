@@ -175,6 +175,7 @@ enum
    ACTION_OK_DL_VIDEO_HDR_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_STEREO_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_VIEWS_LIST,
    ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_SCREEN_SETTINGS_LIST,
@@ -364,6 +365,9 @@ int generic_action_ok_displaylist_push(const char *path, const char *new_path,
 int generic_action_cheat_toggle(size_t idx, unsigned type, const char *label,
       bool wraparound);
 
+int action_delete_savestate(const char *path, const char *label,
+      unsigned type, size_t idx);
+
 int action_ok_path_use_directory(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx);
 
@@ -430,6 +434,9 @@ const char *menu_cbs_borrow_sublabel(const menu_file_list_cbs_t *cbs,
 
 const char *menu_cbs_core_option_value(const menu_file_list_cbs_t *cbs,
       const struct core_option *option);
+
+/* Borrow a plain action value. NULL requests full row resolution. */
+const char *menu_cbs_plain_action_value(const menu_file_list_cbs_t *cbs);
 
 bool menu_cbs_plain_playlist_value(const menu_file_list_cbs_t *cbs,
       unsigned *width, char *value, size_t len);

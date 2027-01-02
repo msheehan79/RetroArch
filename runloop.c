@@ -1930,7 +1930,7 @@ static void runloop_deinit_core_options(
           * a successful save before the write and then discarded
           * its result, so a failed one told the user their options
           * were saved. */
-         if (config_file_write(conf_tmp, path_core_options, true))
+         if (config_file_write_synced(conf_tmp, path_core_options, true))
             RARCH_LOG("[Core] Saved %s-specific core options to \"%s\".\n",
                   game_options_active ? "game" : "folder", path_core_options);
          else
@@ -1953,7 +1953,7 @@ static void runloop_deinit_core_options(
       /* Just tried by runloop_core_options_save(), perhaps */
       if (     !unread
             && !path_is_unanswered(path)
-            && config_file_write(core_options->conf, path, true))
+            && config_file_write_synced(core_options->conf, path, true))
          RARCH_LOG("[Core] Saved core options file to \"%s\".\n", path);
       else
          RARCH_ERR("[Core] Failed to save core options file to \"%s\".\n",
@@ -2684,6 +2684,111 @@ static enum retro_capture_status RETRO_CALLCONV runloop_mic_status_none(
 
 static bool runloop_calendar_held(void);
 
+/* While the drive that the game is read from is gone it is paused, rather
+ * than left to find its disc unreadable, and goes on when the file is back.
+ * Not in netplay, which cannot be held; and a player who resumes it
+ * meanwhile, or closes it, is not waited for. */
+enum drive_wait_state
+{
+   DRIVE_WAIT_NONE = 0,
+   DRIVE_WAIT_ASKED,       /* the main thread is to pause */
+   DRIVE_WAIT_PAUSED
+};
+#define DRIVE_WAIT_USEC 500000
+static retro_atomic_int_t drive_wait;
+
+static void drive_wait_cleanup(retro_task_t *task)
+{
+   free(task->state);
+   task->state = NULL;
+}
+
+/* Only there for its callback, which the main thread runs */
+static void drive_wait_ask(retro_task_t *task)
+{
+   task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static bool drive_wait_push(const char *path, retro_task_handler_t handler,
+      retro_task_callback_t callback)
+{
+   retro_task_t *task = task_init();
+   char *copy         = strdup(path);
+   if (task && copy)
+   {
+      task->state     = copy;
+      task->handler   = handler;
+      task->callback  = callback;
+      task->cleanup   = drive_wait_cleanup;
+      task->flags    |= RETRO_TASK_FLG_MUTE;
+      if (task_queue_push(task))
+         return true;
+   }
+   free(copy);
+   free(task);
+   retro_atomic_store_release_int(&drive_wait, DRIVE_WAIT_NONE);
+   return false;
+}
+
+/* Looks for the file twice a second, or with no thread to do it, where a
+ * park is none, every thirtieth frame */
+static void drive_wait_look(retro_task_t *task)
+{
+   static unsigned frames;
+   if (task_is_on_main_thread() && ++frames % 30)
+      return;
+   if (     !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         && retro_atomic_load_acquire_int(&drive_wait) == DRIVE_WAIT_PAUSED
+         && path_presence((const char*)task->state) != 1)
+      task_queue_park(task, DRIVE_WAIT_USEC);
+   else
+      task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static void drive_wait_resume(retro_task_t *task, void *task_data,
+      void *user_data, const char *error)
+{
+   if (retro_atomic_load_acquire_int(&drive_wait) == DRIVE_WAIT_PAUSED)
+      command_event(CMD_EVENT_UNPAUSE, NULL);
+}
+
+static void drive_wait_pause(retro_task_t *task, void *task_data,
+      void *user_data, const char *error)
+{
+   if (retro_atomic_load_acquire_int(&drive_wait) != DRIVE_WAIT_ASKED)
+      return;
+   /* One that is paused already is the player's to resume */
+   if (!(runloop_state.flags & RUNLOOP_FLAG_PAUSED))
+   {
+      command_event(CMD_EVENT_PAUSE, NULL);
+      if (runloop_state.flags & RUNLOOP_FLAG_PAUSED)
+      {
+         retro_atomic_store_release_int(&drive_wait, DRIVE_WAIT_PAUSED);
+         drive_wait_push((const char*)task->state, drive_wait_look,
+               drive_wait_resume);
+         return;
+      }
+   }
+   retro_atomic_store_release_int(&drive_wait, DRIVE_WAIT_NONE);
+}
+
+/* From any thread that reads: the game's file went with its drive, or can
+ * be read again */
+static void runloop_content_drive(const char *path, bool back)
+{
+   const char *msg = msg_hash_to_str(
+         back ? MSG_GAME_DRIVE_BACK : MSG_GAME_DRIVE_GONE);
+   if (back)
+      RARCH_LOG("[Content] %s\n", msg);
+   else
+      RARCH_ERR("[Content] %s\n", msg);
+   runloop_msg_queue_push(msg, strlen(msg), 2, back ? 180 : 600, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, back ? MESSAGE_QUEUE_CATEGORY_INFO
+         : MESSAGE_QUEUE_CATEGORY_ERROR);
+   if (!back && retro_atomic_cas_int(&drive_wait, DRIVE_WAIT_NONE, DRIVE_WAIT_ASKED))
+      drive_wait_push(path, drive_wait_ask, drive_wait_pause);
+}
+
 bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
 {
    unsigned p;
@@ -3277,7 +3382,12 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
             sys_info->core_requested_rotation = rotation;
 
          if (!video_allow_rotate)
+         {
+            /* The request still identifies the game's orientation. */
+            if (settings->bools.video_custom_viewport_vertical)
+               video_driver_publish_rotation();
             return false;
+         }
 
          if (sys_info)
             sys_info->rotation = rotation;
@@ -4671,6 +4781,7 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
 
             vfs_iface_info->required_interface_version = supported_vfs_version;
             vfs_iface_info->iface                      = &vfs_iface;
+            retro_vfs_set_gone_cb(runloop_content_drive);
             sys_info->supports_vfs                     = true;
          }
          else
@@ -6673,6 +6784,7 @@ void runloop_event_deinit_core(void)
 #endif
 
    runloop_reset_auto_state_load(runloop_st);
+   retro_atomic_store_release_int(&drive_wait, DRIVE_WAIT_NONE);
 
    /* Remap save and cleanup logic should be placed before
     * core_unload_game(), to ensure that input description data
@@ -6738,6 +6850,18 @@ void runloop_event_deinit_core(void)
    if (runloop_st->consoles_wrapped & RUNLOOP_CONSOLES_LINK)
       core_session_bus_end();
 #endif
+
+   /* The memory cards that it keeps itself are written by now, and where
+    * the power goes off next they would be empty */
+   if (runloop_st->content_since)
+   {
+      const char *dirs[3];
+      dirs[0] = runloop_st->savefile_dir;
+      dirs[1] = runloop_st->savestate_dir;
+      dirs[2] = settings->paths.directory_system;
+      savefile_sync_written(dirs, ARRAY_SIZE(dirs), runloop_st->content_since);
+      runloop_st->content_since = 0;
+   }
 
    /* A core may turn its LEDs or motors off as it unloads; no frame
     * follows to write that. */
@@ -8145,6 +8269,9 @@ void runloop_pause_checks(void)
    }
 #endif
 
+   if (!is_paused)
+      retro_atomic_store_release_int(&drive_wait, DRIVE_WAIT_NONE);
+
    if (is_paused)
    {
 #if defined(HAVE_GFX_WIDGETS)
@@ -8340,7 +8467,7 @@ bool core_options_create_override(bool game_specific)
    /* Write config file */
    core_option_manager_flush(runloop_st->core_options, conf);
 
-   if (!config_file_write(conf, options_path, true))
+   if (!config_file_write_synced(conf, options_path, true))
       goto error;
    core_option_manager_mark_saved(runloop_st->core_options);
 
@@ -8681,7 +8808,7 @@ static bool runloop_core_options_write(const char **out_path)
       {
          core_option_manager_flush(coreopts, conf_tmp);
 
-         ret = config_file_write(conf_tmp, path_core_options, true);
+         ret = config_file_write_synced(conf_tmp, path_core_options, true);
          config_file_free(conf_tmp);
       }
    }
@@ -8703,7 +8830,7 @@ static bool runloop_core_options_write(const char **out_path)
          if (!path_is_valid(path_core_options))
             coreopts->conf->flags |= CONF_FILE_FLG_MODIFIED;
 
-         ret = config_file_write(coreopts->conf,
+         ret = config_file_write_synced(coreopts->conf,
                path_core_options, true);
       }
    }
@@ -9323,6 +9450,7 @@ void runloop_savestate_files_changed(void)
  * of file, slot, content or date style. */
 static struct runloop_slot_date_cache
 {
+   int64_t  mtime;
    uint32_t name_hash;
    uint32_t style_key;
    int      files_gen;
@@ -9348,7 +9476,7 @@ static struct runloop_slot_mtime_table
    int      count;
 } runloop_slot_mtime_table;
 
-static uint32_t runloop_savestate_name_hash(const char *name_savestate)
+uint32_t runloop_savestate_name_hash(const char *name_savestate)
 {
    uint32_t name_hash = 5381;
    const char *c;
@@ -9392,16 +9520,16 @@ const int64_t *runloop_state_slot_mtimes(const char *name_savestate,
    return table->mtimes;
 }
 
-bool runloop_state_slot_thumbnail_known(const char *name_savestate,
+bool runloop_state_slot_thumbnail_known(uint32_t name_hash,
       int state_slot, bool *present)
 {
    const struct runloop_slot_mtime_table *table = &runloop_slot_mtime_table;
    int files_gen = retro_atomic_load_acquire_int(
          &runloop_savestate_files_gen);
 
-   if (     state_slot < -1
+   if (     state_slot < -1 || state_slot >= SAVESTATE_SLOT_COUNT_MAX
          || !runloop_slot_mtime_table_valid(table, files_gen,
-               runloop_savestate_name_hash(name_savestate), state_slot + 1))
+               name_hash, state_slot + 1))
       return false;
    *present = (table->png_bits[(state_slot + 1) >> 3]
          >> ((state_slot + 1) & 7)) & 1;
@@ -9475,54 +9603,56 @@ size_t runloop_state_mtime_append_date(char *s, size_t len,
    return _len + 2;
 }
 
-/* Appends ": <date>" holding the slot's save state modification time;
- * appends nothing for an empty slot. Kept: see the cache above. */
-VIDEO_NOINLINE size_t runloop_state_slot_append_date(
-      char *s, size_t len, const char *name_savestate, int state_slot,
-      const settings_t *settings)
+VIDEO_NOINLINE int64_t runloop_state_slot_mtime(
+      const char *name_savestate, int state_slot)
 {
    struct runloop_slot_date_cache *cache = &runloop_slot_date_cache;
    char path[PATH_MAX_LENGTH];
    int files_gen      = retro_atomic_load_acquire_int(
          &runloop_savestate_files_gen);
    uint32_t name_hash = runloop_savestate_name_hash(name_savestate);
-   uint32_t style_key = 0;
-
-#ifdef HAVE_MENU
-   style_key = settings->uints.menu_timedate_style
-      | (settings->uints.menu_timedate_date_separator << 16);
-#endif
-
    if (     !cache->valid
          || cache->files_gen != files_gen
          || cache->slot      != state_slot
-         || cache->name_hash != name_hash
-         || cache->style_key != style_key)
+         || cache->name_hash != name_hash)
    {
       cache->valid     = true;
       cache->files_gen = files_gen;
       cache->slot      = state_slot;
       cache->name_hash = name_hash;
-      cache->style_key = style_key;
-      cache->text[0]   = '\0';
+      cache->len       = 0;
       /* A slot the last folder walk covered still has that time: no
        * path and no stat */
-      if (     state_slot >= -1
+      if (     state_slot >= -1 && state_slot < SAVESTATE_SLOT_COUNT_MAX
             && runloop_slot_mtime_table_valid(&runloop_slot_mtime_table,
                files_gen, name_hash, state_slot + 1))
-      {
-         int64_t mtime = runloop_slot_mtime_table.mtimes[state_slot + 1];
-         cache->len    = (uint8_t)(mtime
-            ? runloop_state_mtime_append_date(cache->text,
-               sizeof(cache->text), mtime, settings)
-            : 0);
-      }
-      else
-         cache->len    = (uint8_t)(runloop_savestate_name_slot_path(
-                  path, sizeof(path), name_savestate, state_slot)
-            ? runloop_state_path_append_date(cache->text,
-                  sizeof(cache->text), path, settings)
-            : 0);
+         cache->mtime = runloop_slot_mtime_table.mtimes[state_slot + 1];
+      else if (!runloop_savestate_name_slot_path(path, sizeof(path), name_savestate, state_slot)
+            || !path_get_mtime(path, &cache->mtime))
+         cache->mtime = 0;
+   }
+   return cache->mtime;
+}
+
+/* Format only when a caller wants the date, not for presence checks. */
+size_t runloop_state_slot_append_date(
+      char *s, size_t len, const char *name_savestate, int state_slot,
+      const settings_t *settings)
+{
+   struct runloop_slot_date_cache *cache = &runloop_slot_date_cache;
+   int64_t mtime = runloop_state_slot_mtime(name_savestate, state_slot);
+   uint32_t style_key = 0;
+#ifdef HAVE_MENU
+   style_key = settings->uints.menu_timedate_style
+      | (settings->uints.menu_timedate_date_separator << 16);
+#endif
+   if (!mtime)
+      return 0;
+   if (!cache->len || cache->style_key != style_key)
+   {
+      cache->style_key = style_key;
+      cache->len = (uint8_t)runloop_state_mtime_append_date(cache->text,
+            sizeof(cache->text), mtime, settings);
    }
 
    if (!cache->len || len <= cache->len)
@@ -9676,6 +9806,19 @@ static enum runloop_state_enum runloop_check_state(
 #ifdef HAVE_MENU
    if (menu_driver_binding_state)
       BIT256_CLEAR_ALL(current_bits);
+#endif
+
+#if defined(HAVE_MENU) && defined(HAVE_OZONE) && defined(HAVE_GFX_WIDGETS)
+   /* Collect the RetroPad first, then gate the core as for the menu.
+    * The game keeps running while the player owns the controls. */
+   if (menu_st->driver_ctx == &menu_ctx_ozone &&
+         !(menu_st->flags & MENU_ST_FLAG_ALIVE) && ozone_game_media_showing() &&
+         ozone_game_media_input(menu_st->userdata, current_bits.data[0] & 0xffff,
+            BIT256_GET(current_bits, RARCH_SIDE_PLAYER_FOCUS) != 0, current_time))
+   {
+      input_st->flags |= INP_FLAG_BLOCK_LIBRETRO_INPUT;
+      current_bits.data[0] &= ~0xffffU;
+   }
 #endif
 
    /* Automatic mouse grab on focus */
@@ -10085,6 +10228,11 @@ static enum runloop_state_enum runloop_check_state(
 #endif
    /* The camera picture is fed here, the widget only draws it */
    gfx_widget_camera_pip_update(widgets_active);
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+   if (menu_st->driver_ctx == &menu_ctx_ozone
+         && !(menu_st->flags & MENU_ST_FLAG_ALIVE) && ozone_game_media_showing())
+      ozone_game_media_update(menu_st->userdata, current_time);
+#endif
 #endif
 
 #ifdef HAVE_MENU
@@ -11050,7 +11198,7 @@ static enum runloop_state_enum runloop_check_state(
          rarch_system_info_t *sys_info = &runloop_st->system;
 
          if (sys_info)
-            disk_control_set_eject_state(&sys_info->disk_control, false, true);
+            disk_control_insert_pending(&sys_info->disk_control);
 #ifdef HAVE_MENU
          menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
                                      | MENU_ST_FLAG_PREVENT_POPULATE;
@@ -12954,6 +13102,9 @@ bool core_load_game(retro_ctx_load_content_info_t *load_info)
 #endif
 
    set_save_state_in_background(false);
+
+   runloop_st->content_since = runloop_st->current_core_type == CORE_TYPE_DUMMY
+      ? 0 : (int64_t)time(NULL);
 
    calendar_time_set_held(runloop_calendar_held());
    calendar_time_capture();

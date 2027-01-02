@@ -1,11 +1,21 @@
 /* Exercises the shipping footer layout and pointer dispatch.
  * Build RetroArch without Qt, then run ./build.sh from this directory. */
+#define menu_displaylist_staged_pending ozone_test_rows_pending
 #include "../../../menu/drivers/ozone.c"
+#undef menu_displaylist_staged_pending
+
+static bool ozone_test_preview;
+bool ozone_test_rows_pending(void)
+{
+   return ozone_test_preview;
+}
+
 #ifdef HAVE_REMOTE_RETROPAD
 #include "../../../menu/drivers/menu_pad_raster.h"
 #include "../../../menu/menu_cbs.h"
 #endif
 #include "../../../input/input_keymaps.h"
+#include "../../../runloop.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -3400,6 +3410,850 @@ static void check_classic_edit(ozone_handle_t *ozone)
       retroarch_config_deinit();
 }
 
+static void views_pad(ozone_handle_t *ozone, unsigned button, enum menu_action expected)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   input_bits_t held = {{0}}, pressed = {{0}};
+   enum menu_action action;
+   menu->input_time_us += 16667;
+   menu_event(config_get_ptr(), &held, &pressed, false);
+   BIT256_SET(held, button);
+   BIT256_SET(pressed, button);
+   menu->input_time_us += 16667;
+   action = menu_event(config_get_ptr(), &held, &pressed, false);
+   CHECK(action == expected, "Video Views receives the D-pad direction");
+   if (action == expected)
+      ozone_menu_entry_action(ozone, NULL, menu->selection_ptr, action);
+}
+
+static void views_preview_game(void *driver, void *chain, unsigned dims,
+      unsigned pos, unsigned size)
+{
+   unsigned *calls = (unsigned*)driver;
+   (void)chain;
+   (void)dims;
+   CHECK(VIDEO_POS_X(pos) == 40 && VIDEO_POS_Y(pos) == 40
+         && size == VIDEO_SCALE_PACK(160, 120), "Game preview fits inside its pane");
+   (*calls)++;
+}
+
+static void check_views_preview(void)
+{
+   gfx_display_t *disp = disp_get_ptr();
+   gfx_display_ctx_driver_t *saved = disp->dispctx;
+   const gfx_game_preview_t *old = disp->game_preview;
+   gfx_display_ctx_driver_t ctx = {0};
+   unsigned games = 0, frames = 0;
+   unsigned dims = VIDEO_SCALE_PACK(640, 480);
+   gfx_game_preview_t preview = {views_preview_game, &games, NULL, VIDEO_SCALE_PACK(320, 240)};
+   ctx.draw = check_glyph_quad;
+   ctx.blend_begin = ctx.blend_end = check_glyph_blend;
+   disp->dispctx = &ctx;
+   disp->game_preview = &preview;
+   gfx_thumbnail_init_blank(&ozone_side_media);
+   ozone_side_media.texture = 1;
+   ozone_side_media.dims = VIDEO_SCALE_PACK(320, 180);
+   ozone_side_media.alpha = 1.0f;
+   ozone_side_media.status = GFX_THUMBNAIL_STATUS_AVAILABLE;
+   gfx_display_blend_begin(&ctx, &frames);
+   ozone_views_preview(disp, &frames, dims, true, 40, 20, 160, 160);
+   ozone_views_preview(disp, &frames, dims, false, 210, 20, 120, 160);
+   CHECK(games == 1 && frames == 1 && disp->blend_on,
+         "Game and media previews leave blending active for the card");
+   gfx_display_blend_end(&ctx, &frames);
+   gfx_thumbnail_init_blank(&ozone_side_media);
+   disp->game_preview = old;
+   disp->dispctx = saved;
+}
+
+static void check_video_views(ozone_handle_t *ozone)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_list_t lists = {0};
+   menu_rows_t rows = {0}, stack = {0};
+   menu_rows_t *items = &rows, *top = &stack;
+   menu_list_t *saved = menu->entries.list;
+   size_t selection = menu->selection_ptr;
+   bool init = !config_get_ptr();
+   settings_t *settings;
+   bool beside, queue, split_game, swap, show_load;
+   unsigned share;
+   unsigned flags, i, j;
+   if (init)
+      retroarch_config_init();
+   settings = config_get_ptr();
+   show_load = settings->bools.menu_show_load_content;
+   settings->bools.menu_show_load_content = true;
+   share = settings->uints.media_player_game_share;
+   settings->uints.media_player_game_share = 60;
+   swap = settings->bools.media_player_swap_panes;
+   settings->bools.media_player_swap_panes = false;
+   split_game = settings->bools.media_player_split_game;
+   beside = settings->bools.media_player_beside_menu;
+   queue = settings->bools.media_player_split_queue;
+   flags = settings->flags;
+   memset(ozone, 0, sizeof(*ozone));
+   lists.selection_buf = &items;
+   lists.menu_stack = &top;
+   lists.selection_buf_size = lists.menu_stack_size = 1;
+   menu->entries.list = &lists;
+   ozone->depth = 2;
+   menu_rows_append(&stack, "", MENU_ENUM_LABEL_DEFERRED_VIDEO_VIEWS_LIST_STR, 0, 0, 0);
+   CHECK(ozone_views_open(ozone), "Video Views uses its dedicated screen");
+   {
+      rarch_setting_t *token = menu_setting_new();
+      rows.userdata_free = free;
+      CHECK(token != NULL, "Settings available for Video Views");
+      if (token)
+      {
+         menu_displaylist_build_list(&rows, settings, DISPLAYLIST_VIDEO_VIEWS_LIST, false);
+         CHECK(rows.size >= 3 * OZONE_VIEW_MODES - 1 && rows.size <= 3 * OZONE_VIEW_MODES && rows.list[1].label
+               && string_is_equal(rows.list[1].label, "media_player_beside_menu")
+               && string_is_equal(rows.list[2].label, "media_player_split_queue"),
+               "Layout choices precede the shortcuts");
+         CHECK(ozone_views_has_player(&rows), "Playback row routes to Load Content");
+         {
+            const menu_ctx_driver_t *driver = menu->driver_ctx;
+            uint64_t old_flags = menu->flags;
+            struct retro_keybind *hotkey = input_config_bind_edit(0, RARCH_ENABLE_HOTKEY);
+            uint16_t old_key = hotkey->joykey;
+            retro_time_t old_time = menu->input_time_us;
+            hotkey->joykey = NO_BTN;
+            menu->driver_ctx = &menu_ctx_ozone;
+            menu->flags |= MENU_ST_FLAG_ALIVE;
+            ozone->last_dims = VIDEO_SCALE_PACK(1280, 720);
+            settings->bools.media_player_split_queue = false;
+            menu->selection_ptr = 2;
+            views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_LEFT, MENU_ACTION_LEFT);
+            CHECK(menu->selection_ptr == 1, "Left from inactive Queue reaches Menu + Media");
+            views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_RIGHT, MENU_ACTION_RIGHT);
+            CHECK(menu->selection_ptr == 2, "Right returns to Queue");
+            views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_DOWN, MENU_ACTION_DOWN);
+            CHECK(menu->selection_ptr == OZONE_VIEW_MODES
+                  + 5 * (rows.size - 1 - OZONE_VIEW_MODES) / (2 * OZONE_VIEW_MODES),
+                  "Down reaches the shortcut below Queue");
+            views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_UP, MENU_ACTION_UP);
+            CHECK(menu->selection_ptr == 2 && !settings->bools.media_player_split_queue,
+                  "Up returns without changing the layout");
+            for (i = OZONE_VIEW_MODES; i + 1 < rows.size; i++)
+            {
+               menu->selection_ptr = i;
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_DOWN, MENU_ACTION_DOWN);
+               CHECK(menu->selection_ptr == rows.size - 1, "Down reaches Load Content");
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_UP, MENU_ACTION_UP);
+               CHECK(menu->selection_ptr == i, "Up restores the original column");
+            }
+            /* Roll Left to Down without a neutral frame. */
+            {
+               input_bits_t held = {{0}}, pressed = {{0}};
+               unsigned delay = settings->uints.menu_scroll_delay;
+               settings->uints.menu_scroll_delay = 250;
+               menu->selection_ptr = 2;
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_LEFT, MENU_ACTION_LEFT);
+               BIT256_SET(held, RETRO_DEVICE_ID_JOYPAD_LEFT);
+               BIT256_SET(held, RETRO_DEVICE_ID_JOYPAD_DOWN);
+               BIT256_SET(pressed, RETRO_DEVICE_ID_JOYPAD_DOWN);
+               menu->input_time_us += 16667;
+               CHECK(menu_event(settings, &held, &pressed, false) == MENU_ACTION_NOOP,
+                     "Diagonal does not step twice");
+               BIT256_CLEAR(held, RETRO_DEVICE_ID_JOYPAD_LEFT);
+               BIT256_CLEAR(pressed, RETRO_DEVICE_ID_JOYPAD_DOWN);
+               menu->input_time_us += 16667;
+               CHECK(menu_event(settings, &held, &pressed, false) == MENU_ACTION_DOWN,
+                     "Rolling to Down steps as soon as Left releases");
+               BIT256_CLEAR(pressed, RETRO_DEVICE_ID_JOYPAD_DOWN);
+               menu->input_time_us += 200000;
+               CHECK(menu_event(settings, &held, &pressed, false) == MENU_ACTION_NOOP,
+                     "New direction gets its own repeat delay");
+               menu->input_time_us += 50000;
+               CHECK(menu_event(settings, &held, &pressed, false) == MENU_ACTION_DOWN,
+                     "Held direction repeats after the delay");
+               settings->uints.menu_scroll_delay = delay;
+            }
+            ozone->last_dims = VIDEO_SCALE_PACK(540, 960);
+            for (i = 0; i < OZONE_VIEW_MODES; i++)
+            {
+               menu->selection_ptr = i;
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_DOWN, MENU_ACTION_DOWN);
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_DOWN, MENU_ACTION_DOWN);
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_UP, MENU_ACTION_UP);
+               views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_UP, MENU_ACTION_UP);
+               CHECK(menu->selection_ptr == i, "Portrait rows preserve the layout column");
+            }
+            {
+               void *saved_data = menu->userdata;
+               menu->userdata = ozone;
+               menu_rows_append(&stack, "", "settings", 0, 0, 0);
+               menu->selection_ptr = 2;
+               ozone->player.active = true;
+               ozone->player.focus = 2;
+               CHECK(!ozone_views_open(ozone) && ozone_player_has_focus(ozone),
+                     "Player owns navigation outside Video Views");
+#ifdef HAVE_AUDIOMIXER
+               {
+                  unsigned volume = settings->uints.media_player_side_volume;
+                  settings->uints.media_player_side_volume = 60;
+                  ozone->player.focus = 4;
+                  settings->bools.media_player_split_queue = false;
+                  views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_LEFT, MENU_ACTION_LEFT);
+                  CHECK(settings->uints.media_player_side_volume == 55,
+                        "A background Off switch cannot block volume down");
+                  settings->bools.media_player_split_queue = true;
+                  views_pad(ozone, RETRO_DEVICE_ID_JOYPAD_RIGHT, MENU_ACTION_RIGHT);
+                  CHECK(settings->uints.media_player_side_volume == 60
+                        && settings->bools.media_player_split_queue,
+                        "A background On switch cannot block volume up");
+                  settings->uints.media_player_side_volume = volume;
+                  settings->bools.media_player_split_queue = false;
+               }
+#endif
+               ozone->player.focus = 2;
+               CHECK(ozone_player_pointer(ozone, 20, 200, true, false)
+                     && ozone_player_pointer(ozone, 20, 200, false, true)
+                     && !ozone_player_has_focus(ozone) && ozone->player.active
+                     && menu->selection_ptr == 2,
+                     "Background tap returns to the same menu entry without stopping");
+               ozone->player.active = false;
+               menu_rows_pop(&stack, NULL);
+               menu->userdata = saved_data;
+            }
+            menu->driver_ctx = driver;
+            hotkey->joykey = old_key;
+            menu->flags = old_flags;
+            menu->input_time_us = old_time;
+         }
+         menu->selection_ptr = rows.size - 1;
+         CHECK(!ozone_views_action(ozone, MENU_ACTION_OK), "Idle row uses the browser callback");
+         ozone->player.active = true;
+         CHECK(ozone_views_action(ozone, MENU_ACTION_OK) && ozone->player.focus == 1,
+               "Active row opens controls");
+         CHECK(ozone_player_action(ozone, MENU_ACTION_CANCEL) && !ozone->player.focus
+               && menu->selection_ptr == rows.size - 1, "Back retains the playback row");
+         ozone->player.focus = 2;
+         CHECK(ozone_player_pointer(ozone, 100, 100, true, false)
+               && ozone_player_pointer(ozone, 100, 100, false, true)
+               && ozone->player.active && !ozone->player.focus,
+               "Tapping a background card dismisses controls without activating Stop");
+         ozone->flags |= OZONE_FLAG_CURSOR_MODE;
+         ozone->net_press = 1;
+         ozone_menu_entry_action(ozone, NULL, menu->selection_ptr, MENU_ACTION_SCAN);
+         ozone_menu_entry_action(ozone, NULL, menu->selection_ptr, MENU_ACTION_CANCEL);
+         CHECK(!ozone->player.focus && !ozone->net_press
+               && !(ozone->flags & OZONE_FLAG_CURSOR_MODE)
+               && menu->selection_ptr == rows.size - 1,
+               "Controller Back keeps focus on the strip and cancels stale pointer input");
+         ozone->player.active = false;
+#if OZONE_VIEW_MODES == 4
+         {
+            unsigned corner = settings->uints.media_player_pip_corner;
+            unsigned divisor = settings->uints.media_player_pip_divisor;
+            menu->selection_ptr = 3;
+            settings->bools.media_player_split_game = true;
+            ozone->last_dims = VIDEO_SCALE_PACK(1280, 720);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_SEARCH);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_RIGHT);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_RIGHT);
+            CHECK(ozone->views_edit.share == 70 && ozone_game_share(settings) == 60
+                  && menu->selection_ptr == 3, "Divider stops at 70 without applying the draft");
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_SEARCH);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_RIGHT);
+            CHECK(ozone->views_edit.share == 60 && ozone->views_edit.swap,
+                  "Right moves the divider right after swapping panes");
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_CANCEL);
+            CHECK(!ozone->views_edit.mode && !settings->bools.media_player_swap_panes,
+                  "Back discards the pane swap");
+            ozone->last_dims = VIDEO_SCALE_PACK(540, 960);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_SEARCH);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_UP);
+            ozone_menu_entry_action(ozone, NULL, 3, MENU_ACTION_OK);
+            CHECK(ozone_game_share(settings) == 50 && !ozone->views_edit.mode,
+                  "Portrait Up shrinks the top game pane and OK saves");
+            settings->uints.media_player_game_share = 60;
+            settings->uints.media_player_pip_corner = 0;
+            settings->uints.media_player_pip_divisor = 3;
+            menu->selection_ptr = 1;
+            ozone_views_action(ozone, MENU_ACTION_OK);
+            ozone_menu_entry_action(ozone, NULL, 1, MENU_ACTION_SEARCH);
+            ozone_menu_entry_action(ozone, NULL, 1, MENU_ACTION_UP);
+            ozone_menu_entry_action(ozone, NULL, 1, MENU_ACTION_LEFT);
+            ozone_menu_entry_action(ozone, NULL, 1, MENU_ACTION_SEARCH);
+            CHECK(ozone_pip_corner(settings) == 0 && ozone_pip_divisor(settings) == 3,
+                  "Inset preview leaves playback unchanged");
+            ozone_menu_entry_action(ozone, NULL, 1, MENU_ACTION_OK);
+            CHECK(ozone_pip_corner(settings) == 2 && ozone_pip_divisor(settings) == 2,
+                  "Save the half-size inset at top left");
+            settings->uints.media_player_pip_corner = corner;
+            settings->uints.media_player_pip_divisor = divisor;
+         }
+         CHECK(rows.size > 4 && string_is_equal(rows.list[4].label, "media_player_swap_panes"),
+               "Swap Panes follows the layout choices");
+         CHECK(rows.size > 5 && string_is_equal(rows.list[5].label, "media_player_pip_divisor"),
+               "PiP Size follows Swap Panes");
+#endif
+         menu_setting_free(token);
+         free(token);
+      }
+   }
+   for (j = 0; j < 2; j++)
+   {
+      ozone->last_dims = j ? VIDEO_SCALE_PACK(540, 960) : VIDEO_SCALE_PACK(1280, 720);
+      ozone->dimensions.header_height = ozone->dimensions.footer_height = 48;
+      for (i = 0; i < rows.size; i++)
+      {
+         ozone_views_cell_t c = ozone_views_cell(ozone, ozone->last_dims, (int)rows.size, i);
+         CHECK(ozone_views_hit(ozone, c.x + c.w / 2, c.y + c.h / 2) == (int)i,
+               "Every card owns its center");
+         CHECK(c.y >= 48 && c.y + c.h <= (int)VIDEO_SCALE_H(ozone->last_dims) - 48,
+               "Video Views leaves both status bars clear");
+      }
+   }
+   for (i = 0; i < OZONE_VIEW_MODES; i++)
+   {
+      menu->selection_ptr = i;
+      CHECK(ozone_views_action(ozone, MENU_ACTION_OK) && ozone_views_mode(settings) == i
+            && !(settings->bools.media_player_beside_menu && settings->bools.media_player_split_queue),
+            "Selecting a layout replaces the previous mode");
+   }
+   ozone->player.active = true;
+   gfx_thumbnail_init_blank(&ozone_side_media);
+   {
+      ozone_player_box_t box = { 100, 50, 240, 420, 40, 350 };
+      CHECK(ozone_player_target(&box, 101, 70) == OZ_PLAYER_PREVIOUS
+            && ozone_player_target(&box, 220, 70) == OZ_PLAYER_TITLE
+            && ozone_player_target(&box, 339, 70) == OZ_PLAYER_NEXT,
+            "Track buttons flank the side player title");
+      CHECK(ozone_player_target(&box, 220, 310) == OZ_PLAYER_SEEK
+            && ozone_player_target(&box, 220, 350) == OZ_PLAYER_PAUSE
+            && ozone_player_target(&box, 220, 390) == OZ_PLAYER_STOP,
+            "Timeline, pause and stop have separate touch targets");
+#ifdef HAVE_AUDIOMIXER
+      CHECK(ozone_player_target(&box, 101, 450) == OZ_PLAYER_QUIETER
+            && ozone_player_target(&box, 220, 450) == OZ_PLAYER_MUTE
+            && ozone_player_target(&box, 339, 450) == OZ_PLAYER_LOUDER
+            && ozone_player_target(&box, 101, 468) == OZ_PLAYER_VOLUME
+            && ozone_player_target(&box, 339, 468) == OZ_PLAYER_VOLUME,
+            "Volume buttons leave the full slider accessible");
+#endif
+      CHECK(ozone_player_seek_target(&box, 101, 330) == OZ_PLAYER_SEEK_BACK
+            && ozone_player_seek_target(&box, 339, 330) == OZ_PLAYER_SEEK_FORWARD
+            && ozone_player_seek_target(&box, 220, 330) == OZ_PLAYER_SEEK
+            && ozone_player_seek_target(&box, 101, 310) == OZ_PLAYER_SEEK
+            && ozone_player_seek_target(&box, 339, 310) == OZ_PLAYER_SEEK,
+            "Seek arrows leave both ends of the timeline accessible");
+      CHECK(ozone_player_seek_time(&box, 100, 9000000) == 0
+            && ozone_player_seek_time(&box, 220, 9000000) == 4500000
+            && ozone_player_seek_time(&box, 339, 9000000) == 9000000,
+            "Timeline maps the midpoint and clamps both margins");
+   }
+   CHECK(ozone_queue_first_row(1, 21) == 1 && ozone_queue_first_row(11, 21) == 8
+         && ozone_queue_first_row(21, 21) == 15 && ozone_queue_first_row(2, 3) == 1,
+         "Queue keeps the selected file visible at both ends and in the middle");
+   CHECK(!ozone_player_action(ozone, MENU_ACTION_DOWN), "The menu owns navigation during playback");
+   CHECK(ozone_player_action(ozone, MENU_ACTION_SCAN) && ozone->player.focus == 1,
+         "Y focuses the player");
+#ifdef HAVE_AUDIOMIXER
+   {
+      unsigned volume = settings->uints.media_player_side_volume;
+      settings->uints.media_player_side_volume = 65;
+      ozone_player_action(ozone, MENU_ACTION_UP);
+      ozone_player_action(ozone, MENU_ACTION_LEFT);
+      CHECK(settings->uints.media_player_side_volume == 60, "Side volume steps by five");
+      ozone_player_action(ozone, MENU_ACTION_OK);
+      CHECK(!settings->uints.media_player_side_volume, "Mute side audio");
+      ozone_player_action(ozone, MENU_ACTION_OK);
+      CHECK(settings->uints.media_player_side_volume == 60, "Unmute restores the prior level");
+      {
+         ozone_player_box_t b;
+         CHECK(ozone_player_box(ozone, ozone->last_dims, 4, &b), "Volume panel is visible");
+         {
+            int y = b.controls + 2 * b.row + b.row / 2;
+            int x = b.x + b.w / 2;
+            ozone_player_pointer(ozone, x, y, true, false);
+            ozone_player_pointer(ozone, x, y, false, true);
+            CHECK(!settings->uints.media_player_side_volume, "Tap volume label to mute");
+            ozone_player_action(ozone, MENU_ACTION_OK);
+            ozone_player_pointer(ozone, b.x + b.w - 1, y, true, false);
+            ozone_player_pointer(ozone, b.x + b.w - 1, y, false, true);
+            CHECK(settings->uints.media_player_side_volume == 65 && ozone->player.focus == 4,
+                  "Controller restores volume and plus raises it without moving focus");
+         }
+      }
+      ozone_player_action(ozone, MENU_ACTION_DOWN);
+      settings->uints.media_player_side_volume = volume;
+   }
+#endif
+#ifdef HAVE_GFX_WIDGETS
+   {
+      runloop_state_t *runloop = runloop_state_get_ptr();
+      bool loaded = runloop_content_loaded();
+      bool media_first;
+      {
+         ozone_player_view_t *view = &ozone->player.pages[0];
+         const ozone_music_info_t *music;
+         view->ready = true;
+         view->state.position_us = 3000000;
+         view->state.duration_us = 9000000;
+         view->state.paused = true;
+#ifdef HAVE_AUDIOMIXER
+         view->volume = 65;
+         retro_atomic_store_release_int(&ozone_side_controls, 1);
+#endif
+         strlcpy(view->title, "Track 02", sizeof(view->title));
+         ozone_music_publish(view);
+         view->title[0] = 0;
+         gfx_media_receive_slot(&ozone_music_slots);
+         music = &ozone_music_pages[gfx_media_read_slot(&ozone_music_slots)];
+         CHECK(string_is_equal(music->title, "Track 02") && music->paused
+               && music->position_us == 3000000 && music->duration_us == 9000000,
+               "Gameplay gets an independent music title, clock and pause state");
+#ifdef HAVE_AUDIOMIXER
+         CHECK(music->focused && music->volume == 65,
+               "Focused volume is independent of the track title");
+         retro_atomic_store_release_int(&ozone_side_controls, 0);
+#endif
+         view->state.seeking = true;
+         view->state.seek_target_us = 7000000;
+         strlcpy(view->title, "Track 02", sizeof(view->title));
+         ozone_music_publish(view);
+         gfx_media_receive_slot(&ozone_music_slots);
+         CHECK(ozone_music_pages[gfx_media_read_slot(&ozone_music_slots)].position_us == 7000000,
+               "Gameplay clock previews the pending seek");
+         view->state.seeking = false;
+         ozone_music_publish(NULL);
+         gfx_media_receive_slot(&ozone_music_slots);
+         CHECK(!ozone_music_pages[gfx_media_read_slot(&ozone_music_slots)].title[0],
+               "Leaving music clears the gameplay caption");
+      }
+      runloop->current_core.flags |= RETRO_CORE_FLAG_GAME_LOADED;
+      ozone_player_toggle(ozone, false);
+#if OZONE_VIEW_MODES == 4
+      CHECK(ozone_game_media_area(VIDEO_SCALE_PACK(1280,720), &media_first) == VIDEO_SCALE_PACK(768,720)
+            && ozone_game_media_area(VIDEO_SCALE_PACK(540,960), &media_first) == VIDEO_SCALE_PACK(540,576),
+            "Game and media share the long axis in either orientation");
+      for (i = 0; i < 5; i++)
+      {
+         unsigned percent = 30 + ((i + 4) % 5) * 10;
+         ozone_player_toggle(ozone, true);
+         CHECK(ozone_views_action(ozone, MENU_ACTION_OK)
+               && ozone_game_share(settings) == percent, "Cycle split proportions");
+         ozone_player_toggle(ozone, false);
+         CHECK(ozone_game_media_area(VIDEO_SCALE_PACK(1000,600), &media_first) == VIDEO_SCALE_PACK(percent*10,600)
+               && ozone_game_media_area(VIDEO_SCALE_PACK(600,1000), &media_first) == VIDEO_SCALE_PACK(600,percent*10),
+               "Resume uses the selected game percentage");
+         ozone_game_media_input(ozone, 0, true, 100);
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_L2, false, 200);
+         CHECK(settings->bools.media_player_swap_panes
+               && ozone_game_media_area(VIDEO_SCALE_PACK(1000,600), &media_first)
+                  == VIDEO_SCALE_PACK(percent*10,600) && media_first
+               && ozone_game_media_area(VIDEO_SCALE_PACK(600,1000), &media_first)
+                  == VIDEO_SCALE_PACK(600,percent*10) && media_first,
+               "L2 puts media on the left or top without resizing the game");
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_R3, false, 210);
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_R3, false, 220);
+         CHECK(ozone_game_share(settings) == MAX(30U, percent - 10)
+               && ozone_game_media_area(VIDEO_SCALE_PACK(1000,600), &media_first)
+                  == VIDEO_SCALE_PACK(MAX(30U, percent - 10)*10,600) && media_first,
+               "R3 enlarges split media once and preserves pane order");
+         if (percent > 30)
+            ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_L3, false, 240);
+         CHECK(ozone_game_share(settings) == percent, "L3 restores the split ratio");
+         ozone_game_media_input(ozone, 0, false, 300);
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_L2, false, 400);
+         CHECK(settings->bools.media_player_swap_panes, "L2 again keeps media first");
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_SELECT, false, 410);
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_SELECT, false, 420);
+         CHECK(!settings->bools.media_player_split_game
+               && (unsigned)retro_atomic_load_acquire_int(&ozone_side_visible)
+                  == ozone_pip_layout(settings), "Held Select switches to PiP once");
+         ozone_game_media_input(ozone, 0, false, 430);
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_SELECT, false, 440);
+         CHECK(settings->bools.media_player_split_game
+               && ozone_game_media_area(VIDEO_SCALE_PACK(1000,600), &media_first)
+                  == VIDEO_SCALE_PACK(percent*10,600) && media_first,
+               "Select restores the split ratio and pane order");
+         ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_R2, false, 500);
+         CHECK(!settings->bools.media_player_swap_panes
+               && ozone_game_media_area(VIDEO_SCALE_PACK(1000,600), &media_first)
+                  == VIDEO_SCALE_PACK(percent*10,600) && !media_first
+               && ozone_game_media_area(VIDEO_SCALE_PACK(600,1000), &media_first)
+                  == VIDEO_SCALE_PACK(600,percent*10) && !media_first,
+               "R2 puts media on the right or bottom without resizing the game");
+         ozone_player_toggle(ozone, true);
+         menu->selection_ptr = OZONE_VIEW_MODES;
+         CHECK(ozone_views_action(ozone, MENU_ACTION_OK) && ozone_views_mode(settings) == 3,
+               "Swap preserves Game + Media");
+         ozone_player_toggle(ozone, false);
+         CHECK(ozone_game_media_area(VIDEO_SCALE_PACK(1000,600), &media_first)
+               == VIDEO_SCALE_PACK(percent*10,600) && media_first,
+               "Swapping retains game size and moves media first");
+         ozone_player_toggle(ozone, true);
+         CHECK(ozone_views_action(ozone, MENU_ACTION_OK) && !settings->bools.media_player_swap_panes,
+               "Swap again restores pane order");
+         menu->selection_ptr = 3;
+         ozone_player_toggle(ozone, false);
+      }
+#endif
+      CHECK(ozone_game_media_showing() && ozone->player.active && !ozone->player.focus,
+            "Resume transfers playback to the game and releases controls");
+      {
+         unsigned down = 1U << RETRO_DEVICE_ID_JOYPAD_DOWN;
+         unsigned back = 1U << (settings->bools.input_menu_swap_ok_cancel_buttons
+               ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B);
+#ifdef HAVE_AUDIOMIXER
+         unsigned volume = settings->uints.media_player_side_volume;
+         settings->uints.media_player_side_volume = 65;
+#endif
+         CHECK(!ozone_game_media_input(ozone, down, false, 100),
+               "Ordinary gameplay keeps its controls");
+         CHECK(ozone_game_media_input(ozone, down, true, 200)
+               && ozone_game_media_input(ozone, down, true, 300)
+               && ozone_game_media_input(ozone, 0, false, 400),
+               "Focus hotkey consumes the held chord and toggles only once");
+#ifdef HAVE_AUDIOMIXER
+         CHECK(settings->uints.media_player_side_volume == 65,
+               "Switching focus ignores held directions");
+         CHECK(ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_X, false, 410)
+               && ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_X, false, 420)
+               && !settings->uints.media_player_side_volume,
+               "Holding X mutes the side player only once");
+         ozone_game_media_input(ozone, 0, false, 430);
+         CHECK(ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_X, false, 440)
+               && settings->uints.media_player_side_volume == 65,
+               "A fresh X press restores the previous volume");
+         CHECK(ozone_game_media_input(ozone, down, false, 500)
+               && settings->uints.media_player_side_volume == 60,
+               "Focused Down adjusts side volume");
+         {
+            retro_time_t due = 500 + (retro_time_t)settings->uints.menu_scroll_delay * 1000;
+            if (due > 500)
+               ozone_game_media_input(ozone, down, false, due - 1);
+            CHECK(settings->uints.media_player_side_volume == 60,
+                  "Holding a direction respects the menu delay");
+            ozone_game_media_input(ozone, down, false, due);
+            ozone_game_media_input(ozone, down, false, due + 124999);
+            CHECK(settings->uints.media_player_side_volume == 55,
+                  "A held direction repeats once per interval");
+            ozone_game_media_input(ozone, down, false, due + 1000000);
+            CHECK(settings->uints.media_player_side_volume == 50,
+                  "A stalled frame does not replay missed volume steps");
+            ozone_game_media_input(ozone, down | (1U << RETRO_DEVICE_ID_JOYPAD_RIGHT),
+                  false, due + 1000100);
+            ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_RIGHT,
+                  false, due + 1000200);
+            CHECK(ozone->player.game_repeat_button == (1U << RETRO_DEVICE_ID_JOYPAD_RIGHT)
+                  && ozone->player.game_repeat_at > due + 1000100,
+                  "Rolling from volume to seek starts a new delay");
+         }
+         settings->uints.media_player_side_volume = volume;
+#endif
+         CHECK(ozone_game_media_input(ozone, back, false, 5000000)
+               && !ozone_game_media_input(ozone, 0, false, 5000100)
+               && ozone_game_media_showing(), "Back leaves media running and releases controls");
+         CHECK(ozone_game_media_input(ozone, 0, true, 5000200),
+               "Focus can be reacquired");
+      }
+      ozone_player_toggle(ozone, true);
+      CHECK(ozone_game_media_area(VIDEO_SCALE_PACK(1280,720), &media_first) == VIDEO_SCALE_PACK(1280,720),
+            "Reopening the menu restores the full viewport");
+      CHECK(!ozone_game_media_showing() && ozone->player.active,
+            "Reopening the menu retains playback without a second picture");
+      CHECK(!retro_atomic_load_acquire_int(&ozone_side_controls),
+            "Opening the menu releases direct gameplay controls");
+#if OZONE_VIEW_MODES == 4
+      {
+         unsigned saved_corner = settings->uints.media_player_pip_corner;
+         unsigned saved_divisor = settings->uints.media_player_pip_divisor;
+         settings->uints.media_player_pip_divisor = 3;
+         settings->uints.media_player_pip_corner = 0;
+         menu->selection_ptr = 1;
+         for (i = 0; i <= 4; i++)
+         {
+            unsigned x, y, corner = i % 4;
+            CHECK(ozone_views_action(ozone, MENU_ACTION_OK)
+                  && ozone_pip_corner(settings) == corner, "Cycle all four inset corners");
+            menu->selection_ptr = OZONE_VIEW_MODES + 1;
+            for (j = 0; j < 3; j++)
+            {
+               unsigned divisor = j == 0 ? 2 : j == 1 ? 4 : 3;
+               unsigned bounds;
+               unsigned l2 = 1U << RETRO_DEVICE_ID_JOYPAD_L2;
+               unsigned r2 = 1U << RETRO_DEVICE_ID_JOYPAD_R2;
+               CHECK(ozone_views_action(ozone, MENU_ACTION_OK)
+                     && ozone_pip_divisor(settings) == divisor && ozone_views_mode(settings) == 1,
+                     "PiP Size cycles independently of the layout");
+               ozone_player_toggle(ozone, false);
+               CHECK(ozone_game_media_area(VIDEO_SCALE_PACK(1200,600), &media_first)
+                     == VIDEO_SCALE_PACK(1200,600), "Inset leaves the game viewport intact");
+               bounds = ozone_pip_bounds(retro_atomic_load_acquire_int(&ozone_side_visible),
+                     1200, 600, &x, &y);
+               CHECK(bounds == VIDEO_SCALE_PACK(1200 / divisor, 600 / divisor)
+                     && x == (corner == 1 || corner == 2 ? 20U : 1180U - 1200 / divisor)
+                     && y == (corner < 2 ? 590U - 600 / divisor : 10U),
+                     "Resume uses the preview size and corner");
+               CHECK(!ozone_game_media_input(ozone, r2, false, 100),
+                     "The game owns triggers before player focus");
+               ozone_game_media_input(ozone, r2, true, 200);
+               ozone_game_media_input(ozone, r2, false, 300);
+               CHECK(ozone_pip_corner(settings) == corner, "Held trigger does not move on focus");
+               ozone_game_media_input(ozone, 0, false, 400);
+               ozone_game_media_input(ozone, r2, false, 500);
+               ozone_game_media_input(ozone, r2, false, 900000);
+               CHECK(ozone_pip_corner(settings) == (corner + 1) % 4
+                     && ozone_pip_divisor(settings) == divisor
+                     && (unsigned)retro_atomic_load_acquire_int(&ozone_side_visible)
+                        == ozone_pip_layout(settings), "R2 moves one corner clockwise at the same size");
+               ozone_game_media_input(ozone, l2 | r2, false, 910000);
+               CHECK(ozone_pip_corner(settings) == (corner + 1) % 4,
+                     "Opposing triggers leave the inset alone");
+               ozone_game_media_input(ozone, 0, false, 920000);
+               ozone_game_media_input(ozone, l2, false, 930000);
+               CHECK(ozone_pip_corner(settings) == corner, "L2 reverses the move");
+               ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_L3, false, 940000);
+               CHECK(ozone_pip_divisor(settings) == MIN(4U, divisor + 1)
+                     && ozone_pip_corner(settings) == corner
+                     && (unsigned)retro_atomic_load_acquire_int(&ozone_side_visible)
+                        == ozone_pip_layout(settings), "L3 shrinks PiP in place");
+               if (divisor < 4)
+                  ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_R3, false, 950000);
+               CHECK(ozone_pip_divisor(settings) == divisor, "R3 restores PiP size");
+               ozone_player_toggle(ozone, true);
+            }
+            menu->selection_ptr = 1;
+         }
+         settings->uints.media_player_pip_corner = saved_corner;
+         settings->uints.media_player_pip_divisor = saved_divisor;
+      }
+#endif
+      if (!loaded)
+         runloop->current_core.flags &= ~RETRO_CORE_FLAG_GAME_LOADED;
+      ozone_player_action(ozone, MENU_ACTION_SCAN);
+   }
+#endif
+   CHECK(ozone_player_action(ozone, MENU_ACTION_CANCEL) && !ozone->player.focus
+         && ozone->player.active, "Back leaves playback running");
+   ozone_player_action(ozone, MENU_ACTION_SCAN);
+   ozone_player_action(ozone, MENU_ACTION_DOWN);
+   ozone_player_action(ozone, MENU_ACTION_OK);
+   CHECK(!ozone->player.active && !ozone->player.focus, "Stop releases the player");
+   settings->bools.menu_show_load_content = show_load;
+   settings->uints.media_player_game_share = share;
+   settings->bools.media_player_swap_panes = swap;
+   settings->bools.media_player_split_game = split_game;
+   settings->bools.media_player_beside_menu = beside;
+   settings->bools.media_player_split_queue = queue;
+   settings->flags = flags;
+   menu_rows_deinitialize(&rows);
+   menu_rows_deinitialize(&stack);
+   menu->entries.list = saved;
+   menu->selection_ptr = selection;
+   if (init)
+      retroarch_config_deinit();
+}
+
+static void check_split_queue(ozone_handle_t *ozone)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_list_t lists = {0};
+   menu_rows_t rows = {0}, stack = {0};
+   menu_rows_t *items = &rows, *top = &stack;
+   menu_list_t *saved = menu->entries.list;
+   size_t selection = menu->selection_ptr;
+   const ozone_queue_page_t *page;
+   unsigned dims = VIDEO_SCALE_PACK(960, 540);
+   unsigned i;
+   bool init = !config_get_ptr();
+   char label[8];
+   const char *name = "A\xc3\xa9-long-\xc3\xa9Z";
+   CHECK(gfx_media_title_copy(label, sizeof(label), name, strlen(name)) == 5
+         && !strcmp(label, "A...Z"), "queue clips both UTF-8 boundaries");
+   CHECK(gfx_media_title_copy(label, sizeof(label), "009.mp4", 7) == 7
+         && !strcmp(label, "009.mp4"), "queue keeps exact fit");
+   name = "Long-Album-Track-003.mp4";
+   CHECK(gfx_media_title_copy(label, sizeof(label), name, strlen(name)) == 7
+         && !strcmp(label, "L...003"), "narrow queue preserves track number");
+   CHECK(gfx_media_title_copy(label, 6, "009.mp4", 7) == 3
+         && !strcmp(label, "009"), "short numeric stem fits without extension");
+   if (init)
+      retroarch_config_init();
+   memset(ozone, 0, sizeof(*ozone));
+   lists.selection_buf = &items;
+   lists.menu_stack = &top;
+   lists.selection_buf_size = lists.menu_stack_size = 1;
+   menu->entries.list = &lists;
+   menu->selection_ptr = 0;
+   menu_rows_append(&stack, "/movies", "", FILE_TYPE_DIRECTORY, 0, 0);
+   for (i = 1; i <= 10; i++)
+   {
+      char name[32];
+      snprintf(name, sizeof(name), "episode%u.mp4", i);
+      menu_rows_append(&rows, name, "", FILE_TYPE_MOVIE, 0, 0);
+   }
+   menu_rows_append(&rows, "atlas.png", "", FILE_TYPE_IMAGEVIEWER, 0, 0);
+   menu_rows_append(&rows, "manual.pdf", "", FILE_TYPE_IMAGEVIEWER, 0, 0);
+   menu_rows_append(&rows, "guide.jpg", "", FILE_TYPE_IMAGEVIEWER, 0, 0);
+   menu->selection_ptr = 10;
+   ozone->player.queue = menu_picture_queue_new(menu);
+   ozone->player.picture = ozone->player.active = true;
+   ozone->player.focus = 1;
+   ozone_player_action(ozone, MENU_ACTION_DOWN);
+   ozone_player_action(ozone, MENU_ACTION_DOWN);
+   CHECK(ozone->player.focus == 1, "Picture controls skip volume");
+   ozone_player_action(ozone, MENU_ACTION_OK);
+   CHECK(ozone->player.focus == 3 && ozone->player.cursor == 1
+         && string_is_equal(menu_media_queue_name(ozone->player.queue, 2), "guide.jpg")
+         && !menu_media_queue_name(ozone->player.queue, 3),
+         "Pictures have a separate queue without movies or documents");
+   CHECK(menu_media_queue_select(ozone->player.queue, menu, 2)
+         && menu->selection_ptr == 12, "Picture queue selects the matching browser row");
+   ozone->media.queue = ozone->player.queue;
+   ozone_queue_update(ozone, dims, true);
+   gfx_media_receive_slot(&ozone->queue_slots);
+   page = &ozone->queue_pages[gfx_media_read_slot(&ozone->queue_slots)];
+   CHECK(page->picture && page->playing == 2 && page->count == 2,
+         "Gallery publishes the image heading and picture number");
+   ozone_queue_update(ozone, dims, false);
+   ozone->media.queue = NULL;
+   menu_media_queue_free(ozone->player.queue);
+   ozone->player.picture = false;
+   ozone->player.focus = 0;
+   menu->selection_ptr = 0;
+   ozone->player.queue = menu_media_queue_new(menu);
+   ozone->player.active = true;
+#ifdef HAVE_GFX_WIDGETS
+   {
+      unsigned queue = 1U << RETRO_DEVICE_ID_JOYPAD_Y;
+      unsigned down = 1U << RETRO_DEVICE_ID_JOYPAD_DOWN;
+      unsigned back = 1U << (config_get_ptr()->bools.input_menu_swap_ok_cancel_buttons
+            ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B);
+      bool active = dispwidget_get_ptr()->active;
+      const ozone_music_info_t *caption;
+      unsigned playing, count;
+      dispwidget_get_ptr()->active = true;
+      gfx_thumbnail_init_blank(&ozone_side_media);
+      ozone_game_media_input(ozone, 0, true, 100);
+      ozone_game_media_input(ozone, queue, false, 200);
+      ozone_game_media_input(ozone, down, false, 300);
+      ozone_player_update(ozone, 300);
+      gfx_media_receive_slot(&ozone_music_slots);
+      caption = &ozone_music_pages[gfx_media_read_slot(&ozone_music_slots)];
+      menu_media_queue_position(ozone->player.queue, &playing, &count);
+      CHECK(caption->focused && caption->has_queue
+            && !ozone->player.queue_follow && playing == 1 && count == 10
+            && caption->playing == playing
+            && caption->selected == 2
+            && string_is_equal(caption->above, "episode1.mp4")
+            && string_is_equal(caption->title, "episode2.mp4")
+            && string_is_equal(caption->below, "episode3.mp4"),
+            "Gameplay queue previews adjacent tracks without changing playback");
+      ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_RIGHT, false, 400);
+      CHECK(ozone->player.cursor == 2 + OZONE_QUEUE_ROWS, "Right pages through the gameplay queue");
+      ozone_game_media_input(ozone, 1U << RETRO_DEVICE_ID_JOYPAD_START, false, 450);
+      menu_media_queue_position(ozone->player.queue, &playing, &count);
+      CHECK(ozone->player.focus == 3 && ozone->player.queue_follow
+            && playing == 1 && ozone->player.cursor == playing,
+            "Start returns to the current track without leaving the queue");
+      ozone_game_media_input(ozone, back, false, 500);
+      CHECK(!ozone->player.focus && ozone_game_media_input(ozone, 0, false, 600),
+            "Back closes the queue and keeps player focus");
+      ozone_game_media_input(ozone, queue, false, 700);
+      CHECK(ozone->player.cursor == 1, "Reopening starts on the playing file");
+      ozone_player_toggle(ozone, true);
+      CHECK(!ozone->player.focus && !retro_atomic_load_acquire_int(&ozone_side_controls),
+            "Opening the menu dismisses gameplay queue controls");
+      ozone_music_publish(NULL);
+      dispwidget_get_ptr()->active = active;
+   }
+#endif
+   ozone->player.focus = 2;
+   ozone_player_action(ozone, MENU_ACTION_SEARCH);
+   CHECK(ozone->player.focus == 3 && ozone->player.cursor == 1,
+         "Queue opens on the playing track");
+   ozone_player_action(ozone, MENU_ACTION_RIGHT);
+   CHECK(ozone->player.cursor == 1 + OZONE_QUEUE_ROWS, "Right advances one page");
+   ozone_player_action(ozone, MENU_ACTION_RIGHT);
+   CHECK(ozone->player.cursor == 10, "Right stops at the last track");
+   ozone->last_dims = dims;
+   ozone->hide_thumbnail_bar = true;
+   {
+      ozone_player_box_t b = {0};
+      if (ozone_player_box(ozone, dims, 3, &b))
+      {
+         int y = b.y + b.h - 1;
+         int right = b.x + b.w - 1;
+         ozone_player_pointer(ozone, right, y, true, false);
+         ozone_player_pointer(ozone, right, y, false, true);
+         CHECK(ozone->player.focus == 3 && ozone->player.cursor == 10,
+               "Tapping the last page arrow again keeps the queue open");
+         ozone_player_action(ozone, MENU_ACTION_UP);
+         ozone_player_pointer(ozone, right, y, true, false);
+         ozone_player_pointer(ozone, right, y, false, true);
+         CHECK(ozone->player.focus == 3 && ozone->player.cursor == 10,
+               "Right arrow reaches the last visible track");
+         for (i = 0; i < 3; i++)
+         {
+            ozone_player_pointer(ozone, b.x, y, true, false);
+            ozone_player_pointer(ozone, b.x, y, false, true);
+         }
+         CHECK(ozone->player.focus == 3 && ozone->player.cursor == 1,
+               "Repeated left arrow taps stop at the first track");
+      }
+      else
+         CHECK(false, "Queue controls are visible");
+   }
+   ozone->hide_thumbnail_bar = false;
+   ozone_player_action(ozone, MENU_ACTION_CANCEL);
+   CHECK(ozone->player.focus == 2, "Back restores Stop without selecting a track");
+#ifdef HAVE_AUDIOMIXER
+   ozone->player.focus = 4;
+   ozone_player_action(ozone, MENU_ACTION_SEARCH);
+   ozone_player_action(ozone, MENU_ACTION_SEARCH);
+   CHECK(ozone->player.focus == 4, "Closing the queue restores Volume");
+#endif
+   ozone->player.focus = 0;
+   ozone_player_queue_open(&ozone->player);
+   ozone_player_action(ozone, MENU_ACTION_CANCEL);
+   CHECK(!ozone->player.focus, "Closing a pointer-opened queue returns to the menu");
+   ozone->player.focus = 2;
+   ozone_player_action(ozone, MENU_ACTION_SEARCH);
+   ozone_player_action(ozone, MENU_ACTION_OK);
+   CHECK(ozone->player.focus == 1, "Confirming the playing track focuses Play");
+   menu_media_queue_free(ozone->player.queue);
+   ozone->player.queue = NULL;
+   ozone->player.active = false;
+   ozone->player.focus = 0;
+   ozone->media.queue = menu_media_queue_new(menu);
+   CHECK(ozone_queue_update(ozone, dims, false) == 960, "Queue starts disabled");
+   CHECK(ozone_queue_update(ozone, dims, true) == 640, "Player reserves the queue column");
+   for (i = 0; i < 9; i++)
+      ozone_queue_action(ozone, MENU_ACTION_DOWN);
+   ozone_queue_update(ozone, dims, true);
+   gfx_media_receive_slot(&ozone->queue_slots);
+   page = &ozone->queue_pages[gfx_media_read_slot(&ozone->queue_slots)];
+   CHECK(menu->selection_ptr == 0 && !page->picture && page->playing == 1 && page->focus == 10
+         && page->first == 4 && string_is_equal(page->names[6], "episode10.mp4"),
+         "Queue scroll leaves the playing file alone");
+   CHECK(ozone_queue_action(ozone, MENU_ACTION_OK) && menu->selection_ptr == 9,
+         "Queue confirmation selects a distant movie");
+   ozone->last_dims = dims;
+   ozone->flags2 |= OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS;
+   ozone->media.controls.held = true;
+   ozone_pointer_up(ozone, 800, page->top + page->row * 3 / 2, 0,
+         MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(menu->selection_ptr == 3 && !ozone->media.controls.held,
+         "Tap selects the first visible queue row and releases the pointer");
+   CHECK(ozone_queue_update(ozone, VIDEO_SCALE_PACK(540, 960), true) == 540
+         && !ozone_queue_action(ozone, MENU_ACTION_UP),
+         "Portrait restores the normal viewer and controls");
+   menu_media_queue_free(ozone->media.queue);
+   ozone->media.queue = NULL;
+   menu_rows_deinitialize(&rows);
+   menu_rows_deinitialize(&stack);
+   menu->entries.list = saved;
+   menu->selection_ptr = selection;
+   if (init)
+      retroarch_config_deinit();
+}
+
 static void check_home_shortcuts(ozone_handle_t *ozone)
 {
    bool init = !config_get_ptr();
@@ -3420,6 +4274,18 @@ static void check_home_shortcuts(ozone_handle_t *ozone)
    ozone->horizontal_list.size = 1;
    ozone_home_build(ozone, &rows, settings);
    CHECK(h->dock[h->shortcuts - 1].id == OZ_HOME_EDIT, "Home keeps Edit available");
+   {
+      unsigned i;
+      for (i = 0; i < h->shortcuts; i++)
+         if (string_is_equal(h->dock[i].label, "Video Views"))
+            break;
+      CHECK(i < h->shortcuts, "Home offers Video Views by default");
+      for (i = 1; i < OZONE_HOME_SHORTCUTS; i++)
+         if (h->shortcuts_order[i].id == OZ_HOME_SETTINGS)
+            break;
+      CHECK(i < OZONE_HOME_SHORTCUTS && h->shortcuts_order[i - 1].id == OZ_HOME_VIDEO_VIEWS,
+            "Video Views immediately precedes Settings by default");
+   }
    {
       unsigned old = settings->uints.ozone_home_thumbnail_size;
       int base;
@@ -3448,7 +4314,14 @@ static void check_home_shortcuts(ozone_handle_t *ozone)
    ozone_home_build(ozone, &rows, settings);
    CHECK(h->dock[0].id == OZ_HOME_LOAD && h->dock[0].index == INT_MAX,
          "saved order and visibility survive without a classic Load row");
-   strlcpy(settings->arrays.ozone_home_shortcuts, "aabbcdefghi!",
+   strlcpy(settings->arrays.ozone_home_shortcuts, "45G012378j",
+         sizeof(settings->arrays.ozone_home_shortcuts));
+   ozone_home_build(ozone, &rows, settings);
+   CHECK(h->shortcuts_order[2].id == OZ_HOME_VIDEO_VIEWS
+         && h->shortcuts_order[2].visible
+         && h->shortcuts_order[3].id == OZ_HOME_SETTINGS,
+         "Older docks gain Video Views immediately before Settings");
+   strlcpy(settings->arrays.ozone_home_shortcuts, "aabbcdefghijk!",
          sizeof(settings->arrays.ozone_home_shortcuts));
    ozone_home_build(ozone, &rows, settings);
    CHECK(h->shortcuts == 1 && h->dock[0].id == OZ_HOME_EDIT,
@@ -3567,6 +4440,25 @@ static void check_home_game_context(ozone_handle_t *ozone)
    menu->input_pointer_hw_state = saved;
    CHECK(h->context.count, "right click opens the game menu");
    ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
+   {
+      struct menu_row_view underlying = {0};
+      ozone->footer_labels.confirm[OZONE_CONFIRM_OPTIONS].str = "Options";
+      ozone_footer_scan_action(ozone, &underlying);
+      ozone_layout_footer(ozone, 1920, 40, 35, 1.6f, 51, false, false);
+      CHECK(ozone->footer_labels.scan.show
+            && ozone->footer_labels.scan.action == MENU_ACTION_SCAN
+            && string_is_equal(ozone->footer_labels.scan.str, "Options"),
+            "All Games shows the gamepad action that opens the context menu");
+      h->browser.focus = 1;
+      ozone_footer_scan_action(ozone, &underlying);
+      CHECK(!ozone->footer_labels.scan.show, "no game options on the toolbar");
+      h->browser.focus = 0;
+      ozone_test_preview = true;
+      CHECK(ozone_home_playlist_pending(),
+            "a parsed playlist preview cannot resolve a game outside the first batch");
+      ozone_test_preview = false;
+      CHECK(!ozone_home_playlist_pending(), "published rows allow game actions");
+   }
    ozone_home_input(ozone, MENU_ACTION_SCAN, config_get_ptr());
    CHECK(h->context.count && h->tile == 1, "Y opens actions for the focused game");
    ozone_home_context_input(ozone, MENU_ACTION_CANCEL);
@@ -3640,6 +4532,7 @@ static void check_home_game_context(ozone_handle_t *ozone)
             && ozone_grid_hit(h, 400, h->browser.zoom_y) == OZ_GRID_ZOOM
             && ozone_grid_hit(h, 640, h->browser.zoom_y) == OZ_GRID_SORT,
             "All Games toolbar targets follow their values");
+      h->pending_tab = 1; /* A game launched via a playlist tab. */
       h->return_depth = 2;
       h->page_start = 18;
       h->tile = 13;
@@ -3654,6 +4547,34 @@ static void check_home_game_context(ozone_handle_t *ozone)
       CHECK(h->active && h->grid && h->browser.filter && !h->return_depth
             && !h->context.count && h->page_start == 18 && h->tile == 13,
             "Back from gameplay restores the scrolled Favorites grid directly");
+      {
+         runloop_state_t *runloop = runloop_state_get_ptr();
+         struct menu_state *menu = menu_state_get_ptr();
+         uint64_t saved_flags = menu->flags;
+         bool loaded = runloop_content_loaded();
+         runloop->current_core.flags |= RETRO_CORE_FLAG_GAME_LOADED;
+         ozone_toggle(ozone, false);
+         menu->flags &= ~MENU_ST_FLAG_ALIVE;
+         ozone_home_restore_game(ozone);
+         CHECK(!h->active && h->return_depth == 2, "A closing frame cannot consume Back");
+         menu->flags |= MENU_ST_FLAG_PENDING_QUICK_MENU;
+         ozone_toggle(ozone, true);
+         menu->flags |= MENU_ST_FLAG_ALIVE;
+         ozone_home_restore_game(ozone);
+         menu->flags &= ~MENU_ST_FLAG_PENDING_QUICK_MENU;
+         CHECK(h->return_depth == 2 && !h->active && h->grid && h->browser.filter,
+               "Resuming from Favorites keeps the grid through another menu toggle");
+         ozone->depth = 2;
+         ozone_home_restore_game(ozone);
+         CHECK(!h->active, "The suspended grid stays behind Quick Menu");
+         ozone->depth = 1;
+         ozone_home_restore_game(ozone);
+         CHECK(h->active && h->browser.filter && h->page_start == 18 && h->tile == 13,
+               "Repeated Back preserves the selected Favorites tile and page");
+         menu->flags = saved_flags;
+         if (!loaded)
+            runloop->current_core.flags &= ~RETRO_CORE_FLAG_GAME_LOADED;
+      }
       h->page_start = h->tile = 0;
       h->browser.focus = OZ_GRID_FILTER;
       ozone_grid_input(ozone, MENU_ACTION_RIGHT);
@@ -4254,6 +5175,111 @@ static void check_dropdown(ozone_handle_t *ozone)
       retroarch_config_deinit();
 }
 
+static void check_home_scene_demand(void)
+{
+   ozone_home_t *h = (ozone_home_t*)calloc(1, sizeof(*h));
+   gfx_thumbnail_t covers[4] = {0};
+   unsigned i;
+   CHECK(h, "Home scene demand fixture");
+   if (!h)
+      return;
+   h->covers = covers;
+   h->columns = 2;
+   h->count = 4;
+   h->size = h->pitch = 100;
+   for (i = 0; i < h->count; i++)
+   {
+      h->tiles[i].id = OZ_HOME_RECENT;
+      h->tiles[i].seed = i << 5;
+      covers[i].status = GFX_THUMBNAIL_STATUS_AVAILABLE;
+   }
+   h->active = true;
+   CHECK(!ozone_home_needed_scenes(h, 200, 0), "complete covers need no scenes");
+   covers[1].status = covers[2].status = GFX_THUMBNAIL_STATUS_MISSING;
+   CHECK(ozone_home_needed_scenes(h, 200, 0) == 2, "skip off-screen covers");
+   h->scroll = 0.5f;
+   CHECK(ozone_home_needed_scenes(h, 200, 2) == 4, "only new partial tile needs art");
+   h->grid = true;
+   h->browser.bottom = 100;
+   CHECK(ozone_home_needed_scenes(h, 200, 0) == 2, "skip grid prefetch rows");
+   h->browser.offset = 10;
+   CHECK(ozone_home_needed_scenes(h, 200, 0) == 6, "include partial grid rows");
+   h->active = false;
+   CHECK(!ozone_home_needed_scenes(h, 200, 0), "inactive Home needs no artwork");
+   free(h);
+}
+
+static void check_home_scenes(void)
+{
+   static uint32_t still[128 * 128], pixels[128 * 128];
+   unsigned scene, frame, i;
+   for (scene = 0; scene < 4; scene++)
+   {
+      ozone_home_scene_pixels(still, scene, 0);
+      for (frame = 1; frame < OZONE_HOME_SCENE_FRAMES; frame++)
+      {
+         unsigned stars = 0, other = 0;
+         ozone_home_scene_pixels(pixels, scene, frame);
+         for (i = 0; i < ARRAY_SIZE(still); i++)
+         {
+            if (pixels[i] == still[i])
+               continue;
+            if (i / 128 < 48 && (still[i] >> 24) == 205)
+               stars++;
+            else
+               other++;
+         }
+         CHECK(stars && !other, "stars twinkle while the reflection and scenery stay still");
+      }
+      ozone_home_scene_pixels(pixels, scene, frame);
+      CHECK(!memcmp(still, pixels, sizeof(still)), "landscape loop closes");
+   }
+   {
+      uint8_t *map = (uint8_t*)pixels; /* Reuse the Retro frame buffer. */
+      uint32_t *detail = (uint32_t*)malloc(256 * 256 * sizeof(*detail));
+      CHECK(detail, "detailed landscape workspace");
+      if (!detail)
+         return;
+      for (scene = 0; scene < 4; scene++)
+      {
+         ozone_home_detailed_map(map, scene);
+         ozone_home_detailed_pixels(detail, map, 0);
+         /* Keep 32 rows each of sky and shoreline. */
+         memcpy(still, detail, sizeof(still) / 2);
+         memcpy(still + 32 * 256, detail + 132 * 256, sizeof(still) / 2);
+         for (frame = 1; frame < OZONE_HOME_SCENE_FRAMES; frame++)
+         {
+            ozone_home_detailed_pixels(detail, map, frame);
+            CHECK(memcmp(still, detail, sizeof(still) / 2) != 0,
+                  "detailed stars twinkle");
+            CHECK(!memcmp(still + 32 * 256, detail + 132 * 256, sizeof(still) / 2),
+                  "detailed reflections stay still");
+            CHECK(detail[164 * 256] == 0xffffffu, "caption area stays clear");
+         }
+         /* Compare the queued masks to the ordinary upload path. */
+         for (frame = 0; frame < OZONE_HOME_SCENE_FRAMES; frame++)
+         {
+            unsigned side;
+            for (side = 256; side >= 64; side /= 2)
+            {
+               struct texture_image image = {0};
+               uint8_t *coverage = (uint8_t*)still;
+               image.width = image.height = 256;
+               image.pixels = detail;
+               ozone_home_detailed_pixels(detail, map, frame);
+               menu_icon_reduce(&image, side);
+               ozone_home_detail_coverage(coverage, map, frame, side);
+               for (i = 0; i < side * side; i++)
+                  if (coverage[i] != (detail[i] >> 24))
+                     break;
+               CHECK(i == side * side, "compact landscape matches RGBA upload");
+            }
+         }
+      }
+      free(detail);
+   }
+}
+
 int main(void)
 {
    static const unsigned widths[] = {320, 640, 1280, 1920};
@@ -4261,6 +5287,8 @@ int main(void)
    size_t i;
    if (!ozone)
       return 1;
+   check_home_scene_demand();
+   check_home_scenes();
    check_dropdown(ozone);
 #ifdef HAVE_REMOTE_RETROPAD
    {
@@ -4453,6 +5481,9 @@ int main(void)
    check_home_dock_press(ozone);
    check_classic_edit(ozone);
    check_home_shortcuts(ozone);
+   check_views_preview();
+   check_video_views(ozone);
+   check_split_queue(ozone);
 #ifdef HAVE_HOME_PLACEMENT
    check_media_edit_pencil(ozone);
 #endif

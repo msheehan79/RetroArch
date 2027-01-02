@@ -1,5 +1,16 @@
 # Future
+- H.264: Interlaced video that mixes frame and field macroblocks (MBAFF), and video without CABAC, decodes faster on several threads
+- H.264: Video of several slices a picture, and video of key frames alone, decodes faster on several threads
+- H.264: Pictures of more than 64 slices, as made for streaming over a network, decode
+- H.264: Interlaced video stored one field at a time decodes on several threads
+- VIDEO: A movie the graphics card cannot decode all of plays on in software from the same spot. MP4 videos stood still until the next key frame or stopped there, and menu previews ended
+- MP4: Seeking in H.264 and HEVC videos whose key frames are shown after pictures that follow them (open GOP) lands on the right picture
 - VIDEO: Scanline Sync no longer crashes on a display mode without blanking lines, and no longer waits out a whole frame on a display that cannot report its beam, such as with variable refresh on
+- H.264: Videos that use several sets of decoding parameters play. Only the last set sent was kept, so pictures coded with another came out garbled, and one that changed its size by switching sets stopped
+- H.264: Pictures made of intra and predicted slices together decode, and streams with redundant slices play. Both were refused
+- H.264: A video that changes its size on the way keeps the pictures before the change, and no longer stops there when it decodes on several threads
+- H.264: Interlaced video stored one field at a time plays, alone or mixed with frames, as broadcast and disc recordings have it. Fields predicted from two directions, reordered references and long-term ones came out as noise, and a file holding both fields in one sample showed only half its pictures
+- H.264: Direct prediction with a long-term reference, and blocks blended from two references on the same side of a picture, no longer come out slightly wrong
 - H.264: Interlaced video plays. Its frames are coded in pairs of macroblocks, each pair as a frame or as two fields (MBAFF), and most field pairs were refused, so a movie stopped after a few frames or showed half-decoded ones. Macroblocks stored as raw samples no longer have the blocks next to them smoothed too much
 - D3D12: A movie's frames take less time and memory to show. They are converted straight from where the decoder's planes were written, without being copied into a texture first
 - VULKAN: A frame after repeats, as in 20 and 30 fps games, no longer waits for the GPU to be done with the last repeat, and a frame a core draws into RetroArch's memory is shown from there, not copied by the GPU first, on devices that sample frames where they are written

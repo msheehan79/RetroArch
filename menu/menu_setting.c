@@ -393,6 +393,9 @@ static unsigned setting_video_screen_draw_value[3][RETRO_VIDEO_VIEWS_MAX];
  * published for their row. */
 static video_layout_values_t setting_video_layout_value;
 static retro_atomic_int_t setting_video_layout_shown[VIDEO_LAYOUT_PREF_COUNT];
+#ifndef HAVE_VIDEO_WINDOWS
+static retro_atomic_int_t setting_video_rotation_unseen_default;
+#endif
 
 #ifdef HAVE_VIDEO_WINDOWS
 /* The same for a display's page, which follows the display's key: another
@@ -401,7 +404,8 @@ static struct
 {
    video_layout_values_t values;
    retro_atomic_int_t shown[VIDEO_LAYOUT_PREF_COUNT];
-   retro_atomic_int_t unseen; /* an enum video_layout_unseen */
+   retro_atomic_int_t unseen;     /* an enum video_layout_unseen */
+   retro_atomic_int_t rot_unseen; /* an enum video_rotation_unseen */
    unsigned listed;  /* setting_video_layout_page_state() of its list */
    char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
    bool own;         /* the display has a layout of its own */
@@ -411,7 +415,9 @@ static struct
 typedef struct
 {
    char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   char rot_key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
    bool idle;
+   bool rot_ignored;
 } setting_video_layout_description_t;
 
 /* Game Screens' display rows as listed: only shown is read during draw */
@@ -5662,6 +5668,10 @@ static void *setting_video_layout_member(enum msg_hash_enums id,
       case MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_GAP:
          *pref = VIDEO_LAYOUT_PREF_GAP;
          return &values->gap;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_ROTATION:
+      case MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_ROTATION:
+         *pref = VIDEO_LAYOUT_PREF_ROTATION;
+         return &values->rotation;
       default:
          break;
    }
@@ -5675,7 +5685,7 @@ static video_layout_values_t *setting_video_layout_copy(
 {
 #ifdef HAVE_VIDEO_WINDOWS
    if (     id >= MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_LAYOUT
-         && id <= MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_GAP)
+         && id <= MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_ROTATION)
    {
       *display = setting_video_layout_page.key;
       return &setting_video_layout_page.values;
@@ -5719,6 +5729,9 @@ static bool setting_video_layout_take_pref(video_layout_values_t *copy,
       case VIDEO_LAYOUT_PREF_GAP:
          word = (int)values->gap;
          break;
+      case VIDEO_LAYOUT_PREF_ROTATION:
+         word = (int)values->rotation;
+         break;
       case VIDEO_LAYOUT_PREF_SMALL_POSITION:
          word = (int)values->small_position;
          break;
@@ -5759,22 +5772,33 @@ static unsigned setting_video_layout_page_state(void)
    return (setting_video_layout_page.values.layout + 1)
       | (setting_video_layout_page.own ? 0x100 : 0)
       | ((unsigned)retro_atomic_load_relaxed_int(
-               &setting_video_layout_page.unseen) << 9);
+               &setting_video_layout_page.unseen) << 9)
+      | ((unsigned)retro_atomic_load_relaxed_int(
+               &setting_video_layout_page.rot_unseen) << 12)
+      | (video_driver_views_has_rotation() ? 0x10000u : 0);
 }
 
 static bool setting_video_layout_page_take(void)
 {
-   bool was   = setting_video_layout_page.own;
-   int before = retro_atomic_load_relaxed_int(
+   bool was       = setting_video_layout_page.own;
+   int before     = retro_atomic_load_relaxed_int(
          &setting_video_layout_page.unseen);
-   int unseen = (int)video_driver_screen_layout_unseen(
+   int unseen     = (int)video_driver_screen_layout_unseen(
+         setting_video_layout_page.key);
+   int rot_before = retro_atomic_load_relaxed_int(
+         &setting_video_layout_page.rot_unseen);
+   int rot_unseen = (int)video_driver_screen_rotation_unseen(
          setting_video_layout_page.key);
    if (before != unseen)
       retro_atomic_store_relaxed_int(&setting_video_layout_page.unseen, unseen);
+   if (rot_before != rot_unseen)
+      retro_atomic_store_relaxed_int(
+            &setting_video_layout_page.rot_unseen, rot_unseen);
    return setting_video_layout_take(setting_video_layout_page.key,
          &setting_video_layout_page.values, &setting_video_layout_page.own)
       || was != setting_video_layout_page.own
-      || before != unseen;
+      || before != unseen
+      || rot_before != rot_unseen;
 }
 #endif
 
@@ -5935,9 +5959,16 @@ static bool setting_video_layout_instead_take(void)
    memset(&description, 0, sizeof(description));
    strlcpy(description.key, video_driver_screen_layout_instead(),
          sizeof(description.key));
+   strlcpy(description.rot_key, video_driver_screen_rotation_instead(),
+         sizeof(description.rot_key));
    description.idle = !*description.key && video_driver_screen_layouts_idle();
+   description.rot_ignored =
+      video_driver_screen_rotation_unseen(NULL) == VIDEO_ROTATION_UNSEEN_IGNORED;
    if (     description.idle == setting_video_layout_instead.idle
-         && string_is_equal(description.key, setting_video_layout_instead.key))
+         && description.rot_ignored == setting_video_layout_instead.rot_ignored
+         && string_is_equal(description.key, setting_video_layout_instead.key)
+         && string_is_equal(description.rot_key,
+            setting_video_layout_instead.rot_key))
       return false;
    setting_video_layout_instead = description;
    retro_seqlatch_publish(&setting_video_layout_instead_box.seq,
@@ -6108,6 +6139,49 @@ static int setting_action_video_layout_display_clear(
 }
 #endif
 
+size_t menu_setting_video_rotation_unseen(bool page, char *s, size_t len)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   setting_video_layout_description_t description;
+   if (page)
+   {
+      switch (retro_atomic_load_relaxed_int(
+               &setting_video_layout_page.rot_unseen))
+      {
+         case VIDEO_ROTATION_UNSEEN_IDLE:
+            return setting_copy_message(
+                  MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DISPLAY_ROTATION_IDLE,
+                  s, len);
+         case VIDEO_ROTATION_UNSEEN_IGNORED:
+            return setting_copy_message(
+                  MENU_ENUM_SUBLABEL_VIDEO_SCREEN_ROTATION_IGNORED,
+                  s, len);
+         default:
+            break;
+      }
+      return 0;
+   }
+   retro_seqlatch_read(&setting_video_layout_instead_box.seq,
+         setting_video_layout_instead_box.words, &description,
+         sizeof(description));
+   if (description.rot_ignored)
+      return setting_copy_message(
+            MENU_ENUM_SUBLABEL_VIDEO_SCREEN_ROTATION_IGNORED, s, len);
+   if (*description.rot_key)
+      return snprintf(s, len, msg_hash_to_str(
+               MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT_OWN),
+            description.rot_key);
+   return 0;
+#else
+   (void)page;
+   if (retro_atomic_load_relaxed_int(&setting_video_rotation_unseen_default)
+         == VIDEO_ROTATION_UNSEEN_IGNORED)
+      return setting_copy_message(
+            MENU_ENUM_SUBLABEL_VIDEO_SCREEN_ROTATION_IGNORED, s, len);
+   return 0;
+#endif
+}
+
 /* Game Screens lists its layout's rows: a layout written elsewhere has it
  * built again, in place, while the menu shows it. So has a display's page,
  * a display that comes or goes, and a game's own layouts. A list already to
@@ -6117,8 +6191,10 @@ static void setting_video_layout_relist(void)
    const char *label          = NULL;
    struct menu_state *menu_st = menu_state_get_ptr();
    bool game                  =
-         setting_video_layout_value.layout != menu_st->screen_layout_listed
-      || video_driver_game_layouts()       != menu_st->game_layouts_listed;
+         (setting_video_layout_value.layout
+            | (video_driver_views_has_rotation() ? 0x100u : 0))
+            != menu_st->screen_layout_listed
+      || video_driver_game_layouts() != menu_st->game_layouts_listed;
    bool page                  = false;
 #ifdef HAVE_VIDEO_WINDOWS
    if (setting_video_layout_rows.stale)
@@ -6227,6 +6303,17 @@ void menu_setting_video_screens_shown(void)
       setting_video_layout_rows.seen = seen;
       if (setting_video_layout_displays_take())
          layouts = true;
+   }
+#else
+   {
+      int rot_unseen = (int)video_driver_screen_rotation_unseen(NULL);
+      if (rot_unseen != retro_atomic_load_relaxed_int(
+               &setting_video_rotation_unseen_default))
+      {
+         retro_atomic_store_relaxed_int(
+               &setting_video_rotation_unseen_default, rot_unseen);
+         layouts = true;
+      }
    }
 #endif
    if (layouts)
@@ -9340,6 +9427,20 @@ static size_t setting_get_string_representation_uint_osk_theme(
    return setting_copy_message(themes[value < ARRAY_SIZE(themes) ? value : 0], s, len);
 }
 
+static size_t setting_get_string_representation_uint_overlay_button_style(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   static const enum msg_hash_enums styles[] = {
+      MENU_ENUM_LABEL_VALUE_RETROPAD,
+      MENU_ENUM_LABEL_VALUE_PIX16_BUTTONS_XBOX,
+      MENU_ENUM_LABEL_VALUE_PIX16_BUTTONS_PLAYSTATION,
+      MENU_ENUM_LABEL_VALUE_PIX16_BUTTONS_NINTENDO,
+      MENU_ENUM_LABEL_VALUE_AUTO
+   };
+   unsigned value = setting ? *setting->value.target.unsigned_integer : 0;
+   return setting_copy_message(styles[value < ARRAY_SIZE(styles) ? value : 0], s, len);
+}
+
 static size_t setting_get_string_representation_uint_input_overlay_show_inputs(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -9831,7 +9932,7 @@ static int setting_uint_action_left_custom_vp_width(
    video_driver_state_t *video_st       = video_state_get_ptr();
    struct retro_system_av_info *av_info = &video_st->av_info;
    settings_t                 *settings = config_get_ptr();
-   video_viewport_settings_t   *custom  = &settings->video_vp_custom;
+   video_viewport_settings_t   *custom  = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    unsigned width                 = VIDEO_SCALE_W(custom->dims);
 
    if (!settings || !av_info)
@@ -9878,7 +9979,7 @@ static int setting_uint_action_left_custom_vp_height(
    video_driver_state_t *video_st       = video_state_get_ptr();
    struct retro_system_av_info *av_info = &video_st->av_info;
    settings_t                 *settings = config_get_ptr();
-   video_viewport_settings_t   *custom  = &settings->video_vp_custom;
+   video_viewport_settings_t   *custom  = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    unsigned height                = VIDEO_SCALE_H(custom->dims);
 
    if (!settings || !av_info)
@@ -10174,7 +10275,7 @@ static int setting_uint_action_right_custom_vp_width(
    settings_t                 *settings = config_get_ptr();
    video_driver_state_t *video_st       = video_state_get_ptr();
    struct retro_system_av_info *av_info = &video_st->av_info;
-   video_viewport_settings_t   *custom  = &settings->video_vp_custom;
+   video_viewport_settings_t   *custom  = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    unsigned width                 = VIDEO_SCALE_W(custom->dims);
 
    if (!settings || !av_info)
@@ -10209,7 +10310,7 @@ static int setting_uint_action_right_custom_vp_height(
    video_driver_state_t *video_st       = video_state_get_ptr();
    struct retro_system_av_info *av_info = &video_st->av_info;
    settings_t                 *settings = config_get_ptr();
-   video_viewport_settings_t   *custom  = &settings->video_vp_custom;
+   video_viewport_settings_t   *custom  = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    unsigned height                = VIDEO_SCALE_H(custom->dims);
 
    if (!av_info)
@@ -12733,7 +12834,7 @@ static int setting_action_start_custom_vp_width(rarch_setting_t *setting)
    video_driver_state_t *video_st       = video_state_get_ptr();
    struct retro_system_av_info *av_info = &video_st->av_info;
    settings_t                 *settings = config_get_ptr();
-   video_viewport_settings_t   *custom  = &settings->video_vp_custom;
+   video_viewport_settings_t   *custom  = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    unsigned width                 = VIDEO_SCALE_W(custom->dims);
 
    if (!settings || !av_info)
@@ -12770,7 +12871,7 @@ static int setting_action_start_custom_vp_height(rarch_setting_t *setting)
    video_driver_state_t *video_st       = video_state_get_ptr();
    struct retro_system_av_info *av_info = &video_st->av_info;
    settings_t                 *settings = config_get_ptr();
-   video_viewport_settings_t   *custom  = &settings->video_vp_custom;
+   video_viewport_settings_t   *custom  = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    unsigned height                = VIDEO_SCALE_H(custom->dims);
    bool video_scale_integer             = settings->bools.video_scale_integer;
 
@@ -13910,7 +14011,7 @@ static void general_write_handler(rarch_setting_t *setting)
          {
             video_driver_state_t *video_st       = video_state_get_ptr();
             struct retro_system_av_info *av_info = &video_st->av_info;
-            video_viewport_settings_t *custom_vp     = &settings->video_vp_custom;
+            video_viewport_settings_t *custom_vp     = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
 
             if (*setting->value.target.boolean)
             {
@@ -14335,7 +14436,7 @@ static void general_write_handler(rarch_setting_t *setting)
             rarch_system_info_t *sys_info        = &runloop_state_get_ptr()->system;
             video_driver_state_t *video_st       = video_state_get_ptr();
             struct retro_system_av_info *av_info = &video_st->av_info;
-            video_viewport_settings_t *custom_vp          = &settings->video_vp_custom;
+            video_viewport_settings_t *custom_vp          = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
 
             if (sys_info)
             {
@@ -14803,7 +14904,7 @@ static void general_write_handler(rarch_setting_t *setting)
             /* Whenever custom viewport dimensions are
              * changed, ASPECT_RATIO_CUSTOM must be
              * recalculated */
-            video_viewport_settings_t *custom_vp = &settings->video_vp_custom;
+            video_viewport_settings_t *custom_vp = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
             float default_aspect        = aspectratio_lut[ASPECT_RATIO_CORE].value;
 
             aspectratio_lut[ASPECT_RATIO_CUSTOM].value =
@@ -14814,6 +14915,12 @@ static void general_write_handler(rarch_setting_t *setting)
                            / (float)VIDEO_SCALE_H(custom_vp->dims)) :
                            default_aspect;
          }
+         break;
+      case MENU_ENUM_LABEL_CORE_UPDATER_CATEGORIES:
+         /* Apply an explicit preference to both browsers. Their view
+          * shortcuts still remember each browser independently. */
+         configuration_set_bool(settings, settings->bools.load_core_categories,
+               settings->bools.core_updater_categories);
          break;
       case MENU_ENUM_LABEL_DYNAMIC_WALLPAPER:
       case MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS:
@@ -19634,7 +19741,9 @@ static void setting_append_list_video_layout_displays(
       { MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE,
         MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_SMALL_SIZE },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_GAP,
-        MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_GAP }
+        MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_GAP },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_ROTATION,
+        MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_ROTATION }
    };
    static const struct screen_setting_desc display = {
       MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_SETTINGS_STR,

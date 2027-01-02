@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../../verbosity.h"
+#include "../../retroarch.h"
 #include <formats/rpdf.h>
 #include <limits.h>
 
@@ -391,6 +392,7 @@ typedef struct
    /* The dialog's buttons as the framebuffer shows them */
    menu_button_state_t msgbox_legend;
    bool msgbox_pointer;
+   bool quick_backdrop;
    int msgbox_highlight;
    int msgbox_hover;
    uint8_t msgbox_epoch;
@@ -7335,13 +7337,14 @@ static void rgui_grid_label(void *ctx, unsigned dims, int x, int y, int height,
 {
    rgui_t *rgui = (rgui_t*)ctx;
    uint16_t color = argb32_to_pixel_platform_format(argb);
-   int half = ((int)strlen(hex) * (int)rgui->font_width_stride + 1) / 2;
+   int width = (int)utf8len(hex) * (int)rgui->font_width_stride;
+   int half = (width + 1) / 2;
    int half_h = (rgui->font_height_stride + 1) / 2;
    if (height >= (int)rgui->font_height_stride &&
          x >= half && x + half <= (int)VIDEO_SCALE_W(dims) &&
          y >= half_h && y + half_h <= (int)VIDEO_SCALE_H(dims))
-      rgui_blit_line(rgui, x - (int)strlen(hex) * (int)rgui->font_width_stride / 2,
-            y - (int)rgui->font_height_stride / 2, hex, color, color);
+      rgui_blit_line(rgui, x - width / 2,
+            y - (int)rgui->font_height_stride / 2, hex, color, rgui->colors.shadow_color);
 }
 
 /* Use the gutter between the cursor and the title. Keep the ends open
@@ -7609,8 +7612,17 @@ static void rgui_render(void *data, unsigned dims,
          && !*rgui->media_requested_path && menu_media_selected_is_image(menu_st))
       return;
 
+   /* The confirmation pushes a stack entry one frame before its text
+    * arrives. Don't rebuild the compact layout from that entry. */
    quick = menu_quick_software_update(p_disp->framebuf_dims,
-         show_fs_thumbnail || (msgbox && *msgbox) || (rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER));
+         show_fs_thumbnail || menu_st->dialog_st.confirm_cmd || (msgbox && *msgbox)
+         || (rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER));
+   /* Reuse the last compact layout under a confirmation. The update
+    * above still deactivates the picker so only the dialog takes input. */
+   rgui->quick_backdrop = quick || (rgui->quick_backdrop
+         && menu_st->dialog_st.confirm_cmd && !show_fs_thumbnail
+         && !(rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER)
+         && rgui->last_dims == p_disp->framebuf_dims);
    if (menu_settings_take_redraw() || quick)
       rgui->flags |= RGUI_FLAG_FORCE_REDRAW;
 #ifdef HAVE_REMOTE_RETROPAD
@@ -7736,7 +7748,7 @@ static void rgui_render(void *data, unsigned dims,
          upscale_level);
 
    rgui->file_image_presented = false;
-   if (quick)
+   if (rgui->quick_backdrop)
    {
       menu_quick_canvas_t canvas;
       canvas.data = rgui;
@@ -7747,6 +7759,8 @@ static void rgui_render(void *data, unsigned dims,
       rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride,
             p_disp->framebuf_dims, 0, 0, fb_width, VIDEO_SCALE_H(p_disp->framebuf_dims), 0);
       menu_quick_software_draw(&canvas);
+      if (!quick)
+         goto draw_messagebox;
       goto draw_cursor;
    }
 
@@ -8730,6 +8744,7 @@ static void rgui_render(void *data, unsigned dims,
    }
    if (!show_fs_thumbnail)
       rgui_media_gpu_cutout(rgui, p_disp->framebuf_dims);
+draw_messagebox:
    if (msgbox && *msgbox)
    {
       const menu_dialog_t *d = &menu_st->dialog_st;
@@ -8750,6 +8765,7 @@ static void rgui_render(void *data, unsigned dims,
       rgui->msgbox_hover     = rgui_msgbox_hover(d);
    }
 
+   rgui->grid_palette.font_stride = rgui->font_width_stride;
    menu_grid_draw(rgui, p_disp->framebuf_dims, MENU_GRID_RGUI, rgui_grid_rect, rgui_grid_label,
          rgui_canvas_span, &rgui->grid_palette);
 
@@ -8861,9 +8877,7 @@ static void rgui_get_video_config(
       settings_t *settings,
       unsigned video_aspect_ratio_idx)
 {
-   /* Could use settings->video_vp_custom directly,
-    * but this seems to be the standard way of doing it... */
-   video_viewport_settings_t *custom_vp      = &settings->video_vp_custom;
+   video_viewport_settings_t *custom_vp      = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    video_settings->aspect_ratio_idx = video_aspect_ratio_idx;
    video_settings->vp.dims          = custom_vp->dims;
    video_settings->vp.pos           = custom_vp->pos;
@@ -8875,9 +8889,7 @@ static void rgui_apply_video_config(
       const rgui_video_settings_t *video_settings)
 {
    settings_t *settings                   = config_get_ptr();
-   /* Could use settings->video_vp_custom directly,
-    * but this seems to be the standard way of doing it... */
-   video_viewport_settings_t *custom_vp            = &settings->video_vp_custom;
+   video_viewport_settings_t *custom_vp            = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
    settings->uints.video_aspect_ratio_idx = video_settings->aspect_ratio_idx;
    custom_vp->dims                        = video_settings->vp.dims;
    custom_vp->pos                         = video_settings->vp.pos;

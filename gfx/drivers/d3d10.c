@@ -31,6 +31,7 @@
 
 #include <retro_inline.h>
 #include "../common/video_mvp.h"
+#include "../common/video_views_mvp.h"
 #include <boolean.h>
 #include <retro_math.h>
 #include <string/stdstring.h>
@@ -64,7 +65,7 @@
 #include "../common/d3d_pass_code.h"
 #include <queues/task_queue.h>
 #include <retro_atomic.h>
-#include "../common/d3d_builtin.h"
+#include "../common/d3d_shader_stage.h"
 /* slang_process.h is self-contained - it only defines types and
  * constants used by pass state.  The actual slang_process() call
  * sites remain guarded with HAVE_SLANG and a compiler that prints
@@ -166,6 +167,7 @@ typedef struct
    D3D10Texture2D          staging;
    d3d10_texture_lend_t   *lend;
    D3D10_TEXTURE2D_DESC    desc;
+   bool                   menu_mask;
    D3D10RenderTargetView   rt_view;
    D3D10ShaderResourceView view;
    D3D10SamplerStateRef    sampler;
@@ -270,6 +272,12 @@ typedef struct d3d10_chain
    d3d10_texture_t      luts[GFX_MAX_TEXTURES];
    /* FinalViewportSize */
    float4_t             output_size;
+   /* The last pass's MVP: the frame's for a pass drawing into the
+    * target, else the identity a render target's pass takes */
+   math_matrix_4x4      mvp_last_pass;
+   /* Rotation applied to this chain's views, 0..3 CCW */
+   uint8_t              rot;
+   uint8_t              rt_rot;
    /* A view's chain: the view and viewport its render targets are sized
     * for, whether its history is made, and its last pass's render target
     * this frame, NULL when the last pass draws into each placement. */
@@ -374,6 +382,7 @@ typedef struct
    DXGI_FORMAT           format;
    float                 clearcolor[4];
    unsigned              swap_interval;
+   bool                  presented;
    d3d10_shader_t        shaders[GFX_MAX_SHADERS];
 #ifdef __WINRT__
    DXGIFactory2 factory;
@@ -1211,68 +1220,39 @@ static bool d3d10_init_shader(
       UINT                            num_elements,
       d3d10_shader_t*                 out)
 {
-   D3DBlob vs_code = NULL;
-   D3DBlob ps_code = NULL;
-   D3DBlob gs_code = NULL;
+   d3d_shader_stage_t vs = {0}, ps = {0}, gs = {0};
+   bool success = true;
 
-   bool success    = true;
+   if (!d3d_shader_stage_load(&vs, src, size, src_name, vs_entry, "vs_4_0"))
+      success = false;
+   if (!d3d_shader_stage_load(&ps, src, size, src_name, ps_entry, "ps_4_0"))
+      success = false;
+   if (!d3d_shader_stage_load(&gs, src, size, src_name, gs_entry, "gs_4_0"))
+      success = false;
 
-   if (!src) /* LPCWSTR filename */
-   {
-      if (vs_entry && !d3d_compile_from_file((LPCWSTR)src_name, vs_entry, "vs_4_0", &vs_code))
-         success = false;
-      if (ps_entry && !d3d_compile_from_file((LPCWSTR)src_name, ps_entry, "ps_4_0", &ps_code))
-         success = false;
-      if (gs_entry && !d3d_compile_from_file((LPCWSTR)src_name, gs_entry, "gs_4_0", &gs_code))
-         success = false;
-   }
-   else if (!src_name) /* immutable built-in program */
-   {
-      if (vs_entry && !d3d_builtin_shader_named(src, vs_entry, "vs_4_0", &vs_code))
-         success = false;
-      if (ps_entry && !d3d_builtin_shader_named(src, ps_entry, "ps_4_0", &ps_code))
-         success = false;
-      if (gs_entry && !d3d_builtin_shader_named(src, gs_entry, "gs_4_0", &gs_code))
-         success = false;
-   }
-   else /* char array */
-   {
-      if (vs_entry && !d3d_compile(src, size, (LPCSTR)src_name, vs_entry, "vs_4_0", &vs_code))
-         success = false;
-      if (ps_entry && !d3d_compile(src, size, (LPCSTR)src_name, ps_entry, "ps_4_0", &ps_code))
-         success = false;
-      if (gs_entry && !d3d_compile(src, size, (LPCSTR)src_name, gs_entry, "gs_4_0", &gs_code))
-         success = false;
-   }
-
-
-   if (ps_code)
+   if (ps.data)
       device->lpVtbl->CreatePixelShader(device,
-            ps_code->lpVtbl->GetBufferPointer(ps_code),
-            ps_code->lpVtbl->GetBufferSize(ps_code),
+            ps.data, ps.size,
             &out->ps);
 
-   if (gs_code)
+   if (gs.data)
       device->lpVtbl->CreateGeometryShader(
             device,
-            gs_code->lpVtbl->GetBufferPointer(gs_code),
-            gs_code->lpVtbl->GetBufferSize(gs_code),
+            gs.data, gs.size,
             &out->gs);
 
-   if (vs_code)
+   if (vs.data)
    {
-      LPVOID buf_ptr  = vs_code->lpVtbl->GetBufferPointer(vs_code);
-      SIZE_T buf_size = vs_code->lpVtbl->GetBufferSize(vs_code);
-      device->lpVtbl->CreateVertexShader(device, buf_ptr, buf_size, &out->vs);
+      device->lpVtbl->CreateVertexShader(device, vs.data, vs.size, &out->vs);
       if (input_element_descs)
          device->lpVtbl->CreateInputLayout(
                device, (D3D10_INPUT_ELEMENT_DESC*)input_element_descs,
-               num_elements, buf_ptr, buf_size, &out->layout);
+               num_elements, vs.data, vs.size, &out->layout);
    }
 
-   Release(vs_code);
-   Release(ps_code);
-   Release(gs_code);
+   Release(vs.owner);
+   Release(ps.owner);
+   Release(gs.owner);
 
    return success;
 }
@@ -1978,7 +1958,7 @@ static void gfx_display_d3d10_draw(gfx_display_ctx_draw_t *draw,
 
    texture = draw->texture ? (d3d10_texture_t*)draw->texture : &d3d10->sprites.white;
    d3d10_set_texture_and_sampler(d3d10->device, 0, texture);
-   mask = texture->desc.ArraySize > 1 && texture->desc.Format == DXGI_FORMAT_R8_UNORM;
+   mask = texture->menu_mask;
    if (mask)
       d3d10->device->lpVtbl->PSSetShader(d3d10->device, d3d10->sprites.mask_ps);
    else if (draw->pipeline_id == VIDEO_SHADER_XMB_PLASTIC
@@ -2220,7 +2200,8 @@ static void gfx_display_d3d10_draw_pipeline(gfx_display_ctx_draw_t* draw,
    if (fx->flags & GFX_EFFECT_MESH)
    {
       /* From the mesh's own buffer, its position only */
-      const gfx_display_mesh_t *mesh = p_disp->effect_mesh;
+      unsigned first;
+      const gfx_display_mesh_t *mesh = gfx_display_effect_mesh_range(p_disp, &first);
       int slot;
       /* Nothing to draw it from */
       if (!mesh || (slot = d3d10_mesh_slot(d3d10, mesh)) < 0)
@@ -2230,6 +2211,7 @@ static void gfx_display_d3d10_draw_pipeline(gfx_display_ctx_draw_t* draw,
       }
       d3d10->meshes[slot].last_draw = ++d3d10->mesh_draws;
       stride = sizeof(gfx_display_mesh_vertex_t);
+      offset = first * stride;
       d3d10->device->lpVtbl->IASetVertexBuffers(
             d3d10->device, 0, 1,
             (D3D10Buffer* const)&d3d10->meshes[slot].vbo,
@@ -3067,6 +3049,11 @@ static void d3d10_gfx_set_rotation(void* data, unsigned rotation)
    video_mvp_affine(d3d10->mvp.data, d3d10->ubo_values.mvp.data,
          cosine, -sine, sine, cosine, 0, 0, 0);
 
+   d3d10->frame.rotation = (int)(rotation & 3u);
+   if (     d3d10->chain.shader_preset
+         && d3d10->chain.shader_preset->passes
+         && !d3d10->chain.pass[d3d10->chain.shader_preset->passes - 1].rt.handle)
+      d3d10->chain.mvp_last_pass = d3d10->mvp;
    if (FAILED(d3d10->frame.ubo->lpVtbl->Map(d3d10->frame.ubo,
                D3D10_MAP_WRITE_DISCARD, 0, (void**)&mapped_ubo)))
       return;
@@ -3760,7 +3747,8 @@ static bool d3d10_shader_load_step(void *data,
                   &c->luts[0].size_data, sizeof(*c->luts) },
             },
             {
-               &d3d10->mvp,
+               i == ds->shader_preset->passes - 1
+                  ? &c->mvp_last_pass : &d3d10->ubo_values.mvp,
                &c->pass[i].rt.size_data,
                &c->output_size,
                &c->pass[i].frame_count,
@@ -3950,7 +3938,8 @@ static bool d3d10_gfx_set_shader(void* data,
                &d3d10->chain.luts[0].size_data, sizeof(*d3d10->chain.luts)},
          },
          {
-            &d3d10->mvp,                     /* MVP */
+            i == d3d10->chain.shader_preset->passes - 1
+               ? &d3d10->chain.mvp_last_pass : &d3d10->ubo_values.mvp, /* MVP */
             &d3d10->chain.pass[i].rt.size_data,    /* OutputSize */
             &d3d10->chain.output_size,       /* FinalViewportSize */
             &d3d10->chain.pass[i].frame_count,     /* FrameCount */
@@ -4703,6 +4692,11 @@ static void d3d10_chain_init_render_targets(d3d10_video_t* d3d10,
    size_t i;
    unsigned orig_width  = width;  /* frame size before any pass rescales it */
    unsigned orig_height = height;
+   /* The viewport as the last pass sees it, before its MVP turns it */
+   unsigned turned_w    = (c->rot & 1u) ? VIDEO_SCALE_H(vp_dims) : VIDEO_SCALE_W(vp_dims);
+   unsigned turned_h    = (c->rot & 1u) ? VIDEO_SCALE_W(vp_dims) : VIDEO_SCALE_H(vp_dims);
+   c->mvp_last_pass     = d3d10->ubo_values.mvp;
+   c->rt_rot            = c->rot;
    for (i = 0; i < c->shader_preset->passes; i++)
    {
       struct video_shader_pass* pass = &c->shader_preset->pass[i];
@@ -4716,7 +4710,7 @@ static void d3d10_chain_init_render_targets(d3d10_video_t* d3d10,
                break;
 
             case RARCH_SCALE_VIEWPORT:
-               width = VIDEO_SCALE_W(vp_dims) * pass->fbo.scale_x;
+               width = turned_w * pass->fbo.scale_x;
                break;
 
             case RARCH_SCALE_ABSOLUTE:
@@ -4741,7 +4735,7 @@ static void d3d10_chain_init_render_targets(d3d10_video_t* d3d10,
                break;
 
             case RARCH_SCALE_VIEWPORT:
-               height = VIDEO_SCALE_H(vp_dims) * pass->fbo.scale_y;
+               height = turned_h * pass->fbo.scale_y;
                break;
 
             case RARCH_SCALE_ABSOLUTE:
@@ -4761,8 +4755,8 @@ static void d3d10_chain_init_render_targets(d3d10_video_t* d3d10,
       }
       else if (i == (c->shader_preset->passes - 1))
       {
-         width  = VIDEO_SCALE_W(vp_dims);
-         height = VIDEO_SCALE_H(vp_dims);
+         width  = turned_w;
+         height = turned_h;
       }
 
       RARCH_LOG("[D3D10] Updating framebuffer size %ux%u.\n", width, height);
@@ -4770,8 +4764,8 @@ static void d3d10_chain_init_render_targets(d3d10_video_t* d3d10,
       /* A last pass reading its own feedback needs a target to keep */
       if (     (i != (c->shader_preset->passes - 1))
             || d3d10_chain_feedback(c, i)
-            || (width  != VIDEO_SCALE_W(vp_dims))
-            || (height != VIDEO_SCALE_H(vp_dims)))
+            || width  != turned_w
+            || height != turned_h)
       {
          c->pass[i].viewport.Width    = width;
          c->pass[i].viewport.Height   = height;
@@ -4809,6 +4803,10 @@ static void d3d10_chain_init_render_targets(d3d10_video_t* d3d10,
       }
       else
       {
+         d3d10_release_texture(&c->pass[i].rt);
+         memset(&c->pass[i].rt, 0, sizeof(c->pass[i].rt));
+         c->mvp_last_pass = (c == &d3d10->chain)
+            ? d3d10->mvp : *video_views_turn_mvp(&d3d10->ubo_values.mvp, c->rot);
          c->pass[i].rt.size_data.x = width;
          c->pass[i].rt.size_data.y = height;
          c->pass[i].rt.size_data.z = 1.0f / width;
@@ -4826,7 +4824,7 @@ static void d3d10_chain_frame(d3d10_video_t *d3d10, d3d10_chain_t *c,
    unsigned i;
    uint32_t frame_time_delta = (uint32_t)video_driver_get_frame_time_delta_usec();
    float    original_fps     = video_driver_get_original_fps();
-   uint32_t rotation         = retroarch_get_rotation();
+   uint32_t rotation         = c->rot;
    float    core_aspect      = video_driver_get_core_aspect();
    float    core_aspect_rot  = core_aspect;
 #ifdef HAVE_REWIND
@@ -5021,9 +5019,11 @@ typedef struct
 struct d3d10_views_draw
 {
    const video_frame_info_t *video_info;
+   const video_views_layout_t *layout;
    D3D10RenderTargetView target;
    D3D10ShaderResourceView src;
    unsigned src_dims;
+   unsigned base_rot;
 };
 
 static void d3d10_views_draw_direct(d3d10_video_t *d3d10,
@@ -5032,7 +5032,8 @@ static void d3d10_views_draw_direct(d3d10_video_t *d3d10,
       bool nearest);
 static void d3d10_views_draw_pass(d3d10_video_t *d3d10,
       const struct d3d10_views_draw *d, d3d10_chain_t *c,
-      const video_views_rect_t *dst, const video_views_rect_t *cut);
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      unsigned turn);
 static void d3d10_views_alpha(d3d10_video_t *d3d10, unsigned alpha);
 static void d3d10_views_fill(d3d10_video_t *d3d10,
       const struct d3d10_views_draw *d, const video_views_rect_t *cut,
@@ -5057,7 +5058,8 @@ static d3d10_chain_t *d3d10_chain_clone(d3d10_video_t *d3d10,
 #define VV_SYNC_PARAMS(drv, c)          ((void)0)
 #define VV_DRAW                         struct d3d10_views_draw
 #define VV_DIRECT(p, d, v, r, c, n)     d3d10_views_draw_direct(p, d, v, r, c, n)
-#define VV_PASS(p, d, f, r, c, a)       d3d10_views_draw_pass(p, d, f, r, c)
+#define VV_PASS(p, d, f, r, c, a)       d3d10_views_draw_pass(p, d, f, r, c, \
+      (d)->layout ? (((d)->base_rot + (d)->layout->turn) & 3u) : (d)->base_rot)
 #define VV_ALPHA(p, d, a)               d3d10_views_alpha(p, a)
 #define VV_FILL(p, d, c, a)             d3d10_views_fill(p, d, c, a)
 #define VV_TARGET                       d3d10_texture_t
@@ -5077,8 +5079,10 @@ static bool d3d10_views_allowed(const d3d10_video_t *d3d10)
 
 static void d3d10_views_publish(d3d10_video_t *d3d10)
 {
+   bool allowed = d3d10_views_allowed(d3d10);
    retro_atomic_store_release_int(&d3d10->views.allowed,
-         d3d10_views_allowed(d3d10) ? 1 : 0);
+         allowed ? 1 : 0);
+   video_driver_views_publish_caps(allowed ? VIDEO_VIEWS_CAP_ROTATION : 0);
 }
 
 /* Without a map, whether one would be drawn whole: views not allowed,
@@ -5286,7 +5290,10 @@ static void d3d10_views_draw_direct(d3d10_video_t *d3d10,
    clamp[2] = rect[2] - 0.5f / tw;
    clamp[3] = rect[3] - 0.5f / th;
    d3d10_views_bind(d3d10);
-   d3d10_views_ubo(d3d10, &d3d10->mvp, rect, clamp);
+   d3d10_views_ubo(d3d10,
+         video_views_turn_mvp(&d3d10->ubo_values.mvp,
+            d->layout ? ((d->base_rot + d->layout->turn) & 3u) : d->base_rot),
+         rect, clamp);
    dev->lpVtbl->PSSetShader(dev, d3d10->views.rect.ps);
    dev->lpVtbl->PSSetShaderResources(dev, 0, 1, &d->src);
    dev->lpVtbl->PSSetSamplers(dev, 0, 1,
@@ -5398,6 +5405,7 @@ static d3d10_chain_t *d3d10_chain_clone(d3d10_video_t *d3d10,
 
    c->shader_preset = src->shader_preset;
    c->lent          = src->lent;
+   c->mvp_last_pass = src->mvp_last_pass;
    for (i = 0; i < src->shader_preset->luts; i++)
    {
       c->luts[i] = src->luts[i];
@@ -5623,12 +5631,14 @@ static void d3d10_views_chain_frame(d3d10_video_t *d3d10, d3d10_chain_t *c,
          d3d10_views_upload(d3d10, &c->history[0], v, frame, pitch);
    }
 
-   if (c->rt_frame_dims != dims || c->rt_vp_dims != vp_dims)
+   if (     c->rt_frame_dims != dims || c->rt_vp_dims != vp_dims
+         || (c->rt_rot & 1u) != (c->rot & 1u))
    {
       d3d10_chain_init_render_targets(d3d10, c, v->width, v->height,
             vp_dims);
       c->rt_frame_dims = dims;
       c->rt_vp_dims    = vp_dims;
+      c->rt_rot        = c->rot;
    }
    c->output_size.x = VIDEO_SCALE_W(vp_dims);
    c->output_size.y = VIDEO_SCALE_H(vp_dims);
@@ -5640,12 +5650,15 @@ static void d3d10_views_chain_frame(d3d10_video_t *d3d10, d3d10_chain_t *c,
  * placement, or the render target it drew into placed there */
 static void d3d10_views_draw_pass(d3d10_video_t *d3d10,
       const struct d3d10_views_draw *d, d3d10_chain_t *c,
-      const video_views_rect_t *dst, const video_views_rect_t *cut)
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      unsigned turn)
 {
    D3D10_VIEWPORT vp;
-   UINT stride     = sizeof(d3d10_vertex_t);
-   UINT offset     = 0;
-   D3D10Device dev = d3d10->device;
+   UINT stride                = sizeof(d3d10_vertex_t);
+   UINT offset                = 0;
+   const math_matrix_4x4 *mvp = video_views_turn_mvp(&d3d10->ubo_values.mvp,
+         turn);
+   D3D10Device dev            = d3d10->device;
 
    if (c->final)
    {
@@ -5658,7 +5671,7 @@ static void d3d10_views_draw_pass(d3d10_video_t *d3d10,
       clamp[2] = 1.0f - 0.5f / tw;
       clamp[3] = 1.0f - 0.5f / th;
       d3d10_views_bind(d3d10);
-      d3d10_views_ubo(d3d10, &d3d10->mvp, whole, clamp);
+      d3d10_views_ubo(d3d10, mvp, whole, clamp);
       dev->lpVtbl->PSSetShader(dev, d3d10->views.rect.ps);
       dev->lpVtbl->PSSetShaderResources(dev, 0, 1, &c->final->view);
       dev->lpVtbl->PSSetSamplers(dev, 0, 1,
@@ -5668,17 +5681,24 @@ static void d3d10_views_draw_pass(d3d10_video_t *d3d10,
    {
       /* This placement's OutputSize and FinalViewportSize, for this
        * draw only: the passes ran sized for the first placement */
-      d3d10_pass_t *last = &c->pass[c->shader_preset->passes - 1];
-      float4_t out_size  = last->rt.size_data;
-      float4_t vp_size   = c->output_size;
-      c->output_size.x   = (float)VIDEO_SCALE_W(dst->dims);
-      c->output_size.y   = (float)VIDEO_SCALE_H(dst->dims);
-      c->output_size.z   = 1.0f / c->output_size.x;
-      c->output_size.w   = 1.0f / c->output_size.y;
-      last->rt.size_data = c->output_size;
+      d3d10_pass_t *last      = &c->pass[c->shader_preset->passes - 1];
+      float4_t out_size       = last->rt.size_data;
+      float4_t vp_size        = c->output_size;
+      math_matrix_4x4 old_mvp = c->mvp_last_pass;
+      bool turned             = (turn & 1u) != 0;
+      c->output_size.x        = (float)VIDEO_SCALE_W(dst->dims);
+      c->output_size.y        = (float)VIDEO_SCALE_H(dst->dims);
+      c->output_size.z        = 1.0f / c->output_size.x;
+      c->output_size.w        = 1.0f / c->output_size.y;
+      last->rt.size_data.x    = turned ? c->output_size.y : c->output_size.x;
+      last->rt.size_data.y    = turned ? c->output_size.x : c->output_size.y;
+      last->rt.size_data.z    = turned ? c->output_size.w : c->output_size.z;
+      last->rt.size_data.w    = turned ? c->output_size.z : c->output_size.w;
+      c->mvp_last_pass        = *mvp;
       d3d10_chain_bind_pass(d3d10, c, c->shader_preset->passes - 1, NULL);
-      last->rt.size_data = out_size;
-      c->output_size     = vp_size;
+      c->mvp_last_pass        = old_mvp;
+      last->rt.size_data      = out_size;
+      c->output_size          = vp_size;
       dev->lpVtbl->IASetPrimitiveTopology(dev,
             D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
       dev->lpVtbl->IASetVertexBuffers(dev, 0, 1, &d3d10->frame.vbo,
@@ -5761,6 +5781,7 @@ static void d3d10_views_render(d3d10_video_t *d3d10,
 {
    static const float clear[4]        = { 0.0f, 0.0f, 0.0f, 0.0f };
    unsigned i;
+   unsigned base_rot                  = (unsigned)(d3d10->frame.rotation & 3);
    struct d3d10_views_draw d;
    bool chained                       = false;
    D3D10Device dev                    = d3d10->device;
@@ -5789,6 +5810,7 @@ static void d3d10_views_render(d3d10_video_t *d3d10,
       if (c->lent)
          c->unspec = (picks->nearest & (1u << i))
             ? RARCH_FILTER_NEAREST : RARCH_FILTER_LINEAR;
+      c->rot = (uint8_t)((base_rot + layout->turn) & 3u);
       d3d10_views_chain_frame(d3d10, c, &video_info->views.views[i],
             rects[i].dims, frame, pitch, direct ? src : NULL);
       d3d10_chain_frame(d3d10, c, video_info, frame_count, one_subframe);
@@ -5803,9 +5825,11 @@ static void d3d10_views_render(d3d10_video_t *d3d10,
          D3D10_DEFAULT_SAMPLE_MASK);
 
    d.video_info = video_info;
+   d.layout     = layout;
    d.target     = target;
    d.src        = src->view;
    d.src_dims   = d3d10->views.frame_dims;
+   d.base_rot   = base_rot;
    d3d10_vv_draw_placements(d3d10, &d, layout, chains,
          blend || !layout->offscreen,
          blend ? layout->canvas_dims : video_info->dims, picks, direct);
@@ -6036,6 +6060,15 @@ static bool d3d10_gfx_frame(
    {
       D3D10Texture2D backBuffer = NULL;
 
+      /* WM_SIZE may describe the buffers we just created. ResizeBuffers
+       * takes its size from the window, so check the live client too. */
+      if (     !d3d10->presented && video_width && video_height
+            && video_width == d3d10->viewport.Width
+            && video_height == d3d10->viewport.Height
+            && d3d10->renderTargetView
+            && win32_window_client_dims(0) == VIDEO_SCALE_PACK(video_width, video_height))
+         goto update_viewport;
+
       Release(d3d10->renderTargetView);
       /* The blur's view of the buffer is a reference to it */
       Release(d3d10->blur.target_view);
@@ -6057,6 +6090,7 @@ static bool d3d10_gfx_frame(
 
       d3d10->device->lpVtbl->OMSetRenderTargets(d3d10->device, 1,
             &d3d10->renderTargetView, NULL);
+update_viewport:
       d3d10->viewport.Width               = video_width;
       d3d10->viewport.Height              = video_height;
 
@@ -6124,8 +6158,10 @@ static bool d3d10_gfx_frame(
    {
       if (d3d10->chain.shader_preset)
       {
+         d3d10->chain.rot = (uint8_t)(d3d10->frame.rotation & 3);
          if (     (d3d10->chain.history[0].desc.Width  != width)
-               || (d3d10->chain.history[0].desc.Height != height))
+               || (d3d10->chain.history[0].desc.Height != height)
+               || (d3d10->chain.rt_rot & 1u) != (d3d10->chain.rot & 1u))
             d3d10->flags |= D3D10_ST_FLAG_RESIZE_RTS;
 
          if (d3d10->flags & D3D10_ST_FLAG_RESIZE_RTS)
@@ -6172,6 +6208,7 @@ static bool d3d10_gfx_frame(
 
       if (d3d10->flags & D3D10_ST_FLAG_RESIZE_RTS)
       {
+         d3d10->chain.rot = (uint8_t)(d3d10->frame.rotation & 3);
          d3d10_chain_init_render_targets(d3d10, &d3d10->chain, width, height,
                d3d10->vp.dims);
          d3d10->flags &= ~D3D10_ST_FLAG_RESIZE_RTS;
@@ -6203,6 +6240,14 @@ static bool d3d10_gfx_frame(
             && video_info->scan_subframes)
          rolling = video_info;
 #endif
+      d3d10->chain.rot = (uint8_t)(d3d10->frame.rotation & 3);
+      if (     (d3d10->chain.rt_rot & 1u) != (d3d10->chain.rot & 1u)
+            && d3d10->chain.history[0].desc.Width
+            && d3d10->chain.history[0].desc.Height)
+         d3d10_chain_init_render_targets(d3d10, &d3d10->chain,
+               d3d10->chain.history[0].desc.Width,
+               d3d10->chain.history[0].desc.Height,
+               d3d10->vp.dims);
       d3d10_chain_frame(d3d10, &d3d10->chain, video_info, frame_count,
             one_subframe);
       texture = d3d10_chain_render(d3d10, &d3d10->chain,
@@ -6477,6 +6522,7 @@ static bool d3d10_gfx_frame(
       d3d10_record_free(d3d10);
 
    DXGIPresent(d3d10->swapChain, d3d10->swap_interval, 0);
+   d3d10->presented = true;
 
    if (
            black_frame_insertion
@@ -7533,7 +7579,7 @@ static bool d3d10_record_read(void *data, uint8_t *buffer, bool bgrx,
 }
 
 static bool d3d10_load_menu_masks(void *data, const struct texture_image *images,
-      unsigned count, enum texture_filter_type filter, uintptr_t *ids)
+      unsigned count, enum texture_filter_type filter, uintptr_t *ids, bool r8)
 {
    d3d10_video_t *video = (d3d10_video_t*)data;
    D3D10_TEXTURE2D_DESC desc = {0};
@@ -7548,7 +7594,7 @@ static bool d3d10_load_menu_masks(void *data, const struct texture_image *images
    bool mip = filter == TEXTURE_FILTER_MIPMAP_LINEAR || filter == TEXTURE_FILTER_MIPMAP_NEAREST;
    bool ok = false;
 
-   if (!video || !video->device || count < 2 || count > 8
+   if (!video || !video->device || !count || count > 8
          || (!linear && !mip && filter != TEXTURE_FILTER_NEAREST))
       return false;
    if (mip)
@@ -7558,18 +7604,20 @@ static bool d3d10_load_menu_masks(void *data, const struct texture_image *images
       return false;
    if (!video->sprites.mask_ps)
    {
-      D3DBlob blob = NULL;
-      if (!d3d_builtin_shader_named("mask_array", "PSMain", "ps_4_0", &blob))
+      const void *bytes;
+      size_t length;
+      bytes = d3d_builtin_shader_data("mask_array", "PSMain", "ps_4_0", &length);
+      if (!bytes)
          return false;
       video->device->lpVtbl->CreatePixelShader(video->device,
-            blob->lpVtbl->GetBufferPointer(blob),
-            blob->lpVtbl->GetBufferSize(blob), &video->sprites.mask_ps);
-      Release(blob);
+            bytes, length, &video->sprites.mask_ps);
       if (!video->sprites.mask_ps)
          return false;
    }
 
-   if (!(coverage = gfx_menu_mask_pack(images, count)))
+   coverage = NULL;
+   if (r8 ? !gfx_menu_mask_size(images, count)
+          : !(coverage = gfx_menu_mask_pack(images, count)))
       return false;
    size = images[0].width;
    pixels = size * size;
@@ -7603,6 +7651,8 @@ static bool d3d10_load_menu_masks(void *data, const struct texture_image *images
       if (!texture)
          goto end;
       ids[i] = (uintptr_t)texture;
+      /* Even a single still binds a Texture2DArray view. */
+      texture->menu_mask = true;
       texture->desc    = desc;
       texture->handle  = array;
       array->lpVtbl->AddRef(array);
@@ -7616,7 +7666,7 @@ static bool d3d10_load_menu_masks(void *data, const struct texture_image *images
    for (i = 0; i < count; i++)
       video->device->lpVtbl->UpdateSubresource(video->device,
             (D3D10Resource)array, i * desc.MipLevels, NULL,
-            coverage + i * pixels, size, 0);
+            r8 ? (const uint8_t*)images[i].pixels : coverage + i * pixels, size, 0);
    if (all)
       video->device->lpVtbl->GenerateMips(video->device, all);
    ok = true;

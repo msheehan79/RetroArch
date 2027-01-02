@@ -327,6 +327,7 @@ static void gdi_release_menu_surface(gdi_t *gdi)
    gdi->bmp_menu          = NULL;
    gdi->menu_pixels       = NULL;
    gdi->menu_surface_dims = 0;
+   gdi->views.held.frame.held_src = NULL;
 }
 
 /* Allocate (or reuse) a BGRA32 scratch DIB section of at least
@@ -2618,7 +2619,7 @@ static void gdi_read_release(gdi_t *gdi)
 
 static void gdi_views_release(gdi_t *gdi)
 {
-   gdi_vv_target_drop(gdi, &gdi->views.canvas_target, &gdi->views.canvas);
+   video_views_cpu_free(&gdi->views.cpu);
    gdi_vv_target_drop(gdi, &gdi->views.ui_target, &gdi->views.ui);
    if (gdi->views.dc)
       DeleteDC(gdi->views.dc);
@@ -2683,7 +2684,7 @@ static bool gdi_views_ui_wanted(gdi_t *gdi, video_frame_info_t *video_info,
 
 /* Whether this frame draws its views, with each drawn view's chain
  * picked and the rectangle its first placement takes, in *blend
- * whether through the canvas, and in *fallback whether a map, sent or
+ * whether the CPU mixes the eyes, and in *fallback whether a map, sent or
  * not, is drawn whole. The UI layer takes AlphaBlend; without it a
  * frame whose UI is drawn per eye is drawn whole. */
 static bool gdi_views_setup(gdi_t *gdi, video_frame_info_t *video_info,
@@ -2699,12 +2700,7 @@ static bool gdi_views_setup(gdi_t *gdi, video_frame_info_t *video_info,
 #endif
 
    *blend = offscreen
-      && gdi_vv_target_ensure(gdi, &gdi->views.canvas_target,
-            &gdi->views.canvas, layout->canvas_dims);
-   /* A frame without the blend modes frees the canvas. */
-   if (!offscreen)
-      gdi_vv_target_drop(gdi, &gdi->views.canvas_target,
-            &gdi->views.canvas);
+      && video_views_cpu_ready(&gdi->views.cpu, layout, video_info->dims);
    views = video_info->views.num_views
       && (!offscreen || *blend)
 #if !GDI_HAS_ALPHABLEND
@@ -2733,58 +2729,39 @@ static bool gdi_views_setup(gdi_t *gdi, video_frame_info_t *video_info,
    return views;
 }
 
-/* The canvas's halves into the window surface's @dims */
-static void gdi_views_blend(gdi_t *gdi, const video_views_layout_t *layout,
-      unsigned dims)
-{
-   unsigned w     = VIDEO_SCALE_W(dims);
-   unsigned h     = VIDEO_SCALE_H(dims);
-   unsigned cw    = VIDEO_SCALE_W(layout->canvas_dims);
-   unsigned ch    = VIDEO_SCALE_H(layout->canvas_dims);
-   unsigned sw    = VIDEO_SCALE_W(gdi->menu_surface_dims);
-   if (cw < 2 * w || ch < h || sw < w)
-      return;
-   video_views_blend_xrgb8888(gdi->views.canvas.pixels, cw,
-         gdi->menu_pixels, sw, dims, layout->stereo_mode);
-}
-
-/* Draws the frame's views into the window surface, selected in memDC,
- * or through the canvas, whose halves the CPU then blends into it */
+/* Draws the frame's views into the window surface, selected in memDC.
+ * Windows scales them; for anaglyph and interlaced, @blend, the CPU
+ * draws them into the surface's pixels, mixing the eyes as it goes. */
 static void gdi_views_render(gdi_t *gdi, video_frame_info_t *video_info,
       void **chains, const video_views_picks_t *picks, bool blend,
       const void *frame, unsigned pitch, unsigned bits)
 {
    struct gdi_views_draw d;
    const video_views_layout_t *layout = &video_info->views_layout;
-   HBITMAP old                        = NULL;
 
+   if (blend)
+   {
+      unsigned stride = VIDEO_SCALE_W(gdi->menu_surface_dims);
+      if (     stride < VIDEO_SCALE_W(video_info->dims)
+            || VIDEO_SCALE_H(gdi->menu_surface_dims)
+             < VIDEO_SCALE_H(video_info->dims))
+         return;
+      /* The surface's clear comes first */
+      GdiFlush();
+      video_views_cpu_compose(&gdi->views.cpu, &video_info->views, layout,
+            frame, pitch,
+            (bits == 32) ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGB565,
+            SCALER_TYPE_POINT, 1.0f, video_info->dims, gdi->menu_pixels,
+            stride);
+      return;
+   }
    d.map   = &video_info->views;
    d.frame = frame;
    d.pitch = pitch;
    d.bits  = bits;
    d.dc    = gdi->memDC;
-   if (blend)
-   {
-      if (!gdi->views.dc)
-         gdi->views.dc = CreateCompatibleDC(gdi->winDC);
-      if (!gdi->views.dc)
-         return;
-      old  = (HBITMAP)SelectObject(gdi->views.dc, gdi->views.canvas.bmp);
-      d.dc = gdi->views.dc;
-      GdiFlush();
-      memset(gdi->views.canvas.pixels, 0,
-            VIDEO_SCALE_AREA(layout->canvas_dims) * sizeof(uint32_t));
-   }
-   gdi_vv_draw_placements(gdi, &d, layout, chains,
-         blend || !layout->offscreen,
-         blend ? layout->canvas_dims : video_info->dims, picks,
-         picks->stocked);
-   if (blend)
-   {
-      GdiFlush();
-      gdi_views_blend(gdi, layout, video_info->dims);
-      SelectObject(gdi->views.dc, old);
-   }
+   gdi_vv_draw_placements(gdi, &d, layout, chains, !layout->offscreen,
+         video_info->dims, picks, picks->stocked);
 }
 
 #if GDI_HAS_ALPHABLEND
@@ -2935,6 +2912,7 @@ static bool gdi_frame(void *data, const void *frame,
    bool views_fallback              = false;
    bool views_per_eye               = false;
    bool views_ui                    = false;
+   bool views_plain                 = false;
 
    /* GDI has no programmable shader pipeline, so the animated XMB
     * backgrounds (Ribbon / Snow / Bokeh / etc.) can't run — force
@@ -3074,6 +3052,11 @@ static bool gdi_frame(void *data, const void *frame,
          need_bmp_menu = true;
       if (show_stats)
          need_bmp_menu = true;
+      views_plain = views && !need_bmp_menu;
+#ifdef HAVE_MENU
+      if (menu_is_alive)
+         views_plain = false;
+#endif
       /* Views draw into the window surface. */
       if (views)
          need_bmp_menu = true;
@@ -3097,10 +3080,19 @@ static bool gdi_frame(void *data, const void *frame,
       /* Opaque black background.  Premultiplication doesn't matter
        * here because the clear is a fully-opaque FillRect, not an
        * AlphaBlend source. */
-      gdi_menu_surface_clear(gdi, 0, 0, 0);
-      if (views)
-         gdi_views_render(gdi, video_info, view_chains, &view_picks,
-               views_blend, frame, pitch, gdi->frame_bits);
+      if (     !views_plain
+            || !video_views_held_is(&gdi->views.held, gdi->menu_pixels,
+               gdi->menu_surface_dims, 0, false, frame, dims, frame_pitch,
+               video_info))
+      {
+         gdi_menu_surface_clear(gdi, 0, 0, 0);
+         if (views)
+            gdi_views_render(gdi, video_info, view_chains, &view_picks,
+                  views_blend, frame, pitch, gdi->frame_bits);
+         video_views_held_set(&gdi->views.held, gdi->menu_pixels,
+               gdi->menu_surface_dims, 0, false, views_plain ? frame : NULL,
+               dims, frame_pitch, video_info);
+      }
    }
    else if (views)
       views = false;

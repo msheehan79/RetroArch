@@ -41,6 +41,21 @@ S_BOOL_CH(input_overlay_allow_animated_images, INPUT_OVERLAY_ALLOW_ANIMATED_IMAG
       DEFAULT_OVERLAY_ALLOW_ANIMATED_IMAGES, SD_FLAG_NONE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, overlay_enable_toggle_change_handler,
       "Animated Overlay Images",
       "Play animated overlay images. When off, each shows its first frame.")
+S_UINT_EX(input_overlay_editor_button_style, INPUT_OVERLAY_EDITOR_BUTTON_STYLE,
+      "input_overlay_editor_button_style",
+      0, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, OVERLAY_BUTTONS_LAST-1, 1, 0, setting_action_ok_uint, setting_get_string_representation_uint_overlay_button_style, NULL, NULL, NULL, NULL, ST_UI_TYPE_UINT_COMBOBOX,
+      "Editor Button Style",
+      "Choose controller symbols for the overlay editor. Auto follows the menu controller and uses RetroPad symbols for unknown controllers. This leaves bindings and preset files unchanged.")
+S_BOOL(input_overlay_use_editor_button_style, INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE,
+      "input_overlay_use_editor_button_style",
+      false, SD_FLAG_NONE, 0, 0,
+      "Use Editor Button Style in Games",
+      "Use the editor style for procedural buttons in games. Turn off to keep the original artwork. Saved styles override this setting. Button styles take priority over page styles, then layout styles.")
+S_BOOL(input_overlay_editor_labels, INPUT_OVERLAY_EDITOR_LABELS,
+      "input_overlay_editor_labels",
+      true, SD_FLAG_NONE, 0, 0,
+      "Editor Toolbar Labels",
+      "Show action names on the overlay editor toolbar. Turn off to show icons only.")
 S_BOOL_CH(input_overlay_auto_rotate, INPUT_OVERLAY_AUTO_ROTATE,
       "input_overlay_auto_rotate",
       DEFAULT_OVERLAY_AUTO_ROTATE, SD_FLAG_NONE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, overlay_enable_toggle_change_handler,

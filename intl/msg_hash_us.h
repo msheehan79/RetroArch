@@ -8238,6 +8238,14 @@ MSG_HASH(
    "Shows once a display has two game screens."
    )
 MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_ROTATION_IGNORED,
+   "Layout rotation is not used while a headset or local multiplayer is running."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DISPLAY_ROTATION_IDLE,
+   "Shows while RetroArch or a placed game screen is on this display."
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_GAME_LAYOUTS_SAVE,
    "Save Layout for This Game"
    )
@@ -13328,6 +13336,14 @@ MSG_HASH(
    "Switches the display of on-screen technical statistics on/off."
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_META_SIDE_PLAYER_FOCUS,
+   "Side Player Focus (Toggle)"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_META_SIDE_PLAYER_FOCUS,
+   "Switch between the game and Ozone's side player. OK plays or pauses, Left/Right seek, L/R change tracks, Up/Down adjust volume, X toggles mute and Back returns to the game. For pictures, Left/Right browse and OK opens the image list. Select switches between PiP and split-screen. L2/R2 move PiP between corners or place split media on the left/right (top/bottom in portrait). L3 shrinks the player and R3 enlarges it. Y opens the queue. Press Start in the queue to highlight the current track."
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_INPUT_META_OSK,
    "Keyboard Overlay (Toggle)"
    )
@@ -16172,6 +16188,30 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES,
    "Play animated overlay images. When off, each shows its first frame."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_EDITOR_BUTTON_STYLE,
+   "Editor Button Style"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_OVERLAY_EDITOR_BUTTON_STYLE,
+   "Choose controller symbols for the overlay editor. Auto follows the menu controller and uses RetroPad symbols for unknown controllers. This leaves bindings and preset files unchanged."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE,
+   "Use Editor Button Style in Games"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_EDITOR_LABELS,
+   "Editor Toolbar Labels"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE,
+   "Use the editor style for procedural buttons in games. Turn off to keep the original artwork. Saved styles override this setting. Button styles take priority over page styles, then layout styles."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_OVERLAY_EDITOR_LABELS,
+   "Show action names on the overlay editor toolbar. Turn off to show icons only."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_AUTO_ROTATE,
@@ -30199,8 +30239,72 @@ MSG_HASH(
    "Preview"
    )
 MSG_HASH(
+   MSG_QUICK_SHADER_RECENT,
+   "Recent"
+   )
+MSG_HASH(
    MSG_QUICK_SHADER_ORIGINAL,
    "Original"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_QUALITY,
+   "Quality"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_PRESET,
+   "DLSS Preset"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_SHARPNESS,
+   "Sharpness"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_ACTIVE,
+   "Active"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_INACTIVE,
+   "Inactive"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_MISSING,
+   "Runtime missing"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_CORE,
+   "Unused by core"
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_HINT_OFF,
+   "Use the original image without temporal upscaling."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_HINT_DLSS,
+   "NVIDIA DLSS needs an NVIDIA driver and the DLSS runtime."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_HINT_FSR,
+   "AMD FidelityFX uses FSR 4 where supported, otherwise FSR 3.1."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_HINT_XESS,
+   "Intel XeSS uses the XeSS runtime and supports multiple GPU brands."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_HINT_METALFX,
+   "Apple MetalFX is built into macOS 13 and iOS 16 or later."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_SELECT,
+   "Choose an upscaler or select Off to use the original image."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_RETRY,
+   "Set %s to the runtime folder, then switch upscaling off and back on."
+   )
+MSG_HASH(
+   MSG_QUICK_UPSCALER_UNUSED,
+   "Temporal upscaling is inactive for this core."
    )
 MSG_HASH(
    MSG_QUICK_COMPARE,
@@ -32504,6 +32608,14 @@ MSG_HASH(
    "Thumbnail Size"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_LANDSCAPE_RETRO,
+   "Landscape: Retro"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_LANDSCAPE_DETAILED,
+   "Landscape: Detailed"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_GRID_SPACING,
    "Spacing"
    )
@@ -34068,7 +34180,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MSG_QUICK_EDIT_PICK,
-   "Select an item to move it."
+   "Drag a handle or select an item to move it."
    )
 MSG_HASH(
    MSG_QUICK_EDIT_MOVE,
@@ -34930,6 +35042,10 @@ MSG_HASH(
    "Decompression already in progress."
    )
 MSG_HASH(
+   MSG_EXTRACTION_WRITE_FAILED,
+   "Extraction stopped, a file could not be written. Is the disk full?"
+   )
+MSG_HASH(
    MSG_DECOMPRESSION_FAILED,
    "Decompression failed."
    )
@@ -35078,6 +35194,18 @@ MSG_HASH(
    "Keyboard overlay is not set."
    )
 MSG_HASH(
+   MSG_GAME_DRIVE_GONE,
+   "The drive that the game is read from is gone. Plug it back in to go on."
+   )
+MSG_HASH(
+   MSG_GAME_DRIVE_BACK,
+   "The drive that the game is read from is back."
+   )
+MSG_HASH(
+   MSG_STATE_DAMAGED,
+   "This state is empty or damaged, and was not loaded:"
+   )
+MSG_HASH(
    MSG_FAILED_TO_LOAD_STATE,
    "Failed to load state from"
    )
@@ -35156,6 +35284,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_SAVESTATE_NEWER_ELSEWHERE,
    "There is a newer save state in the default folder. It is not used:"
+   )
+MSG_HASH(
+   MSG_CONFIG_PUT_BACK,
+   "The settings file was damaged. An earlier copy of it is used instead."
    )
 MSG_HASH(
    MSG_CONFIG_DIRECTORY_AWAY,
@@ -37240,6 +37372,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_CORE_BACKUP_FAILED,
    "Core backup failed: "
+   )
+MSG_HASH(
+   MSG_CORE_BACKUP_DAMAGED,
+   "The core backup is damaged, the core was not replaced: "
    )
 MSG_HASH(
    MSG_CORE_RESTORATION_FAILED,
@@ -43270,12 +43406,424 @@ MSG_HASH(
    "Send to Back"
    )
 MSG_HASH(
+   MSG_OVERLAY_EDIT_TURN_RIGHT,
+   "Rotate 90° Right"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TURN_LEFT,
+   "Rotate 90° Left"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MIRROR_X,
+   "Mirror Left and Right"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MIRROR_Y,
+   "Mirror Top and Bottom"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_WIDEN,
+   "Wider Spacing"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_NARROW,
+   "Narrower Spacing"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TALLER,
+   "More Vertical Space"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SHORTER,
+   "Less Vertical Space"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRANSFORM,
+   "Transform Selection..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_TRANSFORM_LIMIT,
+   "No room or no change for this selection."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_CONTROL_STYLE,
+   "Selected Button Style"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_USE_PAGE,
+   "Use Page Style"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PAGE_STYLE,
+   "Page Button Style"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_USE_LAYOUT,
+   "Use Layout Style"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LAYOUT_STYLE,
+   "Layout Button Style"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_USE_GLOBAL,
+   "Use Global Settings"
+   )
+MSG_HASH(
    MSG_OVERLAY_EDIT_TOOLS,
    "Edit Button..."
    )
 MSG_HASH(
    MSG_OVERLAY_EDIT_ARRANGE,
    "Arrange Selection..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_LEFT,
+   "Left"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_CENTER_X,
+   "Center X"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_RIGHT,
+   "Right"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_TOP,
+   "Top"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_CENTER_Y,
+   "Center Y"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_BOTTOM,
+   "Bottom"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_GAP_X,
+   "Gaps X"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_GAP_Y,
+   "Gaps Y"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_SPACE_H,
+   "Centers X"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ALIGN_SPACE_V,
+   "Centers Y"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_EDIT,
+   "Edit inputs"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_CUSTOM,
+   "Custom"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_SLOT,
+   "Slot %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_LOAD,
+   "Load"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_REPLACE,
+   "Replace?"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_DONE,
+   "Done"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_SAVED,
+   "Input preset saved."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_EMPTY,
+   "No input preset in this slot."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_COMBINE,
+   "Combine"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_SINGLE,
+   "Single"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_DUPLICATE,
+   "Already assigned to #%u %s"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_MULTIPLE,
+   "Already assigned to %u controls"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_RETRY,
+   "Try Again"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_KEEP,
+   "Keep Both"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_SWAP,
+   "Swap"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_REPLACE,
+   "Replace (Unbind Other)"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_ALL,
+   "All Badges"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_DUPES,
+   "Duplicates"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_UNBOUND,
+   "Unassigned"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_CHANGED,
+   "Modified"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_ISSUE,
+   "Next Issue"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_NEXT_EDIT,
+   "Next Edit"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_NO_ISSUE,
+   "No matching issues"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_NO_EDIT,
+   "No modified bindings"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_COVERAGE,
+   "Tested %u of %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_STATUS,
+   "Test Status"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_TESTED,
+   "Tested"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_UNTESTED,
+   "Untested"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_EXPECTED,
+   "Expected"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_RECEIVED,
+   "Received"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_USE_INPUT,
+   "Use Received Input"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_UNKNOWN,
+   "Unsupported key"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_GUIDED,
+   "Guided Test"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_TARGET,
+   "Try #%u %s"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_RELEASE,
+   "Release inputs to continue"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_COMPLETE,
+   "All pending bindings tested"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_TEST,
+   "Test Layout"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_TEST_HINT,
+   "Press a button, key or on-screen control"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_REVIEW,
+   "Review"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_BEFORE,
+   "Before"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_AFTER,
+   "After"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_REVERT,
+   "Revert"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_CHANGES,
+   "Change %u of %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_NONE,
+   "No pending binding changes"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_OVERVIEW,
+   "Binding Overview"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_SUMMARY,
+   "! Duplicate %u     - Unassigned %u     * Modified %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_OPEN,
+   "Sequential Capture..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_PREV,
+   "Previous"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_SKIP,
+   "Skip"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_NEXT,
+   "Next"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_PAUSE,
+   "Pause"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_CLEAR,
+   "Clear"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_EMPTY,
+   "No visible, unlocked buttons available."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BATCH_COUNT,
+   "%u of %u assigned"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_CAPTURE,
+   "Capture"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_LISTEN,
+   "Press a controller button or key"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_CHORD,
+   "Hold buttons together, then release"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_UNSUPPORTED,
+   "Key unavailable. Try another key."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_LIVE,
+   "Test inputs"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_MATCH,
+   "Matched"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_HOLD,
+   "Press the selected buttons"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_DIRECTIONS,
+   "Directions"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_HOTKEYS,
+   "Hotkeys"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_PICK_KEYBOARD,
+   "Keyboard"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_KEEP,
+   "Same input"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_SIX,
+   "Arcade 6"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_EIGHT,
+   "Arcade 8"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SEQUENCE_FOUR,
+   "Face 4"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_OPEN,
+   "Duplicate and Repeat..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_ROW,
+   "Row"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_GRID,
+   "Grid"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_CIRCLE,
+   "Circle"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_COPIES,
+   "Copies"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_GAP,
+   "Gap"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_TURN,
+   "Direction"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_APPLY,
+   "Apply"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_REPEAT_FIT,
+   "Does not fit"
    )
 MSG_HASH(
    MSG_OVERLAY_EDIT_ALIGN,
@@ -43320,6 +43868,110 @@ MSG_HASH(
 MSG_HASH(
    MSG_OVERLAY_EDIT_CONFIRM_STYLE,
    "Replace Saved Style"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_VIEW,
+   "View"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FIT_SELECTION,
+   "Fit Selection"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_OVERVIEW,
+   "Overview"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MAP_SIZE,
+   "Overview Size"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_MAP_CORNER,
+   "Position"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_RENAME_LAYER,
+   "Rename Layer"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FOLD,
+   "Collapse"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_UNFOLD,
+   "Expand"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LAYER_INVALID,
+   "Use a layer name under 96 bytes without quotes or line breaks."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SELECT_ALL,
+   "Select All"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_CLEAR_SELECTION,
+   "Clear Selection"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_ALL,
+   "All types"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_BUTTONS,
+   "Buttons"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_ANALOG,
+   "Analog"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_AREAS,
+   "D-pad / ABXY"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_ART,
+   "Unbound"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_SOLO,
+   "Isolate"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_RESTORE,
+   "End isolation"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_EMPTY,
+   "No matching layers"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FILTER_MATCHES,
+   "Select matches"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SELECTED_COUNT,
+   "%u selected"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LAYERS,
+   "Layers"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_HIDE_ART,
+   "Hide Artwork"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SHOW_ART,
+   "Show Artwork"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ZOOM,
+   "Zoom & Pan"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SNAP_BAR,
+   "Snapping Toolbar"
    )
 MSG_HASH(
    MSG_OVERLAY_EDIT_SNAPPING,
@@ -43648,6 +44300,98 @@ MSG_HASH(
 MSG_HASH(
    MSG_OVERLAY_EDIT_HOLD_POSITION,
    "Hold Position"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_DUPLICATE,
+   "Duplicate to Empty Slot..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_MOVE,
+   "Move or Swap..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_DELETE,
+   "Delete Group..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_DELETE_CONFIRM,
+   "Delete Group %u?"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_DESTINATION,
+   "Could not update saved groups."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_RENAME,
+   "Rename Group..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_BAD_NAME,
+   "Could not save group name. Use up to 63 bytes of text."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BUILTIN_GROUPS,
+   "Built-in Groups..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_FACE_DIAMOND,
+   "Face Buttons"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SHOULDERS,
+   "Shoulder Buttons"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ARCADE_FOUR,
+   "4-Button Arcade"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ARCADE_SIX,
+   "6-Button Arcade"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_ARCADE_EIGHT,
+   "8-Button Arcade"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUPS,
+   "Saved Groups..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_SLOT,
+   "Group %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_EMPTY,
+   "Group %u (Empty)"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_INSERT,
+   "Insert Group %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_SAVE,
+   "Save Selection to Group %u"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_REPLACE,
+   "Replace Group %u..."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_CONFIRM,
+   "Replace Group %u?"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_SAVED,
+   "Control group saved."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_FAILED,
+   "Could not save or insert the control group."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_GROUP_NEED,
+   "Select controls before saving a group."
    )
 MSG_HASH(
    MSG_OVERLAY_EDIT_ADD_CONTROL,
@@ -44102,6 +44846,70 @@ MSG_HASH(
    "Start from Overlay File"
    )
 MSG_HASH(
+   MSG_OZONE_PLAYBACK_QUEUE,
+   "Playback Queue"
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_MENU,
+   "Menu + Media"
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_QUEUE,
+   "Media + Queue"
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_PAUSE,
+   "Pause in Menu"
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_FULL_HELP,
+   "Open movies and music in the fullscreen player."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_MENU_HELP,
+   "Play a file beside the menu. Resume a game for picture-in-picture. Press Y in the menu for controls."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_QUEUE_HELP,
+   "Browse pictures, movies or music in landscape. Press OK to open a file."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_PLAYBACK,
+   "Media Playback"
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_BROWSE_HELP,
+   "Choose a picture, movie or song for the selected layout."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_PLAYBACK_HELP,
+   "Open playback controls. Press Back to return to Video Views."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_PIP_HINT,
+   "Resume a game for picture-in-picture. OK moves the inset. X edits its position and size."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_SPLIT_HINT,
+   "OK cycles split sizes. X edits the divider and pane order."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_EDIT_PIP,
+   "D-pad moves the inset. X changes size. OK saves. Back cancels."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_EDIT_SPLIT,
+   "D-pad moves the divider. X swaps panes. OK saves. Back cancels."
+   )
+MSG_HASH(
+   MSG_OZONE_VIEW_CONTROLS,
+   "Y  /  Playback Controls"
+   )
+MSG_HASH(
+   MSG_OZONE_VIDEO_VIEWS,
+   "Video Views"
+   )
+MSG_HASH(
    MSG_OZONE_OVERLAY_HOME,
    "Overlays"
    )
@@ -44420,6 +45228,18 @@ MSG_HASH(
 MSG_HASH(
    MSG_OVERLAY_EDIT_TRACE_FAILED,
    "Image unchanged. No matching procedural shape found."
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_BACKGROUND,
+   "Contrast"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_LAB,
+   "Test"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SAVE_SHORT,
+   "Save"
    )
 MSG_HASH(
    MSG_OVERLAY_EDIT_TEST,

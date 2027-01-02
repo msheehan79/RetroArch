@@ -1,6 +1,7 @@
 /* Home is a projection of visible menu entries and tabs. Only the main
  * thread resolves playlists and dispatches actions. */
 #define OZONE_HOME_RECENT 12
+#define OZONE_HOME_SCENE_FRAMES 3
 /* Allow partial rows at both edges during a swipe. */
 #define OZONE_HOME_PAGE 80
 #define OZONE_HOME_SHORTCUTS MENU_HOME_SHORTCUTS
@@ -11,7 +12,12 @@ enum ozone_home_id
    OZ_HOME_IMPORT, OZ_HOME_LIBRARY, OZ_HOME_FAVORITES, OZ_HOME_HISTORY,
    OZ_HOME_NETPLAY, OZ_HOME_UPDATE, OZ_HOME_SETTINGS, OZ_HOME_QUIT,
    OZ_HOME_MENU, OZ_HOME_CIRCLE, OZ_HOME_BACK, OZ_HOME_GRID, OZ_HOME_COLLECTION,
-   OZ_HOME_CARD, OZ_HOME_FILTER, OZ_HOME_SORT, OZ_HOME_EDIT, OZ_HOME_ROUNDED, OZ_HOME_OVERLAYS, OZ_HOME_COUNT
+   OZ_HOME_CARD, OZ_HOME_FILTER, OZ_HOME_SORT, OZ_HOME_EDIT, OZ_HOME_ROUNDED, OZ_HOME_OVERLAYS,
+   OZ_HOME_VIDEO_VIEWS, OZ_VIEW_FULL, OZ_VIEW_MENU, OZ_VIEW_QUEUE,
+   OZ_VIEW_GAME,
+   OZ_VIEW_SWAP,
+   OZ_VIEW_PREVIOUS, OZ_VIEW_NEXT,
+   OZ_VIEW_STEREO, OZ_VIEW_MIXER, OZ_VIEW_PAUSE, OZ_VIEW_CHECK, OZ_VIEW_IMAGE, OZ_HOME_COUNT
 };
 
 typedef struct ozone_home_item
@@ -110,7 +116,10 @@ typedef struct ozone_home
    bool requested[OZONE_HOME_PAGE];
    retro_time_t download_after, grid_settled;
 #endif
-   gfx_surface_t *scenes[4];
+   gfx_surface_t *scenes[4][OZONE_HOME_SCENE_FRAMES]; /* landscape, animation frame */
+   unsigned scene_mask;
+   bool detailed_landscapes;
+   bool still_landscapes;
    unsigned count, shortcuts, tile, button, first, columns, dock_columns;
    struct ozone_home_catalog *catalog;
    char *pending_path;

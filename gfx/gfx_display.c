@@ -1058,6 +1058,7 @@ static void gfx_display_ribbon_draw_dust(gfx_display_t *p_disp,
             &gfx_display_mesh_next_id, 1);
       gfx_display_ribbon_dust_source = mesh->id;
    }
+   p_disp->effect_parent = mesh;
    p_disp->effect_mesh = &gfx_display_ribbon_dust_mesh;
    p_disp->effect_vertices = GFX_DISPLAY_RIBBON_STAR_VERTICES;
    for (layer = 0; layer < GFX_DISPLAY_RIBBON_DUST_COHORTS; layer++)
@@ -1091,6 +1092,7 @@ static void gfx_display_ribbon_draw_dust(gfx_display_t *p_disp,
       gfx_display_draw(dispctx, draw, userdata, video_dims);
    }
    p_disp->ribbon = &gfx_display_ribbon_st;
+   p_disp->effect_parent = NULL;
    p_disp->effect_mesh = mesh;
    p_disp->effect_vertices = mesh->vertex_count;
 }

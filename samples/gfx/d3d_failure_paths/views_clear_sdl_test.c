@@ -2,10 +2,10 @@
  * the surfaces and the placement drawing: a target is cleared before the
  * views are drawn unless the last frame drawn into it was laid out the
  * same way with nothing drawn past it since - each of the window
- * surface's buffers and the canvas kept apart, by their pixels - so a
+ * surface's buffers kept apart, by their pixels - so a
  * new layout, the menu, a message or a frame drawn whole leave nothing
- * behind. And its frame: the core's drawn again is not scaled again
- * while it is in the window surface with nothing over it. */
+ * behind. And its frame: the core's drawn again is not scaled again, nor
+ * its views, while it is in the window surface with nothing over it. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,17 +46,20 @@ typedef struct
          video_views_layout_t layout;
       } clean[SDL_VIEWS_CLEAN];
       unsigned clean_next;
-      SDL_Surface *canvas;
       SDL_Surface *ui;
       video_views_target_t ui_target;
+      struct { unsigned rot; bool translucent; } cpu;
       unsigned frame_dims;
    } views;
    struct { bool active; SDL_Surface *frame; } menu;
    SDL_Surface *screen;
    video_frame_held_t frame_held;
+   video_views_held_t views_held;
 } sdl_video_t;
 
 static video_views_picks_t picks;
+static unsigned draws;
+static bool views_on;
 
 /* Each placement filled with its view's number plus one */
 static void sdl_vv_draw_placements(sdl_video_t *vid,
@@ -65,6 +68,7 @@ static void sdl_vv_draw_placements(sdl_video_t *vid,
       const video_views_picks_t *picks, unsigned b)
 {
    unsigned i, x, y;
+   draws++;
    for (i = 0; i < layout->num_placements; i++)
    {
       const video_views_rect_t *r = &layout->placements[i].dst;
@@ -75,15 +79,21 @@ static void sdl_vv_draw_placements(sdl_video_t *vid,
                * d->target->pitch))[VIDEO_POS_X(r->pos) + x] = i + 1;
    }
 }
-/* The anaglyph and interlaced blend into the window: not under test */
-#define video_views_blend_xrgb8888(c, cs, o, os, d, m) ((void)0)
+/* Anaglyph and interlaced, which cover the window: 9 all over */
+#define video_views_cpu_compose(c, m, l, f, p, t, y, s, d, o, r) do { \
+   unsigned n_; \
+   (void)(c); (void)(m); (void)(f); (void)(p); (void)(t); (void)(y); \
+   for (n_ = 0; n_ < (unsigned)VIDEO_SCALE_AREA(d); n_++) \
+      (o)[n_] = 9; } while (0)
+static unsigned rotation;
+static unsigned video_driver_get_rotation_snapshot(void) { return rotation; }
 
 #include "views_clear.inc"
 
 static unsigned scales, flips, texts;
 #define video_frame_scale(s, o, i, f, w, h, p, iw, ih, ip) \
    ((void)(iw), (void)(ih), scales++)
-#define sdl_views_setup(v, i, c, p)             ((void)(c), (void)(p), false)
+#define sdl_views_setup(v, i, c, p)             ((void)(c), (void)(p), views_on)
 #define sdl_vv_target_drop(v, t, s)             ((void)0)
 #define video_driver_lend_window_title(l, c)    NULL
 #define sdl_views_msg(v, l, m, i)               ((void)0)
@@ -101,7 +111,7 @@ static unsigned failures;
 
 #define W 16
 #define H 8
-static uint32_t buf_a[W * H], buf_b[W * H], canvas_px[W * H];
+static uint32_t buf_a[W * H], buf_b[W * H];
 
 static uint32_t at(const uint32_t *p, int x, int y) { return p[y * W + x]; }
 
@@ -116,19 +126,17 @@ static void one(video_frame_info_t *info, unsigned x, unsigned w)
 
 int main(void)
 {
-   SDL_Surface screen, canvas;
+   SDL_Surface screen;
    sdl_video_t vid;
    video_frame_info_t info;
 
    memset(&vid, 0, sizeof(vid));
    memset(&info, 0, sizeof(info));
-   screen.w = canvas.w = W;
-   screen.h = canvas.h = H;
-   screen.pitch = canvas.pitch = W * 4;
+   screen.w = W;
+   screen.h = H;
+   screen.pitch = W * 4;
    screen.pixels = buf_a;
-   canvas.pixels = canvas_px;
-   vid.screen       = &screen;
-   vid.views.canvas = &canvas;
+   vid.screen    = &screen;
 
    /* First frame: cleared, then drawn */
    memset(buf_a, 0x55, sizeof(buf_a));
@@ -162,18 +170,13 @@ int main(void)
    sdl_views_render(&vid, &info, NULL, &picks, NULL, 0);
    CHECK(at(buf_a, 15, 0) == 0);
 
-   /* The canvas, for anaglyph: tracked as a target of its own */
+   /* Anaglyph covers the window: the next other frame clears it */
    info.views_layout.offscreen = true;
-   memset(canvas_px, 0x55, sizeof(canvas_px));
    sdl_views_render(&vid, &info, NULL, &picks, NULL, 0);
-   CHECK(at(canvas_px, 15, 7) == 0 && at(canvas_px, 0, 0) == 1);
-   canvas_px[20] = 0x33;
-   sdl_views_render(&vid, &info, NULL, &picks, NULL, 0);
-   CHECK(at(canvas_px, 4, 1) == 0x33);
+   CHECK(at(buf_a, 0, 0) == 9 && at(buf_a, 15, 7) == 9);
    info.views_layout.offscreen = false;
-   buf_a[15] = 0x44;
    sdl_views_render(&vid, &info, NULL, &picks, NULL, 0);
-   CHECK(at(buf_a, 15, 0) == 0x44);
+   CHECK(at(buf_a, 15, 7) == 0 && at(buf_a, 0, 0) == 1);
 
    {
       static const uint32_t px[4] = {0};
@@ -206,6 +209,51 @@ int main(void)
          {
             fprintf(stderr, "FAIL frame step %u: %u scales, %u flips\n",
                   i, scales, flips);
+            failures++;
+         }
+      }
+   }
+
+   {
+      static const uint32_t px[4] = {0};
+      /* What changes before each frame, drawn again but for the first */
+      static const struct { char what; unsigned drawn; } steps[] = {
+         { 'f', 1 }, { ' ', 0 }, { ' ', 0 },
+         { 'f', 1 },             /* the same memory, a new frame */
+         { 'm', 0 },             /* text goes over them */
+         { ' ', 1 }, { ' ', 0 }, /* and comes off */
+         { 'l', 1 }, { ' ', 0 }, /* another layout */
+         { 'v', 1 }, { ' ', 0 }, /* another part of the frame */
+         { 'r', 1 }, { ' ', 0 }, /* turned */
+         { 's', 1 }, { ' ', 0 }, /* filtered */
+         { 'w', 0 },             /* the frame drawn whole */
+         { ' ', 1 }, { ' ', 0 }
+      };
+      unsigned i;
+      screen.flags        = 0;
+      vid.menu.active     = false;
+      vid.scaler.scaler_type = SCALER_TYPE_POINT;
+      one(&info, 4, 8);
+      info.views.num_views = 1;
+      for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
+      {
+         char what         = steps[i].what;
+         draws             = 0;
+         views_on          = what != 'w';
+         info.frame_repeat = what != 'f';
+         if (what == 'l')
+            one(&info, 2, 8);
+         else if (what == 'v')
+            info.views.views[0].x = 1;
+         else if (what == 'r')
+            rotation = 1;
+         else if (what == 's')
+            vid.scaler.scaler_type = SCALER_TYPE_BILINEAR;
+         sdl_gfx_frame(&vid, px, VIDEO_SCALE_PACK(2, 2), i, 8,
+               what == 'm' ? "msg" : NULL, &info);
+         if (draws != steps[i].drawn)
+         {
+            fprintf(stderr, "FAIL views step %u: drawn %u times\n", i, draws);
             failures++;
          }
       }

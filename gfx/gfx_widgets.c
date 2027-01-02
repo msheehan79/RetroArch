@@ -34,6 +34,7 @@
 
 #include "gfx_display.h"
 #include "gfx_widgets.h"
+#include "gfx_media_title.h"
 #include "../input/remote_retropad_bar.h"
 #include "font_driver.h"
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
@@ -46,6 +47,9 @@
 #ifdef HAVE_MENU
 #include "../menu/menu_defines.h"
 #include "../menu/menu_driver.h"
+#ifdef HAVE_OZONE
+#include "../menu/menu_media_controls.h"
+#endif
 #endif
 
 #include "../configuration.h"
@@ -87,7 +91,12 @@ static const char *const gfx_widgets_icons_names[MENU_WIDGETS_ICON_LAST] = {
    "menu_volume_med.png",
    "menu_volume_max.png",
    "menu_volume_min.png",
-   "menu_volume_mute.png"
+   "menu_volume_mute.png",
+   "queue_up.png",
+   "queue_down.png",
+   "queue_playing.png",
+   "queue_paused.png",
+   "queue_list.png"
 };
 
 static void gfx_widgets_upgrade_icon(dispgfx_widget_t *p_dispwidget);
@@ -2344,6 +2353,10 @@ bool gfx_widgets_visible(void *data)
       return false;
 #endif
 
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+   if (ozone_game_media_showing())
+      return true;
+#endif
    if (video_info->remote_pad_bar)
       return true;
    if (notifications_hidden)
@@ -2448,6 +2461,333 @@ static void gfx_widgets_remote_pad(video_frame_info_t *info,
    }
 }
 
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+/* Keep minutes compact below one hour, including fractional seconds. */
+static const char *gfx_widgets_track_time(char *buf, size_t size,
+      int64_t us, int64_t duration)
+{
+   menu_media_controls_time(buf, size, us, duration);
+   if (buf[0] == '0' && buf[1] == ':')
+      return buf + (buf[2] == '0' ? 3 : 2);
+   return buf;
+}
+
+/* Shorten long UTF-8 filenames in bounded steps on narrow insets. */
+static size_t gfx_widgets_track_fit(gfx_widget_font_data_t *font,
+      const char **name, unsigned room, char *buf, size_t capacity)
+{
+   size_t len = strlen(*name);
+   size_t low = 0, high, size;
+   if (font_driver_get_message_width(font->font, *name, len, 1.0f) <= (int)room)
+      return len;
+   high = MIN(len, capacity);
+   while (low < high)
+   {
+      size_t mid = low + (high - low + 1) / 2;
+      size = gfx_media_title_copy(buf, mid, *name, len);
+      if (font_driver_get_message_width(font->font, buf, size, 1.0f) <= (int)room)
+         low = mid;
+      else
+         high = mid - 1;
+   }
+   size = gfx_media_title_copy(buf, low, *name, len);
+   *name = buf;
+   return size;
+}
+
+static bool gfx_widgets_player_icon(video_frame_info_t *info,
+      enum gfx_widgets_icon id, unsigned x, unsigned y, unsigned side, float *color)
+{
+   gfx_display_t *disp = (gfx_display_t*)info->disp_userdata;
+   uintptr_t icon = GFX_SURFACE_HANDLE(dispwidget_st.gfx_widgets_icons_textures[id]);
+   if (!icon)
+      return false;
+   gfx_display_blend_begin(disp->dispctx, info->userdata);
+   gfx_widgets_draw_icon(info->userdata, disp, info->dims,
+         VIDEO_SCALE_PACK(side, side), icon, x, y, 0.0f, 1.0f, 0.0f, color);
+   gfx_display_blend_end(disp->dispctx, info->userdata);
+   return true;
+}
+
+static void gfx_widgets_music_caption(video_frame_info_t *info,
+      gfx_widget_font_data_t *font, const menu_music_caption_t *track)
+{
+   static float shade[16] = {
+      0,0,0,0.82f, 0,0,0,0.82f, 0,0,0,0.82f, 0,0,0,0.82f
+   };
+   static float progress[16] = {
+      0.15f,0.8f,0.65f,1, 0.15f,0.8f,0.65f,1,
+      0.15f,0.8f,0.65f,1, 0.15f,0.8f,0.65f,1
+   };
+   gfx_display_t *disp = (gfx_display_t*)info->disp_userdata;
+   unsigned w = VIDEO_SCALE_W(track->dims), h = VIDEO_SCALE_H(track->dims);
+   unsigned line = (unsigned)font->line_height, pad = line / 3;
+   unsigned band = line + 2 * pad, bar = MAX(2U, line / 9);
+   unsigned bottom = track->y + h, x = track->x;
+   unsigned vw = VIDEO_SCALE_W(info->dims), vh = VIDEO_SCALE_H(info->dims);
+   bool inset = w < vw && h < vh;
+   bool detached = inset && track->focused;
+   unsigned first = track->selected && *track->above ? 0 : 1;
+   unsigned end = track->selected && *track->below ? 3 : 2;
+   unsigned y = 0, height = (end - first) * band;
+   /* In a split the two control rows overlay the movie. Keep at least
+    * two thirds of the pane clear, even when the display is portrait. */
+   bool hints = track->focused && !track->selected
+         && (inset ? vh >= 2 * band : h >= 6 * band);
+   char stamp[24];
+   unsigned room, clock_width, baseline;
+   unsigned pause_width = track->paused ? line : 0;
+   char time[40], clipped[192];
+   unsigned title_x, level_width = 0;
+#ifdef HAVE_AUDIOMIXER
+   char level[12];
+   unsigned speaker = 0;
+#endif
+   const char *title = track->title;
+   size_t len;
+   if (!font->font || !line)
+      return;
+   if (detached && hints)
+      height += band;
+   if (track->selected || detached)
+   {
+      unsigned right = track->x + w;
+      /* Keep the queue legible even when the inset is very small. */
+      if (vh < height || vw < line * 6)
+         return;
+      w = MIN(vw, MAX(w, line * 9));
+      x = MIN(track->x, vw - w);
+      y = MIN(vh - height, bottom > height ? bottom - height : 0);
+      /* A split spans one axis. Keep its queue in the media pane.
+       * For PiP, open toward the centre and keep the movie visible. */
+      if (inset)
+      {
+         /* Keep the queue steady while scrolling. Give long titles up
+          * to half the screen without growing beyond the free space. */
+         unsigned preferred = MAX(w, MIN(vw / 2, line * 21));
+         if (right + pad + w <= vw)
+         {
+            x = right + pad;
+            w = MIN(preferred, vw - x);
+         }
+         else if (track->x >= w + pad)
+         {
+            w = MIN(preferred, track->x - pad);
+            x = track->x - w - pad;
+         }
+         else if (bottom + pad + height <= vh)
+            y = bottom + pad;
+         else if (track->y >= height + pad)
+            y = track->y - height - pad;
+      }
+      bottom = y + height;
+   }
+   if (track->selected)
+   {
+      unsigned cursor = track->selected - 1;
+      unsigned i;
+      snprintf(time, sizeof(time), "%u/%u", track->selected, track->count);
+      clock_width = font_driver_get_message_width(font->font, time, strlen(time), 1.0f);
+      gfx_display_draw_quad(disp, info->userdata, info->dims, x, y,
+            VIDEO_SCALE_PACK(w, height), info->dims, shade, NULL);
+      gfx_display_draw_quad(disp, info->userdata, info->dims, x, y + (1 - first) * band,
+            VIDEO_SCALE_PACK(bar, band), info->dims, progress, NULL);
+      for (i = first; i < end; i++)
+      {
+         const char *name = i == 0 ? track->above : i == 1 ? track->title : track->below;
+         unsigned left = x + pad;
+         baseline = y + (i - first) * band + band / 2 + (int)font->line_centre_offset;
+         room = w - 2 * pad;
+         if (i == 1 && clock_width + pad < room)
+         {
+            room -= clock_width + pad;
+            gfx_widgets_draw_text(font, time, x + w - pad, baseline, info->dims,
+                  0xffffffff, TEXT_ALIGN_RIGHT, true);
+            /* Point toward the current track only when its playback
+             * marker is outside the visible rows. */
+            if (track->playing && line >= 8 && room > 3 * line
+                  && (track->playing < cursor + first
+                     || track->playing >= cursor + end))
+            {
+               bool up = track->playing < track->selected;
+               if (!gfx_widgets_player_icon(info,
+                        up ? MENU_WIDGETS_ICON_QUEUE_UP : MENU_WIDGETS_ICON_QUEUE_DOWN,
+                        left + room - line, y + (i - first) * band + pad, line, progress))
+                  gfx_widgets_draw_text(font, up ? "^" : "v", left + room - line / 2,
+                        baseline, info->dims, 0x40ffdaff, TEXT_ALIGN_CENTER, true);
+               room -= line + pad;
+               /* Keep the direction alone when the localized button
+                * name would crowd the filename. */
+               if (room > 7 * line)
+               {
+                  const char *key = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_START);
+                  int width = font_driver_get_message_width(font->font, key, strlen(key), 1.0f);
+                  if (width > 0 && (unsigned)width + pad <= room - 7 * line)
+                  {
+                     gfx_widgets_draw_text(font, key, left + room, baseline, info->dims,
+                           0x40ffdaff, TEXT_ALIGN_RIGHT, true);
+                     room -= (unsigned)width + pad;
+                  }
+               }
+            }
+         }
+         /* The cursor can move independently of the current track. */
+         if (line >= 8 && track->playing == cursor + i
+               && room > 3 * line)
+         {
+            if (!gfx_widgets_player_icon(info,
+                     track->paused ? MENU_WIDGETS_ICON_QUEUE_PAUSED : MENU_WIDGETS_ICON_QUEUE_PLAYING,
+                     left, y + (i - first) * band + pad, line, progress))
+               gfx_widgets_draw_text(font, track->paused ? "II" : ">", left + line / 2,
+                     baseline, info->dims, 0x40ffdaff, TEXT_ALIGN_CENTER, true);
+            left += line + pad;
+            room -= line + pad;
+         }
+         len = gfx_widgets_track_fit(font, &name, room, clipped, sizeof(clipped));
+         if (len)
+            gfx_widgets_draw_text_len(font, name, len, left, baseline, info->dims,
+                  i == 1 ? 0x40ffdaff : 0xccccccff, TEXT_ALIGN_LEFT, true);
+      }
+      return;
+   }
+   if ((!detached && h < 3 * band) || w < 6 * line)
+      return;
+   strlcpy(time, gfx_widgets_track_time(stamp, sizeof(stamp),
+            track->position_us, track->duration_us), sizeof(time));
+   clock_width = font_driver_get_message_width(font->font, time, strlen(time), 1.0f);
+   if (clock_width + pause_width + 3 * pad >= w)
+      return;
+   room = w - clock_width - pause_width - 3 * pad;
+   title_x = x + pad;
+#ifdef HAVE_AUDIOMIXER
+   /* Clip only the filename. Leave the percentage intact at narrow widths. */
+   if (track->focused)
+   {
+      int width;
+      snprintf(level, sizeof(level), "%u%%", track->volume);
+      width = font_driver_get_message_width(font->font, level, strlen(level), 1.0f);
+      if (width > 0 && (unsigned)width + pad < room)
+      {
+         level_width = (unsigned)width + pad;
+         room -= level_width;
+         if (room >= band + 3 * line)
+         {
+            speaker = band;
+            room -= speaker;
+         }
+      }
+   }
+#endif
+   /* Reserve space for the title before adding the optional duration. */
+   if (track->focused && track->duration_us > 0 && room > 5 * line)
+   {
+      size_t used = strlen(time);
+      int n = snprintf(time + used, sizeof(time) - used, " / %s",
+            gfx_widgets_track_time(stamp, sizeof(stamp), track->duration_us, track->duration_us));
+      int width = n > 0 && (size_t)n < sizeof(time) - used
+            ? font_driver_get_message_width(font->font, time, used + n, 1.0f) : 0;
+      if (width > (int)clock_width && (unsigned)width - clock_width <= room - 5 * line)
+      {
+         room -= (unsigned)width - clock_width;
+         clock_width = (unsigned)width;
+      }
+      else
+         time[used] = 0;
+   }
+   len = gfx_widgets_track_fit(font, &title, room, clipped, sizeof(clipped));
+   if (!len && !level_width)
+      return;
+   if (hints)
+   {
+      unsigned i;
+      bool drawn = false;
+      y = bottom - 2 * band;
+      baseline = y + band / 2 + (int)font->line_centre_offset;
+      room = w - 2 * pad;
+      /* Prioritize transport when both localized hints cannot fit. */
+      for (i = 0; i < (track->has_queue ? 2U : 1U); i++)
+      {
+         char hint[128];
+         char key = i ? 'Y' : (info->input_menu_swap_ok_cancel_buttons ? 'B' : 'A');
+         enum msg_hash_enums label = i ? MSG_OZONE_PLAYBACK_QUEUE
+               : (track->paused ? MENU_ENUM_LABEL_VALUE_MEDIA_TIP_PLAY
+                  : MENU_ENUM_LABEL_VALUE_MEDIA_TIP_PAUSE);
+         int n = snprintf(hint, sizeof(hint), "%c  %s", key, msg_hash_to_str(label));
+         int width = n > 0 && (size_t)n < sizeof(hint)
+               ? font_driver_get_message_width(font->font, hint, n, 1.0f) : 0;
+         if (width <= 0 || (unsigned)width > room)
+         {
+            /* Keep the queue shortcut beside the transport hint even
+             * when the translated queue label is too wide. */
+            if (i && drawn && room > line + pad)
+            {
+               int key_width = font_driver_get_message_width(font->font, "Y", 1, 1.0f);
+               unsigned icon_x = x + w - pad - line;
+               if (key_width > 0 && (unsigned)key_width <= room - line - pad
+                     && gfx_widgets_player_icon(info, MENU_WIDGETS_ICON_QUEUE_LIST,
+                        icon_x, y + pad, line, progress))
+                  gfx_widgets_draw_text(font, "Y", icon_x - pad, baseline,
+                        info->dims, 0x40ffdaff, TEXT_ALIGN_RIGHT, true);
+            }
+            continue;
+         }
+         if (!drawn)
+            gfx_display_draw_quad(disp, info->userdata, info->dims, x, y,
+                  VIDEO_SCALE_PACK(w, band), info->dims, shade, NULL);
+         gfx_widgets_draw_text(font, hint, i ? x + w - pad : x + pad, baseline,
+               info->dims, 0x40ffdaff, i ? TEXT_ALIGN_RIGHT : TEXT_ALIGN_LEFT, true);
+         drawn = true;
+         room -= MIN(room, (unsigned)width + line);
+      }
+   }
+   gfx_display_draw_quad(disp, info->userdata, info->dims, x, bottom - band,
+         VIDEO_SCALE_PACK(w, band), info->dims, shade, NULL);
+   if (track->duration_us > 0 && bottom >= bar)
+   {
+      static float remaining[16] = COLOR_HEX_TO_FLOAT(0xffffff, 0.22f);
+      unsigned fill = track->position_us <= 0 ? 0
+            : (unsigned)(w * MIN(1.0, (double)track->position_us / track->duration_us));
+      if (fill < w)
+         gfx_display_draw_quad(disp, info->userdata, info->dims, x + fill, bottom - bar,
+               VIDEO_SCALE_PACK(w - fill, bar), info->dims, remaining, NULL);
+      if (fill)
+         gfx_display_draw_quad(disp, info->userdata, info->dims, x, bottom - bar,
+               VIDEO_SCALE_PACK(fill, bar), info->dims, progress, NULL);
+   }
+   baseline = bottom - band / 2 + (int)font->line_centre_offset;
+#ifdef HAVE_AUDIOMIXER
+   if (level_width)
+   {
+      if (speaker)
+      {
+         enum gfx_widgets_icon id = !track->volume ? MENU_WIDGETS_ICON_VOLUME_MUTE
+               : track->volume <= 33 ? MENU_WIDGETS_ICON_VOLUME_MIN
+               : track->volume <= 66 ? MENU_WIDGETS_ICON_VOLUME_MED
+               : MENU_WIDGETS_ICON_VOLUME_MAX;
+         if (!gfx_widgets_player_icon(info, id, x, bottom - band, speaker, progress))
+            speaker = 0;
+      }
+      gfx_widgets_draw_text(font, level, x + pad + speaker, baseline,
+            info->dims, 0xffffffff, TEXT_ALIGN_LEFT, true);
+      title_x = x + pad + speaker + level_width;
+   }
+#endif
+   if (len)
+      gfx_widgets_draw_text_len(font, title, len, title_x, baseline,
+            info->dims, 0xffffffff, TEXT_ALIGN_LEFT, true);
+   if (track->paused)
+   {
+      unsigned icon_x = x + w - pad - clock_width - pause_width;
+      if (!gfx_widgets_player_icon(info, MENU_WIDGETS_ICON_QUEUE_PAUSED,
+               icon_x, bottom - band + pad, line, progress))
+         gfx_widgets_draw_text(font, "II", icon_x + line / 2, baseline,
+               info->dims, 0x40ffdaff, TEXT_ALIGN_CENTER, true);
+   }
+   gfx_widgets_draw_text(font, time, x + w - pad, baseline, info->dims,
+         0xffffffff, TEXT_ALIGN_RIGHT, true);
+}
+#endif
+
 static void gfx_widgets_frame_state(void *data)
 {
    size_t i;
@@ -2465,6 +2805,9 @@ static void gfx_widgets_frame_state(void *data)
    int status_left = 0, status_right = 0;
    void *userdata                   = video_info->userdata;
    unsigned output_dims             = video_info->dims;
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+   menu_music_caption_t track = {0};
+#endif
    unsigned layout_dims             = gfx_widgets_layout_dims(output_dims,
          video_info->widget_display_aspect);
    unsigned video_width             = VIDEO_SCALE_W(layout_dims);
@@ -2507,14 +2850,20 @@ static void gfx_widgets_frame_state(void *data)
    if (menu_screensaver_active)
       return;
 #endif
-   /* If notifications are hidden, draw nothing */
-   if (notifications_hidden && !video_info->remote_pad_bar)
+   if (notifications_hidden && !video_info->remote_pad_bar
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+         && !ozone_game_media_showing()
+#endif
+      )
       return;
 
    if (video_st->current_video && video_st->current_video->set_viewport)
       video_st->current_video->set_viewport(
             video_st->data, output_dims, true, false);
 
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+   ozone_game_media_draw(video_info, &track);
+#endif
    /* Laid out at layout_dims, stretched across the output */
    if (layout_dims != output_dims)
    {
@@ -2537,6 +2886,19 @@ static void gfx_widgets_frame_state(void *data)
    p_dispwidget->gfx_widget_fonts.msg_queue.raster_block.carr.coords.vertices = 0;
    p_dispwidget->gfx_widget_fonts.msg_queue.usage_count                       = 0;
 
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+   if (track.title)
+   {
+      if (layout_dims != output_dims)
+      {
+         unsigned out = VIDEO_SCALE_W(output_dims);
+         track.x = track.x * video_width / out;
+         track.dims = VIDEO_SCALE_PACK(VIDEO_SCALE_W(track.dims) * video_width / out,
+               VIDEO_SCALE_H(track.dims));
+      }
+      gfx_widgets_music_caption(video_info, &p_dispwidget->gfx_widget_fonts.regular, &track);
+   }
+#endif
    if (notifications_hidden)
       goto remote_controls;
 
@@ -2875,6 +3237,9 @@ static void gfx_widgets_frame_camera_pip(video_frame_info_t *video_info)
    if (viewport)
       video_st->current_video->set_viewport(
             video_st->data, video_info->dims, true, false);
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+   ozone_game_media_draw(video_info, NULL);
+#endif
    gfx_widget_camera_pip.frame(video_info, NULL);
    gfx_display_flush_batch(disp_get_ptr());
    if (viewport)

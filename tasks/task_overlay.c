@@ -41,6 +41,8 @@
 #include "../gfx/gfx_surface.h"
 #include "../input/input_driver.h"
 #include "../input/input_overlay.h"
+#include "../input/overlay_button_marks.h"
+#include "../input/overlay_button_preset.h"
 #include "../input/overlay_v2_art.h"
 #include "../input/input_remapping.h"
 #include "../led/led_defines.h"
@@ -168,6 +170,8 @@ struct overlay_loader
 
    uint16_t overlay_types;
 
+   uint8_t button_style; /* Request identity for the overlay cache. */
+   uint8_t layout_style, page_style, render_style;
    uint8_t flags;
 };
 
@@ -585,6 +589,32 @@ static void task_overlay_image_done(struct overlay *overlay)
    overlay->pos           = 0;
 }
 
+/* Only replace standard gamepad marks. Custom art and chord bindings
+ * have no unambiguous single controller legend. Keep the style suffix
+ * and use the rendered reference as the texture cache key. */
+static bool task_overlay_button_ref(const struct overlay_desc *desc,
+      unsigned style, const char *ref, char *out, size_t size)
+{
+   const char *paint;
+   unsigned i;
+   if (!style || style > OVERLAY_BUTTONS_AUTO || desc->type != OVERLAY_TYPE_BUTTONS
+         || !(paint = overlay_button_paint(ref)))
+      return false;
+   for (i = 0; i < ARRAY_SIZE(overlay_button_marks); i++)
+      if (BIT256_GET(desc->button_mask, overlay_button_marks[i].id))
+      {
+         int len;
+         input_bits_t single;
+         BIT256_CLEAR_ALL(single);
+         BIT256_SET(single, overlay_button_marks[i].id);
+         if (memcmp(single.data, desc->button_mask.data, sizeof(single.data)))
+            return false;
+         len = snprintf(out, size, "%s%s", overlay_button_marks[i].ref[style - 1], paint);
+         return len > 0 && (size_t)len < size;
+      }
+   return false;
+}
+
 static bool task_overlay_load_image_texture(
       overlay_loader_t *loader,
       struct overlay *overlay,
@@ -594,9 +624,18 @@ static bool task_overlay_load_image_texture(
       enum overlay_art_layer layer)
 {
    char capsule_key[128];
+   char styled_ref[256];
    const char *cache_key = rel_path;
    unsigned w = 0, h = 0;
    size_t img_idx;
+   if (loader->render_style && desc && loader->format_version == 2
+         && layer == OVERLAY_ART_WHOLE
+         && task_overlay_button_ref(desc, loader->render_style, rel_path,
+               styled_ref, sizeof(styled_ref)))
+   {
+      cache_key = rel_path = styled_ref;
+      copy_path = true;
+   }
    if (desc && loader->format_version == 2 && !strncmp(rel_path, "@shape/capsule", 14)
          && (!rel_path[14] || rel_path[14] == '/'))
    {
@@ -779,17 +818,27 @@ static void task_overlay_load_desc_image(
       struct overlay *overlay,
       unsigned ol_idx, unsigned desc_idx)
 {
-   char overlay_desc_image_key[32];
+   char overlay_desc_image_key[64];
+   bool hidden = false;
    char image_path[PATH_MAX_LENGTH];
    const char *ref;
 
-   overlay_desc_image_key[0]        = '\0';
-   image_path[0]                    = '\0';
+   /* Resolve once per page, including pages that revert to inheritance. */
+   if (!desc_idx && loader->format_version == 2 && !(loader->flags & OVERLAY_LOADER_IS_OSK))
+   {
+      unsigned style = overlay_preset_page_style(loader->conf, ol_idx);
+      loader->page_style = style ? style : loader->layout_style;
+   }
 
+   /* Hidden artwork keeps the descriptor and its input region active. */
+   snprintf(overlay_desc_image_key, sizeof(overlay_desc_image_key),
+         "overlay%u_desc%u_hidden", ol_idx, desc_idx);
+   config_get_bool(loader->conf, overlay_desc_image_key, &hidden);
+   image_path[0] = '\0';
    snprintf(overlay_desc_image_key, sizeof(overlay_desc_image_key),
          "overlay%u_desc%u_overlay", ol_idx, desc_idx);
 
-   ref = task_overlay_image_ref(loader, overlay_desc_image_key,
+   ref = hidden ? NULL : task_overlay_image_ref(loader, overlay_desc_image_key,
          image_path, sizeof(image_path));
    if (ref)
    {
@@ -800,6 +849,18 @@ static void task_overlay_load_desc_image(
       bool split = m && m->fixed_rim;
       bool pair = (loader->flags & OVERLAY_LOADER_KEY_LEGENDS)
             && m && m->keycap && task_overlay_has_shift_legend(desc->retro_key_idx);
+      loader->render_style = loader->page_style;
+      if (loader->format_version == 2 && !(loader->flags & OVERLAY_LOADER_IS_OSK)
+            && desc->type == OVERLAY_TYPE_BUTTONS && !strncmp(ref, "@shape/", 7))
+      {
+         unsigned style;
+         snprintf(overlay_desc_image_key, sizeof(overlay_desc_image_key),
+               "overlay%u_desc%u" OVERLAY_CONTROL_STYLE_SUFFIX, ol_idx, desc_idx);
+         style = overlay_preset_style(loader->conf, overlay_desc_image_key);
+         if (style)
+            loader->render_style = style;
+      }
+
       if (desc->shaft)
       {
          if (!task_overlay_load_image_texture(loader, overlay, image,
@@ -2143,6 +2204,11 @@ static bool task_overlay_set_config(overlay_loader_t *loader,
       return false;
 
    config_get_uint(conf, "overlay_format_version", &loader->format_version);
+   if (loader->format_version == 2 && !(loader->flags & OVERLAY_LOADER_IS_OSK))
+   {
+      unsigned style = overlay_preset_style(conf, OVERLAY_BUTTON_STYLE_KEY);
+      loader->layout_style = style ? style : loader->button_style;
+   }
    loader->state            = OVERLAY_STATUS_DEFERRED_LOAD;
    return true;
 }
@@ -2238,6 +2304,7 @@ static void task_overlay_handler(retro_task_t *task)
       data->overlays                    = loader->overlays;
       data->active                      = loader->active;
       data->size                        = loader->size;
+      data->button_style                = loader->button_style;
       data->flags                       = loader->flags;
       data->overlay_types               = loader->overlay_types;
       data->overlay_path                = loader->overlay_path;
@@ -2341,6 +2408,7 @@ bool task_push_overlay_load_default(
       }
    }
 
+   loader->button_style = (flags >> OVERLAY_LOADER_BUTTON_SHIFT) & 7;
    loader->flags           |= (uint8_t)(flags
          & (OVERLAY_LOADER_IS_OSK | OVERLAY_LOADER_NO_ANIM
             | OVERLAY_LOADER_KEY_LEGENDS | OVERLAY_LOADER_THEME_MASK));

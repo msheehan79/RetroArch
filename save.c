@@ -34,6 +34,7 @@
 #include <retro_dirent.h>
 #include <string/stdstring.h>
 #include <time/rtime.h>
+#include <features/features_cpu.h>
 
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -393,6 +394,8 @@ static void autosave_thread(void *data)
             if (intfstream_close(file) != 0)
                written = false;
             free(file);
+            if (written)
+               written = path_sync(save->temp_path);
             ret = filestream_finish_atomic_temp(save->path,
                   save->temp_path, written);
             if (ret == 0)
@@ -1129,6 +1132,26 @@ static void savefile_recovered(const char *save, const char *path)
          MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
 }
 
+/* Writes a save beside the one before it, and only when it is whole and
+ * on the disk in its place: a crash or a power loss leaves the old one */
+static bool savefile_write(const char *path, const void *data, int64_t len,
+      bool compress)
+{
+   char tmp_path[PATH_MAX_LENGTH];
+   bool ok;
+   if (!filestream_atomic_temp_name(tmp_path, sizeof(tmp_path), path))
+      return false;
+#if defined(HAVE_COMPRESSION)
+   if (compress)
+      ok = rzipstream_write_file(tmp_path, data, len);
+   else
+#else
+   (void)compress;
+#endif
+      ok = filestream_write_file(tmp_path, data, len);
+   return content_finish_tmp(path, ok && path_sync(tmp_path));
+}
+
 /**
  * dump_to_file_desperate:
  * @save         : the save that could not be written, to tell the player.
@@ -1302,24 +1325,8 @@ static bool content_save_ram_file(unsigned console, unsigned slot,
       s->unread = false;
    }
 
-   /* Write via a temporary file, so a crash or power loss mid-save
-    * leaves the previous save intact instead of a truncated one. */
-#if defined(HAVE_COMPRESSION)
-   if (compress)
-   {
-      char tmp_path[PATH_MAX_LENGTH];
-      if (     !filestream_atomic_temp_name(tmp_path, sizeof(tmp_path), ram.path)
-            || !content_finish_tmp(ram.path, rzipstream_write_file(
-                  tmp_path, mem_info.data, mem_info.size)))
-         goto fail;
-   }
-   else
-#endif
-   {
-      if (!filestream_write_file_atomic(
-            ram.path, mem_info.data, mem_info.size))
-         goto fail;
-   }
+   if (!savefile_write(ram.path, mem_info.data, mem_info.size, compress))
+      goto fail;
 
    RARCH_LOG("[SRAM] %s \"%s\".\n",
          msg_hash_to_str(MSG_SAVED_SUCCESSFULLY_TO),
@@ -1736,17 +1743,7 @@ static enum kept_result savefile_send_kept(const char *path, bool compress)
    {
       if (!savefile_file_is(&now, &note->file))
          goto end;
-#if defined(HAVE_COMPRESSION)
-      if (compress)
-      {
-         char tmp_path[PATH_MAX_LENGTH];
-         ok =  filestream_atomic_temp_name(tmp_path, sizeof(tmp_path), note->save)
-            && content_finish_tmp(note->save,
-                  rzipstream_write_file(tmp_path, buf, len));
-      }
-      else
-#endif
-         ok = filestream_write_file_atomic(note->save, buf, len);
+      ok = savefile_write(note->save, buf, len, compress);
    }
    ret = KEPT_NO_ANSWER;
    if (ok)
@@ -1904,3 +1901,78 @@ void kept_sender_stop(void)
 void kept_sender_start(void) { }
 void kept_sender_stop(void)  { }
 #endif
+
+#ifdef PATH_CAN_SYNC
+/* Folders under folders, and the time it may all take */
+#define SYNC_WRITTEN_DEPTH 8
+#define SYNC_WRITTEN_USEC  500000
+
+/* @path is the folder's, in a buffer of PATH_MAX_LENGTH, and is that again
+ * after it */
+static unsigned sync_written_in(char *path, int64_t since,
+      retro_time_t until, unsigned depth)
+{
+   unsigned     synced = 0;
+   size_t       _len   = strlen(path);
+   struct RDIR *dir    = retro_opendir(path);
+
+   if (!dir)
+      return 0;
+   if (!retro_dirent_error(dir))
+      while (cpu_features_get_time_usec() < until && retro_readdir(dir))
+      {
+         int64_t     mtime = 0;
+         const char *name  = retro_dirent_get_name(dir);
+         bool        sub   = retro_dirent_is_dir(dir, NULL);
+         if (     !strcmp(name, ".") || !strcmp(name, "..")
+               || _len + strlen(name) + 2 > PATH_MAX_LENGTH
+               || (sub && !depth))
+            continue;
+         path[_len] = PATH_DEFAULT_SLASH_C();
+         strlcpy(path + _len + 1, name, PATH_MAX_LENGTH - _len - 1);
+         if (sub)
+            synced += sync_written_in(path, since, until, depth - 1);
+         else if (   (  retro_dirent_stat(dir, NULL, &mtime)
+                     || path_get_mtime(path, &mtime))
+                  && mtime >= since)
+         {
+            if (!path_sync(path))
+               RARCH_ERR("[Save] The disk did not take all of \"%s\".\n", path);
+            synced++;
+         }
+         path[_len] = '\0';
+      }
+   retro_closedir(dir);
+   return synced;
+}
+#endif
+
+void savefile_sync_written(const char * const *dirs, size_t num, int64_t since)
+{
+#ifdef PATH_CAN_SYNC
+   size_t       i, j;
+   retro_time_t start = cpu_features_get_time_usec();
+   char        *path  = (char*)malloc(PATH_MAX_LENGTH);
+   if (!path)
+      return;
+   for (i = 0; i < num; i++)
+   {
+      unsigned synced;
+      if (!dirs[i] || !*dirs[i] || path_is_share(dirs[i]))
+         continue;
+      for (j = 0; j < i && !(dirs[j] && string_is_equal(dirs[i], dirs[j])); j++);
+      if (j < i || strlcpy(path, dirs[i], PATH_MAX_LENGTH) >= PATH_MAX_LENGTH)
+         continue;
+      /* dates are of two seconds on some disks */
+      if ((synced = sync_written_in(path, since - 2,
+                  start + SYNC_WRITTEN_USEC, SYNC_WRITTEN_DEPTH)))
+         RARCH_LOG("[Save] Files of this session now on the disk, in \"%s\": %u.\n",
+               dirs[i], synced);
+   }
+   free(path);
+#else
+   (void)dirs;
+   (void)num;
+   (void)since;
+#endif
+}

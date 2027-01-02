@@ -1675,10 +1675,11 @@ typedef struct video_poke_interface
    bool (*read_viewport_begin)(void *data, video_readback_t *rb, bool hdr);
 
    /* Optional, on the video thread. Immutable white menu masks drawn
-    * as ordinary sprites only. Return independently unloadable handles
+    * as ordinary sprites only. With r8, each pixels pointer lends tightly
+    * packed coverage bytes instead of RGBA. Return independently unloadable handles
     * for every image, or false with no resources retained. */
    bool (*load_menu_masks)(void *data, const struct texture_image *images,
-         unsigned count, enum texture_filter_type filter, uintptr_t *ids);
+         unsigned count, enum texture_filter_type filter, uintptr_t *ids, bool r8);
 
    /* Optional. The frame to record next where it lies: the newest on the
     * wrapper's thread, with @in_turn each once and in order, as
@@ -2095,6 +2096,7 @@ typedef struct video_window_layout_key
    unsigned screen_layout;
    unsigned rotation;
    unsigned core_rotation;
+   unsigned layout_rotation;
    bool stretch;
    bool swap_eyes;
    bool scale_integer;
@@ -3289,6 +3291,8 @@ void video_driver_shader_deferred_take(shader_load_deferred_t *d, bool end);
  * load (shader_load_deferred_t.offers_away). */
 void video_driver_shader_deferred_release(shader_load_deferred_t *d);
 
+void video_driver_publish_rotation(void);
+
 bool video_driver_set_rotation(unsigned rotation);
 
 /* The size, packed with VIDEO_SCALE_PACK, the video driver would ask
@@ -3350,6 +3354,8 @@ bool video_driver_set_views(struct retro_video_views *views);
 /* The active inner driver's complete mask for the current configuration.
  * Publish no blend bits when an active preset writes HDR10 or scRGB. */
 void video_driver_views_publish_caps(unsigned caps);
+/* Whether the active views driver supports layout rotation. */
+bool video_driver_views_has_rotation(void);
 
 /* A headset is showing the core's own stereo views. */
 bool video_driver_vr_content_active(void);
@@ -3426,6 +3432,9 @@ unsigned video_driver_screen_layout_unseen(const char *display);
  * RetroArch's display, or the one with the most screens. Copy it: the
  * next frame or write of a layout can change it. */
 const char *video_driver_screen_layout_instead(void);
+/* Main thread. The same for Rotation: the key of the display whose own
+ * rotation was used instead, "" when an edit would have shown. */
+const char *video_driver_screen_rotation_instead(void);
 /* Main thread. Whether the core has two screens or more and no display had
  * two to lay out in the last frame, so that no layout showed. */
 bool video_driver_screen_layouts_idle(void);
@@ -3471,6 +3480,17 @@ int video_driver_screen_names_stamp(void);
 int video_driver_screen_shown_read(unsigned screen, video_screen_shown_t *out);
 /* Any thread: moves when screen @screen's published values do. */
 int video_driver_screen_shown_stamp(unsigned screen);
+enum video_rotation_unseen
+{
+   VIDEO_ROTATION_UNSEEN_NONE = 0,
+   VIDEO_ROTATION_UNSEEN_IDLE,     /* display has no RetroArch or placed screen */
+   VIDEO_ROTATION_UNSEEN_IGNORED   /* headset or local multiplayer forces 0 deg */
+};
+
+/* Main thread. Why an edit of @display's layout rotation would have
+ * changed nothing in the last frame; an enum video_rotation_unseen. */
+unsigned video_driver_screen_rotation_unseen(const char *display);
+
 /* RETRO_VIDEO_VIEWS_STATUS_ flags for the current driver and settings. */
 unsigned video_driver_views_status(void);
 /* Restrict a driver-owned frame after its compositor setup fails. */

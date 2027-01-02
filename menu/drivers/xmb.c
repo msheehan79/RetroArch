@@ -460,6 +460,7 @@ typedef struct xmb_handle
    unsigned main_scale[3];
    /* The ribbon's grid, drawn by the ribbon programs */
    gfx_display_mesh_t *ribbon_mesh;
+   bool ribbon_mesh_attempted;
    gfx_thumbnail_path_data_t *icon_paths;
 #ifdef HAVE_SHADERPIPELINE
    /* The background effects, installed once */
@@ -1675,6 +1676,27 @@ static bool xmb_legend_is_text(const char *key)
    return menu_button_symbol_id(key) == MENU_SYMBOL_NONE;
 }
 
+static float xmb_confirmation_scale(xmb_handle_t *xmb, unsigned width,
+      unsigned height, char **lines, unsigned count)
+{
+   float scale = 0.75f;
+   unsigned i;
+   /* In portrait the base XMB font can be only a few pixels high.
+    * Fit the actual wrapped lines before enlarging the dialog. */
+   if (height > width && xmb->font->size > 0)
+   {
+      scale = MAX(scale, MIN(width / 26.0f, height / 36.0f) / xmb->font->size);
+      for (i = 0; i < count && scale > 0.75f; i++)
+      {
+         int pixels = font_driver_get_message_width(xmb->font,
+               lines[i], strlen(lines[i]), 1.0f);
+         if (pixels > 0)
+            scale = MAX(0.75f, MIN(scale, width * 0.90f / pixels));
+      }
+   }
+   return scale;
+}
+
 XMB_NOINLINE static void xmb_render_ps3_confirmation(
       void *userdata, const video_frame_info_t *video,
       gfx_display_t *display, gfx_display_ctx_driver_t *backend,
@@ -1690,7 +1712,7 @@ XMB_NOINLINE static void xmb_render_ps3_confirmation(
    float ink[16] = {1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1};
    unsigned width = VIDEO_SCALE_W(video->dims);
    unsigned height = VIDEO_SCALE_H(video->dims);
-   float scale = 0.75f;
+   float scale = xmb_confirmation_scale(xmb, width, height, lines, line_count);
    float line_height = xmb->font->size * scale * 1.3f;
    float icon_size = MAX(1, xmb->font->size * scale);
    float text_center = xmb->font->metrics.ascender > 0
@@ -6334,6 +6356,8 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_SETTINGS_SHOW_VIDEO:
       case MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS:
       case MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SCALING:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_HDR:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_VIDEO]);
       case MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS:
@@ -11996,12 +12020,31 @@ static void xmb_render(void *data,
    gfx_thumbnail_flush_requests();
 }
 
+static gfx_display_mesh_t *xmb_create_ribbon(void);
+
+/* The two ribbon effects share one immutable grid. Other backgrounds
+ * only need the display's fullscreen quad. */
+static INLINE const gfx_display_mesh_t *xmb_background_mesh(xmb_handle_t *xmb,
+      unsigned pipeline, float ribbon_opacity)
+{
+   if (pipeline == XMB_SHADER_PIPELINE_RIBBON && ribbon_opacity <= 0.0f)
+      return NULL;
+   if (pipeline != XMB_SHADER_PIPELINE_RIBBON
+         && pipeline != XMB_SHADER_PIPELINE_SIMPLE_RIBBON)
+      return gfx_display_mesh_fullscreen();
+   if (!xmb->ribbon_mesh_attempted)
+   {
+      xmb->ribbon_mesh_attempted = true;
+      xmb->ribbon_mesh = xmb_create_ribbon();
+   }
+   return xmb->ribbon_mesh;
+}
+
 XMB_NOINLINE static void xmb_draw_bg(
       void *userdata,
       gfx_display_t *p_disp,
       gfx_display_ctx_driver_t *dispctx,
-      const gfx_display_mesh_t *ribbon_mesh,
-      const gfx_display_effect_t *const *effects,
+      xmb_handle_t *xmb,
       retro_time_t frame_time,
       unsigned video_dims,
       unsigned menu_shader_pipeline,
@@ -12064,10 +12107,11 @@ XMB_NOINLINE static void xmb_draw_bg(
 
 #ifdef HAVE_SHADERPIPELINE
    /* Draw pipeline */
-   if (menu_shader_pipeline > XMB_SHADER_PIPELINE_WALLPAPER)
+   if (dispctx->effect_install && menu_shader_pipeline > XMB_SHADER_PIPELINE_WALLPAPER)
    {
       gfx_display_mesh_draw_t md;
-      const gfx_display_mesh_t *mesh = gfx_display_mesh_fullscreen();
+      const gfx_display_mesh_t *mesh = xmb_background_mesh(xmb,
+            menu_shader_pipeline, ribbon_opacity);
       float effect_alpha = draw.color[3];
 
       md.vertex_count = 0;
@@ -12077,32 +12121,27 @@ XMB_NOINLINE static void xmb_draw_bg(
       switch (menu_shader_pipeline)
       {
          case XMB_SHADER_PIPELINE_RIBBON:
-            /* Nothing to draw, nor to glow, at no opacity */
-            if (ribbon_opacity <= 0.0f)
-               break;
-            md.effect  = effects[XMB_EFFECT_RIBBON];
-            mesh       = ribbon_mesh;
+            md.effect  = xmb->effects[XMB_EFFECT_RIBBON];
             /* The dust follows the sheet in the mesh */
             if (!particles)
                md.vertex_count = XMB_RIBBON_VERTICES;
             break;
          case XMB_SHADER_PIPELINE_SIMPLE_RIBBON:
             /* The sheet alone: the grid comes before the dust */
-            md.effect       = effects[XMB_EFFECT_RIBBON_SIMPLE];
+            md.effect       = xmb->effects[XMB_EFFECT_RIBBON_SIMPLE];
             md.vertex_count = XMB_RIBBON_VERTICES;
-            mesh            = ribbon_mesh;
             break;
          case XMB_SHADER_PIPELINE_SIMPLE_SNOW:
-            md.effect = effects[XMB_EFFECT_SNOW_SIMPLE];
+            md.effect = xmb->effects[XMB_EFFECT_SNOW_SIMPLE];
             break;
          case XMB_SHADER_PIPELINE_SNOW:
-            md.effect = effects[XMB_EFFECT_SNOW];
+            md.effect = xmb->effects[XMB_EFFECT_SNOW];
             break;
          case XMB_SHADER_PIPELINE_BOKEH:
-            md.effect = effects[XMB_EFFECT_BOKEH];
+            md.effect = xmb->effects[XMB_EFFECT_BOKEH];
             break;
          case XMB_SHADER_PIPELINE_SNOWFLAKE:
-            md.effect = effects[XMB_EFFECT_SNOWFLAKE];
+            md.effect = xmb->effects[XMB_EFFECT_SNOWFLAKE];
             break;
          default:
             break;
@@ -12965,14 +13004,15 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    bool render_background              = false;
    bool draw_caret                     = false;
    bool icon_thumbnail_drawn           = false;
+   bool quick_dialog                   = false;
 
    if (!xmb)
       return;
 
    if (menu_tiles_begin_frame())
    {
-      const menu_tiles_theme_t *theme = &xmb->browser_icons.theme;
-      bool quick = menu_quick_active();
+      const menu_tiles_theme_t *theme = menu_tile_icons_theme(&xmb->browser_icons);
+      bool quick = menu_quick_active() || menu_quick_backdrop();
       if (quick)
       {
          static menu_tiles_theme_t panel;
@@ -12990,7 +13030,11 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       }
       if (menu_tiles_draw_frame(video_info, xmb->font2 && !quick ? xmb->font2 : xmb->font,
                GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_POINTER]), xmb->cursor_size, theme))
-         return;
+      {
+         if (!quick || !video_info->menu.msgbox || menu_quick_dialog_drawn())
+            return;
+         quick_dialog = true;
+      }
    }
    xmb->changed_setting_color = video_info->menu.changed_setting_color;
 
@@ -13061,6 +13105,11 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       video_st->current_video->set_viewport(
             video_st->data, video_info->dims, true, false);
 
+   if (quick_dialog)
+   {
+      mymat = gfx_display_icon_mvp(p_disp, userdata);
+      goto draw_confirmation;
+   }
    pseudo_font_length                      = xmb->icon_spacing_horizontal * 4 - xmb->icon_size / 4.0f;
    left_thumbnail_margin_width             = floorf(xmb->icon_size * (xmb->use_ps3_layout ? 3.3f : 2.0f));
    right_thumbnail_margin_width            =
@@ -13143,12 +13192,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
             userdata,
             p_disp,
             dispctx,
-            xmb->ribbon_mesh,
-#ifdef HAVE_SHADERPIPELINE
-            xmb->effects,
-#else
-            NULL,
-#endif
+            xmb,
             video_info->frame_time,
             video_info->dims,
             menu_shader_pipeline,
@@ -14021,6 +14065,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       draw_caret                  = true;
    }
 
+draw_confirmation:
    if (video_info->menu.msgbox)
    {
       box               = video_info->menu.msgbox;
@@ -14254,7 +14299,6 @@ static void *xmb_init(void **userdata, bool video_is_threaded)
 
    xmb_init_horizontal_list(xmb);
 
-   xmb->ribbon_mesh = xmb_create_ribbon();
 #ifdef HAVE_SHADERPIPELINE
    xmb_effects_describe();
    {
@@ -14436,7 +14480,7 @@ static void xmb_context_reset(void *data, bool is_threaded)
       xmb_context_reset_internal(xmb, is_threaded,
             config_get_ptr()->uints.menu_xmb_theme);
       menu_media_icons_init(&xmb->media);
-      menu_tile_icons_init(&xmb->browser_icons, false);
+      menu_tile_icons_defer(&xmb->browser_icons, &xmb->media);
    }
 
    video_driver_monitor_reset();

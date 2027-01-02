@@ -35,9 +35,17 @@ def function(source, name):
 
 
 parts = {
+    'ps2.inc': ('gfx/drivers/ps2_gfx.c', ('ps2_font_storage(', 'ps2_font_bind(')),
+    'atlas.inc': ('gfx/font_driver.c', ('font_atlas_release(', 'font_atlas_place(')),
+    'swizzle.inc': ('gfx/drivers/ctr_gu.h', ('ctrgu_swizzle_coords(',)),
+    'ctr.inc': ('gfx/drivers/ctr_gfx.c',
+                ('ctr_font_upload(', 'ctr_font_make_texture(',
+                 'ctr_font_prepare_texture(')),
     'gx2.inc':   ('gfx/drivers/gx2_gfx.c',
-                  ('gx2_font_invalidate_sprites(', 'gx2_font_upload_dirty(')),
-    'gxm.inc':   ('gfx/drivers/gxm_gfx.c', ('gxm_font_upload_dirty(',)),
+                  ('gx2_font_invalidate_sprites(', 'gx2_font_upload_dirty(',
+                   'gx2_font_make_texture(', 'gx2_font_prepare_texture(')),
+    'gxm.inc':   ('gfx/drivers/gxm_gfx.c', ('gxm_font_upload_dirty(',
+                   'gxm_font_make_texture(', 'gxm_font_prepare_texture(')),
     'rsx.inc':   ('gfx/drivers/rsx_gfx.c', ('rsx_font_copy_dirty(',)),
     'd3d11.inc': ('gfx/drivers/d3d11.c', ('d3d11_font_make_texture(',)),
     'd3d11_rects.inc': ('gfx/drivers/d3d11.c',
@@ -67,6 +75,8 @@ with tempfile.TemporaryDirectory() as directory:
     tmp = Path(directory)
     for inc, (path, names) in parts.items():
         source = (root / path).read_text(encoding='utf-8')
+        if inc == 'atlas.inc':
+            source = source.replace('bool font_atlas_place(', 'static bool font_atlas_place(')
         (tmp / inc).write_text(''.join(function(source, n) for n in names))
     driver = (root / 'gfx/drivers/d3d11.c').read_text(encoding='utf-8')
     start = driver.index('   {\n      d3d11_sprite_t *v_line = v;')

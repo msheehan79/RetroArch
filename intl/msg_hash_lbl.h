@@ -1244,6 +1244,10 @@ MSG_HASH(
    "deferred_video_stereo_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_VIEWS_LIST,
+   "deferred_video_views_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST,
    "deferred_video_game_screens_settings_list"
    )
@@ -1306,6 +1310,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_GAP,
    "video_layout_display_gap"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_ROTATION,
+   "video_layout_display_rotation"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VIDEO_GAME_LAYOUTS_SAVE,
@@ -1794,6 +1802,34 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES,
    "input_overlay_allow_animated_images"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_MAP_SIZE,
+   "input_overlay_editor_map_size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_MAP_CORNER,
+   "input_overlay_editor_map_corner"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_GRID_DIVISIONS,
+   "input_overlay_editor_grid_divisions"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_SNAP_RADIUS,
+   "input_overlay_editor_snap_radius"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_BUTTON_STYLE,
+   "input_overlay_editor_button_style"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE,
+   "input_overlay_use_editor_button_style"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_LABELS,
+   "input_overlay_editor_labels"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE,

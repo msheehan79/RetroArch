@@ -1150,8 +1150,9 @@ static void video_driver_layout_params(const video_layout_values_t *layout,
    out->screen_layout  = layout->layout;
    out->ratio          = layout->ratio;
    out->gap            = layout->gap;
-   out->small_position = layout->small_position;
-   out->small_size     = layout->small_size;
+   out->small_position  = layout->small_position;
+   out->small_size      = layout->small_size;
+   out->layout_rotation = layout->rotation;
 }
 
 #ifdef HAVE_VIDEO_WINDOWS
@@ -1603,8 +1604,9 @@ static bool video_window_layout_key_same(const video_window_layout_key_t *a,
            && a->dims           == b->dims
            && a->stereo_mode    == b->stereo_mode
            && a->screen_layout  == b->screen_layout
-           && a->rotation       == b->rotation
-           && a->core_rotation  == b->core_rotation
+           && a->rotation        == b->rotation
+           && a->core_rotation   == b->core_rotation
+           && a->layout_rotation == b->layout_rotation
            && a->stretch        == b->stretch
            && a->swap_eyes      == b->swap_eyes
            && a->scale_integer  == b->scale_integer;
@@ -1657,7 +1659,13 @@ static const video_views_layout_settings_t *video_driver_window_layout_settings(
       video_views_layout_settings_t *own)
 {
    if (!frame->display)
-      return settings;
+   {
+      if (!settings->layout_rotation)
+         return settings;
+      *own                 = *settings;
+      own->layout_rotation = 0;
+      return own;
+   }
    *own = *settings;
    video_driver_layout_params(&frame->layout, own);
    return own;
@@ -1690,8 +1698,9 @@ video_views_layout_t *video_driver_window_layout_lent_caps(
    key.dims           = dims;
    key.stereo_mode    = settings->stereo_mode;
    key.screen_layout  = settings->screen_layout;
-   key.rotation       = settings->rotation;
-   key.core_rotation  = settings->core_rotation;
+   key.rotation        = settings->rotation;
+   key.core_rotation   = settings->core_rotation;
+   key.layout_rotation = settings->layout_rotation;
    key.stretch        = settings->stretch;
    key.swap_eyes      = settings->swap_eyes;
    key.scale_integer  = settings->scale_integer;
@@ -6488,6 +6497,34 @@ static void video_driver_set_viewport_square_pixel(
    aspectratio_lut[ASPECT_RATIO_SQUARE].value = (float)aspect_x / aspect_y;
 }
 
+/* The first switch can happen mid-game, after init seeded only the
+ * regular viewport. Start from that size until the user edits it. */
+static float video_custom_aspect(settings_t *settings)
+{
+   video_viewport_settings_t *vp = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
+   if (!vp->dims && settings->bools.video_custom_viewport_vertical)
+      vp->dims = vp == &settings->video_vp_custom_vertical
+         ? settings->video_vp_custom.dims : settings->video_vp_custom_vertical.dims;
+
+   return VIDEO_SCALE_W(vp->dims) && VIDEO_SCALE_H(vp->dims)
+      ? (float)VIDEO_SCALE_W(vp->dims) / VIDEO_SCALE_H(vp->dims)
+      : aspectratio_lut[ASPECT_RATIO_CORE].value;
+}
+
+void video_driver_publish_rotation(void)
+{
+   video_driver_state_t *video_st = &video_driver_st;
+   settings_t *settings           = config_get_ptr();
+   if (settings->bools.video_custom_viewport_vertical
+         && settings->uints.video_aspect_ratio_idx == ASPECT_RATIO_CUSTOM)
+   {
+      aspectratio_lut[ASPECT_RATIO_CUSTOM].value = video_custom_aspect(settings);
+      video_driver_aspect_ratio_put(&video_st->aspect_ratio_bits,
+            aspectratio_lut[ASPECT_RATIO_CUSTOM].value);
+   }
+   video_driver_publish_vp_params();
+}
+
 bool video_driver_set_rotation(unsigned rotation)
 {
    video_driver_state_t *video_st   = &video_driver_st;
@@ -6495,7 +6532,7 @@ bool video_driver_set_rotation(unsigned rotation)
    /* Publish before the driver call: under the wrapper the call is a
     * blocking command, so the video thread observes the new snapshot
     * before it can act on the new rotation. */
-   video_driver_publish_vp_params();
+   video_driver_publish_rotation();
    if (!vid || !vid->set_rotation)
       return false;
    /* No instance yet (a core's SET_ROTATION from retro_load_game):
@@ -7290,6 +7327,7 @@ static void video_driver_layout_global(video_layout_values_t *out)
    out->gap            = settings->uints.video_screen_gap;
    out->small_position = settings->uints.video_screen_small_position;
    out->small_size     = settings->uints.video_screen_small_size;
+   out->rotation       = settings->uints.video_screen_rotation;
    video_layout_prefs_check(out, &defaults);
 }
 
@@ -7544,6 +7582,8 @@ void video_driver_screen_layout_set(const char *display, unsigned bits,
       settings->uints.video_screen_small_position = values->small_position;
    if (bits & VIDEO_LAYOUT_PREF_BIT(VIDEO_LAYOUT_PREF_SMALL_SIZE))
       settings->uints.video_screen_small_size     = values->small_size;
+   if (bits & VIDEO_LAYOUT_PREF_BIT(VIDEO_LAYOUT_PREF_ROTATION))
+      settings->uints.video_screen_rotation       = values->rotation;
    settings->flags |= SETTINGS_FLG_MODIFIED;
 }
 
@@ -7617,10 +7657,19 @@ static unsigned video_driver_layout_limit(
    return headset ? VIDEO_LAYOUT_HEADSET : VIDEO_LAYOUT_DONE;
 }
 
+static bool video_driver_layout_default_only_now(
+      const video_driver_state_t *video_st)
+{
 #ifdef HAVE_VIDEO_WINDOWS
-/* Whether window @w of the last frame, 0 the main one, has two screens to
- * lay out: one alone looks the same in every layout */
-static bool video_driver_layout_window_shows(
+   return video_st->layout_default_only;
+#else
+   return video_st->views_core.num_units >= 2
+      || video_driver_headset_visible();
+#endif
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+static unsigned video_driver_layout_window_roots(
       const video_driver_state_t *video_st, unsigned w)
 {
    unsigned screens = (video_st->views_presented && !video_st->views_fallback)
@@ -7629,7 +7678,16 @@ static bool video_driver_layout_window_shows(
       screens &= w ? video_st->windows.window_screens[w]
          : video_st->windows.plan.main_mask;
    else if (w)
-      return false;
+      return 0;
+   return screens;
+}
+
+/* Whether window @w of the last frame, 0 the main one, has two screens to
+ * lay out: one alone looks the same in every layout */
+static bool video_driver_layout_window_shows(
+      const video_driver_state_t *video_st, unsigned w)
+{
+   unsigned screens = video_driver_layout_window_roots(video_st, w);
    return (screens & (screens - 1)) != 0;
 }
 #endif
@@ -7662,17 +7720,21 @@ unsigned video_driver_layouts_shown(void)
    video_driver_state_t *video_st = &video_driver_st;
    const video_layout_window_t *w = video_driver_layout_window_last(video_st);
    unsigned most   = w ? (unsigned)(w->slot + 1) : 0;
-   unsigned placed = video_driver_layout_window_shows(video_st,
+   unsigned placed     = video_driver_layout_window_shows(video_st,
+         VIDEO_WINDOWS_PRESENTATION) ? video_st->windows.display : 0;
+   unsigned placed_one = video_driver_layout_window_roots(video_st,
          VIDEO_WINDOWS_PRESENTATION) ? video_st->windows.display : 0;
    /* Both only count up: the sum moves when either does, and with it a
     * window's display can have */
-   unsigned keys   = video_st->layout_main.displays
+   unsigned keys       = video_st->layout_main.displays
       + video_st->layout_main.from;
    /* An ordinal and a slot are 8 at most */
    return (video_st->layout_default_only ? 1u : 0)
       | (video_driver_layout_window_shows(video_st, 0) ? 2u : 0)
       | (placed << 2) | (most << 6)
-      | (video_driver_screen_layouts_idle() ? 1u << 10 : 0) | (keys << 11);
+      | (video_driver_screen_layouts_idle() ? 1u << 10 : 0)
+      | (video_driver_layout_window_roots(video_st, 0) ? 1u << 11 : 0)
+      | (placed_one << 12) | (keys << 16);
 }
 
 unsigned video_driver_screen_layout_unseen(const char *display)
@@ -7692,6 +7754,31 @@ unsigned video_driver_screen_layout_unseen(const char *display)
 }
 #endif
 
+unsigned video_driver_screen_rotation_unseen(const char *display)
+{
+   const video_driver_state_t *video_st = &video_driver_st;
+   if (video_driver_layout_default_only_now(video_st))
+      return VIDEO_ROTATION_UNSEEN_IGNORED;
+#ifdef HAVE_VIDEO_WINDOWS
+   if (     !string_is_empty(display)
+         && string_is_equal(display, video_st->layout_main.key)
+         && video_driver_layout_window_roots(video_st, 0) != 0)
+      return VIDEO_ROTATION_UNSEEN_NONE;
+   if (     video_st->windows.display
+         && !string_is_empty(display)
+         && string_is_equal(display, video_st->layout_placed.key)
+         && video_driver_layout_window_roots(video_st,
+            VIDEO_WINDOWS_PRESENTATION) != 0)
+      return VIDEO_ROTATION_UNSEEN_NONE;
+   return VIDEO_ROTATION_UNSEEN_IDLE;
+#else
+   (void)display;
+   return (video_st->views_presented && !video_st->views_fallback
+         && video_views_roots(&video_st->views_core) != 0)
+      ? VIDEO_ROTATION_UNSEEN_NONE : VIDEO_ROTATION_UNSEEN_IDLE;
+#endif
+}
+
 /* The key of the display Next Screen Layout is for: the one with the most
  * screens in the last frame, "" where that has the default */
 static const char *video_driver_layout_next_display(
@@ -7708,9 +7795,10 @@ static const char *video_driver_layout_next_display(
 }
 
 #ifdef HAVE_VIDEO_WINDOWS
-const char *video_driver_screen_layout_instead(void)
+static const char *video_driver_screen_pref_instead(unsigned pref,
+      bool single_ok)
 {
-   const unsigned layout          = VIDEO_LAYOUT_PREF_BIT(VIDEO_LAYOUT_PREF_LAYOUT);
+   const unsigned bit             = VIDEO_LAYOUT_PREF_BIT(pref);
    video_driver_state_t *video_st = &video_driver_st;
    const video_layout_set_t *set  = video_driver_layouts_stored(video_st);
    const char *main_display       = video_st->layout_main.key;
@@ -7719,19 +7807,31 @@ const char *video_driver_screen_layout_instead(void)
    if (!set || video_st->layout_default_only)
       return "";
    slot = video_driver_layout_slot(set, main_display);
-   if (slot >= 0 && (set->display[slot].set & layout))
+   if (slot >= 0 && (set->display[slot].set & bit))
       return main_display;
-   if (video_driver_layout_window_shows(video_st, 0))
+   if (single_ok
+         ? video_driver_layout_window_roots(video_st, 0) != 0
+         : video_driver_layout_window_shows(video_st, 0))
       return "";
    /* One written since shows with the next frame */
    w = video_driver_layout_window_last(video_st);
    if (w && w->slot >= 0)
    {
       slot = video_driver_layout_slot_now(video_st, w);
-      if (slot >= 0 && (set->display[slot].set & layout))
+      if (slot >= 0 && (set->display[slot].set & bit))
          return w->key;
    }
    return "";
+}
+
+const char *video_driver_screen_layout_instead(void)
+{
+   return video_driver_screen_pref_instead(VIDEO_LAYOUT_PREF_LAYOUT, false);
+}
+
+const char *video_driver_screen_rotation_instead(void)
+{
+   return video_driver_screen_pref_instead(VIDEO_LAYOUT_PREF_ROTATION, true);
 }
 
 bool video_driver_screen_layouts_idle(void)
@@ -7851,7 +7951,20 @@ int video_driver_screen_shown_stamp(unsigned screen)
 void video_driver_views_publish_caps(unsigned caps)
 {
    retro_atomic_store_release_int(&video_driver_st.views_caps,
-         (int)(caps & (VIDEO_VIEWS_CAP_BLENDS | VIDEO_VIEWS_CAP_UPRIGHT)));
+         (int)(caps & (VIDEO_VIEWS_CAP_BLENDS | VIDEO_VIEWS_CAP_UPRIGHT
+               | VIDEO_VIEWS_CAP_ROTATION)));
+}
+
+bool video_driver_views_has_rotation(void)
+{
+   gfx_ctx_flags_t flags;
+   flags.flags = 0;
+   video_context_driver_get_flags(&flags);
+   if (     !BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS)
+         || BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK))
+      return false;
+   return ((unsigned)retro_atomic_load_acquire_int(&video_driver_st.views_caps)
+         & VIDEO_VIEWS_CAP_ROTATION) != 0;
 }
 
 /* Screen support, including the arranger's internal turn capability. */
@@ -7899,7 +8012,7 @@ unsigned video_driver_views_status(void)
    {
       status |= RETRO_VIDEO_VIEWS_STATUS_PRESENTS
          | (video_driver_views_screens_status(&video_driver_st, flags.flags)
-               & ~VIDEO_VIEWS_CAP_UPRIGHT);
+               & ~(VIDEO_VIEWS_CAP_UPRIGHT | VIDEO_VIEWS_CAP_ROTATION));
       /* A display of the driver's own per eye shows both while the
        * driver says so (the 3DS's 3D slider); a headset whatever the
        * window's mode. */
@@ -8161,6 +8274,11 @@ static void video_driver_views_params(const settings_t *settings,
    /* The redraw compares and publishes the whole value. */
    memset(out, 0, sizeof(*out));
    video_driver_layout_params(&layout, out);
+   /* The driver's flags are asked for only with a turn to check */
+   if (     out->layout_rotation
+         && (   video_driver_layout_default_only_now(&video_driver_st)
+             || !video_driver_views_has_rotation()))
+      out->layout_rotation = 0;
    out->stereo_mode    = settings->uints.video_stereo_mode;
    out->rotation       = retroarch_get_rotation() % 4;
    out->core_rotation  = (out->rotation - settings->uints.video_rotation) & 3u;
@@ -8171,11 +8289,12 @@ static void video_driver_views_params(const settings_t *settings,
 
    if (aspect_idx == ASPECT_RATIO_CUSTOM)
    {
-      if (     VIDEO_SCALE_W(settings->video_vp_custom.dims)
-            && VIDEO_SCALE_H(settings->video_vp_custom.dims))
+      const video_viewport_settings_t *custom = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
+      if (     VIDEO_SCALE_W(custom->dims)
+            && VIDEO_SCALE_H(custom->dims))
       {
-         out->custom_vp.pos  = settings->video_vp_custom.pos;
-         out->custom_vp.dims = settings->video_vp_custom.dims;
+         out->custom_vp.pos  = custom->pos;
+         out->custom_vp.dims = custom->dims;
       }
    }
    /* The core's geometry covers the whole packed frame, so "core
@@ -8207,6 +8326,7 @@ static void video_driver_views_layout_params(
    params->exclude_screens = exclude;
    params->rotation        = settings->rotation;
    params->core_rotation   = settings->core_rotation;
+   params->layout_rotation = settings->layout_rotation;
    params->swap_eyes       = settings->swap_eyes;
    params->scale_integer   = settings->scale_integer;
 }
@@ -8256,6 +8376,7 @@ static bool video_driver_views_params_same(
          || a->exclude_screens != b->exclude_screens
          || a->rotation        != b->rotation
          || a->core_rotation   != b->core_rotation
+         || a->layout_rotation != b->layout_rotation
          || a->swap_eyes       != b->swap_eyes
          || a->scale_integer   != b->scale_integer)
       return false;
@@ -8844,6 +8965,10 @@ static bool video_driver_windows_layout(video_driver_state_t *video_st,
          video_layout_set_own(video_driver_layouts_stored(video_st),
                video_driver_layout_slot_placed(video_st, list, count,
                   route->display), &layout);
+      if (     layout.rotation
+            && (   video_st->layout_default_only
+                || !video_driver_views_has_rotation()))
+         layout.rotation = 0;
    }
    if (!memcmp(&layout, &route->layout, sizeof(layout)))
       return false;
@@ -10278,6 +10403,10 @@ void video_driver_set_aspect_ratio(void)
          video_driver_set_viewport_core();
          break;
 
+      case ASPECT_RATIO_CUSTOM:
+         aspectratio_lut[ASPECT_RATIO_CUSTOM].value = video_custom_aspect(settings);
+         break;
+
       case ASPECT_RATIO_CONFIG:
          video_driver_set_viewport_config(
                &video_st->av_info.geometry,
@@ -10796,6 +10925,7 @@ void video_driver_publish_vp_params(void)
    video_driver_state_t *video_st = &video_driver_st;
    settings_t *settings           = config_get_ptr();
    retro_atomic_int_t *b          = video_st->vp_params_bits;
+   const video_viewport_settings_t *custom;
    int v[VIDEO_VP_PARAM_SLOTS];
    int i;
    int seq;
@@ -10816,8 +10946,9 @@ void video_driver_publish_vp_params(void)
    /* The custom viewport's own setting rows bound it to -9999..9999
     * on each axis of the origin and 1..9999 on each of the size, so
     * neither pack can reach its clamp. */
-   v[6]  = (int)settings->video_vp_custom.pos;
-   v[7]  = (int)settings->video_vp_custom.dims;
+   custom = VIDEO_CUSTOM_VIEWPORT(settings, v[2]);
+   v[6]  = (int)custom->pos;
+   v[7]  = (int)custom->dims;
 #if defined(RARCH_MOBILE)
    v[VIDEO_VP_SLOT_BIAS_PORTRAIT_X] =
          video_float_bits(settings->floats.video_vp_bias_portrait_x);
@@ -10952,6 +11083,9 @@ void video_driver_update_viewport(
    const gfx_ctx_driver_t *ctx     = &video_st->current_video_context;
    void *ctx_data                  = (void*)video_st->context_data;
    unsigned dims                   = vp->full_dims;
+#if defined(HAVE_MENU) && defined(HAVE_OZONE) && defined(HAVE_GFX_WIDGETS)
+   bool media_first;
+#endif
 
    vp->pos  = VIDEO_POS_PACK(0, 0);
    vp->dims = vp->full_dims;
@@ -10962,6 +11096,30 @@ void video_driver_update_viewport(
    video_scale_integer             = ps.scale_integer;
    rotation                        = ps.rotation;
    video_driver_aspect_ratio       = ps.aspect;
+
+#if defined(HAVE_MENU) && defined(HAVE_OZONE) && defined(HAVE_GFX_WIDGETS)
+   /* Fit inside the game pane even with integer scaling, a custom
+    * viewport or a bezel that would otherwise overlap the player.
+    * Full-window UI passes already returned above. */
+   dims = ozone_game_media_area(vp->full_dims, &media_first);
+   if (dims != vp->full_dims)
+   {
+      unsigned w = VIDEO_SCALE_W(dims), h = VIDEO_SCALE_H(dims);
+      unsigned sw = w, sh = h;
+      unsigned left = media_first ? VIDEO_SCALE_W(vp->full_dims) - w : 0;
+      unsigned top = y_down == media_first ? VIDEO_SCALE_H(vp->full_dims) - h : 0;
+      if (video_driver_aspect_ratio > 0.0f)
+      {
+         if (video_driver_aspect_ratio > (float)w / h)
+            sh = (unsigned)(w / video_driver_aspect_ratio);
+         else
+            sw = (unsigned)(h * video_driver_aspect_ratio);
+      }
+      vp->dims = VIDEO_SCALE_PACK(MAX(1, sw), MAX(1, sh));
+      vp->pos  = VIDEO_POS_PACK(left + (w - sw) / 2, top + (h - sh) / 2);
+      return;
+   }
+#endif
 
 #ifdef HAVE_OVERLAY
    /* The active overlay's viewport override, if it has one: from the
@@ -12768,12 +12926,16 @@ static void video_driver_build_info_base(video_frame_info_t *video_info)
    disp_flags                              =
          (uint32_t)retro_atomic_load_acquire_int(&video_st->flags);
 
-   custom_vp                               = &settings->video_vp_custom;
+   custom_vp                               = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
 #ifdef HAVE_GFX_WIDGETS
    video_info->widgets_active              = p_dispwidget->active;
    /* With the widgets off, their pass still draws the camera's picture */
    video_info->camera_pip_only             = !video_info->widgets_active
-      && gfx_widget_camera_pip_showing();
+      && (gfx_widget_camera_pip_showing()
+#if defined(HAVE_MENU) && defined(HAVE_OZONE)
+            || ozone_game_media_showing()
+#endif
+         );
    if (video_info->camera_pip_only)
       video_info->widgets_active           = true;
 #else
@@ -13961,7 +14123,7 @@ static void video_driver_window_fit_size(settings_t *settings,
          break;
       case ASPECT_RATIO_CUSTOM:
          {
-            unsigned vp = settings->video_vp_custom.dims;
+            unsigned vp = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings)->dims;
             aspect      = (VIDEO_SCALE_W(vp) && VIDEO_SCALE_H(vp))
                ? (float)VIDEO_SCALE_W(vp) / VIDEO_SCALE_H(vp)
                : aspectratio_lut[ASPECT_RATIO_CORE].value;
@@ -14322,18 +14484,10 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
          settings->bools.video_aspect_ratio_auto);
 
    /* Update CUSTOM viewport. */
-   custom_vp = &settings->video_vp_custom;
+   custom_vp = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
 
    if (settings->uints.video_aspect_ratio_idx == ASPECT_RATIO_CUSTOM)
-   {
-      float default_aspect = aspectratio_lut[ASPECT_RATIO_CORE].value;
-      aspectratio_lut[ASPECT_RATIO_CUSTOM].value =
-         (custom_vp->dims
-          && VIDEO_SCALE_W(custom_vp->dims)
-          && VIDEO_SCALE_H(custom_vp->dims))
-         ? (float)VIDEO_SCALE_W(custom_vp->dims)
-               / VIDEO_SCALE_H(custom_vp->dims) : default_aspect;
-   }
+      aspectratio_lut[ASPECT_RATIO_CUSTOM].value = video_custom_aspect(settings);
 
    {
       /* Guard against aspect ratio index possibly being out of bounds */
@@ -14727,6 +14881,12 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
       custom_vp->pos    = vp.pos;
       custom_vp->dims   = vp.dims;
    }
+
+   /* Starting with vertical content can leave the regular viewport
+    * empty. Keep switching the option off usable in the same session. */
+   if (custom_vp == &settings->video_vp_custom_vertical
+         && !settings->video_vp_custom.dims)
+      settings->video_vp_custom.dims = custom_vp->dims;
 
    video_driver_set_rotation(rotation % 4);
 

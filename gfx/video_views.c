@@ -13,6 +13,15 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define VIDEO_VIEWS_SSE2
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(MSB_FIRST) \
+   && !defined(__ARM_BIG_ENDIAN)
+#include <arm_neon.h>
+#define VIDEO_VIEWS_NEON
+#endif
+
 #include <string.h>
 #include <limits.h>
 #include <float.h>
@@ -43,6 +52,7 @@ typedef struct video_views_stack_eye
    double sx, sy;
    int x, y;
    unsigned area, eye;
+   unsigned cdims, fit_dims, turn;
    uint8_t drawn[RETRO_VIDEO_VIEWS_MAX]; /* placement index plus one */
 } video_views_stack_eye_t;
 
@@ -742,6 +752,62 @@ static void video_views_turn_rect(video_views_frect_t *r, unsigned turn)
          r->y = x;
          r->w = r->h;
          r->h = w;
+         break;
+   }
+}
+
+/* Counter-clockwise into a destination canvas of @dst_dims. */
+static void video_views_turn_frect_in(video_views_frect_t *r,
+      unsigned dst_dims, unsigned turn)
+{
+   double cw = VIDEO_SCALE_W(dst_dims);
+   double ch = VIDEO_SCALE_H(dst_dims);
+   double x  = r->x;
+   double y  = r->y;
+   double w  = r->w;
+   double h  = r->h;
+   switch (turn & 3u)
+   {
+      case 1:
+         r->x = y;
+         r->y = ch - x - w;
+         r->w = h;
+         r->h = w;
+         break;
+      case 2:
+         r->x = cw - x - w;
+         r->y = ch - y - h;
+         break;
+      case 3:
+         r->x = cw - y - h;
+         r->y = x;
+         r->w = h;
+         r->h = w;
+         break;
+   }
+}
+
+static void video_views_turn_rect_in(video_views_rect_t *r,
+      unsigned dst_dims, unsigned turn)
+{
+   int cw = (int)VIDEO_SCALE_W(dst_dims);
+   int ch = (int)VIDEO_SCALE_H(dst_dims);
+   int x  = VIDEO_POS_X(r->pos);
+   int y  = VIDEO_POS_Y(r->pos);
+   int w  = (int)VIDEO_SCALE_W(r->dims);
+   int h  = (int)VIDEO_SCALE_H(r->dims);
+   switch (turn & 3u)
+   {
+      case 1:
+         r->pos  = VIDEO_POS_PACK(y, ch - x - w);
+         r->dims = VIDEO_SCALE_PACK(h, w);
+         break;
+      case 2:
+         r->pos  = VIDEO_POS_PACK(cw - x - w, ch - y - h);
+         break;
+      case 3:
+         r->pos  = VIDEO_POS_PACK(cw - y - h, x);
+         r->dims = VIDEO_SCALE_PACK(h, w);
          break;
    }
 }
@@ -1736,36 +1802,63 @@ static enum video_screen_layout video_views_fit(
    return VIDEO_SCREEN_LAYOUT_LAST;
 }
 
-/* Inset @s's rectangle over its base's, @br, in the same units. */
-static void video_views_fit_inset(const video_views_layout_params_t *p,
-      unsigned s, const video_views_rect_t *br, video_views_rect_t *out)
+static bool video_views_uses_custom_vp(const video_views_layout_params_t *p,
+      unsigned cdims, const unsigned *slots, unsigned count,
+      const video_views_stack_fit_t *stacks)
 {
-   int x0, y0, x1, y1;
-   video_views_frect_t b, r;
+   unsigned first = slots[0];
+   bool single    = count == 1 && (!(p->map->image & (1u << first))
+         || (stacks && stacks[first].w > 0.0));
+   if (!single || !p->custom_vp)
+      return false;
+   if (p->stretch && !(p->map->integer & (1u << first)))
+      return false;
+   return cdims == p->dims
+      || (stacks && p->stereo_mode != VIDEO_STEREO_MODE_SBS_FULL);
+}
+
+/* Inset @s's floating rectangle over its base's, @b, in the same units. */
+static void video_views_fit_inset_frect(const video_views_layout_params_t *p,
+      unsigned s, const video_views_frect_t *b, video_views_frect_t *r)
+{
    double w = 1.0, h = 1.0;
    const video_views_map_t *map = p->map;
-   b.x = VIDEO_POS_X(br->pos);
-   b.y = VIDEO_POS_Y(br->pos);
-   b.w = VIDEO_SCALE_W(br->dims);
-   b.h = VIDEO_SCALE_H(br->dims);
    video_views_extent(map, s, p->rotation, &w, &h);
-   video_views_inset(&b, VIDEO_VIEWS_NIBBLE(map->anchor, s), map->size[s],
-         w / h, &r);
+   video_views_inset(b, VIDEO_VIEWS_NIBBLE(map->anchor, s), map->size[s],
+         w / h, r);
    /* Its Integer Scale: a whole multiple of its height; the anchor's
     * point does not move with the size */
-   if ((map->integer & (1u << s)) && r.h >= h)
-      video_views_inset(&b, VIDEO_VIEWS_NIBBLE(map->anchor, s),
-            floor(r.h / h) * h / b.h, w / h, &r);
-   x0 = video_views_round(r.x);
-   y0 = video_views_round(r.y);
-   x1 = video_views_round(r.x + r.w);
-   y1 = video_views_round(r.y + r.h);
+   if ((map->integer & (1u << s)) && r->h >= h)
+      video_views_inset(b, VIDEO_VIEWS_NIBBLE(map->anchor, s),
+            floor(r->h / h) * h / b->h, w / h, r);
+}
+
+static void video_views_round_inset(const video_views_frect_t *r,
+      video_views_rect_t *out)
+{
+   int x0 = video_views_round(r->x);
+   int y0 = video_views_round(r->y);
+   int x1 = video_views_round(r->x + r->w);
+   int y1 = video_views_round(r->y + r->h);
    if (x1 <= x0)
       x1 = x0 + 1;
    if (y1 <= y0)
       y1 = y0 + 1;
    out->pos  = VIDEO_POS_PACK(x0, y0);
    out->dims = VIDEO_SCALE_PACK(x1 - x0, y1 - y0);
+}
+
+/* Inset @s's rectangle over its base's, @br, in the same units. */
+static void video_views_fit_inset(const video_views_layout_params_t *p,
+      unsigned s, const video_views_rect_t *br, video_views_rect_t *out)
+{
+   video_views_frect_t b, r;
+   b.x = VIDEO_POS_X(br->pos);
+   b.y = VIDEO_POS_Y(br->pos);
+   b.w = VIDEO_SCALE_W(br->dims);
+   b.h = VIDEO_SCALE_H(br->dims);
+   video_views_fit_inset_frect(p, s, &b, &r);
+   video_views_round_inset(&r, out);
 }
 
 /* Map r from an area of size cdims into area, scaling as needed. */
@@ -2058,6 +2151,7 @@ static bool video_views_emit_member(const video_views_map_t *map,
       video_views_stack_eye_t *eye, video_views_layout_t *out)
 {
    video_views_placement_t *pl;
+   video_views_frect_t tr = *r;
    unsigned bit   = 1u << s;
    int view;
    if (out->num_placements >= VIDEO_VIEWS_MAX_PLACEMENTS)
@@ -2082,9 +2176,11 @@ static bool video_views_emit_member(const video_views_map_t *map,
          | VIDEO_VIEWS_PLACEMENT_ALPHA_BITS(map->opacity[s]);
    if (map->blank & bit)
       flags |= VIDEO_VIEWS_PLACEMENT_BLANK;
+   if (eye->turn)
+      video_views_turn_frect_in(&tr, eye->cdims, eye->turn);
    pl = &out->placements[out->num_placements];
    pl->flags = flags;
-   if (video_views_place_member(r, eye, pl))
+   if (video_views_place_member(&tr, eye, pl))
    {
       pl->view = (unsigned)view;
       pl->area = eye->area;
@@ -2105,10 +2201,13 @@ static void video_views_emit_stack(const video_views_layout_params_t *p,
    unsigned user_turn = (p->rotation - p->core_rotation) & 3u;
    if (!(stack->w > 0.0))
    {
-      video_views_emit_member(map, root,
-            (map->image & (1u << root)) ? 0
-               : VIDEO_VIEWS_PLACEMENT_TURN_BITS(p->rotation),
-            fit, eye, out);
+      unsigned flags = 0;
+      /* Non-stacked insets keep TURN == 0 and take layout->turn in draw/touch. */
+      if (!(map->over & (1u << root)))
+         flags = (map->image & (1u << root))
+            ? VIDEO_VIEWS_PLACEMENT_TURN_BITS(eye->turn)
+            : VIDEO_VIEWS_PLACEMENT_TURN_BITS(p->rotation + eye->turn);
+      video_views_emit_member(map, root, flags, fit, eye, out);
       return;
    }
    base.w = fit->w / stack->bounds.w;
@@ -2116,7 +2215,8 @@ static void video_views_emit_stack(const video_views_layout_params_t *p,
    base.x = fit->x - stack->bounds.x * base.w;
    base.y = fit->y - stack->bounds.y * base.h;
    if (!video_views_emit_member(map, root, VIDEO_VIEWS_PLACEMENT_STACK_ROOT
-            | VIDEO_VIEWS_PLACEMENT_TURN_BITS(stack->core_turn + user_turn),
+            | VIDEO_VIEWS_PLACEMENT_TURN_BITS(
+                  stack->core_turn + user_turn + eye->turn),
             &base, eye, out))
       return;
    for (i = 0; i < map->stack.count; i++)
@@ -2133,7 +2233,8 @@ static void video_views_emit_stack(const video_views_layout_params_t *p,
       r.y = base.y + r.y * base.h;
       r.w *= base.w;
       r.h *= base.h;
-      turn = user_turn + ((map->upright & bit) ? 0 : stack->core_turn);
+      turn = user_turn + ((map->upright & bit) ? 0 : stack->core_turn)
+         + eye->turn;
       video_views_emit_member(map, s, VIDEO_VIEWS_PLACEMENT_TURN_BITS(turn),
             &r, eye, out);
    }
@@ -2155,6 +2256,8 @@ static void video_views_fit_stack_inset(const video_views_layout_params_t *p,
    base.y = (VIDEO_POS_Y(drawn->pos) - eye->y) / eye->sy;
    base.w = VIDEO_SCALE_W(drawn->dims) / eye->sx;
    base.h = VIDEO_SCALE_H(drawn->dims) / eye->sy;
+   if (eye->turn)
+      video_views_turn_frect_in(&base, eye->fit_dims, (4u - eye->turn) & 3u);
    if (stack->w > 0.0)
    {
       w     = stack->w;
@@ -2178,8 +2281,8 @@ static void video_views_fit_stack_inset(const video_views_layout_params_t *p,
 }
 
 static void video_views_layout_stacks(const video_views_layout_params_t *p,
-      unsigned cdims, unsigned roots, const unsigned *slots, unsigned count,
-      video_views_layout_t *out)
+      unsigned cdims, unsigned fit_dims, unsigned roots,
+      const unsigned *slots, unsigned count, video_views_layout_t *out)
 {
    unsigned a, n, s;
    video_views_stack_fit_t stacks[RETRO_VIDEO_VIEWS_MAX] = {0};
@@ -2189,6 +2292,8 @@ static void video_views_layout_stacks(const video_views_layout_params_t *p,
    unsigned drawn = video_views_with_insets(map, roots);
    double cw = VIDEO_SCALE_W(cdims);
    double ch = VIDEO_SCALE_H(cdims);
+   unsigned turn = out->turn;
+   bool raw_vp;
    enum video_screen_layout crop_layout;
 
    if (!(cw > 0.0 && ch > 0.0))
@@ -2197,7 +2302,9 @@ static void video_views_layout_stacks(const video_views_layout_params_t *p,
       if (drawn & (1u << s))
          video_views_measure_stack(p, s, count == 1 && s == slots[0],
                &stacks[s]);
-   crop_layout = video_views_fit(p, cdims, slots, count, stacks, fit, cells);
+   raw_vp = video_views_uses_custom_vp(p, cdims, slots, count, stacks);
+   crop_layout = video_views_fit(p, raw_vp ? cdims : fit_dims, slots, count,
+         stacks, fit, cells);
 
    for (a = 0; a < out->num_areas; a++)
    {
@@ -2207,35 +2314,45 @@ static void video_views_layout_stacks(const video_views_layout_params_t *p,
       unsigned ah = VIDEO_SCALE_H(area->dims);
       unsigned remaining = count;
       bool column = crop_layout == VIDEO_SCREEN_LAYOUT_VERTICAL;
-      unsigned span = column ? ah
-         : (crop_layout == VIDEO_SCREEN_LAYOUT_HORIZONTAL ? aw : 0);
+      double fit_sx, fit_sy;
+      unsigned fit_aw, fit_ah, span;
       double next = 0.0;
       if (!aw || !ah)
          continue;
-      eye.x    = VIDEO_POS_X(area->pos);
-      eye.y    = VIDEO_POS_Y(area->pos);
-      eye.sx   = aw / cw;
-      eye.sy   = ah / ch;
-      eye.area = a;
-      eye.eye  = (out->num_areas == 2 && ((a == 1) != p->swap_eyes))
+      eye.x        = VIDEO_POS_X(area->pos);
+      eye.y        = VIDEO_POS_Y(area->pos);
+      eye.sx       = aw / cw;
+      eye.sy       = ah / ch;
+      eye.area     = a;
+      eye.cdims    = cdims;
+      eye.fit_dims = fit_dims;
+      eye.turn     = turn;
+      eye.eye      = (out->num_areas == 2 && ((a == 1) != p->swap_eyes))
          ? RETRO_VIDEO_VIEW_EYE_RIGHT : RETRO_VIDEO_VIEW_EYE_LEFT;
-      eye.clip.x = eye.x;
-      eye.clip.y = eye.y;
-      eye.clip.w = aw;
-      eye.clip.h = ah;
+      eye.clip.x   = eye.x;
+      eye.clip.y   = eye.y;
+      eye.clip.w   = aw;
+      eye.clip.h   = ah;
+      fit_sx = (turn & 1u) ? eye.sy : eye.sx;
+      fit_sy = (turn & 1u) ? eye.sx : eye.sy;
+      fit_aw = (turn & 1u) ? ah : aw;
+      fit_ah = (turn & 1u) ? aw : ah;
+      span   = column ? fit_ah
+         : (crop_layout == VIDEO_SCREEN_LAYOUT_HORIZONTAL ? fit_aw : 0);
       for (n = 0; n < count; n++)
       {
          unsigned prev, pending;
-         video_views_frect_t adjusted;
+         video_views_frect_t adjusted, root_r;
          const video_views_frect_t *root_fit = &fit[n];
          s = slots[n];
          if (crop_layout != VIDEO_SCREEN_LAYOUT_LAST)
          {
             const video_views_crop_cell_t *cell = &cells[n];
-            double x = floor(cell->left * eye.sx + 0.5);
-            double y = floor(cell->top  * eye.sy + 0.5);
-            double right  = floor(cell->right  * eye.sx + 0.5);
-            double bottom = floor(cell->bottom * eye.sy + 0.5);
+            video_views_frect_t fcell;
+            double x = floor(cell->left * fit_sx + 0.5);
+            double y = floor(cell->top  * fit_sy + 0.5);
+            double right  = floor(cell->right  * fit_sx + 0.5);
+            double bottom = floor(cell->bottom * fit_sy + 0.5);
             if (span >= count)
             {
                const video_views_stack_fit_t *stack = &stacks[s];
@@ -2243,7 +2360,7 @@ static void video_views_layout_stacks(const video_views_layout_params_t *p,
                double *hi = column ? &bottom : &right;
                double end = *hi;
                double last = span - (remaining - 1);
-               double scale  = column ? eye.sy : eye.sx;
+               double scale  = column ? fit_sy : fit_sx;
                double length = column ? root_fit->h : root_fit->w;
                double origin = column ? root_fit->y : root_fit->x;
                double offset = 0.0;
@@ -2277,10 +2394,23 @@ static void video_views_layout_stacks(const video_views_layout_params_t *p,
                next = end;
                remaining--;
             }
-            eye.clip.x = eye.x + x;
-            eye.clip.y = eye.y + y;
-            eye.clip.w = right - x;
-            eye.clip.h = bottom - y;
+            fcell.x = x;
+            fcell.y = y;
+            fcell.w = right - x;
+            fcell.h = bottom - y;
+            if (turn)
+               video_views_turn_frect_in(&fcell,
+                     VIDEO_SCALE_PACK(aw, ah), turn);
+            eye.clip.x = eye.x + fcell.x;
+            eye.clip.y = eye.y + fcell.y;
+            eye.clip.w = fcell.w;
+            eye.clip.h = fcell.h;
+         }
+         else if (raw_vp && turn)
+         {
+            root_r = *root_fit;
+            video_views_turn_frect_in(&root_r, fit_dims, (4u - turn) & 3u);
+            root_fit = &root_r;
          }
          memset(eye.drawn, 0, sizeof(eye.drawn));
          video_views_emit_stack(p, s, &stacks[s], root_fit, &eye, out);
@@ -2396,12 +2526,14 @@ void video_views_layout(const video_views_layout_params_t *p,
       video_views_layout_t *out)
 {
    unsigned a, i, s, count;
-   unsigned w, h, cdims, roots, insets;
+   unsigned w, h, cdims, fit_dims, roots, insets;
+   unsigned turn = p->layout_rotation & 3u;
    unsigned slots[VIDEO_VIEWS_MAX_SLOTS];
    video_views_rect_t fit[VIDEO_VIEWS_MAX_SLOTS];
    video_views_frect_t wide[VIDEO_VIEWS_MAX_SLOTS];
    const video_views_map_t *map = p->map;
    bool stacks = false;
+   bool raw_vp = false;
 
    memset(out, 0, sizeof(*out));
    w = VIDEO_SCALE_W(p->dims);
@@ -2483,12 +2615,20 @@ void video_views_layout(const video_views_layout_params_t *p,
          break;
    }
 
+   out->turn       = (uint8_t)turn;
+   out->has_stacks = stacks;
+   fit_dims        = (turn & 1u)
+      ? VIDEO_SCALE_PACK(VIDEO_SCALE_H(cdims), VIDEO_SCALE_W(cdims))
+      : cdims;
+
    if (stacks)
    {
-      video_views_layout_stacks(p, cdims, roots, slots, count, out);
+      video_views_layout_stacks(p, cdims, fit_dims, roots, slots, count, out);
       return;
    }
-   video_views_fit(p, cdims, slots, count, NULL, wide, NULL);
+   raw_vp = video_views_uses_custom_vp(p, cdims, slots, count, NULL);
+   video_views_fit(p, raw_vp ? cdims : fit_dims, slots, count, NULL,
+         wide, NULL);
    for (i = 0; i < count; i++)
    {
       int x = video_views_round(wide[i].x);
@@ -2504,14 +2644,32 @@ void video_views_layout(const video_views_layout_params_t *p,
    for (a = 0; a < out->num_areas; a++)
       for (i = 0; i < count; i++)
       {
-         video_views_emit_screen(p, slots[i], 0, &fit[i], cdims, a, out);
+         video_views_rect_t rr = fit[i];
+         if (!raw_vp && turn)
+            video_views_turn_rect_in(&rr, cdims, turn);
+         video_views_emit_screen(p, slots[i], 0, &rr, cdims, a, out);
          for (s = 0; s < map->num_screens; s++)
          {
             video_views_rect_t r;
             if (     !(insets & (1u << s))
                   || VIDEO_VIEWS_NIBBLE(map->base, s) != slots[i])
                continue;
-            video_views_fit_inset(p, s, &fit[i], &r);
+            if (raw_vp && turn)
+            {
+               video_views_frect_t base_fit = wide[i];
+               video_views_frect_t inset_fit;
+               video_views_turn_frect_in(&base_fit, fit_dims,
+                     (4u - turn) & 3u);
+               video_views_fit_inset_frect(p, s, &base_fit, &inset_fit);
+               video_views_turn_frect_in(&inset_fit, cdims, turn);
+               video_views_round_inset(&inset_fit, &r);
+            }
+            else
+            {
+               video_views_fit_inset(p, s, &fit[i], &r);
+               if (turn)
+                  video_views_turn_rect_in(&r, cdims, turn);
+            }
             video_views_emit_screen(p, s, VIDEO_VIEWS_PLACEMENT_INSET
                   | VIDEO_VIEWS_PLACEMENT_ALPHA_BITS(map->opacity[s]),
                   &r, cdims, a, out);
@@ -2537,6 +2695,8 @@ bool video_views_layout_same(const video_views_layout_t *a,
       && a->stereo_mode     == b->stereo_mode
       && a->offscreen       == b->offscreen
       && a->ui_per_eye      == b->ui_per_eye
+      && a->turn            == b->turn
+      && a->has_stacks      == b->has_stacks
       && !memcmp(a->placements, b->placements,
             a->num_placements * sizeof(a->placements[0]))
       && !memcmp(a->areas, b->areas, a->num_areas * sizeof(a->areas[0]));
@@ -2550,6 +2710,7 @@ void video_views_touch_publish(video_views_touch_t *t,
    retro_atomic_fetch_add_seq_cst_int(&t->seq, 1);
    t->count    = 0;
    t->no_input = 0;
+   t->turn     = layout ? (layout->turn & 3u) : 0;
    for (i = 0; layout && i < layout->num_placements
          && t->count < VIDEO_VIEWS_MAX_SHOWN; i++)
    {
@@ -2582,6 +2743,7 @@ bool video_views_touch_point(video_views_touch_t *t, int x, int y,
       unsigned no_input = t->no_input;
       unsigned dims     = t->dims;
       unsigned fdims    = t->frame_dims;
+      unsigned turn     = t->turn & 3u;
       bool valid;
       if (seq & 1)
          continue;
@@ -2595,6 +2757,7 @@ bool video_views_touch_point(video_views_touch_t *t, int x, int y,
       for (i = count; valid && i-- > 0; )
       {
          long fx, fy;
+         unsigned tw, th, tx, ty, sx, sy;
          const struct retro_video_view *src;
          long dx = VIDEO_POS_X(t->dst[i].pos);
          long dy = VIDEO_POS_Y(t->dst[i].pos);
@@ -2606,8 +2769,19 @@ bool video_views_touch_point(video_views_touch_t *t, int x, int y,
             continue;
          /* That point of the view, in the packed frame */
          src = &t->src[i];
-         fx  = (long)src->x + (px - dx) * (long)src->width / dw;
-         fy  = (long)src->y + (py - dy) * (long)src->height / dh;
+         tw  = (turn & 1u) ? src->height : src->width;
+         th  = (turn & 1u) ? src->width  : src->height;
+         tx  = (unsigned)((px - dx) * (long)tw / dw);
+         ty  = (unsigned)((py - dy) * (long)th / dh);
+         switch (turn)
+         {
+            case 1: sx = th - 1 - ty; sy = tx; break;
+            case 2: sx = tw - 1 - tx; sy = th - 1 - ty; break;
+            case 3: sx = ty; sy = tw - 1 - tx; break;
+            default: sx = tx; sy = ty; break;
+         }
+         fx  = (long)src->x + (long)sx;
+         fy  = (long)src->y + (long)sy;
          rx  = (int16_t)(fx * 0xfffe / (long)VIDEO_SCALE_W(fdims) - 0x7fff);
          ry  = (int16_t)(fy * 0xfffe / (long)VIDEO_SCALE_H(fdims) - 0x7fff);
          break;
@@ -2624,11 +2798,159 @@ bool video_views_touch_point(video_views_touch_t *t, int x, int y,
    return false;
 }
 
+/* What each of a pixel's channels takes of the left eye's red, green and
+ * blue and of the right's, in 1/16384ths: the shaders' matrix */
+static const int16_t views_anaglyph[3][6] = {
+   { 7473, 8200, 2890,  -712, -1441,   -25 },
+   { -657, -620, -258,  6201, 12020,  -302 },
+   { -249, -337,  -90, -1182, -1851, 20093 }
+};
+
+/* @w pixels of the left eye at @l and the right at @r, as anaglyph: the
+ * same pixels with and without vectors */
+static void video_views_anaglyph_row(const uint32_t *l, const uint32_t *r,
+      uint32_t *out, unsigned w)
+{
+   unsigned k;
+   unsigned x = 0;
+#if defined(VIDEO_VIEWS_SSE2)
+   __m128i m[3][3];
+   const __m128i rb    = _mm_set1_epi32(0x00ff00ff);
+   const __m128i g     = _mm_set1_epi32(0x0000ff00);
+   const __m128i half  = _mm_set1_epi32(1 << 13);
+   const __m128i full  = _mm_set1_epi32(0xff);
+   const __m128i zero  = _mm_setzero_si128();
+   for (k = 0; k < 3; k++)
+   {
+      const int16_t *c = views_anaglyph[k];
+      m[k][0] = _mm_set_epi16(c[0], c[2], c[0], c[2], c[0], c[2], c[0], c[2]);
+      m[k][1] = _mm_set_epi16(c[3], c[5], c[3], c[5], c[3], c[5], c[3], c[5]);
+      m[k][2] = _mm_set_epi16(c[4], c[1], c[4], c[1], c[4], c[1], c[4], c[1]);
+   }
+   for (; x + 4 <= w; x += 4)
+   {
+      __m128i px  = zero;
+      __m128i vl  = _mm_loadu_si128((const __m128i*)(l + x));
+      __m128i vr  = _mm_loadu_si128((const __m128i*)(r + x));
+      __m128i lrb = _mm_and_si128(vl, rb);
+      __m128i rrb = _mm_and_si128(vr, rb);
+      __m128i gg  = _mm_or_si128(_mm_srli_epi32(_mm_and_si128(vl, g), 8),
+            _mm_slli_epi32(_mm_and_si128(vr, g), 8));
+      for (k = 0; k < 3; k++)
+      {
+         __m128i v = _mm_add_epi32(_mm_add_epi32(
+                  _mm_madd_epi16(lrb, m[k][0]), _mm_madd_epi16(rrb, m[k][1])),
+               _mm_add_epi32(_mm_madd_epi16(gg, m[k][2]), half));
+         /* Within 16 bits, so their minimum and maximum serve */
+         v  = _mm_srai_epi32(v, 14);
+         v  = _mm_min_epi16(_mm_max_epi16(v, zero), full);
+         px = _mm_or_si128(_mm_slli_epi32(px, 8), v);
+      }
+      _mm_storeu_si128((__m128i*)(out + x), px);
+   }
+#elif defined(VIDEO_VIEWS_NEON)
+   for (; x + 8 <= w; x += 8)
+   {
+      uint8x8x4_t px;
+      int16x8_t v[6];
+      uint8x8x4_t vl = vld4_u8((const uint8_t*)(l + x));
+      uint8x8x4_t vr = vld4_u8((const uint8_t*)(r + x));
+      for (k = 0; k < 3; k++)
+      {
+         v[k]     = vreinterpretq_s16_u16(vmovl_u8(vl.val[2 - k]));
+         v[k + 3] = vreinterpretq_s16_u16(vmovl_u8(vr.val[2 - k]));
+      }
+      for (k = 0; k < 3; k++)
+      {
+         unsigned i;
+         const int16_t *c = views_anaglyph[k];
+         int32x4_t lo     = vmull_n_s16(vget_low_s16(v[0]), c[0]);
+         int32x4_t hi     = vmull_n_s16(vget_high_s16(v[0]), c[0]);
+         for (i = 1; i < 6; i++)
+         {
+            lo = vmlal_n_s16(lo, vget_low_s16(v[i]), c[i]);
+            hi = vmlal_n_s16(hi, vget_high_s16(v[i]), c[i]);
+         }
+         px.val[2 - k] = vqmovun_s16(vcombine_s16(vrshrn_n_s32(lo, 14),
+                  vrshrn_n_s32(hi, 14)));
+      }
+      px.val[3] = vdup_n_u8(0);
+      vst4_u8((uint8_t*)(out + x), px);
+   }
+#endif
+   for (; x < w; x++)
+   {
+      uint32_t px = 0;
+      for (k = 0; k < 3; k++)
+      {
+         const int16_t *c = views_anaglyph[k];
+         int v = c[0] * (int)((l[x] >> 16) & 0xff)
+               + c[1] * (int)((l[x] >>  8) & 0xff)
+               + c[2] * (int)( l[x]        & 0xff)
+               + c[3] * (int)((r[x] >> 16) & 0xff)
+               + c[4] * (int)((r[x] >>  8) & 0xff)
+               + c[5] * (int)( r[x]        & 0xff) + (1 << 13);
+         v  = (v < 0) ? 0 : v >> 14;
+         px = (px << 8) | (uint32_t)(v > 255 ? 255 : v);
+      }
+      out[x] = px;
+   }
+}
+
+void video_views_mix_row(uint32_t *out, const uint32_t *in, unsigned w,
+      unsigned alpha)
+{
+   unsigned x = 0;
+#if defined(VIDEO_VIEWS_SSE2)
+   const __m128i zero = _mm_setzero_si128();
+   const __m128i rgb  = _mm_set1_epi32(0x00ffffff);
+   const __m128i over = _mm_set1_epi16((short)alpha);
+   const __m128i kept = _mm_set1_epi16((short)(256 - alpha));
+   for (; x + 4 <= w; x += 4)
+   {
+      __m128i s  = _mm_loadu_si128((const __m128i*)(in + x));
+      __m128i d  = _mm_loadu_si128((const __m128i*)(out + x));
+      __m128i lo = _mm_add_epi16(
+            _mm_mullo_epi16(_mm_unpacklo_epi8(s, zero), over),
+            _mm_mullo_epi16(_mm_unpacklo_epi8(d, zero), kept));
+      __m128i hi = _mm_add_epi16(
+            _mm_mullo_epi16(_mm_unpackhi_epi8(s, zero), over),
+            _mm_mullo_epi16(_mm_unpackhi_epi8(d, zero), kept));
+      _mm_storeu_si128((__m128i*)(out + x), _mm_and_si128(rgb,
+               _mm_packus_epi16(_mm_srli_epi16(lo, 8),
+                  _mm_srli_epi16(hi, 8))));
+   }
+#elif defined(VIDEO_VIEWS_NEON)
+   const uint32x4_t rgb = vdupq_n_u32(0x00ffffff);
+   for (; x + 4 <= w; x += 4)
+   {
+      uint8x16_t s  = vreinterpretq_u8_u32(vld1q_u32(in + x));
+      uint8x16_t d  = vreinterpretq_u8_u32(vld1q_u32(out + x));
+      uint16x8_t lo = vmlaq_n_u16(
+            vmulq_n_u16(vmovl_u8(vget_low_u8(s)), (uint16_t)alpha),
+            vmovl_u8(vget_low_u8(d)), (uint16_t)(256 - alpha));
+      uint16x8_t hi = vmlaq_n_u16(
+            vmulq_n_u16(vmovl_u8(vget_high_u8(s)), (uint16_t)alpha),
+            vmovl_u8(vget_high_u8(d)), (uint16_t)(256 - alpha));
+      vst1q_u32(out + x, vandq_u32(rgb, vreinterpretq_u32_u8(
+                  vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8)))));
+   }
+#endif
+   for (; x < w; x++)
+   {
+      uint32_t rb = (in[x] & 0xff00ff) * alpha
+         + (out[x] & 0xff00ff) * (256 - alpha);
+      uint32_t g  = (in[x] & 0x00ff00) * alpha
+         + (out[x] & 0x00ff00) * (256 - alpha);
+      out[x]      = ((rb >> 8) & 0xff00ff) | ((g >> 8) & 0x00ff00);
+   }
+}
+
 void video_views_blend_xrgb8888(const uint32_t *canvas,
       size_t canvas_stride, uint32_t *out, size_t out_stride,
       unsigned dims, unsigned stereo_mode)
 {
-   unsigned x, y;
+   unsigned y;
    unsigned w = VIDEO_SCALE_W(dims);
    unsigned h = VIDEO_SCALE_H(dims);
    for (y = 0; y < h; y++, canvas += canvas_stride, out += out_stride)
@@ -2640,31 +2962,7 @@ void video_views_blend_xrgb8888(const uint32_t *canvas,
          memcpy(out, (y & 1) ? r : l, (size_t)w * sizeof(uint32_t));
          continue;
       }
-      for (x = 0; x < w; x++)
-      {
-         unsigned k;
-         float c[3];
-         uint32_t px = 0;
-         float lr    = (float)((l[x] >> 16) & 0xff);
-         float lg    = (float)((l[x] >>  8) & 0xff);
-         float lb    = (float)( l[x]        & 0xff);
-         float rr    = (float)((r[x] >> 16) & 0xff);
-         float rg    = (float)((r[x] >>  8) & 0xff);
-         float rb    = (float)( r[x]        & 0xff);
-         c[0] =  0.456100f * lr + 0.500484f * lg + 0.176381f * lb
-               - 0.0434706f * rr - 0.0879388f * rg - 0.00155529f * rb;
-         c[1] = -0.0400822f * lr - 0.0378246f * lg - 0.0157589f * lb
-               + 0.378476f * rr + 0.73364f * rg - 0.0184503f * rb;
-         c[2] = -0.0152161f * lr - 0.0205971f * lg - 0.00546856f * lb
-               - 0.0721527f * rr - 0.112961f * rg + 1.2264f * rb;
-         for (k = 0; k < 3; k++)
-         {
-            int v = (int)(c[k] + 0.5f);
-            v     = (v < 0) ? 0 : (v > 255) ? 255 : v;
-            px    = (px << 8) | (uint32_t)v;
-         }
-         out[x] = px;
-      }
+      video_views_anaglyph_row(l, r, out, w);
    }
 }
 
@@ -2879,7 +3177,12 @@ bool video_views_map_point(const video_views_layout_t *layout,
    if (cy >= dst_h)
       cy = dst_h - 1;
 
-   turn = VIDEO_VIEWS_PLACEMENT_TURN(pl->flags);
+   turn = (layout->has_stacks
+            && (!(pl->flags & VIDEO_VIEWS_PLACEMENT_INSET)
+               || (pl->flags & (VIDEO_VIEWS_PLACEMENT_STACK_ROOT
+                     | VIDEO_VIEWS_PLACEMENT_LAYER))))
+      ? VIDEO_VIEWS_PLACEMENT_TURN(pl->flags)
+      : (layout->turn & 3u);
    tw   = (turn & 1u) ? ref->height : ref->width;
    th   = (turn & 1u) ? ref->width : ref->height;
    if (pl->flags & VIDEO_VIEWS_PLACEMENT_CUT)

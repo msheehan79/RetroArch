@@ -513,6 +513,7 @@ const struct input_bind_map input_config_bind_map[RARCH_BIND_LIST_END_NULL] = {
    DECLARE_META_BIND(2, overlay_next,          RARCH_OVERLAY_NEXT,           MENU_ENUM_LABEL_VALUE_INPUT_META_OVERLAY_NEXT),
 
    DECLARE_META_BIND(2, osk_toggle,            RARCH_OSK,                    MENU_ENUM_LABEL_VALUE_INPUT_META_OSK),
+   DECLARE_META_BIND(2, side_player_focus,     RARCH_SIDE_PLAYER_FOCUS,      MENU_ENUM_LABEL_VALUE_INPUT_META_SIDE_PLAYER_FOCUS),
 };
 
 #if defined(HAVE_METAL)
@@ -3486,6 +3487,8 @@ static const struct config_bool_row config_bool_rows[] = {
 #endif
 #ifdef HAVE_OVERLAY
    CFG_ROW(bools.input_osk_overlay_auto_scale, INPUT_OSK_OVERLAY_AUTO_SCALE, DEFAULT_INPUT_OVERLAY_AUTO_SCALE),
+   CFG_ROW(bools.input_overlay_use_editor_button_style, INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE, false),
+   CFG_ROW(bools.input_overlay_editor_labels, INPUT_OVERLAY_EDITOR_LABELS, true),
    CFG_ROW(bools.input_overlay_auto_rotate, INPUT_OVERLAY_AUTO_ROTATE, DEFAULT_OVERLAY_AUTO_ROTATE),
    CFG_ROW(bools.input_overlay_touch_screen, INPUT_OVERLAY_TOUCH_SCREEN, DEFAULT_OVERLAY_TOUCH_SCREEN),
 #endif
@@ -3544,6 +3547,9 @@ static struct config_bool_setting *populate_settings_bool_into(
    SETTING_BOOL("reboot_force_self_on_update",   &settings->bools.reboot_force_self_on_update, true, DEFAULT_REBOOT_FORCE_SELF_ON_UPDATE, false);
 #endif
    SETTING_BOOL("audio_rate_control",            &settings->bools.audio_rate_control, true, DEFAULT_RATE_CONTROL, false);
+#ifdef HAVE_OZONE
+   SETTING_BOOL("ozone_home_detailed_landscapes", &settings->bools.ozone_home_detailed_landscapes, true, false, false);
+#endif
    SETTING_BOOL("audio_enable_menu_ok",          &settings->bools.audio_enable_menu_ok, true, DEFAULT_AUDIO_ENABLE_MENU_OK, false);
    SETTING_BOOL("audio_enable_menu_cancel",      &settings->bools.audio_enable_menu_cancel, true, DEFAULT_AUDIO_ENABLE_MENU_CANCEL, false);
    SETTING_BOOL("audio_enable_menu_notice",      &settings->bools.audio_enable_menu_notice, true, DEFAULT_AUDIO_ENABLE_MENU_NOTICE, false);
@@ -5004,6 +5010,11 @@ static const struct config_uint_row config_uint_rows[] = {
    CFG_ROW(uints.input_osk_overlay_theme, OSK_OVERLAY_THEME, OVERLAY_KEYBOARD_CLASSIC),
    CFG_ROW(uints.input_overlay_abxy_diagonal_sensitivity, INPUT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY, DEFAULT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY),
    CFG_ROW(uints.input_overlay_abxy_method, INPUT_OVERLAY_ABXY_METHOD, DEFAULT_OVERLAY_ABXY_METHOD),
+   CFG_ROW(uints.input_overlay_editor_map_size, INPUT_OVERLAY_EDITOR_MAP_SIZE, 20),
+   CFG_ROW(uints.input_overlay_editor_map_corner, INPUT_OVERLAY_EDITOR_MAP_CORNER, 0),
+   CFG_ROW(uints.input_overlay_editor_button_style, INPUT_OVERLAY_EDITOR_BUTTON_STYLE, 0),
+   CFG_ROW(uints.input_overlay_editor_grid_divisions, INPUT_OVERLAY_EDITOR_GRID_DIVISIONS, 20),
+   CFG_ROW(uints.input_overlay_editor_snap_radius, INPUT_OVERLAY_EDITOR_SNAP_RADIUS, 6),
    CFG_ROW(uints.input_overlay_analog_recenter_zone, INPUT_OVERLAY_ANALOG_RECENTER_ZONE, DEFAULT_INPUT_OVERLAY_ANALOG_RECENTER_ZONE),
    CFG_ROW(uints.input_overlay_contact_scale, INPUT_OVERLAY_CONTACT_SCALE, DEFAULT_OVERLAY_CONTACT_SCALE),
    CFG_ROW(uints.input_overlay_dpad_diagonal_sensitivity, INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY, DEFAULT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY),
@@ -5185,6 +5196,8 @@ static struct config_uint_setting *populate_settings_uint_into(
 
    SETTING_UINT_HALF("custom_viewport_width",    &settings->video_vp_custom.dims, CFG_HALF_HI, false, 0 /* TODO */, false);
    SETTING_UINT_HALF("custom_viewport_height",   &settings->video_vp_custom.dims, CFG_HALF_LO, false, 0 /* TODO */, false);
+   SETTING_UINT_HALF("custom_viewport_vertical_width",    &settings->video_vp_custom_vertical.dims, CFG_HALF_HI, false, 0, false);
+   SETTING_UINT_HALF("custom_viewport_vertical_height",   &settings->video_vp_custom_vertical.dims, CFG_HALF_LO, false, 0, false);
    SETTING_UINT_HALF("video_windowed_position_width",  &settings->uints.window_position_dims, CFG_HALF_HI, true, DEFAULT_WINDOW_WIDTH, false);
    SETTING_UINT_HALF("video_windowed_position_height", &settings->uints.window_position_dims, CFG_HALF_LO, true, DEFAULT_WINDOW_HEIGHT, false);
    /* The auto-resize ceiling was config-bound through the S_UINT pass,
@@ -5950,6 +5963,10 @@ static struct config_int_setting *populate_settings_int_into(
    SETTING_INT_HALF("custom_viewport_x", (int*)&settings->video_vp_custom.pos,
          CFG_HALF_HI, false, 0, false);
    SETTING_INT_HALF("custom_viewport_y", (int*)&settings->video_vp_custom.pos,
+         CFG_HALF_LO, false, 0, false);
+   SETTING_INT_HALF("custom_viewport_vertical_x", (int*)&settings->video_vp_custom_vertical.pos,
+         CFG_HALF_HI, false, 0, false);
+   SETTING_INT_HALF("custom_viewport_vertical_y", (int*)&settings->video_vp_custom_vertical.pos,
          CFG_HALF_LO, false, 0, false);
    /* The window's origin, signed for the same reason: a display
     * left of or above the primary one puts an axis negative. */
@@ -7256,6 +7273,7 @@ static void config_set_defaults_with_rows(settings_t *target,
 
    custom_vp->dims   = 0;
    custom_vp->pos    = 0;
+   settings->video_vp_custom_vertical = *custom_vp;
 
    /* Make sure settings from other configs carry over into defaults
     * for another config. */
@@ -8560,6 +8578,8 @@ static const void *config_baseline_field(const struct settings *current,
          return &current->uints.video_screen_small_size;
       case MENU_ENUM_LABEL_VIDEO_SCREEN_GAP:
          return &current->uints.video_screen_gap;
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_ROTATION:
+         return &current->uints.video_screen_rotation;
       default:
          break;
    }
@@ -9261,6 +9281,90 @@ static void config_set_video_screen_inset(config_file_t *conf,
       config_unset(conf, key);
 }
 
+/* A file a power loss has emptied, or left its size and only zeros of:
+ * a config has neither */
+static bool config_file_is_ruined(const char *path)
+{
+   char ends[2][64];
+   int64_t size;
+   bool ruined = false;
+   RFILE *file = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   if (!file)
+      return false;
+   size = filestream_get_size(file);
+   if (size == 0)
+      ruined = true;
+   else if (size >= (int64_t)sizeof(ends))
+      ruined =    filestream_read(file, ends[0], sizeof(ends[0]))
+                  == (int64_t)sizeof(ends[0])
+               && filestream_seek(file, size - (int64_t)sizeof(ends[1]),
+                     RETRO_VFS_SEEK_POSITION_START) == 0
+               && filestream_read(file, ends[1], sizeof(ends[1]))
+                  == (int64_t)sizeof(ends[1])
+               && (  memchr(ends[0], 0, sizeof(ends[0]))
+                  || memchr(ends[1], 0, sizeof(ends[1])));
+   filestream_close(file);
+   return ruined;
+}
+
+/* @src in the place of @dst, which stays should that fail */
+static bool config_file_put_copy(const char *src, const char *dst)
+{
+   char tmp[PATH_MAX_LENGTH];
+   return   filestream_atomic_temp_name(tmp, sizeof(tmp), dst)
+         && filestream_finish_atomic_temp(dst, tmp,
+               filestream_copy(src, tmp) == 0 && path_sync(tmp)) == 0;
+}
+
+/* The main config is kept as <config>.bak as a run found it, once, ahead
+ * of the first save. What a run starts from is long on the disk, and was
+ * good enough to start from. */
+static void config_main_keep(const char *path)
+{
+   static bool kept;
+   char bak[PATH_MAX_LENGTH];
+   size_t _len;
+   if (     kept || path_is_share(path) || !path_is_valid(path)
+         || config_file_is_ruined(path))
+      return;
+   kept = true;
+   _len = strlcpy(bak, path, sizeof(bak));
+   if (     _len + sizeof(".bak") <= sizeof(bak)
+         && strlcpy_lit(bak + _len, ".bak", sizeof(bak) - _len)
+         && !config_file_put_copy(path, bak))
+      RARCH_WARN("[Config] Could not write \"%s\".\n", bak);
+}
+
+/* and put back when the config is ruined. Not when there is none: that is
+ * how a player resets the settings. */
+static bool config_main_put_back(const char *path)
+{
+   char bak[PATH_MAX_LENGTH];
+   const char *msg;
+   size_t _len;
+   if (     path_is_share(path) || !path_is_valid(path)
+         || !config_file_is_ruined(path))
+      return false;
+   _len = strlcpy(bak, path, sizeof(bak));
+   if (_len + sizeof(".bak") > sizeof(bak))
+      return false;
+   strlcpy_lit(bak + _len, ".bak", sizeof(bak) - _len);
+   if (     !path_is_valid(bak) || config_file_is_ruined(bak)
+         || !config_file_put_copy(bak, path))
+   {
+      RARCH_ERR("[Config] \"%s\" is damaged, this session starts with the default settings.\n",
+            path);
+      return false;
+   }
+   RARCH_WARN("[Config] \"%s\" was damaged, \"%s\" is put in its place.\n",
+         path, bak);
+   msg = msg_hash_to_str(MSG_CONFIG_PUT_BACK);
+   runloop_msg_queue_push(msg, strlen(msg), 2, 360, false, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
+   return true;
+}
+
 /* The configuration file at @path, or the default one */
 static config_file_t *config_open_file(const char *path, bool *unread)
 {
@@ -9269,6 +9373,16 @@ static config_file_t *config_open_file(const char *path, bool *unread)
    conf    = path
          ? config_file_new_present(path, unread)
          : open_default_config_file(unread);
+   {
+      const char *main_path = path_get(RARCH_PATH_CONFIG);
+      if (     conf && main_path && *main_path
+            && (!path || string_is_equal(path, main_path))
+            && config_main_put_back(main_path))
+      {
+         config_file_free(conf);
+         conf = config_file_new_present(main_path, unread);
+      }
+   }
 
 #if TARGET_OS_TV
    if (!conf && path && string_is_equal(path, path_get(RARCH_PATH_CONFIG)))
@@ -10591,6 +10705,7 @@ static void config_video_layout_key(int slot, unsigned pref,
       "gap",
       "small_position",
       "small_size",
+      "rotation",
       "name"
    };
    if (slot < 0)
@@ -10637,6 +10752,9 @@ static bool config_load_video_layouts(config_file_t *conf,
                break;
             case VIDEO_LAYOUT_PREF_SMALL_SIZE:
                found = config_get_uint(conf, key, &values.small_size);
+               break;
+            case VIDEO_LAYOUT_PREF_ROTATION:
+               found = config_get_uint(conf, key, &values.rotation);
                break;
             default:
                break;
@@ -11774,7 +11892,7 @@ bool config_save_autoconf_profile(const char *device_name, unsigned user)
 
    if (valid)
    {
-      ret = config_file_write(conf, autoconf_file, false);
+      ret = config_file_write_synced(conf, autoconf_file, false);
 
       if (ret)
          RARCH_LOG("[Autoconf] Saved profile to \"%s\".\n", autoconf_file);
@@ -11967,7 +12085,7 @@ static bool config_save_credentials(
       }
    }
 
-   ret = config_file_write(conf, credentials_path, true);
+   ret = config_file_write_synced(conf, credentials_path, true);
    config_file_free(conf);
 
 #ifdef HAVE_KEYCHAIN
@@ -13009,7 +13127,13 @@ bool config_save_file(const char *path)
          config_unset(conf, tmp->key);
    }
 
-   ret = config_file_write(conf, path, true);
+   if (string_is_equal(path, path_get(RARCH_PATH_CONFIG)))
+   {
+      config_main_keep(path);
+      ret = config_file_write_synced(conf, path, true);
+   }
+   else
+      ret = config_file_write(conf, path, true);
 #if defined(HAVE_CONFIGFILE) && defined(HAVE_MENU)
    /* What was just written is the baseline: no read back */
    if (ret && string_is_equal(path, path_get(RARCH_PATH_CONFIG)))
@@ -13091,6 +13215,9 @@ static void config_save_video_layouts(config_file_t *conf,
                break;
             case VIDEO_LAYOUT_PREF_SMALL_SIZE:
                config_set_uint(conf, key, values->small_size);
+               break;
+            case VIDEO_LAYOUT_PREF_ROTATION:
+               config_set_uint(conf, key, values->rotation);
                break;
             default:
                break;
@@ -13215,7 +13342,7 @@ bool config_save_video_screen_prefs(const char *library_name,
          }
       }
    }
-   if ((ret = config_file_write(conf, path, true)))
+   if ((ret = config_file_write_synced(conf, path, true)))
       prefs->dirty = prefs->layouts.dirty = false;
    free(path);
    config_file_free(conf);
@@ -13243,7 +13370,7 @@ bool config_save_video_game_layouts(const char *library_name,
       {
          conf->flags |= CONF_FILE_FLG_POOL_STRINGS;
          config_save_video_layouts(conf, set);
-         ret = config_file_write(conf, path, true);
+         ret = config_file_write_synced(conf, path, true);
          config_file_free(conf);
       }
    }
@@ -14052,7 +14179,7 @@ int8_t config_save_overrides(enum override_type type,
          }
          else if (conf->flags & CONF_FILE_FLG_MODIFIED)
          {
-            ret = config_file_write(conf, override_path, true);
+            ret = config_file_write_synced(conf, override_path, true);
 
             if (ret)
             {
@@ -14457,7 +14584,7 @@ bool input_remapping_save_file(const char *path)
    config_set_int(conf, "input_turbo_period", settings->uints.input_turbo_period);
    config_set_int(conf, "input_turbo_duty_cycle", settings->uints.input_turbo_duty_cycle);
 
-   ret = config_file_write(conf, path, true);
+   ret = config_file_write_synced(conf, path, true);
    config_file_free(conf);
 
    /* The remap in use, and written to as the content closes, is still

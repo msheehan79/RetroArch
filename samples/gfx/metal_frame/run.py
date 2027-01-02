@@ -118,6 +118,63 @@ def main():
             flags += ["-fobjc-arc", "-mmacosx-version-min=10.14"]
             libs = ["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreFoundation", "-framework", "CoreVideo"]
         if args.mock:
+            sampler = (HERE / "sampler_mock.m").read_text(encoding="utf-8")
+            start = source.index("static id<MTLSamplerState> metal_main_view_sampler(")
+            end = source.index("static void metal_main_view_set_size(", start)
+            shared = source.index("static id<MTLSamplerState> metal_context_sampler(")
+            sampler = sampler.replace("/* SAMPLERS */", source[shared:source.index("\n}", shared) + 2] + "\n" + source[start:end])
+            sampler_unit, sampler_exe = tmp / "sampler.m", tmp / "sampler"
+            sampler_unit.write_text(sampler, encoding="utf-8")
+            run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", str(sampler_unit), "-o", str(sampler_exe)] + libs)
+            run([str(sampler_exe)])
+
+            chain = (HERE / "chain_mock.m").read_text(encoding="utf-8")
+            start = source.index("typedef struct buffer_node")
+            chain = chain.replace("/* TYPES */", source[start:source.index("/* Staging slots", start)])
+            start = source.rindex("static void buffer_chain_init(")
+            chain = chain.replace("/* CHAIN */", source[start:source.index("/*", source.index("return buffer_chain_sub_alloc(", start))])
+            for marker, start in (("NEXT", "static void metal_context_next_chain("),
+                                  ("DRAWABLE", "static id<CAMetalDrawable> metal_context_next_drawable("),
+                                  ("SWAP", "static void metal_context_swap_buffers("),
+                                  ("ALLOC", "static bool metal_context_alloc_range(")):
+                pos = source.rindex(start)
+                chain = chain.replace("/* " + marker + " */", source[pos:source.index("\n}", pos) + 2])
+            chain_unit, chain_exe = tmp / "chain.m", tmp / "chain"
+            chain_unit.write_text(chain, encoding="utf-8")
+            run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", str(chain_unit), "-o", str(chain_exe)] + libs)
+            run([str(chain_exe)])
+
+            font = (HERE / "font_mock.m").read_text(encoding="utf-8")
+            for marker, start, end in (
+                ("BLOOM_TYPE", "enum metal_bloom_shader\n{", "};"),
+                ("BLOOM_PREPARE", "static bool metal_bloom_prepare(", "\n}"),
+                ("BLOOM_ADD", "static bool metal_context_bloom_add_state(", "\n}"),
+                ("SHADERS", "enum metal_font_shader\n{", "};"),
+                ("RESULT", "@interface RArchMetalRenderPipeline", "#endif\n@end"),
+                ("DESCRIPTOR", "static MTLRenderPipelineDescriptor *metal_sprite_descriptor(", "\n}"),
+                ("LAYER", "static bool metal_apply_hdr_layer_config(", "\n}"),
+                ("HDR", "static bool metal_context_init_hdr_pipelines(", "\n}"),
+                ("EFFECT_TYPE", "typedef struct metal_effect\n{", "free(fx);\n}"),
+                ("EFFECT_INSTALL", "static void *metal_context_install_effect(", "\n}"),
+                ("EFFECT_STATE", "static id<MTLRenderPipelineState> metal_context_effect_state(", "\n}"),
+                ("MENU", "static bool metal_context_init_menu_states(metal_context_t *context)\n{", "\n}"),
+                ("COMPILE", "static void metal_compile_render_pipeline(", "\n}"),
+                ("VIEW_DESC", "static MTLRenderPipelineDescriptor *metal_views_descriptor(", "\n}"),
+                ("MEDIA_PIPE", "static id<MTLRenderPipelineState> metal_media_pipeline(", "\n}"),
+                ("PLASTIC", "static id<MTLRenderPipelineState> metal_plastic_pipeline(", "\n}"),
+                ("STOCK", "static id<MTLRenderPipelineState> metal_context_stock_shader(", "\n}"),
+                ("PIPELINE", "static id<MTLRenderPipelineState> metal_font_pipeline(", "\n}"),
+                ("VIEW", "static id<MTLTexture> metal_font_coverage_view(", "\n}"),
+                ("FLUSH", "static void metal_font_flush(", "\n}"),
+            ):
+                pos = source.index(start)
+                font = font.replace("/* " + marker + " */",
+                                    source[pos:source.index(end, pos) + len(end)])
+            font_unit, font_exe = tmp / "font.m", tmp / "font"
+            font_unit.write_text(font, encoding="utf-8")
+            run([os.environ.get("OBJC", "clang")] + flags + ["-std=gnu99", str(font_unit), "-o", str(font_exe)] + libs)
+            run([str(font_exe)])
+
             capture = (HERE / "readback_mock.m").read_text(encoding="utf-8")
             capture = capture.replace("/* SHIPPING_READBACK */", source.split("/* METAL_READBACK_BEGIN */", 1)[1].split("/* METAL_READBACK_END */", 1)[0])
             capture = capture.replace('/* DISPLAY_HEADER */', '#include "' + (ROOT / "gfx/gfx_display.h").as_posix() + '"')
@@ -127,6 +184,13 @@ def main():
             run([str(exe_capture)])
 
             mesh = (HERE / "mesh_stream_mock.m").read_text(encoding="utf-8")
+            for marker, start, end in (
+                ("PIPELINE_RESULT", "@interface RArchMetalRenderPipeline", "#endif\n@end"),
+                ("MESH_PREPARE", "static enum video_texture_update metal_mesh_prepare(", "\n}"),
+            ):
+                pos = source.index(start)
+                mesh = mesh.replace("/* " + marker + " */",
+                                    source[pos:source.index(end, pos) + len(end)])
             start = source.index('static bool metal_display_draw_mesh(')
             method = source[start:source.index('static void metal_display_draw(', start)]
             mesh = mesh.replace('/* SHIPPING_MESH_DRAW */', method)
@@ -154,6 +218,7 @@ def main():
         if args.mock:
             write = (HERE / "frame_write_mock.m").read_text(encoding="utf-8")
             write = write.replace("/* DISPLAY_HEADER */", '#include "' + (ROOT / "gfx/gfx_display.h").as_posix() + '"')
+            write = write.replace("/* CONVERSION_RESULT */", source.split("/* METAL_CONVERSION_RESULT_BEGIN */", 1)[1].split("/* METAL_CONVERSION_RESULT_END */", 1)[0])
             write = write.replace("/* SHIPPING_WRITE */", source.split("/* METAL_FRAME_WRITE_BEGIN */", 1)[1].split("/* METAL_FRAME_WRITE_END */", 1)[0])
             write_unit, write_exe = tmp / "frame_write.m", tmp / "frame_write"
             write_unit.write_text(write, encoding="utf-8")

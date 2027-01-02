@@ -22,6 +22,7 @@
 #include <retro_common_api.h>
 
 #include "../audio/audio_defines.h"
+#include "../input/overlay_button_style.h"
 
 RETRO_BEGIN_DECLS
 
@@ -778,6 +779,7 @@ struct menu_dialog
    unsigned              confirm_cmd;
    unsigned              reset_port;
    unsigned              pending_cmd;
+   const char           *delete_state_path; /* borrowed through pending delete */
    /* Named buttons, left to right (enum msg_hash_enums); the first
     * one cancels */
    unsigned              button_label[MENU_DIALOG_BUTTONS_MAX];

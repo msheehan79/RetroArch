@@ -75,11 +75,14 @@ typedef struct menu_media_controls
    bool image_editing;
    bool native_edit_button;
    bool edit_pressed;
+   unsigned content_width; /* Render thread, zero uses the full output. */
    bool animate_buttons;
    int64_t button_time;
    unsigned button_count;
    float highlight[MEDIA_BUTTON_CAPACITY], press[MEDIA_BUTTON_CAPACITY];
    unsigned pending_icon_styles; /* Main thread, one bit per style. */
+   struct menu_tiles_theme *pending_quick; /* Direct video borrows the theme until context reset. */
+   struct menu_tile_icon_set *pending_tiles; /* Borrowed until first browser update. */
    retro_atomic_int_t uploading_icon_styles;
    struct gfx_surface *icons[MEDIA_ICON_COUNT];
    gfx_media_subtitle_mailbox_t subtitle_mailbox;

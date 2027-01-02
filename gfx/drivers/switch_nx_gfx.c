@@ -3394,7 +3394,7 @@ static void gfx_display_switch_draw_pipeline(gfx_display_ctx_draw_t *draw,
    const nxg_mesh_t *m;
    const float *ubo;
    float W, H, u[4];
-   unsigned n, nubo, off;
+   unsigned n, nubo, off, first;
    uint32_t sc[2], *c0, *c;
    nxg_t *g;
    int fn;
@@ -3402,10 +3402,11 @@ static void gfx_display_switch_draw_pipeline(gfx_display_ctx_draw_t *draw,
    if (!sw || !fx || !p_disp || !sw->gpu)
       return;
    g    = (nxg_t*)sw->gpu;
-   mesh = p_disp->effect_mesh;
+   mesh = gfx_display_effect_mesh_range(p_disp, &first);
    n    = p_disp->effect_vertices;
    if (     !g->has3d || !g->recording || !mesh || !mesh->positions
-         || n < 3 || n > mesh->vertex_count || !nxg_3d_scissor(sw, sc))
+         || n < 3 || first > mesh->vertex_count
+         || n > mesh->vertex_count - first || !nxg_3d_scissor(sw, sc))
       return;
    W = (float)VIDEO_SCALE_W(video_dims);
    H = (float)VIDEO_SCALE_H(video_dims);
@@ -3487,7 +3488,7 @@ static void gfx_display_switch_draw_pipeline(gfx_display_ctx_draw_t *draw,
    if (off < 64)
       g->mvp3d_valid = false;
    c = nxg_3d_layout(g, c, NXG_LAYOUT_POSITIONS);
-   c = nxg_3d_draw_array(c, m->mem.iova, n, 8, NXG_3D_PRIM_STRIP);
+   c = nxg_3d_draw_array(c, m->mem.iova + first * 8, n, 8, NXG_3D_PRIM_STRIP);
    nxg_cmd_trim(g, c0, 300, c);
 }
 #else
@@ -3705,8 +3706,8 @@ static void *switch_font_init(void *data, const char *font_path,
    (void)is_threaded;
    if (!font)
       return NULL;
-   if (!font_renderer_create_default(&font->font_driver,
-            &font->font_data, font_path, font_size, FONT_ATLAS_FORMAT_A8))
+   if (!font_renderer_create_with_preload(&font->font_driver,
+            &font->font_data, font_path, font_size, FONT_ATLAS_FORMAT_A8, false))
    {
       free(font);
       return NULL;
@@ -3743,9 +3744,8 @@ static void switch_font_free(void *data, bool is_threaded)
 
 /* The atlas's coverage as premultiplied white: the dirty rectangles,
  * or all of it at a new size */
-static bool switch_font_upload(switch_font_t *font)
+static bool switch_font_upload(switch_font_t *font, struct font_atlas *a)
 {
-   struct font_atlas *a = font->font_driver->get_atlas(font->font_data);
    unsigned dims, i, n;
    if (!a || !a->buffer || !a->width || !a->height || !font->sw)
       return false;
@@ -3803,7 +3803,8 @@ static int switch_font_get_message_width(void *data, const char *msg,
 }
 
 /* One line's glyphs at pen (@x, @y), the baseline, top-down pixels */
-static void switch_font_line(switch_font_t *font, const char *msg,
+static void switch_font_line(switch_font_t *font, struct font_atlas *atlas,
+      const char *msg,
       size_t len, float x, float y, float scale, uint32_t color)
 {
    const struct font_glyph *fallback = font->font_driver->get_glyph(
@@ -3812,31 +3813,45 @@ static void switch_font_line(switch_font_t *font, const char *msg,
    float dx = 0.0f, dy = 0.0f;
    while (msg < end)
    {
-      const struct font_glyph *g;
-      uint32_t code = utf8_walk(&msg);
-      if (     !(g = font->font_driver->get_glyph(font->font_data, code))
-            && !(g = fallback))
-         continue;
-      if (VIDEO_SCALE_W(g->dims) && VIDEO_SCALE_H(g->dims))
+      /* Cache cells stay pinned for the frame. Collect a bounded run
+       * so new glyphs share one upload before the first blit. */
+      const struct font_glyph *run[64];
+      unsigned i, count = 0;
+      do
       {
-         sw_op_t op;
-         memset(&op, 0, sizeof(op));
-         op.src      = font->atlas;
-         op.sx       = (float)VIDEO_SCALE_W(g->atlas_pos);
-         op.sy       = (float)VIDEO_SCALE_H(g->atlas_pos);
-         op.sw       = (float)VIDEO_SCALE_W(g->dims);
-         op.sh       = (float)VIDEO_SCALE_H(g->dims);
-         op.dx       = x + ((float)g->draw_offset_x + dx) * scale;
-         op.dy       = y + ((float)g->draw_offset_y + dy) * scale;
-         op.dw       = op.sw * scale;
-         op.dh       = op.sh * scale;
-         op.color[0] = color;
-         op.blend    = true;
-         op.filter   = scale != 1.0f;
-         sw_op_draw(font->sw, &op);
+         const struct font_glyph *g = font->font_driver->get_glyph(
+               font->font_data, utf8_walk(&msg));
+         if (g || fallback)
+            run[count++] = g ? g : fallback;
+      } while (msg < end && count < ARRAY_SIZE(run));
+      if (!count)
+         continue;
+      if (!switch_font_upload(font, atlas))
+         return;
+      for (i = 0; i < count; i++)
+      {
+         const struct font_glyph *g = run[i];
+         if (VIDEO_SCALE_W(g->dims) && VIDEO_SCALE_H(g->dims))
+         {
+            sw_op_t op;
+            memset(&op, 0, sizeof(op));
+            op.src      = font->atlas;
+            op.sx       = (float)VIDEO_SCALE_W(g->atlas_pos);
+            op.sy       = (float)VIDEO_SCALE_H(g->atlas_pos);
+            op.sw       = (float)VIDEO_SCALE_W(g->dims);
+            op.sh       = (float)VIDEO_SCALE_H(g->dims);
+            op.dx       = x + ((float)g->draw_offset_x + dx) * scale;
+            op.dy       = y + ((float)g->draw_offset_y + dy) * scale;
+            op.dw       = op.sw * scale;
+            op.dh       = op.sh * scale;
+            op.color[0] = color;
+            op.blend    = true;
+            op.filter   = scale != 1.0f;
+            sw_op_draw(font->sw, &op);
+         }
+         dx += (float)g->advance_x;
+         dy += (float)g->advance_y;
       }
-      dx += (float)g->advance_x;
-      dy += (float)g->advance_y;
    }
 }
 
@@ -3845,6 +3860,7 @@ static void switch_font_render_msg(void *userdata, void *data,
 {
    switch_font_t *font = (switch_font_t*)data;
    switch_video_t *sw  = (switch_video_t*)userdata;
+   struct font_atlas *atlas;
    struct font_line_metrics *lm = NULL;
    font_params_resolved_t rp;
    uint32_t color, shadow;
@@ -3856,7 +3872,8 @@ static void switch_font_render_msg(void *userdata, void *data,
    if (!font || !sw || !msg || !msg_len || !*msg)
       return;
    font->sw = sw;
-   if (!switch_font_upload(font))
+   atlas = font->font_driver->get_atlas(font->font_data);
+   if (!atlas)
       return;
    font_driver_resolve_params(params, &rp);
    color   = sw_pack_premul(rp.color[0], rp.color[1], rp.color[2],
@@ -3890,10 +3907,10 @@ static void switch_font_render_msg(void *userdata, void *data,
                x -= rp.text_align == TEXT_ALIGN_CENTER ? w * 0.5f : w;
             }
             if (shadows)
-               switch_font_line(font, start, len,
+               switch_font_line(font, atlas, start, len,
                      x + (float)rp.drop_x, y - (float)rp.drop_y,
                      rp.scale, shadow);
-            switch_font_line(font, start, len, x, y, rp.scale, color);
+            switch_font_line(font, atlas, start, len, x, y, rp.scale, color);
          }
          if (p == msg + msg_len || !*p)
             break;

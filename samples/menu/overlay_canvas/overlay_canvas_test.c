@@ -29,9 +29,29 @@ static enum image_type_enum menu_drop_image_type(const char *src, size_t len)
 }
 #endif
 static enum msg_hash_enums last_message;
-#define runloop_msg_queue_push(msg, ...) ((void)(msg), assert(overlay_editor_busy() || last_message == MSG_OVERLAY_EDIT_TRACED || last_message == MSG_OVERLAY_EDIT_TRACE_FAILED || last_message == MSG_OVERLAY_QR_MISSING_PAGE || (last_message >= MSG_OVERLAY_STYLE_SAVED && last_message <= MSG_OVERLAY_STYLE_TARGET)))
+#define runloop_msg_queue_push(msg, ...) ((void)(msg), assert(overlay_editor_busy() || last_message == MSG_OVERLAY_EDIT_BATCH_COMPLETE || last_message == MSG_OVERLAY_EDIT_SEQUENCE_SAVED || last_message == MSG_OVERLAY_EDIT_GROUP_SAVED || last_message == MSG_OVERLAY_EDIT_TRACED || last_message == MSG_OVERLAY_EDIT_TRACE_FAILED || last_message == MSG_OVERLAY_QR_MISSING_PAGE || (last_message >= MSG_OVERLAY_STYLE_SAVED && last_message <= MSG_OVERLAY_STYLE_TARGET)))
+static unsigned capture_code;
+static bool mapping_blocked;
+bool input_driver_has_device_state(void) { return true; }
+void input_driver_bind_capture_keys(unsigned port, uint32_t *keys)
+{
+   assert(port == 0);
+   if (capture_code)
+      keys[capture_code/32] |= 1u << (capture_code%32);
+}
+enum retro_key input_config_translate_str_to_rk(const char *name, size_t len)
+{
+   assert(len == strlen(name));
+   return !strcmp(name, "z") ? RETROK_z : RETROK_UNKNOWN;
+}
+void input_driver_set_keyboard_mapping_blocked(bool blocked)
+{
+   assert(mapping_blocked != blocked);
+   mapping_blocked = blocked;
+}
 static unsigned preview_ticks;
 void input_driver_keypress_vibrate(void) { preview_ticks++; }
+#include <compat/strcasestr.h>
 #include "../../../menu/menu_overlay_canvas.inc"
 #include "../../../menu/menu_overlay_blend.h"
 
@@ -60,7 +80,8 @@ const char *overlay_editor_art(unsigned i)
       return edited_art[i];
    return raster && i == 1 ? "import.png" : names[i % 3];
 }
-unsigned overlay_editor_group_parent(unsigned i) { return i; }
+static bool linked_layers;
+unsigned overlay_editor_group_parent(unsigned i) { return linked_layers ? 0 : i; }
 
 static settings_t stick_settings;
 settings_t *config_get_ptr(void) { return &stick_settings; }
@@ -102,6 +123,11 @@ bool overlay_editor_hitbox(unsigned i, float *x, float *y, float *w, float *h)
 
 static bool lab_fixture;
 
+unsigned overlay_editor_lab_mask(const char *desc)
+{
+   return !strcmp(desc, "a") ? 1u << 8 : !strcmp(desc, "b") ? 1u : 0;
+}
+
 void overlay_editor_lab_binding(unsigned i, struct overlay_lab_binding *binding)
 {
    memset(binding, 0, sizeof(*binding));
@@ -133,6 +159,12 @@ bool overlay_editor_lab_box(unsigned i, float b[4], bool *radial)
    }
    *radial = true;
    return overlay_editor_hitbox(i, b, b+1, b+2, b+3);
+}
+
+bool overlay_editor_lab_binding_box(unsigned index, const char *binding,
+      float box[4], bool *radial)
+{
+   return strcmp(binding, "nul") && overlay_editor_lab_box(index, box, radial);
 }
 
 bool overlay_editor_place(unsigned i, float x, float y)
@@ -175,6 +207,38 @@ bool overlay_editor_copy_selection(const bool *selected, unsigned count)
    assert(count == 3 && selected[0] && selected[1] && !selected[2]);
    copies++;
    clipboard_size = 2;
+   return true;
+}
+
+static struct overlay_sequence_preset saved_sequence;
+static unsigned sequence_writes;
+bool overlay_editor_sequence_exists(unsigned slot)
+{
+   return slot == 0 && sequence_writes;
+}
+bool overlay_editor_load_sequence(unsigned slot, struct overlay_sequence_preset *p)
+{
+   if (!overlay_editor_sequence_exists(slot))
+      return false;
+   *p = saved_sequence;
+   return true;
+}
+bool overlay_editor_store_sequence(unsigned slot, const struct overlay_sequence_preset *p)
+{
+   assert(!slot);
+   saved_sequence = *p;
+   sequence_writes++;
+   return true;
+}
+
+bool overlay_editor_can_sequence(unsigned i) { return !linked_layers; }
+
+bool overlay_editor_repeat(const bool *selected, unsigned count,
+      const struct overlay_repeat_offset *offsets, unsigned copies,
+      const struct overlay_repeat_sequence *sequence)
+{
+   assert(!sequence && count == 1 && selected[0] && copies == 1 && offsets[0].x > 0);
+   control_count++;
    return true;
 }
 
@@ -229,6 +293,12 @@ bool overlay_editor_add_at(float x, float y, unsigned *index)
 bool overlay_editor_add_control_at(enum overlay_editor_control kind,
       float x, float y, unsigned *index)
 {
+   if (kind == OVERLAY_EDITOR_FACE_DIAMOND)
+   {
+      *index = control_count;
+      control_count += 4;
+      return true;
+   }
    assert(kind == OVERLAY_EDITOR_KNOB);
    return overlay_editor_add_at(x, y, index);
 }
@@ -296,6 +366,61 @@ bool overlay_editor_choose_shape(unsigned index, const char *name)
    return true;
 }
 static unsigned style_pastes;
+bool overlay_editor_builtin_preview(enum overlay_editor_control kind, struct overlay_group_preview *preview)
+{
+   memset(preview, 0, sizeof(*preview));
+   return true;
+}
+static bool group_stored;
+static bool group_named;
+static unsigned group_copies, group_moves, group_deletes;
+bool overlay_editor_transfer_group(unsigned src, unsigned dst, bool duplicate)
+{
+   assert(src == 0 && dst == 1);
+   if (duplicate)
+      group_copies++;
+   else
+      group_moves++;
+   return true;
+}
+bool overlay_editor_delete_group(unsigned slot)
+{
+   assert(slot == 0);
+   group_deletes++;
+   return true;
+}
+bool overlay_editor_group_preview(unsigned slot, struct overlay_group_preview *preview)
+{
+   memset(preview, 0, sizeof(*preview));
+   if (slot || !group_stored)
+      return false;
+   preview->count = 1;
+   strcpy(preview->art[0], "@shape/circle");
+   preview->bounds[0][0] = preview->bounds[0][1] = 0.5f;
+   preview->bounds[0][2] = preview->bounds[0][3] = 0.25f;
+   if (group_named)
+      strcpy(preview->name, "Arcade");
+   return true;
+}
+bool overlay_editor_rename_group(unsigned slot, const char *name)
+{
+   group_named = !slot && !strcmp(name, "Arcade");
+   return group_named;
+}
+bool overlay_editor_store_group(unsigned slot, unsigned index,
+      const bool *marked, unsigned count, bool replace)
+{
+   assert(!slot && index < count && replace == group_stored);
+   group_stored = true;
+   return true;
+}
+bool overlay_editor_insert_group(unsigned slot, float x, float y, unsigned *index)
+{
+   assert(!slot && group_stored);
+   *index = control_count;
+   control_count += 2;
+   return true;
+}
 bool overlay_editor_store_style(unsigned index, unsigned slot) { return slot < 3; }
 bool overlay_editor_load_style(unsigned slot, struct overlay_v2_style *style)
 {
@@ -347,7 +472,69 @@ static unsigned bound_option;
 bool overlay_editor_can_bind(unsigned i) { return true; }
 bool overlay_editor_grouped(unsigned i) { return false; }
 static enum overlay_arrange_action arranged;
-bool overlay_editor_locked(unsigned i) { return false; }
+static bool layer_hidden, layer_locked;
+static char layer_name[96], layer_group_name[96];
+static unsigned bulk_count;
+const char *overlay_editor_layer_group_name(unsigned index) { return layer_group_name; }
+bool overlay_editor_name_layer_group(unsigned index, const char *name)
+{
+   snprintf(layer_group_name, sizeof(layer_group_name), "%s", name);
+   return true;
+}
+bool overlay_editor_set_layers(const bool *marked, unsigned count, bool visibility, bool on)
+{
+   unsigned i;
+   bulk_count = 0;
+   for (i = 0; i < count; i++)
+      if (marked[i])
+         bulk_count++;
+   if (visibility) layer_hidden = on;
+   else layer_locked = on;
+   return bulk_count > 0;
+}
+const char *overlay_editor_control_label(unsigned i) { return layer_name; }
+const char *overlay_editor_name(unsigned i) { return *layer_name ? layer_name : "Button"; }
+static unsigned layout_style, page_style, control_style;
+unsigned overlay_editor_control_style(unsigned index)
+{
+   return index == 2 ? control_style : 0;
+}
+bool overlay_editor_set_control_style(unsigned index, unsigned style)
+{
+   assert(index == 2);
+   control_style = style;
+   return true;
+}
+unsigned overlay_editor_page_style(void) { return page_style; }
+bool overlay_editor_set_page_style(unsigned style)
+{
+   page_style = style;
+   return true;
+}
+unsigned overlay_editor_layout_style(void) { return layout_style; }
+bool overlay_editor_set_layout_style(unsigned style)
+{
+   layout_style = style;
+   return true;
+}
+bool overlay_editor_rename_layer(unsigned i, const char *name)
+{
+   snprintf(layer_name, sizeof(layer_name), "%s", name);
+   return true;
+}
+bool overlay_editor_move_layer(unsigned i, unsigned target, unsigned *selected)
+{
+   *selected = target;
+   return i != target;
+}
+bool overlay_editor_hidden(unsigned i) { return layer_hidden; }
+bool overlay_editor_toggle_layer(unsigned i, bool visibility)
+{
+   if (visibility) layer_hidden = !layer_hidden;
+   else layer_locked = !layer_locked;
+   return true;
+}
+bool overlay_editor_locked(unsigned i) { return layer_locked; }
 bool overlay_editor_can_adjust(unsigned i, enum overlay_editor_property prop) {
    if (prop == OVERLAY_EDIT_DIGITAL_THRESHOLD)
       return pedal_fixture;
@@ -361,15 +548,62 @@ unsigned overlay_editor_binding_count(void) { return 7; }
 const char *overlay_editor_binding_label(unsigned i) { return i == 6 ? "start" : "a"; }
 const char *overlay_editor_value(unsigned i, enum overlay_editor_property prop, char *buf, size_t size)
 {
-   strcpy(buf, "a");
+   strcpy(buf, prop == OVERLAY_EDIT_BINDING && marquee_fixture && i == 2 ? "b" :
+         prop == OVERLAY_EDIT_BINDING && i == 1 ? "analog_left" : "a");
    return buf;
 }
+static char named_binding[96];
+bool overlay_editor_bind_batch(const struct overlay_binding_edit *edits, unsigned count)
+{
+   assert(count == 3 && edits[0].index == 2 && edits[1].index == 0);
+   assert(!strcmp(edits[0].binding, "a") && !strcmp(edits[1].binding, "retrok_z"));
+   assert(!*edits[2].binding);
+   return true;
+}
+
+bool overlay_editor_bind_named(unsigned i, const char *binding)
+{
+   snprintf(named_binding, sizeof(named_binding), "%s", binding);
+   return true;
+}
 bool overlay_editor_bind(unsigned i, unsigned option) { bound_option = option; return true; }
+static float last_factor;
+bool overlay_editor_space_selection(unsigned index, const bool *marked,
+      unsigned count, bool horizontal, float factor)
+{
+   last_factor = factor;
+   arranged = horizontal ?
+         (factor > 1 ? OVERLAY_ARRANGE_WIDEN : OVERLAY_ARRANGE_NARROW) :
+         (factor > 1 ? OVERLAY_ARRANGE_TALLER : OVERLAY_ARRANGE_SHORTER);
+   return true;
+}
+
+bool overlay_editor_scale_selection(unsigned i, const bool *marked,
+      unsigned count, float factor)
+{
+   assert(marked && count == control_count && factor > 0);
+   last_factor = factor;
+   arranged = factor > 1 ? OVERLAY_ARRANGE_GROW : OVERLAY_ARRANGE_SHRINK;
+   return true;
+}
+
+bool overlay_editor_arrange_preview(unsigned i, const bool *marked, unsigned count,
+      enum overlay_arrange_action op, struct overlay_arrange_preview *preview)
+{
+   assert(count == control_count && marked && preview);
+   memset(preview, 0, count * sizeof(*preview));
+   preview[0].included = true;
+   preview[0].dx = 0.02f;
+   return op < OVERLAY_ARRANGE_GAP_X && op > OVERLAY_ARRANGE_SPACE_Y;
+}
+
 bool overlay_editor_arrange(unsigned i, const bool *marked, unsigned count,
       enum overlay_arrange_action op, unsigned *first, unsigned *total)
 {
    assert(count == control_count);
    arranged = op;
+   if (op == OVERLAY_ARRANGE_FRONT || op == OVERLAY_ARRANGE_BACK)
+      *first = op == OVERLAY_ARRANGE_FRONT ? count - 1 : 0;
    *total = 1;
    return true;
 }
@@ -718,7 +952,7 @@ static bool renamed;
 bool menu_input_dialog_start(menu_input_ctx_line_t *line)
 {
    assert(line->dialog_type == MENU_INPUT_DIALOG_TYPE_EDIT);
-   assert(!*line->initial_text || !strcmp(line->initial_text, "landscape-digital"));
+   assert(!*line->initial_text || !strcmp(line->initial_text, "Button") || !strcmp(line->initial_text, "landscape-digital"));
    rename_done = line->cb;
    return true;
 }
@@ -1020,7 +1254,7 @@ static void check_context_menu(unsigned dims)
    point(&menu, dims, x - 40, y, false, MENU_ACTION_NOOP);
    assert(!overlay_canvas.bank->sprites[0].lab_down && !overlay_canvas.bank->sprites[1].lab_down);
    point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
-   assert(!overlay_canvas_two_touches());
+   assert(!overlay_canvas.lab && overlay_canvas_two_touches());
 
    /* A held disk press saves in place once, even after the task finishes. */
    x = VIDEO_SCALE_W(dims) * 5 / 8;
@@ -1290,10 +1524,246 @@ static void check_tools(unsigned dims, bool touch)
    }
    assert(overlay_canvas.context.open && overlay_canvas.context.tool_count);
    choose_context_item(dims, MSG_OVERLAY_EDIT_BINDING);
+   assert(overlay_canvas.repeat.direct && overlay_canvas.repeat.picking);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, VIDEO_SCALE_W(dims)/8, VIDEO_SCALE_H(dims)*15/16, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
    choose_context_item(dims, MSG_OVERLAY_EDIT_MORE_BINDS);
    assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
    choose_context_item(dims, MSG_OVERLAY_EDIT_BINDING);
    assert(bound_option == 6 && !overlay_canvas.context.open);
+   {
+      struct canvas_pick_key keys[CANVAS_PICK_CAPACITY];
+      int width = VIDEO_SCALE_W(dims), height = VIDEO_SCALE_H(dims), bottom = height*15/16;
+      overlay_canvas_picker_keys(0, width, height, keys);
+      point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_BINDING);
+      point(&menu, dims, keys[0].x, keys[0].y, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      point(&menu, dims, width*3/8, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      point(&menu, dims, keys[1].x, keys[1].y, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!strcmp(overlay_canvas.repeat.binding, "a|b"));
+      point(&menu, dims, width*5/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.repeat.test_until && overlay_canvas_two_touches());
+      if (touch)
+      {
+         overlay_canvas.second_pos = VIDEO_POS_PACK(keys[1].x, keys[1].y);
+         overlay_canvas.second_down = true;
+         point(&menu, dims, keys[0].x, keys[0].y, true, MENU_ACTION_NOOP);
+         assert(overlay_canvas.repeat.held_mask == overlay_canvas.repeat.selected_mask);
+         overlay_canvas.second_down = false;
+         point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      }
+      menu.legend_held[0] = 1u | (1u<<24);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      assert(overlay_canvas.repeat.held_mask == overlay_canvas.repeat.selected_mask);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      menu.legend_held[0] = 0;
+      menu.current_time_us += 6100000;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!overlay_canvas.repeat.test_until && !overlay_canvas_two_touches());
+      point(&menu, dims, width*7/8, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!overlay_canvas.repeat.direct && !strcmp(named_binding, "a|b"));
+      /* The button opening Capture must be released. A held chord
+       * includes both OK and Back without applying or cancelling. */
+      point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_BINDING);
+      point(&menu, dims, width*3/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      menu.legend_held[0] = 1u << 8;
+      point(&menu, dims, width*7/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(mapping_blocked && !overlay_canvas.repeat.capture_ready);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.repeat.capture_ready);
+      menu.legend_held[0] = 1;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      menu.legend_held[0] |= (1u<<8) | (1u<<12);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      menu.legend_held[0] = 1;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!mapping_blocked && !strcmp(overlay_canvas.repeat.binding, "a|b|l2"));
+      point(&menu, dims, width*7/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      capture_code = RETROK_F12;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(mapping_blocked && overlay_canvas.repeat.capture_invalid);
+      capture_code = RETROK_z;
+      menu.legend_held[0] = 1u << 16;
+      assert(menu_overlay_canvas_key(true, RETROK_z, true, false));
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      capture_code = menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!mapping_blocked && !strcmp(overlay_canvas.repeat.binding, "retrok_z"));
+      point(&menu, dims, width*7/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      menu.current_time_us += 10000001;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!mapping_blocked && !strcmp(overlay_canvas.repeat.binding, "retrok_z"));
+      point(&menu, dims, width*7/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      capture_code = RETROK_ESCAPE;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      capture_code = 0;
+      assert(!mapping_blocked && overlay_canvas.repeat.direct);
+      point(&menu, dims, width*7/10, bottom, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      menu.legend_held[0] = 1u << RETRO_DEVICE_ID_JOYPAD_R2;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!mapping_blocked && !strcmp(overlay_canvas.repeat.binding, "r2"));
+      assert(overlay_canvas.repeat.pick_tab == 0 && overlay_canvas.repeat.pick_key == 7);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      assert(!overlay_canvas.repeat.direct && !strcmp(named_binding, "a|b"));
+      point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_BINDING);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      assert(!overlay_canvas.repeat.direct && !strcmp(named_binding, "a|b"));
+      overlay_canvas_binding_open(selected);
+      point(&menu, dims, width*7/10, bottom, true, MENU_ACTION_NOOP);
+      assert(mapping_blocked);
+      overlay_canvas_close();
+      assert(!mapping_blocked);
+      assert(menu_overlay_canvas_open(&selected));
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   }
+   point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_REPEAT_OPEN);
+   assert(overlay_canvas.repeat.copies == 1 && overlay_canvas.repeat.fits);
+   {
+      struct overlay_repeat_sequence seq;
+      float old = radius;
+      radius = 0.045f;
+      overlay_canvas_repeat_open(0);
+      point(&menu, dims, 15*VIDEO_SCALE_W(dims)/20, 5, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.repeat.sequence == 1 && overlay_canvas.repeat.copies == 5);
+      assert(overlay_canvas.repeat.columns == 3 && overlay_canvas.repeat.fits);
+      seq = overlay_canvas_sequence(&overlay_canvas.repeat);
+      assert(!strcmp(seq.buttons[0], "y") && !strcmp(seq.buttons[5], "r"));
+      sequence_writes = 0;
+      point(&menu, dims, 17*VIDEO_SCALE_W(dims)/22, 5, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.repeat.editing);
+      point(&menu, dims, x, y, false, MENU_ACTION_DOWN);
+      {
+         struct canvas_pick_key keys[CANVAS_PICK_CAPACITY];
+         unsigned tab;
+         assert(overlay_canvas.repeat.picking && overlay_canvas.repeat.pick_key == 3);
+         for (tab = 0; tab < 4; tab++)
+         {
+            unsigned j, n = overlay_canvas_picker_keys(tab, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), keys);
+            for (j = 0; j < n; j++)
+            {
+               struct canvas_repeat probe = overlay_canvas.repeat;
+               overlay_canvas_picker_input(&probe, MENU_ACTION_NOOP, true, false, false,
+                     keys[j].x, keys[j].y, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+               assert(!probe.picking && !strcmp(probe.custom.buttons[0], canvas_sequence_buttons[keys[j].id]));
+               overlay_canvas_picker_open(&probe);
+               assert(probe.pick_tab == (tab == 0 && j >= 12 ? 1 : tab));
+            }
+            assert(overlay_canvas.repeat.pick_tab == tab);
+            assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+            point(&menu, dims, x, y, false, MENU_ACTION_SCROLL_DOWN);
+         }
+         point(&menu, dims, x, y, false, MENU_ACTION_CANCEL);
+         assert(!overlay_canvas.repeat.picking && !strcmp(overlay_canvas.repeat.custom.buttons[0], "y"));
+         point(&menu, dims, x, y, false, MENU_ACTION_OK);
+         overlay_canvas_picker_keys(0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), keys);
+         point(&menu, dims, keys[4].x, keys[4].y, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      }
+      assert(!strcmp(overlay_canvas.repeat.custom.buttons[0], "l"));
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 13*VIDEO_SCALE_W(dims)/16, 5, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(sequence_writes == 1);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(overlay_canvas.repeat.confirm && sequence_writes == 1);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(sequence_writes == 2);
+      point(&menu, dims, x, y, false, MENU_ACTION_UP);
+      point(&menu, dims, x, y, false, MENU_ACTION_SCROLL_UP);
+      point(&menu, dims, x, y, false, MENU_ACTION_RIGHT);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(!strcmp(overlay_canvas.repeat.custom.buttons[0], "retrok_num2"));
+      point(&menu, dims, 11*VIDEO_SCALE_W(dims)/16, 5, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!strcmp(overlay_canvas.repeat.custom.buttons[0], "l"));
+      point(&menu, dims, x, y, false, MENU_ACTION_CANCEL);
+      assert(!overlay_canvas.repeat.editing && overlay_canvas.repeat.sequence == 1);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      {
+         int px = x + (int)(view.w * overlay_canvas.repeat.offsets[0].x);
+         point(&menu, dims, px, y, true, MENU_ACTION_NOOP);
+         point(&menu, dims, px, y, false, MENU_ACTION_NOOP);
+         assert(overlay_canvas.repeat.cell == 1);
+         point(&menu, dims, px, y, true, MENU_ACTION_NOOP);
+         point(&menu, dims, px, y, false, MENU_ACTION_NOOP);
+         assert(overlay_canvas.repeat.picking);
+         point(&menu, dims, x, y, false, MENU_ACTION_LEFT);
+         point(&menu, dims, x, y, false, MENU_ACTION_OK);
+         assert(!strcmp(overlay_canvas.repeat.custom.buttons[1], "y"));
+      }
+      point(&menu, dims, 15*VIDEO_SCALE_W(dims)/16, 5, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!overlay_canvas.repeat.editing);
+      seq = overlay_canvas_sequence(&overlay_canvas.repeat);
+      assert(!strcmp(seq.buttons[1], "y") && control_count == 1);
+      point(&menu, dims, x, y, false, MENU_ACTION_LEFT);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      overlay_canvas.repeat.direction = 2;
+      seq = overlay_canvas_sequence(&overlay_canvas.repeat);
+      assert(!strcmp(seq.buttons[0], "r") && !strcmp(seq.buttons[5], "y"));
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(overlay_canvas.repeat.copies == 7 && overlay_canvas.repeat.columns == 4);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(overlay_canvas.repeat.copies == 3 && overlay_canvas.repeat.columns == 2);
+      point(&menu, dims, x, y, false, MENU_ACTION_OK);
+      assert(overlay_canvas.repeat.copies == 1 && !overlay_canvas.repeat.mode);
+      radius = old;
+      overlay_canvas_repeat_open(0);
+   }
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, x, y, false, MENU_ACTION_OK);
+   assert(overlay_canvas.repeat.mode == 1);
+   point(&menu, dims, 7*VIDEO_SCALE_W(dims)/22, 5, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.repeat.copies == 2 && overlay_canvas.repeat.offsets[1].y > 0);
+   point(&menu, dims, 19*VIDEO_SCALE_W(dims)/22, 5, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.repeat.columns == 3 && !overlay_canvas.repeat.offsets[1].y);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, 3*VIDEO_SCALE_W(dims)/22, 5, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.repeat.mode == 2 && overlay_canvas.repeat.offsets[1].y < 0);
+   point(&menu, dims, x, y, false, MENU_ACTION_CANCEL);
+   assert(!overlay_canvas.repeat.copies && control_count == 1);
+   point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_REPEAT_OPEN);
+   point(&menu, dims, 15*VIDEO_SCALE_W(dims)/16, 5, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(!overlay_canvas.repeat.copies && control_count == 2 && selected == 1);
+   control_count = 1;
+   selected = 0;
+   assert(menu_overlay_canvas_open(&selected));
    point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
    choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
    choose_context_item(dims, MSG_OVERLAY_EDIT_GROW);
@@ -1716,6 +2186,25 @@ static void check_tools(unsigned dims, bool touch)
    point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
    choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
    choose_context_item(dims, MSG_OVERLAY_EDIT_SNAPPING);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_SNAP_BAR);
+   assert(overlay_canvas.snap_bar && !overlay_canvas.context.open);
+   point(&menu, dims, VIDEO_SCALE_W(dims)*11/12, 4, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.layers.open && !overlay_canvas.snap_bar);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(layer_hidden);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(!layer_hidden);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_RIGHT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(layer_locked);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(!layer_locked);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_SNAPPING);
    choose_context_item(dims, MSG_OVERLAY_EDIT_GRID);
    point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
    point(&menu, dims, x + view.w * 11 / 100, y, true, MENU_ACTION_NOOP);
@@ -1732,6 +2221,386 @@ static void check_tools(unsigned dims, bool touch)
    assert(fabsf(center_x - 0.5f) < 0.0001f && overlay_canvas.guide_x == 0.5f);
    point(&menu, dims, x, y, false, MENU_ACTION_NOOP);
    overlay_canvas.snap = 0;
+   {
+      unsigned before = begins;
+      int px = view.x + view.w/2, py = view.y + view.h/2;
+      point(&menu, dims, x, y, false, MENU_ACTION_SEARCH);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_TOOLS);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_ZOOM);
+      assert(overlay_canvas.navigating && overlay_canvas.camera.scale == 2);
+      point(&menu, dims, px, py, true, MENU_ACTION_NOOP);
+      point(&menu, dims, px-view.w/8, py, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.camera.x > 0.6f && begins == before);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      assert(!overlay_canvas.navigating && overlay_canvas.camera.scale == 2);
+      px -= view.w/8;
+      point(&menu, dims, px, py, true, MENU_ACTION_NOOP);
+      point(&menu, dims, px+view.w/10, py, true, MENU_ACTION_NOOP);
+      point(&menu, dims, px+view.w/10, py, false, MENU_ACTION_NOOP);
+      assert(fabsf(center_x - 0.55f) < 0.003f && begins == before+1);
+      overlay_canvas_snap_open();
+      point(&menu, dims, VIDEO_SCALE_W(dims)*3/4, 4, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.navigating && !overlay_canvas.snap_bar);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SCROLL_UP);
+      assert(overlay_canvas.camera.scale == 2.5f);
+      {
+         struct canvas_map map;
+         stick_settings.uints.input_overlay_editor_map_size = 20;
+         if (overlay_canvas_map(&view, &map, 20, 0))
+         {
+            point(&menu, dims, map.x+1, map.y+1, true, MENU_ACTION_NOOP);
+            assert(overlay_canvas.map_drag && overlay_canvas.camera.x == 0);
+            point(&menu, dims, map.x+map.w, map.y+map.h, true, MENU_ACTION_NOOP);
+            assert(overlay_canvas.camera.x == 1.5f && overlay_canvas.camera.y == 1.5f);
+            point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+            assert(!overlay_canvas.map_drag);
+         }
+      }
+      point(&menu, dims, 0, 0, false, MENU_ACTION_START);
+      assert(overlay_canvas.camera.scale == 1 && overlay_canvas.camera.x == 0 &&
+            overlay_canvas.camera.y == 0);
+      {
+         int k;
+         struct canvas_map map;
+         unsigned edits = begins;
+         menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+         for (k = 0; k < 6; k++)
+         {
+            menu.current_time_us += 100000;
+            point(&menu, dims, px, py, true, MENU_ACTION_NOOP);
+            point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+            if (k == 1) assert(overlay_canvas.camera.scale == 2);
+            if (k == 3) assert(overlay_canvas.camera.scale == 4);
+         }
+         assert(overlay_canvas.camera.scale == 1 && begins == edits);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+         assert(overlay_canvas.camera.scale > 1 && begins == edits);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+         assert(overlay_canvas.map_settings);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         assert(overlay_canvas_map_size() == 30);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         assert(!overlay_canvas_map(&view, &map, overlay_canvas_map_size(), 0));
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         assert(overlay_canvas_map_size() == 15);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_RIGHT);
+         for (k = 1; k <= 4; k++)
+         {
+            point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+            assert(overlay_canvas_map_corner() == (unsigned)k%4);
+            assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+         }
+         point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+         assert(!overlay_canvas.map_settings && overlay_canvas.navigating);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_START);
+      }
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+      px = view.x + view.w/2;
+      before = begins;
+      overlay_canvas.second_down = true;
+      overlay_canvas.second_pos = VIDEO_POS_PACK(px+20, py);
+      point(&menu, dims, px-20, py, true, MENU_ACTION_NOOP);
+      overlay_canvas.second_pos = VIDEO_POS_PACK(px+40, py);
+      point(&menu, dims, px-40, py, true, MENU_ACTION_NOOP);
+      assert(overlay_canvas.pinching && overlay_canvas.camera.scale == 2);
+      assert(fabsf(overlay_canvas.camera.x-0.5f) < 0.01f);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      overlay_canvas.second_down = false;
+      point(&menu, dims, px, py, true, MENU_ACTION_NOOP);
+      point(&menu, dims, px+40, py, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!overlay_canvas.pinching && !overlay_canvas.dragging && begins == before);
+      menu.input_state.pointer.type = MENU_POINTER_MOUSE;
+      overlay_canvas_zoom(1);
+      menu.input_pointer_hw_state.pos = VIDEO_POS_PACK(view.x+view.w/4, py);
+      menu.input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_UP;
+      overlay_canvas_input(&menu, MENU_ACTION_NOOP, dims);
+      assert(overlay_canvas.camera.scale == 1.5f);
+      assert(fabsf(overlay_canvas.camera.x - 0.125f) < 0.01f);
+      menu.input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_DOWN;
+      overlay_canvas_input(&menu, MENU_ACTION_NOOP, dims);
+      assert(overlay_canvas.camera.scale == 1 && overlay_canvas.camera.x == 0);
+      menu.input_pointer_hw_state.flags = 0;
+      center_x = 0.5f;
+   }
+   overlay_canvas_free();
+}
+
+static void check_saved_groups(unsigned dims)
+{
+   unsigned selected = 0, step;
+   struct canvas_context *ctx = &overlay_canvas.context;
+   control_count = 1;
+   assert(menu_overlay_canvas_open(&selected));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_ADD_CONTROL);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_BUILTIN_GROUPS);
+   assert(ctx->builtin_groups && ctx->group_mask == CANVAS_GROUP_FULL);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_RIGHT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(control_count == 5 && selected == 1 && overlay_canvas.bank->marked_count == 4);
+   overlay_canvas_free();
+   selected = 0;
+   group_copies = group_moves = group_deletes = 0;
+   group_stored = group_named = false;
+   control_count = 1;
+   assert(menu_overlay_canvas_open(&selected));
+   for (step = 0; step < 3; step++)
+   {
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_ADD_CONTROL);
+      choose_context_item(dims, MSG_OVERLAY_EDIT_GROUPS);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      if (!step)
+      {
+         struct canvas_panel panel;
+         unsigned k;
+         overlay_canvas_panel(dims, ctx, &panel);
+         assert(panel.group_grid && panel.count == 10);
+         for (k = 0; k < 9; k++)
+            assert(overlay_canvas_panel_hit(&panel, false,
+                     panel.x + (2 * (k % 3) + 1) * panel.w / 6,
+                     panel.y + (k / 3 * 3 + 1) * panel.row) == k);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+         assert(ctx->focus == 8);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+         assert(ctx->focus == 9);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+         assert(ctx->focus == 0);
+      }
+      choose_context_item(dims, step ? MSG_OVERLAY_EDIT_GROUP_SLOT : MSG_OVERLAY_EDIT_GROUP_EMPTY);
+      if (!step)
+      {
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_SAVE);
+         assert(group_stored && !ctx->open);
+      }
+      else if (step == 1)
+      {
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_RENAME);
+         assert(rename_done && !menu_overlay_canvas_visible());
+         rename_done(NULL, "Arcade");
+         point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+         assert(group_named && ctx->open && ctx->group_menu == CANVAS_GROUP_LIST);
+         assert(!strcmp(canvas_labels_pool[ctx->label_slot].groups[0].name, "Arcade"));
+         assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_SLOT);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_DUPLICATE);
+         assert(ctx->focus == 1 && ctx->group_menu == CANVAS_GROUP_LIST);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         assert(group_copies == 1 && ctx->focus == 1);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_SLOT);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_MOVE);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         assert(group_moves == 1);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_SLOT);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_DELETE);
+         assert(ctx->focus == 1 && !group_deletes);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_DELETE_CONFIRM);
+         assert(group_deletes == 1);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_SLOT);
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_REPLACE);
+         assert(ctx->group_menu == CANVAS_GROUP_CONFIRM && ctx->focus == 1);
+         point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+         assert(!ctx->open && control_count == 1);
+      }
+      else
+      {
+         choose_context_item(dims, MSG_OVERLAY_EDIT_GROUP_INSERT);
+         assert(control_count == 3 && selected == 1 && overlay_canvas.bank->marked_count == 2);
+      }
+   }
+   overlay_canvas_free();
+}
+
+static void check_page_cards(unsigned dims)
+{
+   struct canvas_context *ctx = &overlay_canvas.context;
+   struct canvas_panel panel;
+   unsigned selected = 0;
+   int x, y;
+   menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+   test_page = 0;
+   test_pages = 1;
+   control_count = 2;
+   assert(menu_overlay_canvas_open(&selected));
+   stick_settings.bools.input_overlay_editor_labels = true;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   x = VIDEO_SCALE_W(dims) * 51 / 64;
+   y = overlay_canvas_bar(VIDEO_SCALE_H(dims)) / 2;
+   point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
+   point(&menu, dims, x, y, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.snap_bar && overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, VIDEO_SCALE_W(dims)*11/12, y, true, MENU_ACTION_NOOP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.layers.open && selected == 0);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   assert(selected == 1);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(arranged == OVERLAY_ARRANGE_BACK && selected == 0 && overlay_canvas.layers.open);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(arranged == OVERLAY_ARRANGE_FRONT && selected == 1 && overlay_canvas.layers.open);
+   {
+      struct canvas_layer_panel p;
+      int lx, ly;
+      overlay_canvas_layer_layout(dims, overlay_canvas.layers.left, &p);
+      lx = p.x + p.w/2;
+      ly = p.bar + p.row/2;
+      point(&menu, dims, lx, ly, true, MENU_ACTION_NOOP);
+      point(&menu, dims, lx, ly+p.row, true, MENU_ACTION_NOOP);
+      assert(overlay_canvas.layers.dragging && selected == 1);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(selected == 0 && !overlay_canvas.layers.dragging);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(rename_done && overlay_canvas.layers.open);
+      rename_done(NULL, "Jump");
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!strcmp(overlay_canvas.layers.names[1], "Jump"));
+      layer_name[0] = 0;
+      linked_layers = true;
+      assert(menu_overlay_canvas_open(&selected));
+      overlay_canvas_layers_open();
+      point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(overlay_canvas.layers.total == 1 && overlay_canvas.layers.folded[0]);
+      assert(overlay_canvas.layers.ids[0] == selected);
+      overlay_canvas.layers.action = 2;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(rename_done);
+      rename_done(NULL, "Face Buttons");
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(!strcmp(overlay_canvas.layers.names[0], "Face Buttons"));
+      overlay_canvas.layers.action = 0;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(bulk_count == 2 && layer_hidden && !overlay_canvas.layers.selected_count);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(!layer_hidden);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SCAN);
+      assert(overlay_canvas.layers.selected_count == 2 && overlay_canvas.layers.checks[0] == 2);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_RIGHT);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(bulk_count == 2 && layer_locked);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(!layer_locked);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SCAN);
+      assert(!overlay_canvas.layers.selected_count);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(overlay_canvas.layers.total == 2 && !overlay_canvas.layers.folded[0]);
+      overlay_canvas_layer_layout(dims, overlay_canvas.layers.left, &p);
+      lx = p.x + 11*p.w/12;
+      ly = p.bar + p.row/2;
+      point(&menu, dims, lx, ly, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.layers.selected_count == 1 && overlay_canvas.layers.checks[0] == 1);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(bulk_count == 1 && layer_hidden);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      overlay_canvas.layers.action = 2;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(overlay_canvas.layers.selected_count == 2);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(!overlay_canvas.layers.selected_count);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+      assert(rename_done);
+      rename_done(NULL, "fAcE");
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.layers.total == 2);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+      assert(overlay_canvas.layers.total == 1 && selected == 0);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SCAN);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+      assert(overlay_canvas.layers.total == 1 && selected == 1);
+      assert(overlay_canvas.bank->marked[0] && !overlay_canvas.bank->marked[1]);
+      overlay_canvas.layers.action = 2;
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(!overlay_canvas.bank->marked[0] && overlay_canvas.bank->marked[1]);
+      ly = p.bottom + 2*p.row + p.row/2;
+      point(&menu, dims, lx, ly, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.layers.isolate);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+      assert(!overlay_canvas.layers.total);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+      assert(!*overlay_canvas.layers.query && overlay_canvas.layers.total == 2);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+      assert(rename_done);
+      rename_done(NULL, "LEFT");
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(overlay_canvas.layers.total == 1 && selected == 1);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      overlay_canvas_layers_open();
+      assert(!overlay_canvas.layers.isolate && overlay_canvas.layers.total == 2);
+      linked_layers = false;
+      layer_group_name[0] = 0;
+   }
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!overlay_canvas.layers.open);
+   overlay_canvas_snap_open();
+   x = VIDEO_SCALE_W(dims) * 7 / 12;
+   point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
+   point(&menu, dims, x, y, false, MENU_ACTION_NOOP);
+   assert(overlay_canvas.snap == 2);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(overlay_canvas_divisions() == 40);
+   assert(fabsf(overlay_canvas_grid_point(0.127f) - 0.125f) < 0.0001f);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(overlay_canvas_divisions() == 10);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(overlay_canvas_divisions() == 20);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(overlay_canvas.snap == 1 && overlay_canvas_radius() == 12);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(overlay_canvas_radius() == 3);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(overlay_canvas_radius() == 6);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_LEFT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!overlay_canvas.snap && !overlay_canvas.snap_bar && overlay_canvas.selection);
+   x = VIDEO_SCALE_W(dims) * 13 / 64;
+   y = overlay_canvas_bar(VIDEO_SCALE_H(dims)) / 2;
+   point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
+   point(&menu, dims, x, y, false, MENU_ACTION_NOOP);
+   assert(ctx->open && overlay_canvas_page_cards(ctx) && test_page == 0);
+   stick_settings.bools.input_overlay_editor_labels = false;
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_RIGHT);
+   assert(ctx->focus == 1 && overlay_canvas_choice(ctx, 1) == MSG_OVERLAY_EDIT_FIT_PORTRAIT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(test_pages == 2 && test_page == 1);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_PAGES);
+   assert(overlay_canvas_page_cards(ctx) && test_page == 1 && ctx->focus == 1);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   overlay_canvas_panel(dims, ctx, &panel);
+   x = panel.x + panel.w / 4;
+   y = panel.y + 3 * panel.row;
+   assert(overlay_canvas_panel_hit(&panel, true, x, y + panel.row) == 2);
+   point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
+   point(&menu, dims, x, y, false, MENU_ACTION_NOOP);
+   assert(!ctx->open && test_page == 0);
    overlay_canvas_free();
 }
 
@@ -1883,6 +2752,293 @@ static void check_pages(unsigned dims)
    overlay_canvas_free();
 }
 
+static void collect_binding_caption(void *ctx, unsigned dims,
+      int x, int y, int h, const char *text, uint32_t color)
+{
+   char *captions = (char*)ctx;
+   size_t n = strlen(captions);
+   assert(x >= 0 && x < (int)VIDEO_SCALE_W(dims));
+   assert(y >= 0 && y < (int)VIDEO_SCALE_H(dims) && h > 0);
+   assert(n+strlen(text) < 128);
+   memcpy(captions+n, text, strlen(text)+1);
+}
+
+/* The standalone canvas harness does not link the menu driver. Record
+ * which physical position and symbol the editor asks it to draw. */
+static unsigned legend_position, legend_family;
+static enum menu_button_symbol legend_symbol;
+const char *menu_button_default_label(unsigned pos, unsigned family)
+{
+   legend_position = pos;
+   legend_family = family;
+   if (family == MENU_BUTTONS_XBOX)
+      return pos == RETRO_DEVICE_ID_JOYPAD_A ? "B" : "A";
+   if (family == MENU_BUTTONS_NINTENDO)
+      return "ZL";
+   return "Cross";
+}
+
+const uint8_t *menu_button_pixels(enum menu_button_symbol id)
+{
+   static const uint8_t pixels[6] = {33, 18, 12, 12, 18, 33};
+   legend_symbol = id;
+   return pixels;
+}
+
+static void check_editor_button_styles(void)
+{
+   static const enum menu_button_symbol symbols[] = {
+      MENU_SYMBOL_CIRCLE, MENU_SYMBOL_CROSS, MENU_SYMBOL_TRIANGLE, MENU_SYMBOL_SQUARE
+   };
+   const unsigned dims = VIDEO_SCALE_PACK(160,48);
+   char captions[128] = {0};
+   unsigned i;
+   assert(!strcmp(overlay_canvas_button_caption(0, OVERLAY_BUTTONS_LAST), "A"));
+   assert(!strcmp(overlay_canvas_button_caption(6, OVERLAY_BUTTONS_NINTENDO), "ZL"));
+   assert(legend_position == RETRO_DEVICE_ID_JOYPAD_L2 && legend_family == MENU_BUTTONS_NINTENDO);
+   overlay_canvas_binding_glyphs(captions, dims, paint, collect_binding_caption,
+         OVERLAY_BUTTONS_XBOX, 80, 24, 152, 40, "a|b", 0xffffffff);
+   assert(!strcmp(captions, "B+A") && legend_family == MENU_BUTTONS_XBOX);
+   assert(legend_position == RETRO_DEVICE_ID_JOYPAD_B);
+   for (i = 0; i < ARRAY_SIZE(symbols); i++)
+   {
+      legend_symbol = MENU_SYMBOL_NONE;
+      captions[0] = 0;
+      overlay_canvas_binding_glyphs(captions, dims, paint, collect_binding_caption,
+            OVERLAY_BUTTONS_PLAYSTATION, 80, 24, 152, 40, canvas_sequence_buttons[i], 0xffffffff);
+      assert(legend_symbol == symbols[i] && !*captions && legend_family == MENU_BUTTONS_PLAYSTATION);
+   }
+   overlay_canvas_binding_glyphs(captions, dims, paint, collect_binding_caption,
+         OVERLAY_BUTTONS_PLAYSTATION, 80, 24, 152, 40, "retrok_z", 0xffffffff);
+   assert(!strcmp(captions, "Z"));
+}
+
+static void check_style_selector(unsigned dims)
+{
+   unsigned *style = &stick_settings.uints.input_overlay_editor_button_style;
+   unsigned saved = *style, i;
+   unsigned saved_flags = stick_settings.flags;
+   unsigned pad = menu.legend_pad, profile = menu.legend_profile, family = menu.legend_family;
+   const struct canvas_frame *frame;
+   edited_art[0] = "@shape/button_a/282828ce/c0c0c0ff/4/s1";
+   edited_art[2] = "@shape/button_b";
+   *style = OVERLAY_BUTTONS_RETROPAD;
+   stick_settings.flags &= ~SETTINGS_FLG_MODIFIED;
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_TOOLS, MENU_ACTION_OK);
+   for (i = 0; i < overlay_canvas.context.tool_count; i++)
+      if (overlay_canvas.context.tools[i] == MSG_OVERLAY_EDIT_CONTROL_STYLE)
+         break;
+   assert(i < overlay_canvas.context.tool_count);
+   for (i = 0; i < overlay_canvas.context.tool_count; i++)
+      if (overlay_canvas.context.tools[i] == MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_EDITOR_BUTTON_STYLE)
+         break;
+   assert(i < overlay_canvas.context.tool_count && overlay_canvas.context.tool_count <= CANVAS_TOOL_ROWS);
+   overlay_canvas_tool_action(&menu, dims, overlay_canvas.context.tools[i], MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   assert(overlay_canvas.style_focus == OVERLAY_BUTTONS_AUTO+1 && !*style);
+   for (i = 0; i < CANVAS_STYLE_MARKS / 4; i++)
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   for (i = 0; i < CANVAS_STYLE_MARKS; i++)
+      assert(frame->marks[i].software && frame->marks[i].software->pixels);
+   {
+      struct texture_image expected = {0};
+      const struct texture_image *mark =
+            frame->marks[OVERLAY_BUTTONS_PLAYSTATION * ARRAY_SIZE(overlay_button_marks) + 2].software;
+      assert(input_overlay_v2_render_art_sized(&expected, "button_cross", mark->width, mark->height));
+      assert(!memcmp(mark->pixels, expected.pixels, mark->width * mark->height * sizeof(uint32_t)));
+      image_texture_free(&expected);
+   }
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   assert(overlay_canvas_try_draw(NULL, VIDEO_SCALE_PACK(240,320), paint, label, NULL));
+   menu.legend_pad = 0;
+   menu.legend_profile = 1;
+   menu.legend_family = MENU_BUTTONS_XBOX;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->style_auto == OVERLAY_BUTTONS_XBOX && frame->style_current == OVERLAY_BUTTONS_RETROPAD);
+   {
+      struct texture_image expected = {0};
+      const struct texture_image *img = frame->controls[0].software;
+      assert(img && input_overlay_v2_render_art_sized(&expected,
+               "button_b/282828ce/c0c0c0ff/4/s1", img->width, img->height));
+      assert(!memcmp(img->pixels, expected.pixels, img->width * img->height * sizeof(uint32_t)));
+      image_texture_free(&expected);
+      assert(frame->controls[2].software ==
+            frame->marks[OVERLAY_BUTTONS_XBOX * ARRAY_SIZE(overlay_button_marks) + 2].software);
+      assert(!strcmp(overlay_editor_art(0), "@shape/button_a/282828ce/c0c0c0ff/4/s1"));
+   }
+   menu.legend_pad = pad;
+   menu.legend_profile = profile;
+   menu.legend_family = family;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!(stick_settings.flags & SETTINGS_FLG_MODIFIED));
+   assert(!overlay_canvas.style_focus && !*style);
+   overlay_canvas_tool_action(&menu, dims, MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_EDITOR_BUTTON_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(!overlay_canvas.style_focus && *style == OVERLAY_BUTTONS_XBOX);
+   assert(stick_settings.flags & SETTINGS_FLG_MODIFIED);
+   for (i = 0; i < OVERLAY_BUTTONS_LAST; i++)
+   {
+      overlay_canvas_tool_action(&menu, dims, MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_EDITOR_BUTTON_STYLE, MENU_ACTION_OK);
+      int h = VIDEO_SCALE_H(dims), list = h * 9 / 20;
+      point(&menu, dims, 100, list + i*(h-list)/OVERLAY_BUTTONS_LAST, true, MENU_ACTION_NOOP);
+      assert(overlay_canvas.style_focus == i+1);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      point(&menu, dims, VIDEO_SCALE_W(dims)*9/10, h/20, true, MENU_ACTION_NOOP);
+      assert(!overlay_canvas.style_focus && *style == i);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   }
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_LAYOUT_STYLE, MENU_ACTION_OK);
+   assert(overlay_canvas.style_scope == MSG_OVERLAY_EDIT_LAYOUT_STYLE && overlay_canvas.style_focus == OVERLAY_BUTTONS_AUTO+1);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!layout_style);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_LAYOUT_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(layout_style == OVERLAY_BUTTONS_NINTENDO+1 && *style == OVERLAY_BUTTONS_AUTO);
+   assert(overlay_canvas_button_style(&menu) == OVERLAY_BUTTONS_NINTENDO);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_PAGE_STYLE, MENU_ACTION_OK);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->style_auto == OVERLAY_BUTTONS_NINTENDO && !frame->original_art);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!page_style);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_PAGE_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(page_style == OVERLAY_BUTTONS_RETROPAD+1);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_CONTROL_STYLE, MENU_ACTION_OK);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->style_auto == OVERLAY_BUTTONS_RETROPAD && !frame->original_art);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!control_style);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_CONTROL_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->controls[2].software ==
+         frame->marks[OVERLAY_BUTTONS_PLAYSTATION * ARRAY_SIZE(overlay_button_marks) + 2].software);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(control_style == OVERLAY_BUTTONS_PLAYSTATION+1);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_PAGE_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->controls[2].software ==
+         frame->marks[OVERLAY_BUTTONS_PLAYSTATION * ARRAY_SIZE(overlay_button_marks) + 2].software);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_CONTROL_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(!control_style && page_style == OVERLAY_BUTTONS_RETROPAD+1);
+   assert(overlay_canvas_button_style(&menu) == OVERLAY_BUTTONS_RETROPAD);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_PAGE_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_UP);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(!page_style && overlay_canvas_button_style(&menu) == OVERLAY_BUTTONS_NINTENDO);
+   overlay_canvas_tool_action(&menu, dims, MSG_OVERLAY_EDIT_LAYOUT_STYLE, MENU_ACTION_OK);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_DOWN);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(!layout_style && *style == OVERLAY_BUTTONS_AUTO);
+   edited_art[0] = edited_art[2] = NULL;
+   *style = saved;
+   stick_settings.flags = saved_flags;
+}
+
+static void check_auto_button_style(unsigned dims)
+{
+   static const struct {
+      unsigned pad, profile, family, style, expected;
+   } cases[] = {
+      {0, 0, MENU_BUTTONS_PLAYSTATION, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_RETROPAD},
+      {0, 1, MENU_BUTTONS_XBOX, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_XBOX},
+      {1, 1, MENU_BUTTONS_XBOX, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_RETROPAD},
+      {1, 2, MENU_BUTTONS_PLAYSTATION, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_PLAYSTATION},
+      {1, 2, MENU_BUTTONS_NINTENDO, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_NINTENDO},
+      {1, 2, MENU_BUTTONS_AUTO, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_RETROPAD},
+      {0, 1, MENU_BUTTONS_XBOX, OVERLAY_BUTTONS_NINTENDO, OVERLAY_BUTTONS_NINTENDO},
+      {MAX_USERS, MAX_USERS+1, MENU_BUTTONS_XBOX, OVERLAY_BUTTONS_AUTO, OVERLAY_BUTTONS_RETROPAD},
+      {0, 1, MENU_BUTTONS_XBOX, OVERLAY_BUTTONS_LAST, OVERLAY_BUTTONS_RETROPAD}
+   };
+   unsigned pad = menu.legend_pad, profile = menu.legend_profile;
+   unsigned family = menu.legend_family, i;
+   bool keyboard = menu.legend_keyboard;
+   unsigned style = stick_settings.uints.input_overlay_editor_button_style;
+   menu.legend_keyboard = true;
+   for (i = 0; i < ARRAY_SIZE(cases); i++)
+   {
+      const struct canvas_frame *frame;
+      menu.legend_pad = cases[i].pad;
+      menu.legend_profile = cases[i].profile;
+      menu.legend_family = cases[i].family;
+      stick_settings.uints.input_overlay_editor_button_style = cases[i].style;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+      assert(frame->repeat.button_style == cases[i].expected);
+      assert(frame->repeat.reviewing && frame->repeat.modified == 2);
+      assert(stick_settings.uints.input_overlay_editor_button_style == cases[i].style);
+   }
+   menu.legend_pad = pad;
+   menu.legend_profile = profile;
+   menu.legend_family = family;
+   menu.legend_keyboard = keyboard;
+   stick_settings.uints.input_overlay_editor_button_style = style;
+}
+
+static void check_binding_glyphs(void)
+{
+   static const char *const bindings[] = {
+      "a|x", "retrok_z", "retrok_f12", "retrok_space", "up|left", "start"
+   };
+   static const char *const expected[] = {
+      "A+X", "Z", "F12", "SPACE", "Up+Left", "START"
+   };
+   unsigned i;
+   int w;
+   for (w = 8; w <= 256; w *= 2)
+      for (i = 0; i < ARRAY_SIZE(bindings); i++)
+      {
+         char captions[128] = {0};
+         overlay_canvas_binding_glyphs(captions, VIDEO_SCALE_PACK(w,32),
+               paint, collect_binding_caption, OVERLAY_BUTTONS_RETROPAD, w/2, 16, w, 32, bindings[i], 0xffffffff);
+         assert(!strcmp(captions, expected[i]));
+      }
+}
+
+static void check_binding_review_pages(void)
+{
+   static struct canvas_frame frame;
+   struct canvas_bank bank = {0};
+   struct overlay_binding_edit edits[CANVAS_REVIEW_ROWS+2];
+   unsigned char flags[CANVAS_REVIEW_ROWS+2];
+   unsigned i;
+   bank.edits = edits;
+   bank.binding_flags = flags;
+   frame.bank = &bank;
+   frame.repeat.batch_count = ARRAY_SIZE(edits);
+   frame.repeat.modified = ARRAY_SIZE(edits)-1;
+   for (i = 0; i < ARRAY_SIZE(edits); i++)
+   {
+      edits[i].index = i;
+      flags[i] = i == 1 ? 0 : CANVAS_MODIFIED;
+      strcpy(edits[i].binding, i == ARRAY_SIZE(edits)-1 ? "retrok_z" : "x");
+   }
+   overlay_canvas_review_snapshot(&frame);
+   assert(!strcmp(frame.review[1].before, "a"));
+   assert(!strcmp(frame.review[CANVAS_REVIEW_ROWS-1].after, "x"));
+   frame.repeat.review_pos = CANVAS_REVIEW_ROWS;
+   overlay_canvas_review_snapshot(&frame);
+   assert(!strcmp(frame.review[0].before, "a"));
+   assert(!strcmp(frame.review[0].after, "retrok_z"));
+   overlay_canvas_review_draw(NULL, VIDEO_SCALE_PACK(600,400), paint, label, &frame);
+   frame.bank = NULL;
+}
+
 static void check_marquee_move(bool reverse)
 {
    unsigned selected = 2;
@@ -1902,6 +3058,340 @@ static void check_marquee_move(bool reverse)
    menu.input_state.pointer.type = MENU_POINTER_MOUSE;
    assert(menu_overlay_canvas_open(&selected));
    {
+      struct canvas_repeat *r = &overlay_canvas.repeat;
+      overlay_canvas_prepare(true);
+      check_style_selector(dims);
+      assert(overlay_canvas_same_binding("a|b|x", "x|a|b"));
+      assert(!overlay_canvas_same_binding("a|b", "b|x"));
+      assert(!overlay_canvas_same_binding("a", "a|b"));
+      overlay_canvas_batch_open(&menu, selected, false);
+      assert(!mapping_blocked && !r->duplicates && !r->modified && !r->unassigned);
+      point(&menu, dims, 120, 210, false, MENU_ACTION_NOOP);
+      point(&menu, dims, 120, 210, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 120, 210, false, MENU_ACTION_NOOP);
+      assert(r->batch_active == 0 && !mapping_blocked);
+      /* Corrections are explicit, remain drafts, and use the same
+       * conflict policy as capture. */
+      overlay_canvas_batch_stage(r, &overlay_canvas.bank->edits[0], reverse ? "a" : "retrok_z");
+      if (reverse)
+         overlay_canvas_batch_stage(r, &overlay_canvas.bank->edits[1], "retrok_z");
+      assert(overlay_canvas_batch_scan(r));
+      point(&menu, dims, 550, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 550, 2, false, MENU_ACTION_NOOP);
+      point(&menu, dims, 470, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 470, 2, false, MENU_ACTION_NOOP);
+      assert(r->guided && r->batch_active == 2);
+      menu.legend_held[0] = 1;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      assert(!r->mismatch && mapping_blocked);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      assert(r->mismatch && !mapping_blocked && !r->tested && !strcmp(r->binding, "b"));
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      assert(r->guided && !r->mismatch && mapping_blocked);
+      if (reverse)
+         capture_code = RETROK_z;
+      else
+      {
+         menu.legend_held[0] = 1u << 8;
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         menu.legend_held[0] |= 1u << 9;
+      }
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(!r->mismatch);
+      capture_code = menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(r->mismatch && !strcmp(r->binding, reverse ? "retrok_z" : "a|x"));
+      {
+         char captions[128] = {0};
+         overlay_canvas_batch_test_draw(captions, dims, paint, collect_binding_caption, r, 33);
+         assert(strstr(captions, "Z") && strstr(captions, reverse ? "A" : "A+X"));
+         assert(!strstr(captions, "retrok_") && !strchr(captions, '|'));
+      }
+      assert(!strcmp(overlay_canvas.bank->edits[0].binding, reverse ? "a" : "retrok_z"));
+      point(&menu, dims, 300, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 300, 2, false, MENU_ACTION_NOOP);
+      if (reverse)
+      {
+         assert(r->correcting && r->conflict_options == 4 && r->conflict_pos == 1);
+         point(&menu, dims, 375, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 375, 2, false, MENU_ACTION_NOOP);
+         assert(!strcmp(overlay_canvas.bank->edits[1].binding, "a"));
+      }
+      assert(r->reviewing && !r->testing && !r->correcting && !mapping_blocked);
+      assert(!r->tested && !strcmp(overlay_canvas.bank->edits[0].binding, reverse ? "retrok_z" : "a|x"));
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      overlay_canvas_batch_open(&menu, selected, false);
+      /* A shared key must be released between guided targets. */
+      overlay_canvas_batch_stage(r, &overlay_canvas.bank->edits[0], "retrok_z");
+      overlay_canvas_batch_stage(r, &overlay_canvas.bank->edits[1], "nul");
+      overlay_canvas_batch_stage(r, &overlay_canvas.bank->edits[2], "retrok_z");
+      assert(overlay_canvas_batch_scan(r) && r->testable == 2);
+      point(&menu, dims, 550, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 550, 2, false, MENU_ACTION_NOOP);
+      point(&menu, dims, 470, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 470, 2, false, MENU_ACTION_NOOP);
+      assert(r->guided && r->testing && r->batch_active == 2 && mapping_blocked);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 282, 215, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 282, 215, false, MENU_ACTION_NOOP);
+      assert(!r->tested);
+      capture_code = RETROK_z;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(r->tested == 1 && !r->capture_ready && r->batch_active == 2);
+      assert(overlay_canvas.bank->sprites[2].lab_down && !overlay_canvas.bank->sprites[1].lab_down);
+      capture_code = 0;
+      menu.current_time_us += 1000000;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(r->batch_active == 1 && r->capture_ready && r->seconds == 20);
+      if (reverse)
+      {
+         capture_code = RETROK_ESCAPE;
+         point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+         capture_code = 0;
+         assert(r->reviewing && !mapping_blocked && r->tested == 1);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(r->testing && r->guided && r->batch_active == 1);
+      }
+      point(&menu, dims, 282, 215, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 282, 215, false, MENU_ACTION_NOOP);
+      assert(r->reviewing && !mapping_blocked && !r->testing && r->tested == 2);
+      assert(r->modified == 3 && last_message == MSG_OVERLAY_EDIT_BATCH_COMPLETE);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      assert(r->reviewing && !mapping_blocked);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      overlay_canvas_batch_open(&menu, selected, true);
+      assert(mapping_blocked && r->batch_count == 3);
+      /* A match outside the queue must never offer to change that control. */
+      r->batch_count = 1;
+      strcpy(r->binding, "a");
+      assert(overlay_canvas_batch_conflict(r) && r->conflict_options == 2);
+      r->batch_count = 3;
+      r->conflict_options = 0;
+      r->tool = 3;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      menu.legend_held[0] = 1u << 8;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(!mapping_blocked && r->conflict_options == 4 && r->conflict_pos == 1);
+      {
+         char captions[128] = {0};
+         assert(!strcmp(r->display_binding, "a"));
+         assert(overlay_canvas_try_draw(captions, dims, paint, collect_binding_caption, NULL));
+         assert(strchr(captions, 'A') && !strchr(captions, '|'));
+      }
+      assert(!r->batch_done && overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, reverse ? 525 : 375, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(!strcmp(overlay_canvas.bank->edits[1].binding, reverse ? "nul" : "b"));
+      assert(r->batch_done == 2 && !r->conflict_options);
+      assert(!r->duplicates && r->modified == 2 && r->unassigned == (unsigned)reverse);
+      assert(!r->tested && r->testable == (reverse ? 1u : 2u));
+      assert(overlay_canvas.bank->binding_flags[0] == (CANVAS_MODIFIED |
+            (reverse ? CANVAS_UNASSIGNED : 0)));
+      assert(mapping_blocked && r->batch_pos == 1);
+      if (reverse)
+      {
+         point(&menu, dims, 300, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 300, 2, false, MENU_ACTION_NOOP);
+         point(&menu, dims, 430, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 430, 2, false, MENU_ACTION_NOOP);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_RIGHT);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(!mapping_blocked && r->batch_filter == 2 && r->issue_target);
+         assert(r->batch_pos == 1 && !r->no_match);
+         point(&menu, dims, 230, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 230, 2, false, MENU_ACTION_NOOP);
+      }
+      capture_code = RETROK_z;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      {
+         char captions[128] = {0};
+         assert(!strcmp(r->display_binding, "retrok_z") && !strstr(r->batch_label, "retrok_"));
+         assert(overlay_canvas_try_draw(captions, dims, paint, collect_binding_caption, NULL));
+         assert(strchr(captions, 'Z') && !strstr(captions, "retrok_"));
+      }
+      capture_code = 0;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      if (reverse)
+      {
+         assert(!mapping_blocked && r->batch_pos == 1 && !r->unassigned);
+         point(&menu, dims, 165, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 165, 2, false, MENU_ACTION_NOOP);
+         point(&menu, dims, 230, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 230, 2, false, MENU_ACTION_NOOP);
+      }
+      assert(r->batch_done == 2 && r->batch_pos == 2);
+      menu.legend_held[0] = 1u << 8;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+      assert(r->conflict_options == 4 && r->conflict_pos == 0);
+      if (!reverse)
+      {
+         point(&menu, dims, 0, 100, false, MENU_ACTION_RIGHT);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(!r->conflict_options && r->batch_done == 3);
+         assert(r->duplicates == 2 && r->modified == 3 && !r->unassigned);
+         assert(overlay_canvas.bank->binding_flags[2] == (CANVAS_DUPLICATE | CANVAS_MODIFIED));
+         assert(!strcmp(overlay_canvas.bank->edits[2].binding, "a"));
+         assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+         /* Jump wraps, skips the unrelated keyboard draft and keeps
+          * capture paused after repairing one duplicate. */
+         point(&menu, dims, 500, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 500, 2, false, MENU_ACTION_NOOP);
+         assert(r->batch_pos == 0 && r->issue_target);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_LEFT);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(r->batch_filter == 1);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_RIGHT);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(r->batch_pos == 2 && r->issue_target);
+         point(&menu, dims, 230, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 230, 2, false, MENU_ACTION_NOOP);
+         menu.legend_held[0] = 1u << 9;
+         point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+         menu.legend_held[0] = 0;
+         point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+         assert(!mapping_blocked && !r->duplicates && r->tool == 7);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(r->no_match && r->batch_pos == 2);
+         assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+         point(&menu, dims, 365, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 365, 2, false, MENU_ACTION_NOOP);
+         assert(!r->duplicates && r->modified == 2 && !r->unassigned);
+         assert(!overlay_canvas.bank->binding_flags[1]);
+         assert(overlay_canvas.bank->binding_flags[2] == CANVAS_MODIFIED);
+         point(&menu, dims, 430, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 430, 2, false, MENU_ACTION_NOOP);
+         assert(r->batch_filter == 2 && !r->no_match);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_RIGHT);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(r->batch_filter == 3 && r->batch_pos == 0);
+         assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      }
+      else
+      {
+         point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+         assert(!r->conflict_options && r->batch_done == 2);
+      }
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 550, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 550, 2, false, MENU_ACTION_NOOP);
+      assert(r->reviewing && r->modified == 2 && !mapping_blocked);
+      check_auto_button_style(dims);
+      point(&menu, dims, 385, 2, true, MENU_ACTION_NOOP);
+      assert(r->testing && !r->reviewing && mapping_blocked && !r->capture_ready);
+      point(&menu, dims, 385, 2, false, MENU_ACTION_NOOP);
+      assert(r->capture_ready && overlay_canvas_two_touches());
+      menu.legend_held[0] = 1u << 8;
+      assert(!r->tested && r->testable == 2);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      if (reverse)
+      {
+         menu.legend_held[0] = 0;
+         menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+         point(&menu, dims, 504, 215, true, MENU_ACTION_NOOP);
+         assert(r->tested == 1 && (overlay_canvas.bank->binding_flags[2] & CANVAS_TESTED));
+         point(&menu, dims, 504, 215, false, MENU_ACTION_NOOP);
+         menu.input_state.pointer.type = MENU_POINTER_MOUSE;
+         menu.legend_held[0] = 1u << 8;
+      }
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      assert(r->tested == 1 && (overlay_canvas.bank->binding_flags[2] & CANVAS_TESTED));
+      assert(!(overlay_canvas.bank->binding_flags[0] & CANVAS_TESTED));
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 20, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 20, 2, false, MENU_ACTION_NOOP);
+      assert(r->reviewing && !mapping_blocked && r->tested == 1);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 385, 2, true, MENU_ACTION_NOOP);
+      point(&menu, dims, 385, 2, false, MENU_ACTION_NOOP);
+      assert(r->testing && r->tested == 1);
+      menu.legend_held[0] = 1u << 8;
+      capture_code = RETROK_z;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      assert(overlay_canvas.bank->sprites[2].lab_down && overlay_canvas.bank->sprites[0].lab_down);
+      assert(r->live_count == 2 && !strcmp(r->live[0].binding, "retrok_z"));
+      assert(r->live[1].index == 2 && !strcmp(r->live[1].binding, "a"));
+      {
+         char captions[128] = {0};
+         overlay_canvas_batch_test_draw(captions, dims, paint, collect_binding_caption, r, 33);
+         assert(strstr(captions, "#1Z") && strstr(captions, "#3A") && !strstr(captions, "retrok_"));
+         {
+            struct canvas_repeat extra = *r;
+            extra.live_count = 5;
+            extra.live[2].index = 3;
+            strcpy(extra.live[2].binding, "a|x");
+            captions[0] = 0;
+            overlay_canvas_batch_test_draw(captions, VIDEO_SCALE_PACK(320,240), paint,
+                  collect_binding_caption, &extra, 20);
+            assert(strstr(captions, "#4A+X") && strstr(captions, "+2"));
+         }
+      }
+      assert(r->tested == 2 && r->testable == 2);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      menu.legend_held[0] = 1;
+      capture_code = 0;
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      assert(r->testing && !overlay_canvas.bank->sprites[2].lab_down);
+      menu.legend_held[0] = 0;
+      point(&menu, dims, 120, 215, true, MENU_ACTION_NOOP);
+      assert(overlay_canvas.bank->sprites[0].lab_down && r->live_count == 1 && !strcmp(r->live[0].binding, "retrok_z"));
+      menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+      overlay_canvas.second_down = true;
+      overlay_canvas.second_pos = VIDEO_POS_PACK(504, 215);
+      point(&menu, dims, 120, 215, true, MENU_ACTION_NOOP);
+      assert(overlay_canvas.bank->sprites[0].lab_down && overlay_canvas.bank->sprites[2].lab_down);
+      overlay_canvas.second_down = false;
+      menu.input_state.pointer.type = MENU_POINTER_MOUSE;
+      if (reverse)
+         menu.current_time_us = r->capture_until;
+      else
+         capture_code = RETROK_ESCAPE;
+      point(&menu, dims, 120, 215, false, MENU_ACTION_NOOP);
+      capture_code = 0;
+      assert(!r->testing && r->reviewing && !mapping_blocked && r->modified == 2);
+      assert(r->tested == 2 && r->testable == 2);
+      assert(!overlay_canvas.bank->sprites[0].lab_down);
+      assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+      point(&menu, dims, 0, 100, false, MENU_ACTION_DOWN);
+      assert(r->review_pos == 1);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_CANCEL);
+      assert(!r->reviewing && r->batch_done == 2);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+      assert(r->reviewing && r->review_pos == 0);
+      if (!reverse)
+      {
+         point(&menu, dims, 300, 150, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 300, 150, false, MENU_ACTION_NOOP);
+         assert(r->review_pos == 1 && r->review_tool == 3);
+         point(&menu, dims, 0, 100, false, MENU_ACTION_OK);
+         assert(r->reviewing && r->modified == 1 && !r->review_pos);
+         assert(r->tested == 1 && r->testable == 1);
+         assert(!strcmp(overlay_canvas.bank->edits[0].binding, "a"));
+         overlay_canvas_batch_stage(r, &overlay_canvas.bank->edits[0], "x");
+         assert(overlay_canvas_batch_scan(r));
+         assert(!r->tested && r->testable == 1);
+         assert(!*overlay_canvas.bank->edits[1].binding);
+         assert(!strcmp(overlay_canvas.bank->edits[0].binding, "x"));
+         point(&menu, dims, 300, 2, true, MENU_ACTION_NOOP);
+         point(&menu, dims, 300, 2, false, MENU_ACTION_NOOP);
+         assert(!r->reviewing && !r->modified && !r->batch_done);
+      }
+      point(&menu, dims, reverse ? 550 : 30, 2, true, MENU_ACTION_NOOP);
+      assert(!mapping_blocked && !r->batch_count);
+      point(&menu, dims, 0, 100, false, MENU_ACTION_NOOP);
+   }
+   {
       struct canvas_view view;
       float tx = 0.523f, ty = 0.504f;
       overlay_canvas_view(dims, overlay_editor_aspect(), &view);
@@ -1909,6 +3399,43 @@ static void check_marquee_move(bool reverse)
       overlay_canvas_snap(&view, 1, &tx, &ty);
       assert(fabsf(tx - 0.52f) < 0.0001f && overlay_canvas.guide_x == tx);
       assert(fabsf(ty - 0.50f) < 0.0001f && overlay_canvas.guide_y == ty);
+      assert(fabsf(overlay_canvas.gaps[0].a - 0.30f) < 0.0001f);
+      assert(fabsf(overlay_canvas.gaps[0].d - 0.74f) < 0.0001f);
+      /* Continue the gap after two existing controls, in either direction. */
+      tx = 0.743f;
+      overlay_canvas_snap(&view, 2, &tx, &ty);
+      assert(fabsf(tx - 0.74f) < 0.0001f);
+      assert(fabsf(overlay_canvas.gaps[0].b - overlay_canvas.gaps[0].a - 0.07f) < 0.0001f);
+      group_x[1] = 0.57f;
+      tx = 0.303f;
+      overlay_canvas_snap(&view, 0, &tx, &ty);
+      assert(fabsf(tx - 0.30f) < 0.0001f);
+      assert(fabsf(overlay_canvas.gaps[0].d - overlay_canvas.gaps[0].c - 0.07f) < 0.0001f);
+      group_x[1] = 0.47f;
+      group_y[0] = 0.16f;
+      group_y[1] = 0.50f;
+      group_x[0] = group_x[1] = group_x[2] = 0.4f;
+      overlay_canvas.h = 0.14f;
+      tx = 0.4f;
+      ty = 0.843f;
+      overlay_canvas_snap(&view, 2, &tx, &ty);
+      assert(fabsf(ty - 0.84f) < 0.0001f && overlay_canvas.gaps[1].b > 0);
+      layer_hidden = true;
+      ty = 0.843f;
+      overlay_canvas_snap(&view, 2, &tx, &ty);
+      assert(fabsf(ty - 0.843f) < 0.0001f && !overlay_canvas.gaps[1].b);
+      layer_hidden = false;
+      group_x[0] = 0.20f;
+      group_x[1] = 0.47f;
+      group_x[2] = 0.84f;
+      group_y[0] = 0.50f;
+      linked_layers = true;
+      overlay_canvas_snap_selection(1);
+      assert(fabsf(overlay_canvas.w - 0.42f) < 0.0001f);
+      assert(overlay_canvas.bank->modified[0] && overlay_canvas.bank->modified[2]);
+      linked_layers = false;
+      overlay_canvas_stop_drag();
+      assert(overlay_canvas.gaps[0].b == 0);
    }
    point(&menu, dims, x0, y0, false, MENU_ACTION_NOOP);
    point(&menu, dims, x0, y0, true, MENU_ACTION_NOOP);
@@ -1918,9 +3445,100 @@ static void check_marquee_move(bool reverse)
    assert(overlay_canvas.bank->marked_count == 2);
    assert(overlay_canvas.bank->marked[0] && overlay_canvas.bank->marked[1]);
    assert(!overlay_canvas.bank->marked[2]);
+   {
+      struct canvas_view v;
+      struct canvas_handles p;
+      unsigned before = begins;
+      int x, y;
+      overlay_canvas_view(dims, overlay_editor_aspect(), &v);
+      {
+         int px = v.x + (int)(0.20f*v.w);
+         int py = v.y + v.h/2;
+         int shift = (int)(0.165f*v.w);
+         int j;
+         overlay_canvas.snap = 1;
+         point(&menu, dims, px, py, true, MENU_ACTION_NOOP);
+         assert(overlay_canvas.snap_selection && fabsf(overlay_canvas.w-0.235f) < 0.0001f);
+         point(&menu, dims, px+shift, py, true, MENU_ACTION_NOOP);
+         assert(fabsf(group_x[0]-0.365f) < 0.0001f);
+         for (j = 1; j <= 16; j++)
+            point(&menu, dims, px+shift+j, py, true, MENU_ACTION_NOOP);
+         assert(group_x[0] > 0.38f && fabsf(group_x[1]-group_x[0]-0.27f) < 0.0001f);
+         point(&menu, dims, px, py, true, MENU_ACTION_NOOP);
+         point(&menu, dims, px, py, false, MENU_ACTION_NOOP);
+         assert(!overlay_canvas.snap_selection && overlay_canvas.guide_y < 0);
+         assert(fabsf(group_x[0]-0.2f) < 0.0001f);
+         overlay_canvas.snap = 0;
+         before = begins;
+      }
+      assert(overlay_canvas_handles(&v, &overlay_canvas.bank->group, &p));
+      x = p.x[GRIP_X];
+      y = p.y[GRIP_X];
+      point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
+      point(&menu, dims, x - 3, y, true, MENU_ACTION_NOOP);
+      assert(last_factor > 0.9f && last_factor < 1);
+      overlay_canvas.snap = 1;
+      assert(overlay_canvas_grip_snap(true, false, 0.499f, v.w) == 0.5f);
+      overlay_canvas.snap = 2;
+      point(&menu, dims, x - 2*p.radius, y, true, MENU_ACTION_NOOP);
+      assert(overlay_canvas.guide_x > 0 && overlay_canvas.guide_y < 0);
+      assert(fabsf(roundf(overlay_canvas.guide_x*20) - overlay_canvas.guide_x*20) < 0.0001f);
+      overlay_canvas.snap = 0;
+      assert(arranged == OVERLAY_ARRANGE_NARROW);
+      point(&menu, dims, x, y, false, MENU_ACTION_NOOP);
+      assert(begins == before + 1 && ends == begins);
+      point(&menu, dims, p.x[GRIP_TURN], p.y[GRIP_TURN], true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(arranged == OVERLAY_ARRANGE_TURN_RIGHT);
+      menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+      x = p.x[GRIP_SIZE];
+      y = p.y[GRIP_SIZE];
+      point(&menu, dims, x, y, true, MENU_ACTION_NOOP);
+      point(&menu, dims, x+3, y+3, true, MENU_ACTION_NOOP);
+      assert(last_factor > 1 && last_factor < 1.1f);
+      overlay_canvas.snap = 2;
+      point(&menu, dims, x+p.radius, y+p.radius, true, MENU_ACTION_NOOP);
+      {
+         float edge = overlay_canvas.bank->group.l +
+               overlay_canvas.grip_width * overlay_canvas.grip_scale;
+         assert(fabsf(edge*20 - roundf(edge*20)) < 0.0001f);
+      }
+      overlay_canvas.snap = 0;
+      assert(arranged == OVERLAY_ARRANGE_GROW && !overlay_canvas.touching);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+      assert(begins == before + 2 && begins == ends);
+      point(&menu, dims, p.x[GRIP_TURN], p.y[GRIP_TURN], true, MENU_ACTION_NOOP);
+      point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+      assert(arranged == OVERLAY_ARRANGE_GROW && !overlay_canvas.grip);
+      menu.input_state.pointer.type = MENU_POINTER_MOUSE;
+   }
 
    style_pastes = 0;
    assert(input_overlay_v2_style_parse("circle", &overlay_canvas.copied_style));
+   point(&menu, dims, 120, 216, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_ARRANGE);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_ALIGN);
+   assert(overlay_canvas.align_tool == 1 && overlay_canvas.align_valid);
+   assert(overlay_canvas_try_draw(NULL, dims, paint, label, NULL));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_RIGHT);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_OK);
+   assert(arranged == OVERLAY_ARRANGE_CENTER_X);
+   point(&menu, dims, VIDEO_SCALE_W(dims)/2, 6, true, MENU_ACTION_NOOP);
+   assert(overlay_canvas.align_tool == 5 && arranged == OVERLAY_ARRANGE_CENTER_X);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   assert(arranged == OVERLAY_ARRANGE_CENTER_Y);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!overlay_canvas.align_tool && overlay_canvas.bank->marked_count == 2);
+   point(&menu, dims, 120, 216, false, MENU_ACTION_SEARCH);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_ARRANGE);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_TRANSFORM);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_TURN_RIGHT);
+   assert(arranged == OVERLAY_ARRANGE_TURN_RIGHT && overlay_canvas.context.open);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_MIRROR_Y);
+   assert(arranged == OVERLAY_ARRANGE_MIRROR_Y && overlay_canvas.context.open);
+   choose_context_item(dims, MSG_OVERLAY_EDIT_WIDEN);
+   assert(arranged == OVERLAY_ARRANGE_WIDEN && overlay_canvas.bank->marked_count == 2);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
    point(&menu, dims, 120, 216, false, MENU_ACTION_SEARCH);
    choose_context_item(dims, MSG_OVERLAY_EDIT_ARRANGE);
    choose_context_item(dims, MSG_OVERLAY_EDIT_STYLES);
@@ -2489,7 +4107,17 @@ int main(void)
    point(&menu, dims, 150, 180, false, MENU_ACTION_NOOP);
    frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
    assert(!frame->controls[0].tint);
+   menu.legend_held[0] = 5;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->controls[0].tint && !frame->controls[1].tint && frame->controls[2].tint);
+   menu.legend_held[0] = 0;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(!frame->controls[0].tint && !frame->controls[2].tint);
+   assert(menu_overlay_canvas_visible());
    overlay_canvas_close();
+   assert(!menu_overlay_canvas_visible());
 
    /* Standalone trials must not expose the editor or Save. */
    menu.overlay_canvas_action = MSG_OZONE_LAYOUT_TRY;
@@ -2551,6 +4179,27 @@ int main(void)
     * follow the physical axes after the touches lift. */
    stick_fixture = marquee_fixture = true;
    control_count = 2;
+   assert(menu_overlay_canvas_open(&selected));
+   overlay_canvas.game_available = true;
+   overlay_canvas.light = false;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+   assert(overlay_canvas.light && !overlay_canvas.game);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->game && !frame->light);
+   point(&menu, dims, 0, 0, false, MENU_ACTION_INFO);
+   assert(!overlay_canvas.game && !overlay_canvas.light);
+   overlay_canvas.game_available = false;
+   point(&menu, dims, 300, 15, true, MENU_ACTION_NOOP);
+   assert(overlay_canvas_twin_active() && !overlay_canvas.trial);
+   menu.overlay_stick_axes[0][1] = 24576;
+   menu.overlay_stick_axes[1][1] = -24576;
+   point(&menu, dims, 0, 0, false, MENU_ACTION_NOOP);
+   frame = (const struct canvas_frame*)retro_triple_buffer_front(&canvas_exchange);
+   assert(frame->context.stick_dy > 0 && frame->twin.stick_dy < 0);
+   memset(menu.overlay_stick_axes, 0, sizeof(menu.overlay_stick_axes));
+   point(&menu, dims, 0, 0, false, MENU_ACTION_CANCEL);
+   assert(!overlay_canvas.lab && !overlay_canvas_twin_active() && !begins);
    menu.overlay_canvas_action = MSG_OZONE_LAYOUT_TRY;
    assert(menu_overlay_canvas_open(&selected));
    point(&menu, dims, 520, 200, true, MENU_ACTION_NOOP);
@@ -2708,6 +4357,9 @@ int main(void)
    check_resize_upload();
    check_primitive_coverage();
    check_button_coverage();
+   check_editor_button_styles();
+   check_binding_glyphs();
+   check_binding_review_pages();
    check_marquee_move(false);
    check_marquee_move(true);
    check_marquee_delete(false);
@@ -2718,6 +4370,10 @@ int main(void)
    check_color_conversion();
    check_tools(VIDEO_SCALE_PACK(800, 360), false);
    check_tools(VIDEO_SCALE_PACK(360, 800), true);
+   check_saved_groups(VIDEO_SCALE_PACK(800, 360));
+   check_saved_groups(VIDEO_SCALE_PACK(360, 800));
+   check_page_cards(VIDEO_SCALE_PACK(800, 360));
+   check_page_cards(VIDEO_SCALE_PACK(360, 800));
    check_pages(VIDEO_SCALE_PACK(800, 360));
    check_pages(VIDEO_SCALE_PACK(360, 800));
    puts("PASS overlay canvas input, preview, animation and teardown");

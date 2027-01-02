@@ -5,9 +5,8 @@
 #define QM_LINE(x,y,u,v,r) ozone_icon_stroke(p,x,y,u,v,r)
 #define QM_POLY(v) ozone_icon_polygon(p,v,ARRAY_SIZE(v),false)
 
-static void menu_quick_mask(struct texture_image *image, unsigned glyph, unsigned limit)
+static void menu_quick_coverage(uint32_t *p, unsigned glyph)
 {
-   uint32_t *p = image->pixels;
    static const ozone_point_t play[] = {{16,7},{57,32},{16,57}};
    static const ozone_point_t down[] = {{13,28},{51,28},{32,46}};
    static const ozone_point_t arrow[] = {{6,8},{6,28},{26,28}};
@@ -177,6 +176,57 @@ static void menu_quick_mask(struct texture_image *image, unsigned glyph, unsigne
          QM_LINE(35,40,46,51,3);
          QM_LINE(57,40,46,51,3);
          break;
+      case QUICK_ICON_HDR:
+         QM_DISC(32,32,16,false);
+         QM_DISC(32,32,10,true);
+         QM_LINE(32,5,32,10,2.5);
+         QM_LINE(32,54,32,59,2.5);
+         QM_LINE(5,32,10,32,2.5);
+         QM_LINE(54,32,59,32,2.5);
+         QM_LINE(13,13,17,17,2.5);
+         QM_LINE(47,47,51,51,2.5);
+         QM_LINE(13,51,17,47,2.5);
+         QM_LINE(47,17,51,13,2.5);
+         break;
+      case QUICK_ICON_NATIVE:
+         QM_BOX(32,32,26,20,5,false);
+         QM_BOX(32,32,20,14,1,true);
+         QM_BOX(32,32,6,6,1,false);
+         break;
+      case QUICK_ICON_DLSS:
+         QM_LINE(11,19,32,32,2.5);
+         QM_LINE(11,45,32,32,2.5);
+         QM_LINE(32,32,53,19,2.5);
+         QM_LINE(32,32,53,45,2.5);
+         QM_DISC(11,19,6,false);
+         QM_DISC(11,45,6,false);
+         QM_DISC(53,19,6,false);
+         QM_DISC(53,45,6,false);
+         QM_DISC(32,32,9,false);
+         QM_DISC(32,32,3,true);
+         break;
+      case QUICK_ICON_FSR:
+         QM_LINE(10,30,32,11,3.5);
+         QM_LINE(32,11,54,30,3.5);
+         QM_LINE(10,51,32,32,3.5);
+         QM_LINE(32,32,54,51,3.5);
+         break;
+      case QUICK_ICON_XESS:
+         QM_LINE(11,11,53,53,3);
+         QM_LINE(11,53,53,11,3);
+         QM_LINE(37,11,53,11,3);
+         QM_LINE(53,11,53,27,3);
+         QM_LINE(37,53,53,53,3);
+         QM_LINE(53,53,53,37,3);
+         break;
+      case QUICK_ICON_METALFX:
+         QM_LINE(32,6,57,32,3);
+         QM_LINE(57,32,32,58,3);
+         QM_LINE(32,58,7,32,3);
+         QM_LINE(7,32,32,6,3);
+         QM_LINE(9,32,55,32,2.5);
+         QM_LINE(32,8,32,56,2.5);
+         break;
       case QUICK_ICON_CHECK:
          QM_LINE(10,32,25,47,5);
          QM_LINE(25,47,54,16,5);
@@ -217,7 +267,12 @@ static void menu_quick_mask(struct texture_image *image, unsigned glyph, unsigne
          }
          break;
    }
-   image->width = image->height = ozone_icon_resolve_size(p, limit);
+}
+
+static void menu_quick_mask(struct texture_image *image, unsigned glyph, unsigned limit)
+{
+   menu_quick_coverage(image->pixels,glyph);
+   image->width = image->height = ozone_icon_resolve_size(image->pixels, limit);
 }
 
 #undef QM_BOX
@@ -299,7 +354,8 @@ static bool menu_quick_masks_queue(menu_tiles_theme_t *theme, unsigned limit)
 }
 #endif
 
-void menu_quick_icons_init(menu_tiles_theme_t *theme)
+static void menu_quick_icons_build(menu_tiles_theme_t *theme,
+      const bool *wanted, unsigned count)
 {
    unsigned i;
    unsigned limit = MIN(128, menu_icon_limit(QUICK_ICON_COUNT));
@@ -309,19 +365,24 @@ void menu_quick_icons_init(menu_tiles_theme_t *theme)
 #ifdef HAVE_THREADS
    /* Packing requires a resolve that produces exactly the requested side.
     * Draws read the handle from the surface, so it may arrive later. */
-   if ((limit == 64 || limit == 128) && video_driver_thread_wrapper_active()
+   if (!wanted && (limit == 64 || limit == 128) && video_driver_thread_wrapper_active()
          && menu_quick_masks_queue(theme, limit))
       return;
 #endif
    /* These immutable white sprites use the batch canvas directly.
     * Only the unbatched path needs its own raster buffer. */
-   batch = menu_icon_batch_begin(area, true, true);
+   batch = menu_icon_batch_begin_sized(area, true, true, count);
    if (!batch && !(scratch = (uint32_t*)malloc(area * sizeof(*scratch))))
       return;
    for (i = 0; i < QUICK_ICON_COUNT; i++)
    {
       struct texture_image image = {0};
-      gfx_surface_t *surface = gfx_surface_still(&theme->quick[i], gfx_display_texture_filter());
+      gfx_surface_t *surface;
+      if (wanted && !wanted[i])
+         continue;
+      surface = gfx_surface_still(&theme->quick[i], gfx_display_texture_filter());
+      if (!surface || surface->handle || surface->inflight)
+         continue;
       if (menu_icon_batch_mask(batch,surface,menu_quick_mask,i,limit,false))
          continue;
       image.pixels = menu_icon_batch_pixels(batch,scratch);
@@ -332,12 +393,244 @@ void menu_quick_icons_init(menu_tiles_theme_t *theme)
    free(scratch);
 }
 
+void menu_quick_icons_init(menu_tiles_theme_t *theme)
+{
+   menu_quick_icons_build(theme, NULL, QUICK_ICON_COUNT);
+}
+
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI)
+#ifdef HAVE_THREADS
+static const unsigned quick_cells[][4] = {
+   { QUICK_ICON_STOP, QUICK_ICON_SAVE, QUICK_ICON_RESET, QUICK_ICON_OPTIONS },
+   { QUICK_ICON_CAMERA, QUICK_ICON_SIGNAL, QUICK_ICON_RECORD, QUICK_ICON_HEART },
+   { QUICK_ICON_CLOCK, QUICK_ICON_REWIND, QUICK_ICON_CHEAT, QUICK_ICON_SHADER }
+};
+
+struct quick_atlas_build
+{
+   unsigned glyphs[4];
+   unsigned side;
+   uint32_t *pixels;
+};
+
+static void quick_render_cell(unsigned i, void *data)
+{
+   struct quick_atlas_build *build = (struct quick_atlas_build*)data;
+   unsigned side = build->side;
+   uint32_t *dst = build->pixels + (i&1)*side + (i>>1)*side*side*2;
+   uint32_t *mask = build->pixels + 4*side*side + i*MENU_ART_SIZE*MENU_ART_SIZE;
+   menu_quick_coverage(mask,build->glyphs[i]);
+   ozone_icon_resolve_into(mask,side,dst,2*side);
+}
+
+/* Only pack a sheet when the current request needs all four icons. */
+static bool quick_build_atlas(menu_tiles_theme_t *theme, bool *wanted, unsigned sheet,
+      struct quick_atlas_build *build)
+{
+   gfx_display_ctx_driver_t *ctx = disp_get_ptr()->dispctx;
+   struct texture_image image = {0};
+   unsigned i;
+   memcpy(build->glyphs,quick_cells[sheet],sizeof(build->glyphs));
+   /* The recording icons can share the first page with pinned Edit
+    * while Favorites is still offscreen. Pack only requested masks. */
+   if (build->glyphs[3] == QUICK_ICON_HEART && !wanted[QUICK_ICON_HEART] &&
+         wanted[QUICK_ICON_EDIT])
+      build->glyphs[3] = QUICK_ICON_EDIT;
+   if (!ctx || !ctx->handles_vertex_strip || !image_texture_set_has_pool() ||
+         (ctx->type != GFX_VIDEO_DRIVER_VULKAN && ctx->type != GFX_VIDEO_DRIVER_OPENGL &&
+          ctx->type != GFX_VIDEO_DRIVER_OPENGL_CORE &&
+          ctx->type != GFX_VIDEO_DRIVER_DIRECT3D10 &&
+          ctx->type != GFX_VIDEO_DRIVER_DIRECT3D11 &&
+          ctx->type != GFX_VIDEO_DRIVER_DIRECT3D12))
+      return false;
+   for (i = 0; i < ARRAY_SIZE(quick_cells[0]); i++)
+      if (!wanted[build->glyphs[i]] || theme->quick[build->glyphs[i]])
+         return false;
+   if (!build->pixels)
+   {
+      build->side = MIN(128,menu_icon_limit(QUICK_ICON_COUNT));
+      if (build->side != 64 && build->side != 128)
+         return false;
+      build->pixels = (uint32_t*)malloc(4*(build->side*build->side+
+               MENU_ART_SIZE*MENU_ART_SIZE)*sizeof(uint32_t));
+      if (!build->pixels)
+         return false;
+   }
+   if (!gfx_surface_still(&theme->quick_atlas[sheet],gfx_display_texture_filter()))
+      return false;
+   image_texture_set_run_pooled(ARRAY_SIZE(quick_cells[0]),quick_render_cell,build);
+   image.pixels = build->pixels;
+   image.width = image.height = 2*build->side;
+   gfx_surface_submit_stills_now(&theme->quick_atlas[sheet],&image,1,menu_icon_load_masks);
+   if (!GFX_SURFACE_HANDLE(theme->quick_atlas[sheet]))
+      return false;
+   for (i = 0; i < ARRAY_SIZE(quick_cells[0]); i++)
+   {
+      theme->quick_cell[build->glyphs[i]] = (uint8_t)(4*sheet+i+1);
+      wanted[build->glyphs[i]] = false;
+   }
+   return true;
+}
+#endif
+
+static void menu_quick_icons_visible(menu_tiles_theme_t *theme)
+{
+   const struct quick_page *q = &quick_main;
+   const struct quick_column *columns[3];
+   bool wanted[QUICK_ICON_COUNT] = {false};
+   unsigned c, glyph, missing = 0;
+#ifdef HAVE_THREADS
+   struct quick_atlas_build build = {0};
+   unsigned extra[2], added = 0;
+#endif
+
+   columns[0] = &q->root;
+   columns[1] = &q->middle;
+   columns[2] = &q->child;
+
+   /* Include the rails and the entire incoming column, even while the
+    * panel is still sliding open. Shared masks need only one upload. */
+   wanted[QUICK_ICON_NEXT] = true;
+   wanted[QUICK_ICON_CHECK] = q->slot_picker || q->shader_picker;
+   wanted[QUICK_ICON_COMPARE] = q->preset_browser;
+   for (c = 0; c < ARRAY_SIZE(columns); c++)
+   {
+      int i;
+      const struct quick_column *col = columns[c];
+      if ((c == 1 && q->left <= q->rail) || (c == 2 && !q->level))
+         continue;
+      if (col->sorting)
+         wanted[QUICK_ICON_MOVE] = true;
+      for (i = 0; i < col->count; i++)
+      {
+         const struct quick_item *item = &col->items[i];
+         if (item->running)
+            wanted[QUICK_ICON_CHECK] = true;
+         if (item->button == MENU_SYMBOL_NONE)
+            wanted[quick_glyph(item)] = true;
+      }
+   }
+   /* Scrolling usually exposes just one new icon. Reserve a canvas
+    * only for each missing mask, up to the normal batch limit. */
+   for (glyph = 0; glyph < QUICK_ICON_COUNT; glyph++)
+   {
+      if (!wanted[glyph])
+         continue;
+      if (quick_cell(theme,glyph,q->row) || GFX_SURFACE_HANDLE(theme->quick[glyph]))
+         wanted[glyph] = false;
+      else
+         missing++;
+   }
+#ifdef HAVE_THREADS
+   /* At the scrolling boundary, prepare the next group on the first
+    * animation frame after input. If scrolling overtakes us, include
+    * the newly visible icon in the same batch as before. */
+   if (missing < 4 && !q->level && quick_selected != quick_opened &&
+         q->root.focus == (q->root.count - q->root.pinned) / 2 &&
+         q->root.start + q->root.count < q->root.total &&
+         image_texture_set_has_pool() && !menu_quick_backdrop())
+   {
+      struct menu_state *st = menu_state_get_ptr();
+      const menu_rows_t *list = MENU_LIST_GET_SELECTION(st->entries.list, 0);
+      size_t row = q->root.start + q->root.count - q->root.pinned;
+      /* Repeated or already loaded glyphs need no canvas. Look past
+       * up to two such rows without growing the four-icon budget. */
+      size_t end = row + 6 - missing;
+      bool jump = missing > 1;
+      if (!missing && q->focus == 0.0f)
+      {
+         quick_icons_dirty = true;
+         return;
+      }
+      for (; list && row < list->size && row < end && missing < 4; row++)
+      {
+         const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+               list->list[row].actiondata;
+         if (!cbs)
+            continue;
+         glyph = quick_action_glyph((enum msg_hash_enums)cbs->enum_idx);
+         if (quick_cell(theme,glyph,q->row))
+            continue;
+         /* Do not start a batch until the next row needs an icon. */
+         if (!missing && GFX_SURFACE_HANDLE(theme->quick[glyph]))
+            break;
+         if (!wanted[glyph] && !GFX_SURFACE_HANDLE(theme->quick[glyph]))
+         {
+            if (jump)
+               extra[added++] = glyph;
+            wanted[glyph] = true;
+            missing++;
+         }
+      }
+   }
+   for (c = 0; missing >= 4 && c < ARRAY_SIZE(quick_cells); c++)
+   {
+      if (c && q->row < 30)
+         break;
+      if (!theme->quick_atlas[c] && quick_build_atlas(theme,wanted,c,&build))
+         missing -= 4;
+   }
+   /* Immediate uploads consume the pixels before the next sheet reuses
+    * the same atlas and four worker canvases. */
+   free(build.pixels);
+   /* A multi-row jump may expose half a sheet. Only pay for the extra
+    * icons if they completed it. A successful pack consumed all four. */
+   if (missing && added)
+   {
+      missing -= added;
+      while (added)
+         wanted[extra[--added]] = false;
+   }
+#endif
+   if (missing)
+      menu_quick_icons_build(theme, wanted, missing);
+}
+#endif
+
+void menu_quick_icons_defer(menu_tiles_theme_t *theme, menu_media_controls_t *media, bool display)
+{
+   /* Threaded uploads complete on a later frame. Queue them at reset
+    * so the first Quick Menu draw already has the full set. */
+   if (video_driver_thread_wrapper_active() || menu_quick_active())
+   {
+      media->pending_quick = NULL;
+      menu_quick_icons_init(theme);
+      return;
+   }
+   media->pending_quick = theme;
+   quick_icons_dirty = true;
+   /* Ozone and XMB also use the monitor on their Settings pages. */
+   if (display)
+   {
+      unsigned limit = MIN(128, menu_icon_limit(QUICK_ICON_COUNT));
+      struct texture_image image = {0};
+      gfx_surface_t *surface = gfx_surface_still(&theme->quick[QUICK_ICON_DISPLAY],
+            gfx_display_texture_filter());
+      if (!surface || surface->handle || surface->inflight)
+         return;
+      image.pixels = (uint32_t*)malloc(MENU_ART_SIZE * MENU_ART_SIZE * sizeof(uint32_t));
+      if (!image.pixels)
+         return;
+      menu_quick_mask(&image, QUICK_ICON_DISPLAY, limit);
+      menu_icon_submit_limit(surface, &image, limit);
+      free(image.pixels);
+   }
+}
+
 void menu_quick_icons_free(menu_tiles_theme_t *theme)
 {
    unsigned i;
+   video_coord_array_free(&quick_labels.raster_block.carr);
+   memset(&quick_labels, 0, sizeof(quick_labels));
    for (i = 0; i < QUICK_ICON_COUNT; i++)
    {
       gfx_surface_free(theme->quick[i]);
       theme->quick[i] = NULL;
    }
+   for (i = 0; i < ARRAY_SIZE(theme->quick_atlas); i++)
+   {
+      gfx_surface_free(theme->quick_atlas[i]);
+      theme->quick_atlas[i] = NULL;
+   }
+   memset(theme->quick_cell,0,sizeof(theme->quick_cell));
 }

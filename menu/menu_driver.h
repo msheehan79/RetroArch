@@ -1060,6 +1060,7 @@ typedef struct menu_grid_palette
    void (*rounded)(void *, gfx_display_t *, void *, unsigned,
          int, int, unsigned, unsigned, unsigned, float *);
    void (*core_tabs)(void *, void *, unsigned, int, int, int, int, bool);
+   unsigned font_stride; /* RGUI bitmap character width, including spacing */
 } menu_grid_palette_t;
 
 static INLINE uint32_t menu_grid_rgb(const float *rgb)
@@ -1103,8 +1104,8 @@ bool menu_grid_open(unsigned *draft);
 unsigned menu_grid_preview(const unsigned *draft);
 bool menu_grid_captures_pointer(void);
 
-#define MENU_HOME_SHORTCUTS 10
-#define MENU_HOME_DEFAULT_ORDER "0123459678"
+#define MENU_HOME_SHORTCUTS 11
+#define MENU_HOME_DEFAULT_ORDER "0123459K678"
 enum menu_home_button_shape
 {
    MENU_HOME_CIRCLE, MENU_HOME_ROUNDED, MENU_HOME_SQUARE, MENU_HOME_SHAPES
@@ -1182,11 +1183,13 @@ struct home_placement_view
    int count, focus, held;
    int x, y, header, footer, scale;
    bool enabled[MENU_HOME_SHORTCUTS];
+   bool detailed;
    bool dragging;
 };
 
 const struct home_placement_view *menu_home_preview(void);
 int menu_home_preview_scale(void);
+bool menu_home_preview_detailed(void);
 void menu_home_position(const struct home_placement_view *view, int w, int h,
       int index, int *x, int *y, int *diameter);
 void menu_home_placement_open(const menu_home_card_t *cards, const char *order,
@@ -1199,6 +1202,11 @@ void menu_picker_track(const struct menu_row_view *entry, int x, int y,
       int width, int radius, int marker, int thumb);
 bool menu_picker_set_channel(unsigned row, unsigned value);
 #ifdef HAVE_OVERLAY
+bool menu_overlay_canvas_visible(void);
+#ifdef HAVE_OZONE
+bool menu_overlay_canvas_game_frame(gfx_display_t *disp, void *userdata,
+      unsigned dims, font_data_t *font);
+#endif
 bool menu_overlay_canvas_open(unsigned *selection);
 bool menu_overlay_canvas_key(bool down, unsigned code, bool command, bool shift);
 #ifdef HAVE_GFX_WIDGETS
@@ -1676,6 +1684,14 @@ int menu_materialui_slider_index(enum msg_hash_enums id);
 
 bool menu_slider_pointer_active(void);
 bool menu_setting_slider_id(enum msg_hash_enums id);
+static INLINE bool menu_hdr_luminance(enum msg_hash_enums id)
+{
+   return id == MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS ||
+          id == MENU_ENUM_LABEL_VIDEO_HDR_MAX_NITS;
+}
+
+void menu_hdr_ramp(gfx_display_t *disp, void *userdata, unsigned dims,
+      int x, int y, int width, int height, float alpha);
 /* Return the registered handle offset, or -1 for a preview-only meter. */
 int menu_slider_track(const struct menu_row_view *entry, int x, int y,
       int width, int radius, float fraction);
@@ -2056,6 +2072,9 @@ const char *menu_entries_selection_label(size_t i);
  * MENU_SAVESTATE_ROW_NONE for any other row. */
 int menu_savestate_row_slot(size_t i, int current_slot,
       bool *slot_dropdown);
+
+/* Share the state name hash across all visible slots in one update. */
+uint64_t menu_savestate_thumbnail_key(uint32_t name_hash, int state_slot);
 
 /* Builds the thumbnail path of @state_slot of the running content's
  * states into @s - the path a driver keeps - only when the slot or the
@@ -2456,6 +2475,27 @@ void menu_dialog_confirm(struct menu_state *menu_st);
 extern const menu_ctx_driver_t *menu_ctx_drivers[];
 
 extern menu_ctx_driver_t menu_ctx_ozone;
+#ifdef HAVE_OZONE
+bool ozone_player_has_focus(const void *userdata);
+#endif
+#if defined(HAVE_OZONE) && defined(HAVE_GFX_WIDGETS)
+bool ozone_game_media_showing(void);
+bool ozone_game_media_input(void *userdata, unsigned buttons, bool toggle, retro_time_t now);
+unsigned ozone_game_media_area(unsigned dims, bool *media_first);
+void ozone_game_media_update(void *userdata, retro_time_t now);
+typedef struct menu_music_caption
+{
+   const char *title;
+   const char *above, *below;
+   unsigned selected, count, playing;
+   int64_t position_us, duration_us;
+   unsigned x, y, dims;
+   unsigned volume;
+   bool paused, focused, has_queue;
+} menu_music_caption_t;
+
+void ozone_game_media_draw(video_frame_info_t *info, menu_music_caption_t *caption);
+#endif
 extern menu_ctx_driver_t menu_ctx_rgui;
 extern menu_ctx_driver_t menu_ctx_pix16;
 extern menu_ctx_driver_t menu_ctx_mui;

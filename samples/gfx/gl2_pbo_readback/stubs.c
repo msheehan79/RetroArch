@@ -12,6 +12,7 @@
 #include "../../../gfx/font_driver.h"
 #include "../../../gfx/drivers_shader/shader_glsl.h"
 #include "../../../menu/menu_driver.h"
+#include "../../../menu/menu_media_browser.h"
 #include <formats/image.h>
 #include <streams/image_texture_file.h>
 #include <glsym/glsym.h>
@@ -192,6 +193,8 @@ void gl_glsl_first_draw(void *data, unsigned draw,
 { (void)data; (void)draw; (void)targets; }
 void gl_glsl_set_media_aspect(void *data, float aspect)
 { (void)data; (void)aspect; }
+void gl_glsl_set_rotation_override(void *data, int rot)
+{ (void)data; (void)rot; }
 void gl_glsl_set_viewer_hdr(bool enabled) { (void)enabled; }
 
 struct gl_planar_sample;
@@ -203,3 +206,14 @@ bool gl_glsl_media_planar_pays(void *data, unsigned source_dims, unsigned dims)
 /* presets loaded beside the frames: no tasks here */
 bool task_queue_is_threaded(void) { return false; }
 uintptr_t sthread_get_current_thread_id(void) { return 1; }
+
+/* No shader preview is asked for here */
+bool menu_quick_shader_preview_changed(char **last, const char *extension)
+{ (void)last; (void)extension; return false; }
+void menu_quick_shader_preview_set_active(bool active) { (void)active; }
+bool menu_quick_shader_preview_take(char **path)
+{ (void)path; return false; }
+int menu_quick_shader_split(unsigned dims, bool available)
+{ (void)dims; (void)available; return 0; }
+bool video_shader_preview_start(const char *path)
+{ (void)path; return false; }

@@ -8096,12 +8096,6 @@ static int menu_displaylist_parse_load_content_settings(
                   MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR,
                   MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS);
          }
-
-         if (     settings->bools.quick_menu_show_game_screens
-               && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
-                  MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS,
-                  PARSE_ACTION, false) == 0)
-            count++;
       }
 
       if ((!retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL))
@@ -8316,6 +8310,28 @@ static int menu_displaylist_parse_load_content_settings(
                MENU_ENUM_LABEL_CORE_CHEAT_OPTIONS);
       }
 #endif
+
+      if (!settings->bools.kiosk_mode_enable)
+      {
+         if (     settings->bools.quick_menu_show_scaling
+               && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_SCALING_SETTINGS,
+                  PARSE_ACTION, false) == 0)
+            count++;
+
+         if (     settings->bools.quick_menu_show_hdr
+               && video_driver_hdr_menu_offered()
+               && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS,
+                  PARSE_ACTION, false) == 0)
+            count++;
+
+         if (     settings->bools.quick_menu_show_game_screens
+               && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS,
+                  PARSE_ACTION, false) == 0)
+            count++;
+      }
 
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
       {
@@ -13292,7 +13308,8 @@ static VIDEO_NOINLINE unsigned menu_displaylist_screen_layout_rows(
       count += menu_displaylist_add_setting(list, settings,
             MENU_ENUM_LABEL_VIDEO_SCREEN_SWAP, PARSE_ONLY_BOOL, false);
    if (!display && !include_everything)
-      menu_state_get_ptr()->screen_layout_listed = values.layout;
+      menu_state_get_ptr()->screen_layout_listed = values.layout
+         | (video_driver_views_has_rotation() ? 0x100u : 0);
    if (     include_everything
          || values.layout == VIDEO_SCREEN_LAYOUT_LARGE_SMALL
          || values.layout == VIDEO_SCREEN_LAYOUT_HYBRID)
@@ -13316,6 +13333,11 @@ static VIDEO_NOINLINE unsigned menu_displaylist_screen_layout_rows(
       count += menu_displaylist_add_setting(list, settings, display
             ? MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_GAP
             : MENU_ENUM_LABEL_VIDEO_SCREEN_GAP, PARSE_ONLY_UINT, false);
+   if (     include_everything
+         || video_driver_views_has_rotation())
+      count += menu_displaylist_add_setting(list, settings, display
+            ? MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_ROTATION
+            : MENU_ENUM_LABEL_VIDEO_SCREEN_ROTATION, PARSE_ONLY_UINT, false);
    if (display)
    {
       if (own)
@@ -14350,6 +14372,10 @@ unsigned menu_displaylist_build_list(
                /* Hidden items */
                else if (key == RARCH_OVERLAY_NEXT)
                   continue;
+#if !defined(HAVE_OZONE) || !defined(HAVE_GFX_WIDGETS)
+               else if (key == RARCH_SIDE_PLAYER_FOCUS)
+                  continue;
+#endif
 #ifndef HAVE_OPENXR
                else if (     key == RARCH_HEADSET_RECENTER
                           || key == RARCH_LASER_POINTER_TOGGLE
@@ -14890,8 +14916,8 @@ unsigned menu_displaylist_build_list(
 #if defined(HAVE_THREADS) && !defined(__PSL1GHT__) && !defined(__PS3__)
                   { MENU_ENUM_LABEL_VIDEO_THREADING_SETTINGS, PARSE_ACTION, false },
 #endif
-                  { MENU_ENUM_LABEL_VIDEO_SCALING_SETTINGS, PARSE_ACTION, false },
                   { MENU_ENUM_LABEL_VIDEO_SYNCHRONIZATION_SETTINGS, PARSE_ACTION, false },
+                  { MENU_ENUM_LABEL_VIDEO_SCALING_SETTINGS, PARSE_ACTION, false },
                   { MENU_ENUM_LABEL_VIDEO_FULLSCREEN_MODE_SETTINGS, PARSE_ACTION, false },
                   { MENU_ENUM_LABEL_VIDEO_WINDOWED_MODE_SETTINGS, PARSE_ACTION, false },
                };
@@ -16665,8 +16691,6 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_UI_COMPANION_TOGGLE,                                   PARSE_ONLY_BOOL,   false},
                {MENU_ENUM_LABEL_DESKTOP_MENU_ENABLE,                                   PARSE_ONLY_BOOL,   true},
                /* Presentation settings shared by every desktop companion. */
-               {MENU_ENUM_LABEL_DESKTOP_MENU_VIEW_TYPE,                                PARSE_ONLY_UINT,   true},
-               {MENU_ENUM_LABEL_DESKTOP_MENU_THUMBNAIL_TYPE,                           PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SUGGEST_LOADED_CORE_FIRST,                PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SAVE_LAST_TAB,                            PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_TOGGLE_CYCLE,                             PARSE_ONLY_BOOL,   true},
@@ -16674,6 +16698,8 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_DESKTOP_MENU_SAVE_GEOMETRY,                            PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SHOW_WELCOME_SCREEN,                      PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SCAN_FINISH_CONFIRM,                      PARSE_ONLY_BOOL,   true},
+               {MENU_ENUM_LABEL_DESKTOP_MENU_VIEW_TYPE,                                PARSE_ONLY_UINT,   true},
+               {MENU_ENUM_LABEL_DESKTOP_MENU_THUMBNAIL_TYPE,                           PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_THUMBNAIL_CACHE_LIMIT,                    PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_THUMBNAIL_MAX_SIZE,                       PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_THUMBNAIL_QUALITY,                        PARSE_ONLY_UINT,   true},
@@ -17242,6 +17268,40 @@ unsigned menu_displaylist_build_list(
                   dl_rows_next, (unsigned)ARRAY_SIZE(dl_rows_next));
          }
          break;
+      case DISPLAYLIST_VIDEO_VIEWS_LIST:
+         count += menu_entries_append_action(list,
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_FULLSCREEN,
+               "ozone_view_fullscreen", MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_FULLSCREEN);
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_BESIDE_MENU, PARSE_ONLY_BOOL, false);
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_SPLIT_QUEUE, PARSE_ONLY_BOOL, false);
+#if defined(HAVE_OZONE) && defined(HAVE_GFX_WIDGETS)
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_SPLIT_GAME, PARSE_ONLY_BOOL, false);
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_SWAP_PANES, PARSE_ONLY_BOOL, false);
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_PIP_DIVISOR, PARSE_ONLY_UINT, false);
+#endif
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS, PARSE_ACTION, false);
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_VIDEO_STEREO_SETTINGS, PARSE_ACTION, false);
+         count += menu_entries_append_action(list,
+               MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_SETTINGS,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS_STR,
+               MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS);
+#ifdef HAVE_AUDIOMIXER
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_AUDIO_MIXER_SETTINGS, PARSE_ACTION, false);
+#endif
+         count += menu_displaylist_add_setting(list, settings,
+               MENU_ENUM_LABEL_PAUSE_LIBRETRO, PARSE_ONLY_BOOL, false);
+         if (settings->bools.menu_show_load_content)
+            count += menu_entries_append_action(list, MSG_OZONE_VIEW_PLAYBACK,
+                  MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+         break;
       case DISPLAYLIST_VIDEO_GAME_SCREENS_SETTINGS_LIST:
          count += menu_displaylist_screen_layout_rows(list, settings, NULL,
                include_everything);
@@ -17434,6 +17494,24 @@ unsigned menu_displaylist_build_list(
                            { MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH, PARSE_ONLY_UINT, false },
                            { MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT, PARSE_ONLY_UINT, false },
                         };
+                        video_viewport_settings_t *custom =
+                              VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings);
+                        unsigned i;
+                        count += menu_displaylist_add_setting(list, settings,
+                              MENU_ENUM_LABEL_VIDEO_CUSTOM_VIEWPORT_VERTICAL, PARSE_ONLY_BOOL, false);
+                        /* The setting descriptors outlive the content. Bind both
+                         * halves of each packed word when rebuilding Scaling. */
+                        for (i = 0; i < ARRAY_SIZE(dl_rows_11); i++)
+                        {
+                           rarch_setting_t *row = menu_setting_find_enum(
+                                 (enum msg_hash_enums)dl_rows_11[i].label);
+                           if (!row)
+                              continue;
+                           if (dl_rows_11[i].parse_type == PARSE_ONLY_INT)
+                              row->value.target.integer = (int*)&custom->pos;
+                           else
+                              row->value.target.unsigned_integer = &custom->dims;
+                        }
                         count += menu_displaylist_parse_settings_rows(list, settings,
                               dl_rows_11, (unsigned)ARRAY_SIZE(dl_rows_11));
                      }
@@ -17523,6 +17601,14 @@ unsigned menu_displaylist_build_list(
                };
                count += menu_displaylist_parse_settings_rows(list, settings,
                      dl_rows_12, (unsigned)ARRAY_SIZE(dl_rows_12));
+#ifdef HAVE_TEMPORAL_UPSCALER
+               /* Keep Video > Scaling in its normal order. Promote only
+                * controls the active backend actually supplied. */
+               if (menu_quick_active())
+                  quick_apply_order(list, "video_temporal_upscaler,"
+                        "video_temporal_upscaler_quality,video_temporal_upscaler_preset,"
+                        "video_temporal_upscaler_sharpness,video_dlss_nr_settings");
+#endif
             }
          }
          break;
@@ -17804,6 +17890,9 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_METHOD,                 PARSE_ONLY_UINT,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_CONTACT_SCALE,               PARSE_ONLY_UINT,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_ANALOG_RECENTER_ZONE,        PARSE_ONLY_UINT,  false },
+               {MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_BUTTON_STYLE,         PARSE_ONLY_UINT,  false },
+               {MENU_ENUM_LABEL_INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE,     PARSE_ONLY_BOOL,  false },
+               {MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_LABELS,               PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE,                 PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_SCALE,                  PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_OVERLAY_SCALE_LANDSCAPE,                   PARSE_ONLY_FLOAT, false },
@@ -17834,6 +17923,9 @@ unsigned menu_displaylist_build_list(
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS:
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_MOUSE_CURSOR:
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES:
+                  case MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_BUTTON_STYLE:
+                  case MENU_ENUM_LABEL_INPUT_OVERLAY_USE_EDITOR_BUTTON_STYLE:
+                  case MENU_ENUM_LABEL_INPUT_OVERLAY_EDITOR_LABELS:
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE:
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_SCALE:
                   case MENU_ENUM_LABEL_OVERLAY_AUTOLOAD_PREFERRED:
@@ -18835,7 +18927,6 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_QUICK_MENU_SHOW_OPTIONS,                PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_QUICK_MENU_SHOW_CORE_OPTIONS_FLUSH,     PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_QUICK_MENU_SHOW_CONTROLS,               PARSE_ONLY_BOOL},
-               {MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS,           PARSE_ONLY_BOOL},
 #ifdef HAVE_SCREENSHOTS
                {MENU_ENUM_LABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT,        PARSE_ONLY_BOOL},
 #endif
@@ -18862,6 +18953,9 @@ unsigned menu_displaylist_build_list(
 #ifdef HAVE_GAME_AI
                {MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_AI,                 PARSE_ONLY_BOOL},
 #endif
+               {MENU_ENUM_LABEL_QUICK_MENU_SHOW_SCALING,                PARSE_ONLY_BOOL},
+               {MENU_ENUM_LABEL_QUICK_MENU_SHOW_HDR,                    PARSE_ONLY_BOOL},
+               {MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS,           PARSE_ONLY_BOOL},
             };
 
             count += menu_displaylist_parse_build_list(list, settings,
@@ -22402,6 +22496,7 @@ static bool menu_displaylist_ctl_internal(
          case DISPLAYLIST_VIDEO_HDR_SETTINGS_LIST:
          case DISPLAYLIST_VIDEO_STEREO_SETTINGS_LIST:
          case DISPLAYLIST_VIDEO_GAME_SCREENS_SETTINGS_LIST:
+         case DISPLAYLIST_VIDEO_VIEWS_LIST:
          case DISPLAYLIST_VIDEO_LAYOUT_NEXT_SETTINGS_LIST:
          case DISPLAYLIST_VIDEO_HEADSET_SETTINGS_LIST:
          case DISPLAYLIST_VIDEO_DLSS_NR_SETTINGS_LIST:
@@ -23368,6 +23463,13 @@ static bool menu_displaylist_ctl_internal(
                      !!BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_CG),
                      !!BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_GLSL),
                      !!BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_SLANG));
+               if (type == DISPLAYLIST_SHADER_PRESET && menu_quick_shader_collection(info->path))
+               {
+                  menu_quick_shader_collect(info->list,info->path,browser_exts);
+                  menu_displaylist_no_entries_fallback(info->list,info->list->size,FILE_TYPE_NONE);
+                  info->flags |= MD_FLAG_NEED_REFRESH | MD_FLAG_NEED_PUSH;
+                  break;
+               }
                goto parse_browser;
             }
 #endif

@@ -164,6 +164,9 @@ void runloop_screen_prefs_save(void);
 void runloop_is_inited_clear(void);
 bool runloop_is_inited(void);
 
+/* Main thread. Shares the slot date cache; zero for an empty slot. */
+int64_t runloop_state_slot_mtime(const char *name_savestate, int state_slot);
+
 /* Appends ": <date>", the slot's save state modification time, or
  * nothing for an empty slot. Main thread. */
 size_t runloop_state_slot_append_date(
@@ -188,11 +191,13 @@ size_t runloop_state_mtime_append_date(char *s, size_t len,
 const int64_t *runloop_state_slot_mtimes(const char *name_savestate,
       int count, size_t *found);
 
+uint32_t runloop_savestate_name_hash(const char *name_savestate);
+
 /* Whether the last folder walk of runloop_state_slot_mtimes() saw
  * @state_slot's thumbnail, in *@present; false when that walk is no
  * longer current for this state name or did not cover the slot, so
  * only the disk can say. No disk access. Main thread. */
-bool runloop_state_slot_thumbnail_known(const char *name_savestate,
+bool runloop_state_slot_thumbnail_known(uint32_t name_hash,
       int state_slot, bool *present);
 
 /* A save state file was written or deleted: the dates
@@ -478,6 +483,7 @@ struct runloop
    char runtime_core_path[PATH_MAX_LENGTH];
    char savefile_dir[DIR_MAX_LENGTH];
    char savestate_dir[DIR_MAX_LENGTH];
+   int64_t content_since;  /* when it was loaded, 0 without any */
    char current_library_name[NAME_MAX_LENGTH];
    char current_valid_extensions[256];
    char subsystem_path[256];

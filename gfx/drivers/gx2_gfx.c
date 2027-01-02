@@ -661,7 +661,6 @@ static void gfx_display_wiiu_draw_pipeline(
             if (!first)
                wiiu->ribbon_vertices = 0;
             wiiu->ribbon_dust = p_disp->effect_vertices >= mesh->vertex_count;
-            wiiu_mesh_positions(wiiu, mesh);
             if (wiiu->ribbon_dust && !wiiu->ribbon_vertices)
             {
                unsigned i;
@@ -683,8 +682,13 @@ static void gfx_display_wiiu_draw_pipeline(
                wiiu->vertex_cache_tex.current += GFX_DISPLAY_RIBBON_STAR_VERTICES;
             }
             draw->coords->vertices = first;
-            GX2SetAttribBuffer(0, mesh->vertex_count * 2 * sizeof(float),
-                  2 * sizeof(float), mesh->positions);
+            /* Light-only draws read the transformed vertex cache. */
+            if (first)
+            {
+               wiiu_mesh_positions(wiiu, mesh);
+               GX2SetAttribBuffer(0, mesh->vertex_count * 2 * sizeof(float),
+                     2 * sizeof(float), mesh->positions);
+            }
          }
          GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ONE,
                GX2_BLEND_MODE_ONE, GX2_BLEND_COMBINE_MODE_ADD,
@@ -1079,7 +1083,7 @@ static void gfx_display_wiiu_scissor_end(void *data, unsigned video_dims)
  */
 
 /* The texture image and its size block, made at the atlas's size and
- * filled with all of it: at init, and when the atlas has grown, the
+ * filled with all of it: on first draw, and when the atlas has grown, the
  * pair it replaces going to font->retired. False, with nothing
  * changed, when MEM1 has no room. */
 static bool gx2_font_make_texture(gx2_font_t *font)
@@ -1141,9 +1145,10 @@ static void* gx2_font_init(void* data, const char* font_path,
    if (!font)
       return NULL;
 
-   if (!font_renderer_create_default(
+   if (!font_renderer_create_with_preload(
             &font->font_driver,
-            &font->font_data, font_path, font_size, FONT_ATLAS_FORMAT_A8))
+            &font->font_data, font_path, font_size,
+            FONT_ATLAS_FORMAT_A8, false))
    {
       free(font);
       return NULL;
@@ -1155,12 +1160,6 @@ static void* gx2_font_init(void* data, const char* font_path,
    /* Cells are copied into the texture the GPU samples, and the frame
     * swapped last may still be drawing from it */
    font->atlas->inflight = 1;
-   if (!gx2_font_make_texture(font))
-   {
-      font->font_driver->free(font->font_data);
-      free(font);
-      return NULL;
-   }
 
    return font;
 }
@@ -1177,10 +1176,11 @@ static void gx2_font_free(void* data, bool is_threaded)
 
    /* Ensure the GPU has finished any draws referencing the
     * font atlas and UBO before freeing the backing memory. */
-   GX2DrawDone();
-
    if (font->texture.surface.image)
+   {
+      GX2DrawDone();
       MEM1_free(font->texture.surface.image);
+   }
    if (font->ubo_tex)
       MEM1_free(font->ubo_tex);
    {
@@ -1247,6 +1247,17 @@ static void gx2_font_upload_dirty(gx2_font_t *font)
             (y1 - y0 - 1) * font->texture.surface.pitch + (x1 - x0));
    }
    font->atlas->dirty = false;
+}
+
+/* Include glyphs from the first line in the initial upload. A failed
+ * allocation leaves the atlas intact for a later draw to retry. */
+static bool gx2_font_prepare_texture(gx2_font_t *font)
+{
+   if (!font->texture.surface.image)
+      return gx2_font_make_texture(font);
+   if (font->atlas->dirty)
+      gx2_font_upload_dirty(font);
+   return true;
 }
 
 static void gx2_font_render_message(
@@ -1319,11 +1330,9 @@ static void gx2_font_render_message(
       if (!line_ok) \
          break; \
       count = v - wiiu->vertex_cache.v - wiiu->vertex_cache.current; \
-      if (!count) \
+      if (!count || !gx2_font_prepare_texture(font)) \
          break; \
       gx2_font_invalidate_sprites(wiiu, count); \
-      if (font->atlas->dirty) \
-         gx2_font_upload_dirty(font); \
       GX2SetPixelTexture(&font->texture, \
             sprite_shader.ps.samplerVars[0].location); \
       GX2SetVertexUniformBlock(sprite_shader.vs.uniformBlocks[1].offset, \
@@ -1363,7 +1372,8 @@ static void gx2_font_render_msg(
    if (font->font_driver && font->font_data)
    {
       font->atlas = font->font_driver->get_atlas(font->font_data);
-      if (     font->retired_count + 2 <= sizeof(font->retired)
+      if (     font->texture.surface.image
+            && font->retired_count + 2 <= sizeof(font->retired)
                / sizeof(font->retired[0])
             && (   font->texture.surface.width  != font->atlas->width
                 || font->texture.surface.height != font->atlas->height))
@@ -1788,6 +1798,7 @@ static void *gx2_init(const video_info_t *video)
       gx2_set_shader(wiiu, type, shader_preset);
    }
    gx2_views_seed(wiiu);
+   video_driver_views_publish_caps(VIDEO_VIEWS_CAP_ROTATION);
 
    return wiiu;
 }
@@ -2162,6 +2173,8 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
       float v0 = (float)y / tex->height;
       float u1 = (float)(x + rv->width)  / tex->width;
       float v1 = (float)(y + rv->height) / tex->height;
+      float cu[4], cv[4];
+      unsigned c, turn;
       if (p->flags & VIDEO_VIEWS_PLACEMENT_BLANK)
       {
          if (!(p->flags & VIDEO_VIEWS_PLACEMENT_INSET))
@@ -2174,10 +2187,15 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
       q[1].pos.x   = 1.0f; q[1].pos.y   = 0.0f;
       q[2].pos.x   = 1.0f; q[2].pos.y   = 1.0f;
       q[3].pos.x   = 0.0f; q[3].pos.y   = 1.0f;
-      q[0].coord.u = u0;   q[0].coord.v = v0;
-      q[1].coord.u = u1;   q[1].coord.v = v0;
-      q[2].coord.u = u1;   q[2].coord.v = v1;
-      q[3].coord.u = u0;   q[3].coord.v = v1;
+      /* ubo_mvp already turns by wiiu->rotation */
+      cu[0] = u0; cu[1] = u1; cu[2] = u1; cu[3] = u0;
+      cv[0] = v0; cv[1] = v0; cv[2] = v1; cv[3] = v1;
+      turn  = layout.turn & 3u;
+      for (c = 0; c < 4; c++)
+      {
+         q[c].coord.u = cu[(c + turn) & 3u];
+         q[c].coord.v = cv[(c + turn) & 3u];
+      }
    }
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v,
          wiiu->views.count[d] * 4 * sizeof(*v));

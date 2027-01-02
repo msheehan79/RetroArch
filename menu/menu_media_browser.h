@@ -1,5 +1,6 @@
 #ifndef MENU_MEDIA_BROWSER_H
 #define MENU_MEDIA_BROWSER_H
+#include <retro_atomic.h>
 #include "menu_driver.h"
 #include "../gfx/gfx_thumbnail.h"
 RETRO_BEGIN_DECLS
@@ -10,6 +11,7 @@ void menu_icon_layout(unsigned pixels);
 unsigned menu_icon_limit(size_t count);
 void menu_icon_reduce(struct texture_image *image, unsigned limit);
 struct gfx_surface;
+struct menu_media_controls;
 #ifdef HAVE_RQR
 #define MENU_QR_ICON_COUNT (MENU_SETTING_QR_UNDO - MENU_SETTING_QR_SHARE + 1)
 void menu_qr_icons_load(struct gfx_surface **icons);
@@ -24,6 +26,9 @@ typedef struct menu_icon_batch menu_icon_batch_t;
 menu_icon_batch_t *menu_icon_batch_begin(unsigned canvas_pixels, bool parallel,
       bool sprite_masks);
 uint32_t *menu_icon_batch_pixels(menu_icon_batch_t *batch, uint32_t *fallback);
+/* Dedicated non-NULL serial batch of equal-size, linear-filtered masks. */
+void menu_icon_batch_coverage(menu_icon_batch_t *batch, struct gfx_surface *surface,
+      const uint8_t *mask, unsigned size, bool rgba);
 void menu_icon_batch_submit(menu_icon_batch_t *batch, struct gfx_surface *surface,
       struct texture_image *image, unsigned limit);
 /* Renderers write only the supplied canvas and dimensions. A false
@@ -74,6 +79,12 @@ enum menu_quick_glyph
    QUICK_ICON_MOVE,
    QUICK_ICON_NEXT,
    QUICK_ICON_COMPARE,
+   QUICK_ICON_NATIVE,
+   QUICK_ICON_DLSS,
+   QUICK_ICON_FSR,
+   QUICK_ICON_XESS,
+   QUICK_ICON_METALFX,
+   QUICK_ICON_HDR,
    QUICK_ICON_COUNT
 };
 
@@ -104,9 +115,12 @@ typedef struct menu_tiles_theme
    void (*draw_scrollbar)(void *userdata, video_frame_info_t *info,
          int right, int y, unsigned width, unsigned height, bool dragging, bool moving);
    struct gfx_surface *quick[QUICK_ICON_COUNT];
+   struct gfx_surface *quick_atlas[3];
+   uint8_t quick_cell[QUICK_ICON_COUNT]; /* One-based, zero for individual icons. */
 } menu_tiles_theme_t;
 
 void menu_quick_icons_init(menu_tiles_theme_t *theme);
+void menu_quick_icons_defer(menu_tiles_theme_t *theme, struct menu_media_controls *media, bool display);
 void menu_quick_icons_free(menu_tiles_theme_t *theme);
 
 int menu_browser_scrollbar_height(int track, int width, float fraction);
@@ -132,12 +146,12 @@ typedef struct menu_tile_icon_set
 {
    menu_tiles_theme_t theme;
    struct gfx_surface *surfaces[MENU_TILE_ICON_COUNT];
+   retro_atomic_int_t ready;
 } menu_tile_icon_set_t;
 
 void menu_tile_icons_init(menu_tile_icon_set_t *icons, bool pixel_grid);
-/* Build full-size tiles and return the 256x256 upload buffer for reuse.
- * The caller frees it after its last synchronous upload. */
-uint32_t *menu_tile_icons_init_reuse(menu_tile_icon_set_t *icons);
+void menu_tile_icons_defer(menu_tile_icon_set_t *icons, struct menu_media_controls *media);
+const menu_tiles_theme_t *menu_tile_icons_theme(menu_tile_icon_set_t *icons);
 void menu_tile_icons_free(menu_tile_icon_set_t *icons);
 #endif
 
@@ -148,7 +162,6 @@ void menu_tiles_list_header(int x, int y, int width, int height,
       int bar_width, int bar_margin);
 bool menu_tiles_draw_path(const font_data_t *font, video_frame_info_t *info,
       int baseline, float scale, unsigned color, int search_hover_x);
-struct menu_media_controls;
 bool menu_tiles_update(struct menu_media_controls *media, unsigned dims, bool fullscreen, bool blocked,
       gfx_thumbnail_t *primary, gfx_thumbnail_t *secondary);
 /* Call once per frame, even when inactive, to reset transient state.
@@ -160,6 +173,8 @@ void menu_tiles_button(video_frame_info_t *info);
 void menu_tiles_draw_transition(video_frame_info_t *info, unsigned background);
 bool menu_tiles_action(enum menu_action action);
 bool menu_quick_active(void);
+bool menu_quick_backdrop(void);
+bool menu_quick_dialog_drawn(void);
 bool menu_quick_playlist_running(const menu_handle_t *menu);
 size_t menu_quick_stack_root(const menu_rows_t *stack, const menu_handle_t *menu);
 bool menu_quick_shader_preview_changed(char **last, const char *extension);
@@ -167,6 +182,10 @@ void menu_quick_shader_preview_set_active(bool active);
 bool menu_quick_shader_preview_matches(const char *path);
 bool menu_quick_shader_preview_take(char **path);
 int menu_quick_shader_split(unsigned dims, bool available);
+#define QUICK_SHADER_FAVORITES "quick-shaders://favorites"
+#define QUICK_SHADER_RECENT    "quick-shaders://recent"
+bool menu_quick_shader_collection(const char *path);
+void menu_quick_shader_collect(menu_rows_t *list, const char *path, const char *extensions);
 void menu_quick_preset_order(menu_rows_t *list, const char *directory);
 bool menu_quick_edit_action(enum menu_action *input);
 void menu_quick_hide(void);
@@ -208,6 +227,9 @@ bool menu_media_open_dvd_file(gfx_thumbnail_t *primary,
       gfx_thumbnail_t *secondary, const char *path);
 typedef struct menu_media_queue menu_media_queue_t;
 menu_media_queue_t *menu_media_queue_new(struct menu_state *menu_st);
+struct menu_row;
+bool menu_media_picture_supported(const struct menu_row *item);
+menu_media_queue_t *menu_picture_queue_new(struct menu_state *menu_st);
 #ifdef HAVE_AUDIOMIXER
 struct gfx_music_player;
 void menu_media_queue_prepare(menu_media_queue_t *queue, struct gfx_music_player *player);
@@ -215,6 +237,16 @@ void menu_media_queue_prepare(menu_media_queue_t *queue, struct gfx_music_player
 void menu_media_queue_free(menu_media_queue_t *queue);
 void menu_media_queue_position(const menu_media_queue_t *queue, unsigned *position, unsigned *count);
 unsigned menu_media_queue_directions(const menu_media_queue_t *queue);
+/* Play a one-based queue entry without moving the browser selection. */
+bool menu_media_queue_play_at(menu_media_queue_t *queue, unsigned position,
+      gfx_thumbnail_t *player, char *title, size_t title_len);
+/* Step a player that outlives the browser selection. */
+bool menu_media_queue_play_adjacent(menu_media_queue_t *queue, int direction,
+      gfx_thumbnail_t *player, char *title, size_t title_len);
+/* One-based like menu_media_queue_position. Names live with the queue. */
+const char *menu_media_queue_name(const menu_media_queue_t *queue, unsigned position);
+bool menu_media_queue_select(menu_media_queue_t *queue,
+      struct menu_state *menu_st, unsigned position);
 bool menu_media_queue_step(menu_media_queue_t *queue,
       struct menu_state *menu_st, int direction);
 

@@ -897,6 +897,28 @@ bool path_set_readonly(const char *path, bool readonly);
  **/
 bool path_get_mtime(const char *path, int64_t *mtime);
 
+/* Where path_sync() has a way to ask */
+#if (defined(_WIN32) && !defined(_XBOX)) || defined(__linux__) \
+   || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) \
+   || defined(__OpenBSD__) || defined(__HAIKU__)
+#define PATH_CAN_SYNC
+#endif
+
+/**
+ * path_sync:
+ * @path               : path of a file that is written and closed
+ *
+ * Waits until what is in the file is on the disk. Before a rename that
+ * puts it in the place of another, it keeps a power loss from leaving
+ * an empty file there on file systems that write the name first. This
+ * can take a good part of a second on flash: for what cannot be lost,
+ * and not for each small file.
+ *
+ * @return false if the disk could not take it. True as well where there
+ * is no way to ask, as on a share.
+ **/
+bool path_sync(const char *path);
+
 /**
  * path_set_mtime:
  * @path               : path

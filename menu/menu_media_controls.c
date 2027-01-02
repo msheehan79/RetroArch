@@ -1295,7 +1295,7 @@ static void menu_media_subtitle_draw(menu_media_controls_t *media,
    char *lines[8];
    char *line;
    unsigned count = 0, i;
-   int width = VIDEO_SCALE_W(dims);
+   int width = media->content_width ? media->content_width : VIDEO_SCALE_W(dims);
    int height = VIDEO_SCALE_H(dims);
    int line_height, glyph_width, max_width, bottom;
    unsigned alignment;
@@ -1733,6 +1733,8 @@ static void menu_media_prepare_icons(menu_media_controls_t *media)
 void menu_media_icons_free(menu_media_controls_t *media)
 {
    unsigned i;
+   media->pending_quick = NULL;
+   media->pending_tiles = NULL;
    media->pending_icon_styles = 0;
    for (i = 0; i < MEDIA_ICON_COUNT; i++)
    {

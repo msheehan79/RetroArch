@@ -103,6 +103,16 @@ S_BOOL(quick_menu_show_controls, QUICK_MENU_SHOW_CONTROLS,
       DEFAULT_QUICK_MENU_SHOW_CONTROLS, SD_FLAG_NONE, 0, 0,
       "Show 'Controls'",
       "Show the 'Controls' option.")
+S_BOOL(quick_menu_show_scaling, QUICK_MENU_SHOW_SCALING,
+      "quick_menu_show_scaling",
+      true, SD_FLAG_NONE, 0, 0,
+      "Show 'Scaling'",
+      "Show video scaling and available upscalers in the Quick Menu.")
+S_BOOL(quick_menu_show_hdr, QUICK_MENU_SHOW_HDR,
+      "quick_menu_show_hdr",
+      true, SD_FLAG_NONE, 0, 0,
+      "Show 'HDR'",
+      "Show HDR controls in the Quick Menu when the display or video driver offers HDR.")
 S_BOOL(quick_menu_show_game_screens, QUICK_MENU_SHOW_GAME_SCREENS,
       "quick_menu_show_game_screens",
       DEFAULT_QUICK_MENU_SHOW_GAME_SCREENS, SD_FLAG_NONE, 0, 0,

@@ -40,10 +40,12 @@
  * on demand to the common depth reported by rh264_video_bit_depth.
  *
  * Out-of-scope streams are refused at the parameter-set or slice level
- * rather than decoded wrongly: SP/SI switching slices; FMO/ASO and
- * redundant pictures; field-coded B and CABAC pictures. Interlaced
- * video coded as frames of macroblock pairs, each pair frame or field
- * coded (MBAFF), decodes in full, as do CAVLC I/P field pictures.
+ * rather than decoded wrongly: SP/SI switching slices; FMO/ASO.
+ * Redundant slices are passed over. Interlaced video decodes however it is coded: as
+ * pictures of one field each, as frames of macroblock pairs, each pair
+ * frame or field coded (MBAFF), and as any mix of these and plain frames.
+ * A picture handed out is always a whole frame; a field whose partner is
+ * missing fills in for it.
  *
  * The CAVLC VLC tables are extracted verbatim from the encoder tables in
  * libopenh264 (verified prefix-free); no table is hand-transcribed.
@@ -99,6 +101,11 @@ rh264_video *rh264_video_open(void);
  * replaces *video; on failure leaves it unchanged. Software returns 0. */
 int rh264_video_restart_hw(rh264_video **video);
 
+/* Whether the backend has failed, or the stream has come to something it
+ * cannot do, such as a picture whose slices use different parameter
+ * sets. A software decoder may go on from the key frame before. */
+int rh264_video_hw_failed(const rh264_video *v);
+
 /* Supply the avcC (AVCDecoderConfigurationRecord) extradata from the sample
  * description, which carries the SPS/PPS and the NAL length size. Optional
  * for Annex-B input that carries in-band SPS/PPS, required for bare AVCC
@@ -132,7 +139,8 @@ int rh264_video_drain(rh264_video *v);
  * pictures after it predict from and how they are ordered for output.
  * Pictures still decoding on a pool are finished first, so call these
  * between access units only. Size is 0 when
- * there is none to give: half a field pair, or a hardware session.
+ * there is none to give: half a field pair, pictures still to be shown
+ * of a size the stream has left, or a hardware session.
  * Save writes it and returns the bytes written, 0 if @size is short.
  * Load takes it into a software decoder, which then decodes on exactly
  * as the saved one would; on -1 the decoder starts over, as at a seek. */

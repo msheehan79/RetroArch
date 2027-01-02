@@ -143,6 +143,60 @@ bool overlay_editor_test(const char *dir)
    REQUIRE(!strcmp(overlay_editor_page_name(), "landscape-digital"));
    REQUIRE(overlay_editor_page_count() == 12 && !overlay_editor_select_page(12));
    {
+      struct overlay_sequence_preset preset = {{4, {"r3","up|left","menu_toggle","retrok_space"}}, 1, 2, 3, 5};
+#define TEST_BINDING_SHAPE(binding, caption, shape) "@shape/" shape,
+      static const char *const shapes[] = { OVERLAY_SEQUENCE_BUTTONS(TEST_BINDING_SHAPE) };
+#undef TEST_BINDING_SHAPE
+      struct overlay_v2_style style;
+      unsigned k;
+      struct overlay_sequence_preset loaded = {0};
+      char file[PATH_MAX_LENGTH];
+      for (k = 0; k < ARRAY_SIZE(shapes); k++)
+         REQUIRE(input_overlay_v2_style_parse(shapes[k], &style));
+      REQUIRE(overlay_editor_store_sequence(2, &preset) && overlay_editor_sequence_exists(2));
+      REQUIRE(!overlay_editor_store_sequence(3, &preset));
+      preset.sequence.buttons[0] = "invalid";
+      REQUIRE(!overlay_editor_store_sequence(2, &preset));
+      REQUIRE(overlay_editor_load_sequence(2, &loaded));
+      REQUIRE(loaded.mode == 1 && loaded.columns == 2 && loaded.direction == 3 && loaded.gap == 5);
+      REQUIRE(loaded.sequence.count == 4 && !strcmp(loaded.sequence.buttons[0], "r3"));
+      REQUIRE(!strcmp(loaded.sequence.buttons[1], "up|left"));
+      REQUIRE(!strcmp(loaded.sequence.buttons[2], "menu_toggle"));
+      REQUIRE(!strcmp(loaded.sequence.buttons[3], "retrok_space"));
+      fill_pathname_join_special(file, dir, "RetroArch-Sequence-3.raseq", sizeof(file));
+      REQUIRE(filestream_write_file_atomic(file, "bad", 3));
+      REQUIRE(!overlay_editor_load_sequence(2, &loaded) && loaded.sequence.count == 4);
+      filestream_delete(file);
+   }
+   {
+      const struct overlay_repeat_sequence seq = {4, {"y","x","b","a"}};
+      const struct overlay_repeat_offset delta[] = {{-0.1f,0}, {-0.2f,0}, {-0.3f,0}};
+      unsigned n = overlay_editor_count(), i;
+      bool selected[128] = {false};
+      REQUIRE(n <= ARRAY_SIZE(selected));
+      for (i = 0; i < n; i++)
+         if (!strcmp(overlay_editor_art(i), "@shape/button_b"))
+            break;
+      REQUIRE(i < n && overlay_editor_can_sequence(i));
+      selected[i] = true;
+      REQUIRE(overlay_editor_repeat(selected, n, delta, 3, &seq));
+      REQUIRE(!strcmp(overlay_editor_art(i), "@shape/button_y"));
+      REQUIRE(!strcmp(overlay_editor_art(n), "@shape/button_x"));
+      REQUIRE(!strcmp(overlay_editor_art(n+2), "@shape/button_a"));
+      REQUIRE(overlay_editor_undo() && overlay_editor_count() == n);
+      REQUIRE(!strcmp(overlay_editor_art(i), "@shape/button_b"));
+      {
+         const struct overlay_repeat_sequence mixed = {4, {"up","up|right","pause_toggle","retrok_space"}};
+         REQUIRE(overlay_editor_repeat(selected, n, delta, 3, &mixed));
+         REQUIRE(!strcmp(overlay_editor_art(i), "@shape/dpad_up"));
+         REQUIRE(!strcmp(overlay_editor_art(n), "@shape/label_UR"));
+         REQUIRE(!strcmp(overlay_editor_art(n+1), "@shape/label_PAUSE"));
+         REQUIRE(!strcmp(overlay_editor_art(n+2), "@shape/label_SPACE"));
+         REQUIRE(overlay_editor_can_sequence(n+2));
+         REQUIRE(overlay_editor_undo() && overlay_editor_count() == n);
+      }
+   }
+   {
       unsigned first = 0, total = 0;
       bool mask[3] = {true, true, true};
       REQUIRE(overlay_editor_new_page(false));
@@ -151,6 +205,102 @@ bool overlay_editor_test(const char *dir)
       REQUIRE(overlay_editor_add_at(0.8f, 0.7f, &added));
       REQUIRE(overlay_editor_bind(0, 0) && overlay_editor_bind(1, 1) && overlay_editor_bind(2, 2));
       REQUIRE(!overlay_editor_bind(0, overlay_editor_binding_count()));
+      {
+         struct overlay_binding_edit edits[3] = {{0,"a|x"}, {1,""}, {2,"retrok_z"}};
+         char value[96];
+         REQUIRE(overlay_editor_bind_batch(edits, 3));
+         REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, value, sizeof(value)), "a|x"));
+         REQUIRE(!strcmp(overlay_editor_value(1, OVERLAY_EDIT_BINDING, value, sizeof(value)), "b"));
+         REQUIRE(!strcmp(overlay_editor_value(2, OVERLAY_EDIT_BINDING, value, sizeof(value)), "retrok_z"));
+         edits[2].index = 99;
+         REQUIRE(!overlay_editor_bind_batch(edits, 3));
+         REQUIRE(overlay_editor_undo());
+         REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, value, sizeof(value)), "a"));
+         REQUIRE(!strcmp(overlay_editor_value(2, OVERLAY_EDIT_BINDING, value, sizeof(value)), "x"));
+         REQUIRE(overlay_editor_redo() && overlay_editor_undo());
+         edits[2].index = 2;
+         strcpy(edits[0].binding, "x");
+         strcpy(edits[2].binding, "nul");
+         REQUIRE(overlay_editor_bind_batch(edits, 3));
+         REQUIRE(!strcmp(overlay_editor_value(2, OVERLAY_EDIT_BINDING, value, sizeof(value)), "nul"));
+         {
+            float box[4];
+            bool radial;
+            REQUIRE(!overlay_editor_lab_box(2, box, &radial));
+            REQUIRE(overlay_editor_lab_binding_box(2, "a", box, &radial));
+            REQUIRE(!overlay_editor_lab_binding_box(0, "nul", box, &radial));
+            REQUIRE(overlay_editor_lab_mask("a|x") == ((1u << 8) | (1u << 9)));
+         }
+         REQUIRE(overlay_editor_undo());
+         REQUIRE(!strcmp(overlay_editor_value(2, OVERLAY_EDIT_BINDING, value, sizeof(value)), "x"));
+      }
+      {
+         struct overlay_lab_binding binding;
+         char name[64];
+         REQUIRE(overlay_editor_bind_named(0, "a|x|l2"));
+         overlay_editor_lab_binding(0, &binding);
+         REQUIRE(binding.mask == ((1u<<8) | (1u<<9) | (1u<<12)));
+         REQUIRE(!overlay_editor_bind_named(0, "a|a"));
+         REQUIRE(!overlay_editor_bind_named(0, "a|"));
+         REQUIRE(!overlay_editor_bind_named(0, "a|menu_toggle"));
+         REQUIRE(!overlay_editor_bind_named(0, "b,0,0"));
+         REQUIRE(overlay_editor_undo());
+         REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, name, sizeof(name)), "a"));
+         REQUIRE(overlay_editor_bind_named(0, "retrok_enter"));
+         REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, name, sizeof(name)), "retrok_enter"));
+         REQUIRE(overlay_editor_undo());
+      }
+      {
+         const struct overlay_repeat_sequence seq = {6, {"y","x","l","b","a","r"}};
+         const struct overlay_repeat_offset delta[] = {
+            {0.15f,0}, {0.3f,0}, {0,0.2f}, {0.15f,0.2f}, {0.3f,0.2f}
+         };
+         bool single[3] = {true, false, false};
+         unsigned j;
+         char name[16];
+         REQUIRE(!overlay_editor_repeat(mask, 3, delta, 5, &seq));
+         REQUIRE(!overlay_editor_repeat(single, 3, delta, 4, &seq));
+         REQUIRE(overlay_editor_repeat(single, 3, delta, 5, &seq));
+         REQUIRE(overlay_editor_count() == 8);
+         for (j = 0; j < 6; j++)
+            REQUIRE(!strcmp(overlay_editor_value(j ? 2+j : 0, OVERLAY_EDIT_BINDING,
+                     name, sizeof(name)), seq.buttons[j]));
+         REQUIRE(!strcmp(overlay_editor_art(0), "@shape/circle"));
+         REQUIRE(overlay_editor_undo() && overlay_editor_count() == 3);
+         REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, name, sizeof(name)), "a"));
+         REQUIRE(overlay_editor_redo() && overlay_editor_count() == 8);
+         REQUIRE(overlay_editor_undo() && overlay_editor_count() == 3);
+      }
+      {
+         struct overlay_arrange_preview preview[3];
+         float left, right;
+         REQUIRE(overlay_editor_arrange(0, NULL, 3, OVERLAY_ARRANGE_GROW, &first, &total));
+         REQUIRE(overlay_editor_bounds(0, true, &x, &y, &w, &h));
+         left = x + w;
+         REQUIRE(overlay_editor_bounds(2, true, &dx, &dy, &dw, &dh));
+         right = dx - dw;
+         REQUIRE(overlay_editor_arrange_preview(0, mask, 3, OVERLAY_ARRANGE_GAP_X, preview));
+         REQUIRE(overlay_editor_bounds(1, true, &dx, &dy, &dw, &dh));
+         REQUIRE(fabs(dx-0.4f) < 0.00001 && fabs(dx + preview[1].dx - (left+right)/2) < 0.00001);
+         REQUIRE(overlay_editor_arrange(0, mask, 3, OVERLAY_ARRANGE_GAP_X, &first, &total));
+         REQUIRE(overlay_editor_bounds(1, true, &dx, &dy, &dw, &dh));
+         REQUIRE(fabs((dx-dw-left) - (right-dx-dw)) < 0.00001);
+         REQUIRE(overlay_editor_undo());
+         REQUIRE(overlay_editor_arrange(0, mask, 3, OVERLAY_ARRANGE_LEFT, &first, &total));
+         REQUIRE(overlay_editor_bounds(2, true, &dx, &dy, &dw, &dh));
+         REQUIRE(fabs((dx-dw) - (x-w)) < 0.00001);
+         REQUIRE(overlay_editor_undo());
+         REQUIRE(overlay_editor_arrange(0, NULL, 3, OVERLAY_ARRANGE_SHRINK, &first, &total));
+         mask[2] = false;
+         REQUIRE(overlay_editor_arrange(0, mask, 3, OVERLAY_ARRANGE_GROUP, &first, &total));
+         mask[0] = false;
+         mask[2] = true;
+         REQUIRE(overlay_editor_arrange_preview(1, mask, 3, OVERLAY_ARRANGE_RIGHT, preview));
+         REQUIRE(preview[0].included && preview[0].dx == preview[1].dx && preview[0].dx > 0);
+         REQUIRE(!overlay_editor_arrange_preview(1, mask, 3, OVERLAY_ARRANGE_GAP_X, preview));
+         REQUIRE(overlay_editor_undo());
+         mask[0] = true;
+      }
       REQUIRE(overlay_editor_arrange(0, mask, 3, OVERLAY_ARRANGE_ROW, &first, &total));
       REQUIRE(total == 3 && overlay_editor_bounds(0, true, &x, &y, &w, &h));
       REQUIRE(fabs(y-0.5) < 0.00001);
@@ -158,6 +308,18 @@ bool overlay_editor_test(const char *dir)
       REQUIRE(overlay_editor_bounds(1, true, &dx, &dy, &dw, &dh) && fabs(dx-0.5) < 0.00001);
       REQUIRE(overlay_editor_arrange(0, mask, 3, OVERLAY_ARRANGE_GROUP, &first, &total));
       REQUIRE(overlay_editor_group_parent(2) == 0);
+      {
+         struct overlay_repeat_offset offsets[2] = {{0, -0.22f}, {0, 0.22f}};
+         REQUIRE(overlay_editor_repeat(mask, 3, offsets, 2, NULL));
+         REQUIRE(overlay_editor_count() == 9 && overlay_editor_group_parent(5) == 3);
+         REQUIRE(overlay_editor_group_parent(8) == 6 && overlay_editor_group_parent(2) == 0);
+         REQUIRE(overlay_editor_bounds(7, true, &dx, &dy, &dw, &dh) && fabs(dy-0.72f) < 0.00001);
+         REQUIRE(overlay_editor_undo() && overlay_editor_count() == 3);
+         REQUIRE(overlay_editor_redo() && overlay_editor_count() == 9);
+         REQUIRE(overlay_editor_undo() && overlay_editor_count() == 3);
+         offsets[1].y = 1;
+         REQUIRE(!overlay_editor_repeat(mask, 3, offsets, 2, NULL) && overlay_editor_count() == 3);
+      }
       REQUIRE(overlay_editor_arrange(1, NULL, 3, OVERLAY_ARRANGE_GROW, &first, &total));
       REQUIRE(overlay_editor_bounds(0, true, &dx, &dy, &dw, &dh));
       REQUIRE(fabs(dx-0.17) < 0.00001 && fabs(dw-w*1.1) < 0.00001);
@@ -282,12 +444,29 @@ bool overlay_editor_test(const char *dir)
          REQUIRE(overlay_editor_adjust_effect(0, mask, 3, OVERLAY_EDIT_EFFECT_SPEED, 1, &limit, modified));
          REQUIRE(modified[0] && !modified[2]);
       }
+      REQUIRE(!overlay_editor_rename_layer(0, "Bad\nName"));
+      REQUIRE(overlay_editor_rename_layer(0, "Jump"));
+      REQUIRE(!strcmp(overlay_editor_name(0), "Jump"));
+      REQUIRE(overlay_editor_move_layer(0, 1, &first) && first == 1);
+      REQUIRE(!strcmp(overlay_editor_name(1), "Jump"));
+      REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, value, sizeof(value)), "b"));
+      REQUIRE(overlay_editor_undo() && !strcmp(overlay_editor_name(0), "Jump"));
+      REQUIRE(overlay_editor_redo() && !strcmp(overlay_editor_name(1), "Jump"));
+      REQUIRE(overlay_editor_move_layer(1, 0, &first) && first == 0);
+      REQUIRE(overlay_editor_rename_layer(0, "") && strcmp(overlay_editor_name(0), "Jump"));
+      REQUIRE(overlay_editor_toggle_layer(0, false) && overlay_editor_locked(0));
+      REQUIRE(overlay_editor_undo() && !overlay_editor_locked(0));
+      REQUIRE(overlay_editor_toggle_layer(0, true) && overlay_editor_hidden(0));
+      REQUIRE(overlay_editor_undo() && !overlay_editor_hidden(0));
+      REQUIRE(overlay_editor_redo() && overlay_editor_hidden(0));
       REQUIRE(overlay_editor_arrange(0, mask, 3, OVERLAY_ARRANGE_FRONT, &first, &total));
       REQUIRE(first == 1 && total == 2);
+      REQUIRE(overlay_editor_hidden(1) && !overlay_editor_hidden(0));
       REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, value, sizeof(value)), "b"));
       REQUIRE(!strcmp(overlay_editor_value(1, OVERLAY_EDIT_BINDING, value, sizeof(value)), "a"));
       REQUIRE(!strcmp(overlay_editor_value(2, OVERLAY_EDIT_BINDING, value, sizeof(value)), "x"));
       REQUIRE(overlay_editor_undo() && overlay_editor_redo());
+      REQUIRE(overlay_editor_toggle_layer(1, true) && !overlay_editor_hidden(1));
       REQUIRE(overlay_editor_arrange(2, NULL, 3, OVERLAY_ARRANGE_BACK, &first, &total));
       REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_BINDING, value, sizeof(value)), "x"));
       REQUIRE(overlay_editor_choose_color(0, OVERLAY_EDIT_STROKE, 0x40bafaffu));
@@ -745,6 +924,128 @@ bool overlay_editor_test(const char *dir)
    REQUIRE(!strcmp(overlay_editor_art(added - 1), "@shape/dial-135-4"));
    REQUIRE(overlay_editor_can_adjust(added, OVERLAY_EDIT_HOLD_POSITION));
    REQUIRE(overlay_editor_undo());
+   {
+      unsigned kind;
+      for (kind = OVERLAY_EDITOR_STICK_LEFT; kind <= OVERLAY_EDITOR_ARCADE_EIGHT; kind++)
+      {
+         struct overlay_group_preview preview;
+         unsigned j;
+         REQUIRE(overlay_editor_builtin_preview((enum overlay_editor_control)kind, &preview));
+         REQUIRE(overlay_editor_add_control_at((enum overlay_editor_control)kind, 0, 1, &added));
+         REQUIRE(overlay_editor_count() == n + preview.count);
+         for (j = 0; j < preview.count; j++)
+         {
+            float cx, cy, rw, rh;
+            REQUIRE(!strcmp(preview.art[j], overlay_editor_art(n+j)));
+            REQUIRE(overlay_editor_bounds(n+j, false, &cx, &cy, &rw, &rh));
+            REQUIRE(cx >= rw - 0.00001f && cy + rh <= 1.00001f);
+            if (kind >= OVERLAY_EDITOR_FACE_DIAMOND)
+               REQUIRE(overlay_editor_group_parent(n+j) == n);
+         }
+         REQUIRE(overlay_editor_undo() && overlay_editor_count() == n);
+      }
+   }
+   /* Rotate the four-button row at a corner without changing physical
+    * spacing. Its group must follow even from a single child selection. */
+   {
+      unsigned first = n, total = 0, op;
+      float ax, ay, bx, by, rw, rh, span;
+      REQUIRE(overlay_editor_add_control_at(OVERLAY_EDITOR_ARCADE_FOUR, 0, 1, &added));
+      REQUIRE(overlay_editor_bounds(n, true, &ax, &ay, &rw, &rh));
+      REQUIRE(overlay_editor_bounds(n+3, true, &bx, &by, &rw, &rh));
+      span = (bx - ax) * overlay_editor_aspect();
+      REQUIRE(!overlay_editor_arrange(n, NULL, n+4, OVERLAY_ARRANGE_TALLER, &first, &total));
+      REQUIRE(overlay_editor_arrange(n+2, NULL, n+4, OVERLAY_ARRANGE_TURN_RIGHT, &first, &total));
+      REQUIRE(total == 4 && overlay_editor_bounds(n, true, &ax, &ay, &rw, &rh));
+      REQUIRE(overlay_editor_bounds(n+3, true, &bx, &by, &rw, &rh));
+      REQUIRE(fabs(ax-bx) < 0.00001f && fabs(by-ay-span) < 0.00001f && by+rh <= 1.00001f);
+      REQUIRE(overlay_editor_undo() && overlay_editor_redo() && overlay_editor_undo());
+      while (overlay_editor_count() > n)
+         REQUIRE(overlay_editor_remove(overlay_editor_count() - 1));
+      REQUIRE(overlay_editor_add_control_at(OVERLAY_EDITOR_ARCADE_SIX, 0.5f, 0.5f, &added));
+      REQUIRE(!overlay_editor_name_layer_group(n, "Bad\nName"));
+      REQUIRE(overlay_editor_name_layer_group(n+2, "Face Buttons"));
+      REQUIRE(!strcmp(overlay_editor_layer_group_name(n), "Face Buttons"));
+      REQUIRE(!strcmp(overlay_editor_layer_group_name(n+5), "Face Buttons"));
+      REQUIRE(overlay_editor_undo() && !*overlay_editor_layer_group_name(n));
+      REQUIRE(overlay_editor_redo() && !strcmp(overlay_editor_layer_group_name(n+4), "Face Buttons"));
+      REQUIRE(!overlay_editor_move_layer(n, n+1, &first));
+      REQUIRE(overlay_editor_move_layer(n+2, 0, &first) && first == 2);
+      REQUIRE(overlay_editor_group_parent(5) == 0);
+      REQUIRE(!strcmp(overlay_editor_layer_group_name(5), "Face Buttons"));
+      REQUIRE(overlay_editor_undo() && overlay_editor_group_parent(n+5) == n);
+      REQUIRE(overlay_editor_bounds(n, true, &ax, &ay, &rw, &rh));
+      overlay_editor_begin_gesture();
+      REQUIRE(overlay_editor_arrange(n, NULL, n+6, OVERLAY_ARRANGE_GROW, &first, &total));
+      REQUIRE(overlay_editor_arrange(n, NULL, n+6, OVERLAY_ARRANGE_GROW, &first, &total));
+      overlay_editor_end_gesture();
+      REQUIRE(overlay_editor_bounds(n, true, &bx, &by, &rw, &rh) && bx != ax);
+      REQUIRE(overlay_editor_undo());
+      REQUIRE(overlay_editor_bounds(n, true, &bx, &by, &rw, &rh) && bx == ax && by == ay);
+      {
+         bool *marked = (bool*)calloc(n+6, sizeof(bool));
+         float tw, th;
+         REQUIRE(marked);
+         marked[n] = marked[n+3] = true;
+         REQUIRE(overlay_editor_toggle_layer(n, true));
+         REQUIRE(overlay_editor_set_layers(marked, n+6, true, true));
+         REQUIRE(overlay_editor_hidden(n) && overlay_editor_hidden(n+3) && !overlay_editor_hidden(n+1));
+         REQUIRE(overlay_editor_undo() && overlay_editor_hidden(n) && !overlay_editor_hidden(n+3));
+         REQUIRE(overlay_editor_toggle_layer(n, true));
+         REQUIRE(overlay_editor_set_layers(marked, n+6, false, true));
+         REQUIRE(overlay_editor_locked(n) && overlay_editor_locked(n+3) && !overlay_editor_locked(n+1));
+         REQUIRE(overlay_editor_undo() && !overlay_editor_locked(n) && !overlay_editor_locked(n+3));
+         marked[n+3] = false;
+         REQUIRE(overlay_editor_bounds(n+5, true, &bx, &by, &tw, &th));
+         overlay_editor_begin_gesture();
+         REQUIRE(overlay_editor_space_selection(n, marked, n+6, true, 1.037f));
+         REQUIRE(overlay_editor_space_selection(n, marked, n+6, false, 0.965f));
+         overlay_editor_end_gesture();
+         {
+            float x, y, w, h;
+            REQUIRE(overlay_editor_bounds(n, true, &x, &y, &w, &h));
+            REQUIRE(x == ax && y == ay && w == rw && h == rh);
+            REQUIRE(overlay_editor_bounds(n+5, true, &x, &y, &w, &h));
+            REQUIRE(fabs(x-ax-(bx-ax)*1.037f) < 0.00001f);
+            REQUIRE(fabs(y-ay-(by-ay)*0.965f) < 0.00001f);
+            REQUIRE(w == tw && h == th);
+            REQUIRE(overlay_editor_undo());
+            REQUIRE(overlay_editor_bounds(n+5, true, &x, &y, &w, &h));
+            REQUIRE(x == bx && y == by);
+         }
+         overlay_editor_begin_gesture();
+         REQUIRE(overlay_editor_scale_selection(n, marked, n+6, 1.035f));
+         REQUIRE(overlay_editor_bounds(n, true, &bx, &by, &tw, &th));
+         REQUIRE(fabs(tw-rw*1.035f) < 0.00001f && fabs(th-rh*1.035f) < 0.00001f);
+         REQUIRE(fabs((bx-tw)-(ax-rw)) < 0.00001f && fabs((by-th)-(ay-rh)) < 0.00001f);
+         REQUIRE(overlay_editor_scale_selection(n, marked, n+6, 0.95f));
+         overlay_editor_end_gesture();
+         REQUIRE(overlay_editor_undo());
+         REQUIRE(overlay_editor_bounds(n, true, &bx, &by, &tw, &th));
+         REQUIRE(bx == ax && by == ay && tw == rw && th == rh);
+         free(marked);
+      }
+      for (op = OVERLAY_ARRANGE_TURN_RIGHT; op <= OVERLAY_ARRANGE_SHORTER; op += 2)
+      {
+         float tx, ty, tw, th;
+         REQUIRE(overlay_editor_bounds(n, true, &ax, &ay, &rw, &rh));
+         REQUIRE(overlay_editor_arrange(n, NULL, n+6, (enum overlay_arrange_action)op, &first, &total));
+         REQUIRE(overlay_editor_bounds(n, true, &tx, &ty, &tw, &th));
+         REQUIRE(rw == tw && rh == th && (ax != tx || ay != ty));
+         REQUIRE(overlay_editor_arrange(n, NULL, n+6, (enum overlay_arrange_action)
+               (op == OVERLAY_ARRANGE_MIRROR_X ? op : op + 1), &first, &total));
+         REQUIRE(overlay_editor_bounds(n, true, &tx, &ty, &tw, &th));
+         REQUIRE(fabs(ax-tx) < 0.00001f && fabs(ay-ty) < 0.00001f);
+      }
+      REQUIRE(overlay_editor_arrange(n, NULL, n+6, OVERLAY_ARRANGE_MIRROR_Y, &first, &total));
+      REQUIRE(overlay_editor_bounds(n, true, &bx, &by, &rw, &rh) && by > ay);
+      REQUIRE(overlay_editor_arrange(n, NULL, n+6, OVERLAY_ARRANGE_LOCK, &first, &total));
+      REQUIRE(!overlay_editor_arrange(n, NULL, n+6, OVERLAY_ARRANGE_TURN_LEFT, &first, &total));
+      REQUIRE(overlay_editor_undo() && !overlay_editor_locked(n));
+      while (overlay_editor_count() > n)
+         REQUIRE(overlay_editor_remove(overlay_editor_count() - 1));
+      REQUIRE(overlay_editor_count() == n);
+   }
    REQUIRE(overlay_editor_add_control_at(OVERLAY_EDITOR_TWINS, 0, 1, &added));
    REQUIRE(added == n + 1 && overlay_editor_count() == n + 9);
    REQUIRE(overlay_editor_group_parent(added) == n && overlay_editor_group_parent(added+2) == n+2);
@@ -984,6 +1285,21 @@ bool overlay_editor_test(const char *dir)
       REQUIRE(overlay_editor_bounds(1, false, &x, &y, &w, &h) && x == child_x);
       REQUIRE(overlay_editor_bounds(n, false, &x, &y, &w, &h) && x == added_x);
       REQUIRE(overlay_editor_copy_selection(mask, n + 1));
+      REQUIRE(!overlay_editor_store_group(OVERLAY_EDITOR_GROUP_SLOTS, 0, mask, n + 1, true));
+      REQUIRE(overlay_editor_store_group(0, 0, mask, n + 1, true));
+      REQUIRE(overlay_editor_group_exists(0));
+      REQUIRE(!overlay_editor_store_group(0, 0, NULL, n + 1, false));
+      REQUIRE(overlay_editor_insert_group(0, 0.5f, 0.5f, &added) && added == n + 1);
+      REQUIRE(overlay_editor_count() == n + 4);
+      REQUIRE(overlay_editor_group_parent(added + 1) == added);
+      REQUIRE(overlay_editor_undo() && overlay_editor_count() == n + 1);
+      REQUIRE(overlay_editor_store_group(0, 1, NULL, n + 1, true));
+      REQUIRE(overlay_editor_insert_group(0, 0.5f, 0.5f, &added));
+      REQUIRE(overlay_editor_group_parent(added + 1) == added && overlay_editor_undo());
+      REQUIRE(overlay_editor_store_group(0, n, NULL, n + 1, true));
+      REQUIRE(overlay_editor_insert_group(0, 0.5f, 0.5f, &added));
+      REQUIRE(overlay_editor_count() == n + 2 && overlay_editor_undo());
+      /* The original three-control clipboard survives both slot operations. */
       REQUIRE(overlay_editor_paste(1.0f, 0.5f, &added) && added == n + 1);
       REQUIRE(overlay_editor_count() == n + 4);
       REQUIRE(overlay_editor_group_parent(added + 1) == added);
@@ -1233,6 +1549,11 @@ bool overlay_editor_test(const char *dir)
       overlay_editor_page(1);
       REQUIRE(!strcmp(overlay_editor_page_name(), "landscape-digital"));
    }
+   REQUIRE(!overlay_editor_layout_style());
+   REQUIRE(!overlay_editor_set_layout_style(5));
+   REQUIRE(overlay_editor_set_layout_style(3));
+   REQUIRE(overlay_editor_undo() && !overlay_editor_layout_style());
+   REQUIRE(overlay_editor_redo() && overlay_editor_layout_style() == 3);
    REQUIRE(overlay_editor_save());
    REQUIRE(!overlay_editor_open());
    for (ticks = 0; !activated && ticks < 1000; ticks++)
@@ -1246,7 +1567,18 @@ bool overlay_editor_test(const char *dir)
    REQUIRE(overlay_editor_link_page(15, 12));
    REQUIRE(overlay_editor_select_page(12) && overlay_editor_rename_page("Shared"));
    REQUIRE(overlay_editor_select_page(0));
+   REQUIRE(!overlay_editor_page_style() && !overlay_editor_set_page_style(5));
+   REQUIRE(overlay_editor_set_page_style(2));
+   REQUIRE(overlay_editor_undo() && !overlay_editor_page_style());
+   REQUIRE(overlay_editor_redo() && overlay_editor_page_style() == 2);
+   REQUIRE(!overlay_editor_set_control_style(overlay_editor_count(), 1));
+   REQUIRE(!overlay_editor_set_control_style(0, 5));
+   REQUIRE(overlay_editor_set_control_style(0, 3));
+   REQUIRE(overlay_editor_undo() && !overlay_editor_control_style(0));
+   REQUIRE(overlay_editor_redo() && overlay_editor_control_style(0) == 3);
    REQUIRE(overlay_editor_duplicate_page() && overlay_editor_page_count() == 14);
+   REQUIRE(overlay_editor_control_style(0) == 3 && overlay_editor_set_control_style(0, 1));
+   REQUIRE(overlay_editor_page_style() == 2 && overlay_editor_set_page_style(4));
    REQUIRE(!strcmp(overlay_editor_art(n), "@shape/circle/ff4040e6/ff4040e6/0"));
    REQUIRE(overlay_editor_transfer(1, false, n, NULL, overlay_editor_count(), &transferred));
    REQUIRE(overlay_editor_new_page(false) && !overlay_editor_count());
@@ -1264,6 +1596,16 @@ bool overlay_editor_test(const char *dir)
    for (ticks = 0; overlay_editor_loading() && ticks < 1000; ticks++)
       task_queue_check();
    REQUIRE(overlay_editor_open() && !strcmp(overlay_editor_source(), saved));
+   REQUIRE(overlay_editor_layout_style() == 3);
+   REQUIRE(overlay_editor_select_page(0) && overlay_editor_page_style() == 2);
+   REQUIRE(overlay_editor_control_style(0) == 3 && !overlay_editor_control_style(1));
+   REQUIRE(overlay_editor_select_page(1) && !overlay_editor_page_style());
+   REQUIRE(overlay_editor_select_page(13) && overlay_editor_page_style() == 4);
+   REQUIRE(overlay_editor_control_style(0) == 1 && overlay_editor_set_control_style(0, 0));
+   REQUIRE(!overlay_editor_control_style(0));
+   REQUIRE(overlay_editor_set_page_style(0) && !overlay_editor_page_style());
+   REQUIRE(overlay_editor_select_page(0) && overlay_editor_page_style() == 2);
+   REQUIRE(overlay_editor_set_layout_style(0) && !overlay_editor_layout_style());
    REQUIRE(overlay_editor_page_target(15) == 12);
    REQUIRE(overlay_editor_select_page(1) && overlay_editor_count() == transferred + 1);
    REQUIRE(!strcmp(overlay_editor_art(transferred), "@shape/circle/ff4040e6/ff4040e6/0"));
@@ -1703,6 +2045,8 @@ bool overlay_editor_test(const char *dir)
    REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_TRACK_WIDTH, 1));
    REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_HOLD_POSITION, 1));
    REQUIRE(overlay_editor_undo() && overlay_editor_redo());
+   REQUIRE(overlay_editor_name_layer_group(added, "Throttle"));
+   REQUIRE(overlay_editor_rename_layer(added, "Slider"));
    ticks = activated;
    REQUIRE(overlay_editor_save());
    for (n = 0; activated == ticks && n < 1000; n++)
@@ -1724,6 +2068,8 @@ bool overlay_editor_test(const char *dir)
    REQUIRE(strstr(overlay_editor_art(added - 2), "@shape/knob/"));
    REQUIRE(strstr(overlay_editor_art(added), "@shape/fader-v/"));
    REQUIRE(overlay_editor_group_parent(added) == added - 1);
+   REQUIRE(!strcmp(overlay_editor_layer_group_name(added - 1), "Throttle"));
+   REQUIRE(!strcmp(overlay_editor_name(added), "Slider"));
    overlay_editor_pedal_offset(added, &dx, &dy);
    REQUIRE(dx == 0 && dy < -0.19f);
    REQUIRE(!strcmp(overlay_editor_value(1, OVERLAY_EDIT_RADIUS, value, sizeof(value)), "25%"));
@@ -1933,6 +2279,14 @@ bool overlay_editor_include(const char *dir)
       REQUIRE(!strcmp(had[i], overlay_editor_value(i, OVERLAY_EDIT_BINDING, value, sizeof(value))));
       REQUIRE(!strcmp(had[2 + i], overlay_editor_value(i, OVERLAY_EDIT_Y, value, sizeof(value))));
    }
+   {
+      bool pair[2] = {true, true};
+      REQUIRE(overlay_editor_store_group(1, 0, pair, 2, true));
+      REQUIRE(overlay_editor_store_group(8, 0, pair, 2, true));
+      REQUIRE(overlay_editor_rename_group(8, "Arcade"));
+      REQUIRE(!overlay_editor_rename_group(8, "bad\nname"));
+      REQUIRE(!overlay_editor_rename_group(9, "Invalid"));
+   }
    overlay_editor_close();
    strlcpy(path, config_overlay_path(), sizeof(path));
    REQUIRE(!overlay_editor_manage(path, "My Layout"));
@@ -1986,6 +2340,32 @@ bool overlay_editor_include(const char *dir)
    }
    REQUIRE(overlay_editor_target("builtin:blank", true));
    REQUIRE(overlay_editor_open() && overlay_editor_draft());
+   {
+      struct overlay_group_preview preview;
+      REQUIRE(overlay_editor_group_preview(8, &preview) && preview.count == 2);
+      REQUIRE(!strcmp(preview.name, "Arcade"));
+      REQUIRE(preview.bounds[0][0] >= 0 && preview.bounds[0][0] <= 1);
+      REQUIRE(!overlay_editor_group_preview(9, &preview));
+      REQUIRE(overlay_editor_group_preview(8, &preview) && *preview.art[0]);
+      REQUIRE(!overlay_editor_transfer_group(8, 8, false));
+      REQUIRE(!overlay_editor_transfer_group(8, 1, true));
+      REQUIRE(overlay_editor_transfer_group(8, 7, true));
+      REQUIRE(overlay_editor_group_preview(7, &preview) && !strcmp(preview.name, "Arcade"));
+      REQUIRE(overlay_editor_rename_group(7, "Twin"));
+      REQUIRE(overlay_editor_transfer_group(7, 8, false));
+      REQUIRE(overlay_editor_group_preview(8, &preview) && !strcmp(preview.name, "Twin"));
+      REQUIRE(overlay_editor_group_preview(7, &preview) && !strcmp(preview.name, "Arcade"));
+      REQUIRE(overlay_editor_transfer_group(7, 6, false));
+      REQUIRE(!overlay_editor_group_exists(7));
+      REQUIRE(overlay_editor_group_preview(6, &preview) && !strcmp(preview.name, "Arcade"));
+      REQUIRE(overlay_editor_delete_group(6) && !overlay_editor_group_exists(6));
+      REQUIRE(!overlay_editor_delete_group(6));
+      REQUIRE(overlay_editor_delete_group(8));
+   }
+   REQUIRE(overlay_editor_insert_group(1, 0.5f, 0.5f, &i) && !i);
+   REQUIRE(overlay_editor_count() == 2 && strstr(overlay_editor_art(0), "/11223344/"));
+   REQUIRE(!strcmp(had[1], overlay_editor_value(1, OVERLAY_EDIT_BINDING, value, sizeof(value))));
+   REQUIRE(overlay_editor_undo());
    REQUIRE(!overlay_editor_count() && overlay_editor_add(&i));
    REQUIRE(!overlay_editor_save() && !strcmp(path, config_overlay_path()));
    REQUIRE(overlay_editor_fit_page() && overlay_editor_aspect() < 1);

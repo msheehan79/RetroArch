@@ -42,6 +42,7 @@
 #include "../video_views_cpu.h"
 #include "../video_turn.h"
 #include "../video_frame_held.h"
+#include "../video_views_held.h"
 #include "../font_driver.h"
 #include "../../configuration.h"
 
@@ -204,10 +205,8 @@ struct dispmanx_video
    struct dispmanx_surface *views_surface;
    video_views_cpu_t views_cpu;
    uint32_t *views_pixels;
+   video_views_held_t views_held;   /* what they hold */
    size_t views_pixels_size;
-   /* Both eyes side by side, for anaglyph and interlaced */
-   uint32_t *views_canvas;
-   size_t views_canvas_size;
    /* What a core renders into, rows at the resource's pitch, so its
     * frame goes to the firmware as it is */
    uint8_t *lend;
@@ -911,10 +910,10 @@ static bool dispmanx_font(struct dispmanx_video *_dispvars, unsigned px)
    if (_dispvars->font)
       _dispvars->font_driver->free(_dispvars->font);
    _dispvars->font = NULL;
-   if (!font_renderer_create_default(&_dispvars->font_driver,
+   if (!font_renderer_create_with_preload(&_dispvars->font_driver,
             &_dispvars->font,
             *_dispvars->font_path ? _dispvars->font_path : NULL,
-            px, FONT_ATLAS_FORMAT_A8))
+            px, FONT_ATLAS_FORMAT_A8, false))
    {
       _dispvars->font_enable = false;
       return false;
@@ -1235,7 +1234,11 @@ static void dispmanx_surface_update(struct dispmanx_video *_dispvars,
 
    if (     _dispvars->nonblock
          && retro_atomic_load_acquire_int(&_dispvars->pageflip_pending) > 0)
+   {
+      /* What a page holds is not the last frame now */
+      surface->frame_held.held_src = NULL;
       return;
+   }
 
    /* Frame blitting, unless a page holds the frame already */
    held = info && video_frame_held_is(&surface->frame_held, frame,
@@ -1405,6 +1408,7 @@ static void *dispmanx_init(const video_info_t *video)
    video_driver_display_type_set(RARCH_DISPLAY_VIDEOCORE);
    /* What views are laid out on */
    video_driver_set_output_dims(_dispvars->disp_dims);
+   video_driver_views_publish_caps(VIDEO_VIEWS_CAP_ROTATION);
 
    return _dispvars;
 }
@@ -1431,7 +1435,7 @@ static bool dispmanx_views_frame(struct dispmanx_video *_dispvars,
       const video_frame_info_t *info)
 {
    float scale;
-   unsigned cdims;
+   unsigned cdims, rot;
    unsigned cpitch;
    const video_views_layout_t *layout;
    bool views = info && frame && info->views.num_views
@@ -1451,7 +1455,8 @@ static bool dispmanx_views_frame(struct dispmanx_video *_dispvars,
    }
 
    layout = &info->views_layout;
-   scale  = video_views_cpu_scale(&info->views, layout);
+   rot    = (_dispvars->rotation + layout->turn) & 3u;
+   scale  = video_views_cpu_scale_rot(&info->views, layout, rot);
    cdims  = video_views_cpu_dims(info->dims, scale);
    cpitch = dispmanx_pitch(VIDEO_SCALE_W(cdims), 4);
    if (!_dispvars->views_surface || _dispvars->views_dims != cdims)
@@ -1480,10 +1485,7 @@ static bool dispmanx_views_frame(struct dispmanx_video *_dispvars,
             &_dispvars->views_pixels_size,
             (size_t)cpitch * VIDEO_SCALE_H(cdims)))
       goto whole;
-   if (     layout->offscreen
-         && !dispmanx_views_grow(&_dispvars->views_canvas,
-            &_dispvars->views_canvas_size,
-            (size_t)2 * VIDEO_SCALE_AREA(cdims) * sizeof(uint32_t)))
+   if (!video_views_cpu_ready(&_dispvars->views_cpu, layout, cdims))
       goto whole;
    retro_atomic_store_release_int(&_dispvars->views_fallback, 0);
    if (!_dispvars->views_seen)
@@ -1492,16 +1494,23 @@ static bool dispmanx_views_frame(struct dispmanx_video *_dispvars,
       RARCH_LOG("[Dispmanx] Views drawn straight from the frame.\n");
    }
 
-   /* Each view turned in its own place, as the layout laid them out */
-   _dispvars->views_cpu.rot = _dispvars->rotation;
-   video_views_cpu_compose(&_dispvars->views_cpu, &info->views, layout,
-         frame, pitch,
-         _dispvars->rgb32 ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGB565,
-         info->video_smooth ? SCALER_TYPE_BILINEAR : SCALER_TYPE_POINT,
-         scale, cdims, _dispvars->views_pixels, cpitch / 4,
-         layout->offscreen ? _dispvars->views_canvas : NULL);
+   /* The frame drawn again is composed already, and in a page */
+   if (!video_views_held_is(&_dispvars->views_held, _dispvars->views_pixels,
+            cdims, rot, info->video_smooth, frame, dims, pitch, info))
+   {
+      /* Each view turned in its own place, as the layout laid them out */
+      _dispvars->views_cpu.rot = rot;
+      video_views_cpu_compose(&_dispvars->views_cpu, &info->views, layout,
+            frame, pitch,
+            _dispvars->rgb32 ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGB565,
+            info->video_smooth ? SCALER_TYPE_BILINEAR : SCALER_TYPE_POINT,
+            scale, cdims, _dispvars->views_pixels, cpitch / 4);
+      video_views_held_set(&_dispvars->views_held, _dispvars->views_pixels,
+            cdims, rot, info->video_smooth, frame, dims, pitch, info);
+      _dispvars->views_surface->frame_held.held_src = NULL;
+   }
    dispmanx_surface_update(_dispvars, _dispvars->views_pixels, cpitch,
-         _dispvars->views_surface, NULL);
+         _dispvars->views_surface, info);
    return true;
 
 whole:
@@ -1957,7 +1966,6 @@ static void dispmanx_free(void *data)
       dispmanx_surface_free(_dispvars, &_dispvars->back_surface);
    video_views_cpu_free(&_dispvars->views_cpu);
    free(_dispvars->views_pixels);
-   free(_dispvars->views_canvas);
    free(_dispvars->lend);
 
    if (_dispvars->menu_surface)

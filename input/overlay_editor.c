@@ -14,6 +14,7 @@
 #include <string/rstrtod.h>
 
 #include "overlay_editor.h"
+#include "overlay_button_preset.h"
 #include "common/overlay_contact.h"
 #include "overlay_v2_motion.h"
 #include "../led/led_defines.h"
@@ -242,6 +243,38 @@ static bool editor_set(const char *key, const char *value)
    return false;
 }
 
+unsigned overlay_editor_layout_style(void)
+{
+   return overlay_preset_style(editor_doc, OVERLAY_BUTTON_STYLE_KEY);
+}
+
+unsigned overlay_editor_page_style(void)
+{
+   return overlay_preset_page_style(editor_doc, editor_page);
+}
+
+static bool editor_set_button_style(const char *key, unsigned style)
+{
+   if (!editor_doc || editor_saving || editor_gesture || style > OVERLAY_BUTTONS_AUTO)
+      return false;
+   if (style == overlay_preset_style(editor_doc, key))
+      return true;
+   editor_start_change();
+   return editor_set(key, overlay_preset_styles[style]);
+}
+
+bool overlay_editor_set_layout_style(unsigned style)
+{
+   return editor_set_button_style(OVERLAY_BUTTON_STYLE_KEY, style);
+}
+
+bool overlay_editor_set_page_style(unsigned style)
+{
+   char key[64];
+   snprintf(key, sizeof(key), OVERLAY_PAGE_STYLE_KEY, editor_page);
+   return editor_set_button_style(key, style);
+}
+
 void overlay_editor_begin_gesture(void)
 {
    editor_start_change();
@@ -356,6 +389,22 @@ static const char *editor_field(const char *key)
 static void editor_key(char *buf, size_t size, unsigned index, const char *suffix)
 {
    snprintf(buf, size, "overlay%u_desc%u%s", editor_page, index, suffix);
+}
+
+unsigned overlay_editor_control_style(unsigned index)
+{
+   char key[64];
+   editor_key(key, sizeof(key), index, OVERLAY_CONTROL_STYLE_SUFFIX);
+   return overlay_preset_style(editor_doc, key);
+}
+
+bool overlay_editor_set_control_style(unsigned index, unsigned style)
+{
+   char key[64];
+   if (index >= overlay_editor_count())
+      return false;
+   editor_key(key, sizeof(key), index, OVERLAY_CONTROL_STYLE_SUFFIX);
+   return editor_set_button_style(key, style);
 }
 
 static const char *editor_desc(unsigned index, const char *suffix)
@@ -738,13 +787,21 @@ static unsigned editor_led(unsigned index)
          && led <= MAX_LEDS ? led : 0;
 }
 
+const char *overlay_editor_control_label(unsigned index)
+{
+   return index < overlay_editor_count() ? editor_desc(index, "_layer_name") : "";
+}
+
 const char *overlay_editor_name(unsigned index)
 {
    static char name[96];
    const char *art = overlay_editor_art(index);
    const char *desc;
    size_t n;
+   const char *label = overlay_editor_control_label(index);
    unsigned led = editor_led(index);
+   if (*label)
+      return label;
    if (led)
    {
       snprintf(name, sizeof(name), "LED %u", led);
@@ -863,7 +920,7 @@ static float editor_reach(unsigned index, const char *suffix, float fallback)
    return *s ? (float)rstrtod(s, NULL) : fallback;
 }
 
-static unsigned editor_lab_mask(const char *desc)
+unsigned overlay_editor_lab_mask(const char *desc)
 {
    static const char *const names[] = {
       "b", "y", "select", "start", "up", "down", "left", "right",
@@ -907,18 +964,25 @@ void overlay_editor_lab_binding(unsigned index, struct overlay_lab_binding *bind
       for (i = 0; i < 4; i++)
       {
          const char *value = editor_desc(index, keys[i]);
-         binding->directions[i] = editor_lab_mask(*value ? value : abxy ? face[i] : keys[i]+1);
+         binding->directions[i] = overlay_editor_lab_mask(*value ? value : abxy ? face[i] : keys[i]+1);
       }
    }
    else
-      binding->mask = editor_lab_mask(desc);
+      binding->mask = overlay_editor_lab_mask(desc);
 }
 
 bool overlay_editor_lab_box(unsigned index, float box[4], bool *radial)
 {
+   return overlay_editor_lab_binding_box(index, NULL, box, radial);
+}
+
+bool overlay_editor_lab_binding_box(unsigned index, const char *binding,
+      float box[4], bool *radial)
+{
    const char *desc = editor_desc(index, "");
    const char *shape = editor_component(desc, 3);
-   if (!shape || !strncmp(shape, "none,", 5) || !strncmp(desc, "nul,", 4) || editor_led(index))
+   if (!shape || !strncmp(shape, "none,", 5) || editor_led(index) ||
+         (binding ? !strcmp(binding, "nul") : !strncmp(desc, "nul,", 4)))
       return false;
    *radial = !strncmp(shape, "radial,", 7);
    return overlay_editor_hitbox(index, box, box+1, box+2, box+3);
@@ -958,6 +1022,89 @@ static bool editor_move_one(unsigned index, float dx, float dy)
 bool overlay_editor_grouped(unsigned index)
 {
    return *editor_desc(index, "_group") != 0;
+}
+
+bool overlay_editor_rename_layer(unsigned index, const char *name)
+{
+   char key[64];
+   if (!editor_doc || editor_saving || editor_gesture || index >= overlay_editor_count() ||
+         !name || strlen(name) >= 96 || strpbrk(name, "\r\n\t\"") ||
+         !strcmp(name, editor_desc(index, "_layer_name")))
+      return false;
+   editor_key(key, sizeof(key), index, "_layer_name");
+   editor_start_change();
+   return editor_set(key, *name ? name : NULL);
+}
+
+const char *overlay_editor_layer_group_name(unsigned index)
+{
+   return index < overlay_editor_count() && *editor_desc(index, "_group")
+         ? editor_desc(index, "_layer_group_name") : "";
+}
+
+/* A display name must never replace the mechanical group identifier.
+ * Keep it on each member so removing the first control preserves it. */
+bool overlay_editor_name_layer_group(unsigned index, const char *name)
+{
+   unsigned i, n = overlay_editor_count();
+   const char *group;
+   char key[64];
+   if (!editor_doc || editor_saving || editor_gesture || index >= n ||
+         !name || strlen(name) >= 96 || strpbrk(name, "\r\n\t\"") ||
+         !strcmp(name, overlay_editor_layer_group_name(index)))
+      return false;
+   group = editor_desc(index, "_group");
+   if (!*group)
+      return false;
+   editor_start_change();
+   for (i = 0; i < n; i++)
+      if (!strcmp(group, editor_desc(i, "_group")))
+      {
+         editor_key(key, sizeof(key), i, "_layer_group_name");
+         if (!editor_set(key, *name ? name : NULL))
+            return false;
+      }
+   return true;
+}
+
+/* Apply exactly the checked rows in one undo record. Expanded groups
+ * allow individual members to be edited independently. */
+bool overlay_editor_set_layers(const bool *marked, unsigned count, bool visibility, bool on)
+{
+   unsigned i;
+   bool changed = false;
+   char key[64];
+   if (!editor_doc || editor_saving || editor_gesture || !marked ||
+         count != overlay_editor_count())
+      return false;
+   for (i = 0; i < count; i++)
+      if (marked[i] && (visibility ? overlay_editor_hidden(i) : overlay_editor_locked(i)) != on)
+      {
+         if (!changed)
+            editor_start_change();
+         changed = true;
+         editor_key(key, sizeof(key), i, visibility ? "_hidden" : "_locked");
+         if (!editor_set(key, on ? "true" : NULL))
+            return false;
+      }
+   return changed;
+}
+
+bool overlay_editor_hidden(unsigned index)
+{
+   return index < overlay_editor_count() && !strcmp(editor_desc(index, "_hidden"), "true");
+}
+
+bool overlay_editor_toggle_layer(unsigned index, bool visibility)
+{
+   char key[64];
+   bool on;
+   if (!editor_doc || editor_saving || editor_gesture || index >= overlay_editor_count())
+      return false;
+   on = visibility ? overlay_editor_hidden(index) : overlay_editor_locked(index);
+   editor_key(key, sizeof(key), index, visibility ? "_hidden" : "_locked");
+   editor_start_change();
+   return editor_set(key, on ? NULL : "true");
 }
 
 bool overlay_editor_locked(unsigned index)
@@ -2183,38 +2330,37 @@ static bool editor_adjust_style(unsigned index, enum overlay_editor_property pro
    return input_overlay_v2_style_format(&style, ref, sizeof(ref)) && editor_set(key, ref);
 }
 
-#ifdef HAVE_MENU
 #define EDITOR_CLIP_TAG "RetroArch Overlay Control v2 "
 /* The first tab separates a descriptor suffix from its value; the empty
  * suffix denotes the descriptor itself. No CFG directives are evaluated. */
 #define EDITOR_GROUP_TAG "RetroArch Overlay Selection v2\n"
 
-static bool editor_offer_clip(void)
+static char *editor_format_clip(struct editor_clip_control *clip)
 {
    struct editor_clip_control *c;
    struct overlay_editor_change *f;
    size_t size = sizeof(EDITOR_GROUP_TAG);
    char *text, *out;
-   for (c = editor_clipboard; c; c = c->next)
+   for (c = clip; c; c = c->next)
    {
       size += sizeof(EDITOR_CLIP_TAG) + 32;
       for (f = c->fields; f; f = f->next)
       {
          size_t n = strlen(f->key + c->prefix) + strlen(f->value) + 2;
          if (n > 65536 || size > 65536 - n || strpbrk(f->value, "\r\n\""))
-            return false;
+            return NULL;
          size += n;
       }
    }
    if (!(text = (char*)malloc(size)))
-      return false;
+      return NULL;
    out = text;
-   if (editor_clipboard->next)
+   if (clip->next)
    {
       memcpy(out, EDITOR_GROUP_TAG, sizeof(EDITOR_GROUP_TAG)-1);
       out += sizeof(EDITOR_GROUP_TAG)-1;
    }
-   for (c = editor_clipboard; c; c = c->next)
+   for (c = clip; c; c = c->next)
    {
       out += snprintf(out, size - (out - text), EDITOR_CLIP_TAG "%u\n", c->dims);
       for (f = c->fields; f; f = f->next)
@@ -2230,10 +2376,7 @@ static bool editor_offer_clip(void)
       }
    }
    *out = 0;
-   if (frontend_clipboard_take_text(text))
-      return true;
-   free(text);
-   return false;
+   return text;
 }
 
 static bool editor_parse_control(char *text, struct editor_clip_control *control)
@@ -2289,14 +2432,14 @@ fail:
    return false;
 }
 
-static bool editor_parse_clip(char *text)
+static struct editor_clip_control *editor_parse_clip(char *text)
 {
    struct editor_clip_control *head = NULL, **tail = &head;
    size_t tag = sizeof(EDITOR_GROUP_TAG)-2;
    bool group = !strncmp(text, EDITOR_GROUP_TAG, tag)
          && (text[tag] == '\r' || text[tag] == '\n');
    if (strlen(text) > 65536)
-      return false;
+      return NULL;
    if (group)
       text += tag + strspn(text + tag, "\r\n");
    do
@@ -2308,16 +2451,13 @@ static bool editor_parse_clip(char *text)
       if (!*tail || !editor_parse_control(text, *tail))
       {
          editor_free_clip(head);
-         return false;
+         return NULL;
       }
       tail = &(*tail)->next;
       text = next;
    } while (text);
-   editor_free_clip(editor_clipboard);
-   editor_clipboard = head;
-   return true;
+   return head;
 }
-#endif
 
 static bool editor_copy_control(unsigned index, struct editor_clip_control *control)
 {
@@ -2345,7 +2485,7 @@ static bool editor_copy_control(unsigned index, struct editor_clip_control *cont
    return true;
 }
 
-static bool editor_copy_controls(const bool *selected, unsigned count, unsigned first)
+static struct editor_clip_control *editor_snapshot_controls(const bool *selected, unsigned count, unsigned first)
 {
    struct editor_clip_control *head = NULL, **tail = &head;
    unsigned i;
@@ -2357,16 +2497,27 @@ static bool editor_copy_controls(const bool *selected, unsigned count, unsigned 
       if (!*tail || !editor_copy_control(i, *tail))
       {
          editor_free_clip(head);
-         return false;
+         return NULL;
       }
       tail = &(*tail)->next;
    }
+   return head;
+}
+
+static bool editor_copy_controls(const bool *selected, unsigned count, unsigned first)
+{
+   struct editor_clip_control *head = editor_snapshot_controls(selected, count, first);
    if (!head)
       return false;
    editor_free_clip(editor_clipboard);
    editor_clipboard = head;
 #ifdef HAVE_MENU
-   editor_clip_local = !editor_offer_clip();
+   {
+      char *text = editor_format_clip(head);
+      editor_clip_local = !text || !frontend_clipboard_take_text(text);
+      if (editor_clip_local)
+         free(text);
+   }
 #endif
    return true;
 }
@@ -2492,14 +2643,347 @@ static float editor_clip_offset(float target, float low, float high,
    return MAX(-start, MIN(1 - end, offset));
 }
 
+static bool editor_append_copies(const struct editor_clip_control *clip,
+      unsigned first, const struct overlay_repeat_offset *offsets, unsigned copies)
+{
+   unsigned n = first, serial = 0, k;
+   char key[64], value[32];
+   editor_start_change();
+   for (k = 0; k < copies; k++)
+   {
+      unsigned base = n;
+      float cx, cy;
+      const struct editor_clip_control *c;
+      for (c = clip; c; c = c->next, n++)
+      {
+         char group[64] = {0};
+         const char *source = editor_clip_field(c, "_group");
+         if (clip->next && *source)
+         {
+            const struct editor_clip_control *prior;
+            unsigned j = base;
+            for (prior = clip; prior != c; prior = prior->next, j++)
+               if (!strcmp(editor_clip_field(prior, "_group"), source))
+                  break;
+            if (prior != c)
+               strlcpy(group, editor_desc(j, "_group"), sizeof(group));
+            else
+            {
+               do {
+                  snprintf(group, sizeof(group), "paste-%u-%u", first, serial++);
+                  for (j = 0; j < first; j++)
+                     if (!strcmp(group, editor_desc(j, "_group")))
+                        break;
+               } while (j < first);
+            }
+         }
+         if (!editor_clip_center(c, &cx, &cy) ||
+               !editor_append_control(c, n, cx+offsets[k].x, cy+offsets[k].y, group))
+         {
+            editor_clear_changes(&editor_previous, true);
+            return false;
+         }
+      }
+   }
+   snprintf(key, sizeof(key), "overlay%u_descs", editor_page);
+   snprintf(value, sizeof(value), "%u", n);
+   if (!editor_set(key, value))
+   {
+      editor_clear_changes(&editor_previous, true);
+      return false;
+   }
+   return true;
+}
+
+#define SEQUENCE_BINDING(binding, caption, shape) binding,
+static const char *const editor_sequence_buttons[] = { OVERLAY_SEQUENCE_BUTTONS(SEQUENCE_BINDING) };
+#undef SEQUENCE_BINDING
+#define SEQUENCE_SHAPE(binding, caption, shape) shape,
+static const char *const editor_sequence_shapes[] = { OVERLAY_SEQUENCE_BUTTONS(SEQUENCE_SHAPE) };
+#undef SEQUENCE_SHAPE
+
+static unsigned editor_sequence_id(const char *binding)
+{
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(editor_sequence_buttons); i++)
+      if (binding && !strcmp(binding, editor_sequence_buttons[i]))
+         return i;
+   return ARRAY_SIZE(editor_sequence_buttons);
+}
+
+static bool editor_sequence_path(char *path, size_t size, unsigned slot)
+{
+   char name[48];
+   if (slot >= OVERLAY_SEQUENCE_SLOTS)
+      return false;
+   snprintf(name, sizeof(name), "RetroArch-Sequence-%u.raseq", slot+1);
+   return editor_data_path(path, size, name);
+}
+
+bool overlay_editor_sequence_exists(unsigned slot)
+{
+   char path[PATH_MAX_LENGTH];
+   return editor_sequence_path(path, sizeof(path), slot) && path_is_valid(path);
+}
+
+static bool editor_sequence_valid(const struct overlay_sequence_preset *p)
+{
+   return p && p->sequence.count >= 2 && p->sequence.count <= ARRAY_SIZE(p->sequence.buttons)
+         && p->mode < 3 && p->columns && p->columns <= p->sequence.count &&
+         p->direction < 4 && p->gap <= 100;
+}
+
+/* Versioned bytes, independent of host integer size and byte order.
+ * Keep the button IDs in OVERLAY_SEQUENCE_BUTTONS append-only. */
+bool overlay_editor_store_sequence(unsigned slot, const struct overlay_sequence_preset *p)
+{
+   char path[PATH_MAX_LENGTH];
+   uint8_t data[8 + OVERLAY_REPEAT_MAX + 1] = { 'R', 'A', 'S', 1 };
+   unsigned i;
+   if (!editor_sequence_valid(p) || !editor_sequence_path(path, sizeof(path), slot))
+      return false;
+   data[4] = p->mode;
+   data[5] = p->columns;
+   data[6] = p->direction;
+   data[7] = p->gap;
+   for (i = 0; i < p->sequence.count; i++)
+   {
+      unsigned id = editor_sequence_id(p->sequence.buttons[i]);
+      if (id >= ARRAY_SIZE(editor_sequence_buttons))
+         return false;
+      data[8+i] = id;
+   }
+   return filestream_write_file_atomic(path, data, 8+p->sequence.count);
+}
+
+bool overlay_editor_load_sequence(unsigned slot, struct overlay_sequence_preset *p)
+{
+   char path[PATH_MAX_LENGTH];
+   uint8_t data[8 + OVERLAY_REPEAT_MAX + 1];
+   struct overlay_sequence_preset tmp = {0};
+   unsigned i;
+   RFILE *file;
+   int64_t n;
+   if (!p || !editor_sequence_path(path, sizeof(path), slot) ||
+         !(file = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+            RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+      return false;
+   n = filestream_get_size(file);
+   if (n < 10 || n > (int64_t)sizeof(data) || filestream_read(file, data, n) != n)
+      n = 0;
+   filestream_close(file);
+   if (!n || memcmp(data, "RAS", 3) || data[3] != 1)
+      return false;
+   tmp.mode = data[4];
+   tmp.columns = data[5];
+   tmp.direction = data[6];
+   tmp.gap = data[7];
+   tmp.sequence.count = (unsigned)n-8;
+   if (!editor_sequence_valid(&tmp))
+      return false;
+   for (i = 0; i < tmp.sequence.count; i++)
+   {
+      if (data[8+i] >= ARRAY_SIZE(editor_sequence_buttons))
+         return false;
+      tmp.sequence.buttons[i] = editor_sequence_buttons[data[8+i]];
+   }
+   *p = tmp;
+   return true;
+}
+
+bool overlay_editor_can_sequence(unsigned index)
+{
+   const char *desc;
+   char binding[64];
+   if (!overlay_editor_can_bind(index) || overlay_editor_grouped(index) ||
+         *editor_desc(index, "_toggle"))
+      return false;
+   desc = editor_desc(index, "");
+   if (editor_sequence_id(overlay_editor_value(index, OVERLAY_EDIT_BINDING,
+            binding, sizeof(binding))) < ARRAY_SIZE(editor_sequence_buttons))
+      return true;
+   return !strncmp(desc, "nul,", 4) ||
+         editor_binding_index(desc, strcspn(desc, ",")) <= editor_binding_index("r3", 2);
+}
+
+/* Retain colors and effects on procedural button caps. Leave custom
+ * images and generic shapes untouched. */
+static bool editor_sequence_button(unsigned index, const char *binding)
+{
+   const char *art, *suffix;
+   char key[64], *ref;
+   size_t len;
+   bool ok;
+   if (!editor_set_binding(index, binding))
+      return false;
+   art = editor_desc(index, "_overlay");
+   if (strncmp(art, "@shape/", 7))
+      return true;
+   {
+      unsigned i, id = editor_sequence_id(binding);
+      suffix = art + 7;
+      len = strcspn(suffix, "/");
+      for (i = 0; i < ARRAY_SIZE(editor_sequence_shapes); i++)
+         if (strlen(editor_sequence_shapes[i]) == len &&
+               !memcmp(suffix, editor_sequence_shapes[i], len))
+            break;
+      if (i == ARRAY_SIZE(editor_sequence_shapes))
+         return true;
+      suffix += len;
+      len = sizeof("@shape/") + strlen(editor_sequence_shapes[id]) + strlen(suffix);
+      if (!(ref = (char*)malloc(len)))
+         return false;
+      snprintf(ref, len, "@shape/%s%s", editor_sequence_shapes[id], suffix);
+   }
+   editor_key(key, sizeof(key), index, "_overlay");
+   ok = editor_set(key, ref);
+   free(ref);
+   return ok;
+}
+
+/* Allow picker entries and chords of distinct digital RetroPad buttons.
+ * Do not interpret arbitrary descriptor fields as binding strings. */
+static bool editor_binding_valid(unsigned index, const char *binding)
+{
+   unsigned id;
+   if (!binding || !*binding || editor_gesture || !overlay_editor_can_bind(index))
+      return false;
+   id = editor_sequence_id(binding);
+   if (id == ARRAY_SIZE(editor_sequence_buttons))
+   {
+      const char *part = binding;
+      unsigned used = 0;
+      do
+      {
+         char token[8];
+         size_t len = strcspn(part, "|");
+         unsigned bit;
+         if (!len || len >= sizeof(token) || memchr(part, ',', len))
+            return false;
+         memcpy(token, part, len);
+         token[len] = 0;
+         bit = overlay_editor_lab_mask(token);
+         if (!bit || (used & bit))
+            return false;
+         used |= bit;
+         part = part[len] ? part+len+1 : NULL;
+      } while (part);
+   }
+   return true;
+}
+
+static bool editor_binding_write(unsigned index, const char *binding)
+{
+   return editor_sequence_id(binding) < ARRAY_SIZE(editor_sequence_buttons) ?
+         editor_sequence_button(index, binding) : editor_set_binding(index, binding);
+}
+
+bool overlay_editor_bind_named(unsigned index, const char *binding)
+{
+   bool ok;
+   if (!editor_binding_valid(index, binding))
+      return false;
+   editor_start_change();
+   ok = editor_binding_write(index, binding);
+   if (!ok)
+      editor_clear_changes(&editor_previous, true);
+   return ok;
+}
+
+/* Validate all staged assignments before replacing the previous undo
+ * record. Empty entries represent controls skipped during the pass. */
+bool overlay_editor_bind_batch(const struct overlay_binding_edit *edits, unsigned count)
+{
+   unsigned i;
+   bool any = false;
+   if (editor_gesture || !edits || !count || count > overlay_editor_count())
+      return false;
+   for (i = 0; i < count; i++)
+   {
+      const struct overlay_binding_edit *e = &edits[i];
+      if (!*e->binding)
+         continue;
+      if (!memchr(e->binding, 0, sizeof(e->binding)) ||
+            !overlay_editor_can_sequence(e->index) ||
+            (strcmp(e->binding, "nul") && !editor_binding_valid(e->index, e->binding)) ||
+            overlay_editor_hidden(e->index) || overlay_editor_locked(e->index))
+         return false;
+      any = true;
+   }
+   if (!any)
+      return false;
+   editor_start_change();
+   for (i = 0; i < count; i++)
+      if (*edits[i].binding && !editor_binding_write(edits[i].index, edits[i].binding))
+      {
+         editor_clear_changes(&editor_previous, true);
+         return false;
+      }
+   return true;
+}
+
+bool overlay_editor_repeat(const bool *selected, unsigned count,
+      const struct overlay_repeat_offset *offsets, unsigned copies,
+      const struct overlay_repeat_sequence *sequence)
+{
+   struct editor_clip_control *clip;
+   unsigned i, k, size = 0, source = 0;
+   bool ok;
+   if (!editor_doc || editor_saving || editor_gesture || !selected || !offsets ||
+         !copies || copies > OVERLAY_REPEAT_MAX || count != overlay_editor_count() ||
+         count >= 65535)
+      return false;
+   for (i = 0; i < count; i++)
+      if (selected[i])
+      {
+         float x, y, w, h;
+         source = i;
+         if (++size > (65535-count)/copies ||
+               !overlay_editor_bounds(i, true, &x, &y, &w, &h))
+            return false;
+         for (k = 0; k < copies; k++)
+         {
+            float cx = x + offsets[k].x, cy = y + offsets[k].y;
+            if (!(cx >= w-0.00001f && cx <= 1-w+0.00001f &&
+                  cy >= h-0.00001f && cy <= 1-h+0.00001f))
+               return false;
+         }
+      }
+   if (sequence)
+   {
+      if (size != 1 || !overlay_editor_can_sequence(source) ||
+            sequence->count != copies+1 || sequence->count > ARRAY_SIZE(sequence->buttons))
+         return false;
+      for (k = 0; k < sequence->count; k++)
+      {
+         const char *button = sequence->buttons[k];
+         if (editor_sequence_id(button) >= ARRAY_SIZE(editor_sequence_buttons))
+            return false;
+      }
+   }
+   if (!size || !(clip = editor_snapshot_controls(selected, count, 0)))
+      return false;
+   ok = editor_append_copies(clip, count, offsets, copies);
+   editor_free_clip(clip);
+   /* The source is cell zero. Keep its change in the append undo record. */
+   if (ok && sequence)
+      for (k = 0; k < sequence->count; k++)
+         if (!editor_sequence_button(k ? count+k-1 : source, sequence->buttons[k]))
+         {
+            editor_clear_changes(&editor_previous, true);
+            return false;
+         }
+   return ok;
+}
+
 static bool editor_insert_clip(struct editor_clip_control *clip,
       float x, float y, unsigned *new_index)
 {
    struct editor_clip_control *c;
-   unsigned first = overlay_editor_count(), n = first, serial = 0;
+   unsigned first = overlay_editor_count(), n = first;
    float left = 400, right = -400, top = 400, bottom = -400, cx, cy;
    float x0 = 400, x1 = -400, y0 = 400, y1 = -400;
-   char key[64], value[32];
+   struct overlay_repeat_offset offset;
    if (!editor_doc || editor_saving || !clip || !(x >= 0 && x <= 1 && y >= 0 && y <= 1))
       return false;
    for (c = clip; c; c = c->next)
@@ -2534,45 +3018,270 @@ static bool editor_insert_clip(struct editor_clip_control *clip,
       return false;
    x = editor_clip_offset(x, left, right, x0, x1);
    y = editor_clip_offset(y, top, bottom, y0, y1);
-   editor_start_change();
-   n = first;
-   for (c = clip; c; c = c->next, n++)
-   {
-      char group[64] = {0};
-      const char *source = editor_clip_field(c, "_group");
-      if (clip->next && *source)
-      {
-         const struct editor_clip_control *prior;
-         unsigned j = first;
-         for (prior = clip; prior != c; prior = prior->next, j++)
-            if (!strcmp(editor_clip_field(prior, "_group"), source))
-               break;
-         if (prior != c)
-            strlcpy(group, editor_desc(j, "_group"), sizeof(group));
-         else
-         {
-            do {
-               snprintf(group, sizeof(group), "paste-%u-%u", first, serial++);
-               for (j = 0; j < first; j++)
-                  if (!strcmp(group, editor_desc(j, "_group")))
-                     break;
-            } while (j < first);
-         }
-      }
-      editor_clip_center(c, &cx, &cy);
-      if (!editor_append_control(c, n, cx+x, cy+y, group))
-      {
-         editor_clear_changes(&editor_previous, true);
-         return false;
-      }
-   }
-   snprintf(key, sizeof(key), "overlay%u_descs", editor_page);
-   snprintf(value, sizeof(value), "%u", n);
-   if (!editor_set(key, value))
+   offset.x = x;
+   offset.y = y;
+   if (!editor_append_copies(clip, first, &offset, 1))
       return false;
    if (new_index)
       *new_index = first;
    return true;
+}
+
+static bool editor_group_path(char *path, size_t size, unsigned slot)
+{
+   char name[] = "RetroArch-Group-1.ragroup";
+   if (slot >= OVERLAY_EDITOR_GROUP_SLOTS)
+      return false;
+   name[sizeof("RetroArch-Group-") - 1] += slot;
+   return editor_data_path(path, size, name);
+}
+
+bool overlay_editor_group_exists(unsigned slot)
+{
+   char path[PATH_MAX_LENGTH];
+   return editor_group_path(path, sizeof(path), slot) && path_is_valid(path);
+}
+
+/* Use the clipboard wire format without touching either clipboard. */
+bool overlay_editor_store_group(unsigned slot, unsigned index,
+      const bool *marked, unsigned count, bool replace)
+{
+   char path[PATH_MAX_LENGTH], *text;
+   struct editor_clip_control *clip;
+   bool ok;
+   if (!editor_group_path(path, sizeof(path), slot) ||
+         (!replace && path_is_valid(path)) || count != overlay_editor_count() ||
+         (!marked && index >= count))
+      return false;
+   /* Selecting one part of a composite control saves the whole unit.
+    * An explicit marquee selection always wins. */
+   if (!marked && *editor_desc(index, "_group"))
+   {
+      unsigned i;
+      const char *group = editor_desc(index, "_group");
+      bool *members = (bool*)calloc(count, sizeof(*members));
+      if (!members)
+         return false;
+      for (i = 0; i < count; i++)
+         members[i] = !strcmp(group, editor_desc(i, "_group"));
+      clip = editor_snapshot_controls(members, count, 0);
+      free(members);
+   }
+   else
+      clip = editor_snapshot_controls(marked, marked ? count : index + 1, marked ? 0 : index);
+   if (!clip)
+      return false;
+   text = editor_format_clip(clip);
+   editor_free_clip(clip);
+   ok = text && filestream_write_file_atomic(path, text, strlen(text));
+   free(text);
+   return ok;
+}
+
+static struct editor_clip_control *editor_read_group(unsigned slot)
+{
+   char path[PATH_MAX_LENGTH], *text = NULL;
+   struct editor_clip_control *clip = NULL;
+   int64_t n;
+   RFILE *file;
+   if (!editor_group_path(path, sizeof(path), slot) ||
+         !(file = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+            RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+      return NULL;
+   n = filestream_get_size(file);
+   if (n > 0 && n <= 65536 && (text = (char*)malloc((size_t)n + 1)) &&
+         filestream_read(file, text, n) == n && !memchr(text, 0, (size_t)n))
+   {
+      text[n] = 0;
+      clip = editor_parse_clip(text);
+   }
+   filestream_close(file);
+   free(text);
+   return clip;
+}
+
+static bool editor_group_name_path(char *path, size_t size, unsigned slot)
+{
+   return editor_group_path(path, size, slot) &&
+         strlcat(path, ".name", size) < size;
+}
+
+/* Keep the exact saved bytes, including fields a newer editor may have
+ * added. Read both slots before changing either one. */
+struct editor_group_files
+{
+   char *data;
+   size_t size;
+   char name[64];
+};
+
+static bool editor_group_read_files(unsigned slot, struct editor_group_files *files)
+{
+   char path[PATH_MAX_LENGTH];
+   unsigned i;
+   for (i = 0; i < 2; i++)
+   {
+      RFILE *file;
+      int64_t n;
+      char *out;
+      bool ok;
+      if (!(i ? editor_group_name_path(path, sizeof(path), slot)
+              : editor_group_path(path, sizeof(path), slot)))
+         return false;
+      if (!path_is_valid(path))
+         continue;
+      if (!(file = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+               RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+         return false;
+      n = filestream_get_size(file);
+      if (n <= 0 || n > (i ? 63 : 65536))
+      {
+         filestream_close(file);
+         return false;
+      }
+      out = i ? files->name : (files->data = (char*)malloc((size_t)n));
+      ok = out && filestream_read(file, out, n) == n && !memchr(out, 0, (size_t)n);
+      filestream_close(file);
+      if (!ok)
+         return false;
+      if (!i)
+         files->size = (size_t)n;
+   }
+   return true;
+}
+
+static bool editor_group_write_files(unsigned slot, const struct editor_group_files *files)
+{
+   char path[PATH_MAX_LENGTH];
+   if (!editor_group_name_path(path, sizeof(path), slot))
+      return false;
+   if (*files->name)
+   {
+      if (!filestream_write_file_atomic(path, files->name, strlen(files->name)))
+         return false;
+   }
+   else if (path_is_valid(path) && filestream_delete(path) != 0)
+      return false;
+   if (!editor_group_path(path, sizeof(path), slot))
+      return false;
+   return files->data ? filestream_write_file_atomic(path, files->data, files->size)
+         : !path_is_valid(path) || filestream_delete(path) == 0;
+}
+
+bool overlay_editor_transfer_group(unsigned src, unsigned dst, bool duplicate)
+{
+   struct editor_group_files a = {0}, b = {0};
+   bool ok = false;
+   if (src == dst || !editor_group_read_files(src, &a) || !a.data ||
+         !editor_group_read_files(dst, &b) || (duplicate && b.data))
+      goto done;
+   if (!editor_group_write_files(dst, &a))
+      editor_group_write_files(dst, &b);
+   else if (!duplicate && !editor_group_write_files(src, &b))
+   {
+      /* Restore the source first. Leave its copy intact if that fails. */
+      if (editor_group_write_files(src, &a))
+         editor_group_write_files(dst, &b);
+   }
+   else
+      ok = true;
+done:
+   free(a.data);
+   free(b.data);
+   return ok;
+}
+
+bool overlay_editor_delete_group(unsigned slot)
+{
+   struct editor_group_files old = {0}, empty = {0};
+   bool ok = false;
+   if (editor_group_read_files(slot, &old) && old.data)
+   {
+      ok = editor_group_write_files(slot, &empty);
+      if (!ok)
+         editor_group_write_files(slot, &old);
+   }
+   free(old.data);
+   return ok;
+}
+
+bool overlay_editor_rename_group(unsigned slot, const char *name)
+{
+   char path[PATH_MAX_LENGTH];
+   return name && *name && strlen(name) < sizeof(((struct overlay_group_preview*)0)->name)
+         && !strpbrk(name, "\r\n\t") && overlay_editor_group_exists(slot)
+         && editor_group_name_path(path, sizeof(path), slot)
+         && filestream_write_file_atomic(path, name, strlen(name));
+}
+
+/* Read only when opening the library. Normalize the bounding box of the
+ * visible controls so even a small cluster fills its preview. */
+bool overlay_editor_group_preview(unsigned slot, struct overlay_group_preview *preview)
+{
+   struct editor_clip_control *head, *c;
+   char path[PATH_MAX_LENGTH];
+   RFILE *file;
+   float left = 401, right = -401, top = 401, bottom = -401;
+   unsigned i;
+   memset(preview, 0, sizeof(*preview));
+   if (!overlay_editor_group_exists(slot))
+      return false;
+   if (editor_group_name_path(path, sizeof(path), slot) &&
+         (file = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+   {
+      int64_t n = filestream_get_size(file);
+      if (n > 0 && n < (int64_t)sizeof(preview->name) &&
+            filestream_read(file, preview->name, n) != n)
+         preview->name[0] = 0;
+      filestream_close(file);
+   }
+   head = editor_read_group(slot);
+   for (c = head; c && preview->count < ARRAY_SIZE(preview->bounds); c = c->next)
+   {
+      const char *desc = editor_clip_field(c, "");
+      const char *rw = editor_component(desc, 4), *rh = editor_component(desc, 5);
+      float *b = preview->bounds[preview->count];
+      if (!rw || !rh || !editor_clip_center(c, b, b+1))
+         continue;
+      b[2] = editor_clip_extent(c, rw, "_layout_scale_x", "_visual_scale_x",
+            c->dims ? VIDEO_SCALE_W(c->dims) : 1);
+      b[3] = editor_clip_extent(c, rh, "_layout_scale_y", "_visual_scale_y",
+            c->dims ? VIDEO_SCALE_H(c->dims) : 1);
+      if (!(b[2] > 0 && b[2] <= 1 && b[3] > 0 && b[3] <= 1))
+         continue;
+      left = MIN(left, b[0] - b[2]);
+      right = MAX(right, b[0] + b[2]);
+      top = MIN(top, b[1] - b[3]);
+      bottom = MAX(bottom, b[1] + b[3]);
+      {
+         const char *art = editor_clip_field(c, "_overlay");
+         if (!strncmp(art, "@shape/", 7) && strlen(art) < sizeof(preview->art[0]))
+            strlcpy(preview->art[preview->count], art, sizeof(preview->art[0]));
+      }
+      preview->count++;
+   }
+   editor_free_clip(head);
+   for (i = 0; i < preview->count; i++)
+   {
+      float *b = preview->bounds[i];
+      float span = MAX(0.0001f, MAX(right - left, bottom - top));
+      b[0] = 0.5f + (b[0] - (left + right) * 0.5f) / span;
+      b[1] = 0.5f + (b[1] - (top + bottom) * 0.5f) / span;
+      b[2] /= span;
+      b[3] /= span;
+   }
+   return true;
+}
+
+bool overlay_editor_insert_group(unsigned slot, float x, float y, unsigned *new_index)
+{
+   struct editor_clip_control *clip = editor_read_group(slot);
+   bool ok;
+   if (!clip)
+      return false;
+   ok = editor_insert_clip(clip, x, y, new_index);
+   editor_free_clip(clip);
+   return ok;
 }
 
 bool overlay_editor_paste(float x, float y, unsigned *new_index)
@@ -2581,10 +3290,12 @@ bool overlay_editor_paste(float x, float y, unsigned *new_index)
    if (!editor_clip_local || !editor_clipboard)
    {
       char *text = frontend_clipboard_get_text();
-      bool parsed = text && editor_parse_clip(text);
+      struct editor_clip_control *clip = text ? editor_parse_clip(text) : NULL;
       free(text);
-      if (!parsed)
+      if (!clip)
          return false;
+      editor_free_clip(editor_clipboard);
+      editor_clipboard = clip;
    }
 #endif
    return editor_insert_clip(editor_clipboard, x, y, new_index);
@@ -3320,83 +4031,190 @@ static bool editor_add_stick_fields(unsigned cap)
    return true;
 }
 
-/* Keep the trigger targets fixed and outside both sticks' pickup areas.
- * Publish the descriptor count once so Undo removes the complete pair. */
-static bool editor_add_twins(unsigned n, float x, float y, unsigned *index)
+struct editor_group_part
 {
-   static const struct
-   {
-      const char *binding, *art;
-      float dx, dy, radius;
-   } parts[] = {
-      { "nul", "@shape/stick-socket", -0.29f, 0, 0.14f },
-      { "analog_left", "@shape/stick-handle/141922ff/ee392bff/4", -0.29f, 0, 0.08f },
-      { "nul", "@shape/stick-socket", 0.29f, 0, 0.14f },
-      { "analog_right", "@shape/stick-handle/141922ff/ee392bff/4", 0.29f, 0, 0.08f },
-      { "l2", "@shape/rounded-rect/dc302aff/ff7866ff/3/s5", -0.36f, -0.23f, 0.06f },
-      { "l", "@shape/circle/242a31ff/8492acff/3/s1", -0.22f, -0.23f, 0.06f },
-      { "r", "@shape/circle/242a31ff/8492acff/3/s1", 0.22f, -0.23f, 0.06f },
-      { "r2", "@shape/rounded-rect/dc302aff/ff7866ff/3/s5", 0.36f, -0.23f, 0.06f },
-      { "a", "@shape/circle/dc302aff/ff7866ff/3/s1", 0, 0, 0.06f }
+   const char *binding, *art;
+   float dx, dy, radius;
+};
+
+static const struct editor_group_part editor_twins[] = {
+   { "nul", "@shape/stick-socket", -0.29f, 0, 0.14f },
+   { "analog_left", "@shape/stick-handle/141922ff/ee392bff/4", -0.29f, 0, 0.08f },
+   { "nul", "@shape/stick-socket", 0.29f, 0, 0.14f },
+   { "analog_right", "@shape/stick-handle/141922ff/ee392bff/4", 0.29f, 0, 0.08f },
+   { "l2", "@shape/rounded-rect/dc302aff/ff7866ff/3/s5", -0.36f, -0.23f, 0.06f },
+   { "l", "@shape/circle/242a31ff/8492acff/3/s1", -0.22f, -0.23f, 0.06f },
+   { "r", "@shape/circle/242a31ff/8492acff/3/s1", 0.22f, -0.23f, 0.06f },
+   { "r2", "@shape/rounded-rect/dc302aff/ff7866ff/3/s5", 0.36f, -0.23f, 0.06f },
+   { "a", "@shape/circle/dc302aff/ff7866ff/3/s1", 0, 0, 0.06f }
+};
+
+static const struct
+{
+   const char *binding, *base, *face;
+   float w, h;
+} editor_controls[] = {
+   { "analog_left", "@shape/dial-135-12", "@shape/knob/23252aff/ffffffff/3/s6", 0.115f, 0.115f },
+   { "analog_l2", "@shape/rounded-rect", "@shape/fader-h/23252aff/ffffffff/3/s5", 0.20f, 0.075f },
+   { "analog_r2", "@shape/rounded-rect", "@shape/fader-v/23252aff/ffffffff/3/s5", 0.075f, 0.20f },
+   { "analog_left", "@shape/dial-135-4", "@shape/knob/252b34ff/ffb34aff/3/s5", 0.115f, 0.115f },
+   { "a", "@shape/capsule/202734ff/8293a5ff/3", "@shape/circle/18c590ff/89ffdaff/3/s4", 0.13f, 0.065f },
+   { "a", NULL, "@shape/circle/da344aff/ff818aff/4/s1", 0.075f, 0.075f },
+   { "analog_left", "@shape/ring", "@shape/thumb", 0.08f, 0.08f },
+   { "analog_right", "@shape/ring", "@shape/thumb", 0.08f, 0.08f },
+   { "dpad_area", NULL, "@shape/pad-classic", 0.16f, 0.16f },
+   { "analog_left", "@shape/stick-socket", "@shape/stick-ball/d41424ff/ffffffff/4", 0.08f, 0.08f }
+};
+
+/* Positions and radii use fractions of the shorter page dimension. */
+static unsigned editor_group_parts(enum overlay_editor_control kind,
+      struct editor_group_part *parts)
+{
+   static const char *const bindings[][8] = {
+      { "x", "y", "a", "b" },
+      { "l2", "r2", "l", "r" },
+      { "b", "a", "y", "x" },
+      { "y", "x", "l", "b", "a", "r" },
+      { "y", "x", "l", "r", "b", "a", "l2", "r2" }
    };
+   static const char *const colors[] = {
+      "@shape/circle/1670d6ff/8ac4ffff/4/s1",
+      "@shape/circle/159e67ff/83f7baff/4/s1",
+      "@shape/circle/dc302aff/ff7866ff/4/s1",
+      "@shape/circle/e5a020ff/ffeb89ff/4/s1"
+   };
+   static const float diamond[4][2] = {{0,-1},{-1,0},{1,0},{0,1}};
+   unsigned i, count, cols;
+   if (kind == OVERLAY_EDITOR_TWINS)
+   {
+      memcpy(parts, editor_twins, sizeof(editor_twins));
+      return ARRAY_SIZE(editor_twins);
+   }
+   if (kind < OVERLAY_EDITOR_FACE_DIAMOND || kind > OVERLAY_EDITOR_ARCADE_EIGHT)
+      return 0;
+   count = kind == OVERLAY_EDITOR_ARCADE_EIGHT ? 8 :
+         kind == OVERLAY_EDITOR_ARCADE_SIX ? 6 : 4;
+   cols = kind == OVERLAY_EDITOR_ARCADE_FOUR ? 4 : count / 2;
+   for (i = 0; i < count; i++)
+   {
+      struct editor_group_part *part = &parts[i];
+      part->binding = bindings[kind - OVERLAY_EDITOR_FACE_DIAMOND][i];
+      part->radius = 0.065f;
+      part->art = colors[i % 4];
+      part->dx = ((float)(i % cols) - (cols - 1) * 0.5f) * 0.15f;
+      part->dy = cols == count ? 0 : i < cols ? -0.075f : 0.075f;
+      if (kind == OVERLAY_EDITOR_FACE_DIAMOND)
+      {
+         part->dx = diamond[i][0] * 0.115f;
+         part->dy = diamond[i][1] * 0.115f;
+      }
+      else if (kind == OVERLAY_EDITOR_SHOULDERS)
+         part->art = i < 2 ? "@shape/rounded-rect/334154ff/b8d6ffff/3/s5"
+               : "@shape/rounded-rect/1670d6ff/8ac4ffff/3/s5";
+   }
+   return count;
+}
+
+bool overlay_editor_builtin_preview(enum overlay_editor_control kind,
+      struct overlay_group_preview *preview)
+{
+   struct editor_group_part parts[ARRAY_SIZE(editor_twins)];
+   float left = 1, right = -1, top = 1, bottom = -1, span;
+   unsigned i;
+   memset(preview, 0, sizeof(*preview));
+   if (kind >= OVERLAY_EDITOR_STICK_LEFT && kind <= OVERLAY_EDITOR_ARCADE_STICK)
+   {
+      bool pad = kind == OVERLAY_EDITOR_DPAD;
+      preview->count = pad ? 1 : 2;
+      for (i = 0; i < preview->count; i++)
+      {
+         parts[i].dx = parts[i].dy = 0;
+         parts[i].radius = editor_controls[kind].w * (!i && !pad ? 1.75f : 1);
+         parts[i].art = !i && !pad ? editor_controls[kind].base : editor_controls[kind].face;
+      }
+   }
+   else
+      preview->count = editor_group_parts(kind, parts);
+   if (!preview->count)
+      return false;
+   for (i = 0; i < preview->count; i++)
+   {
+      left = MIN(left, parts[i].dx - parts[i].radius);
+      right = MAX(right, parts[i].dx + parts[i].radius);
+      top = MIN(top, parts[i].dy - parts[i].radius);
+      bottom = MAX(bottom, parts[i].dy + parts[i].radius);
+   }
+   span = MAX(right-left, bottom-top);
+   for (i = 0; i < preview->count; i++)
+   {
+      float *b = preview->bounds[i];
+      b[0] = 0.5f + (parts[i].dx - (left+right)*0.5f) / span;
+      b[1] = 0.5f + (parts[i].dy - (top+bottom)*0.5f) / span;
+      b[2] = b[3] = parts[i].radius / span;
+      strlcpy(preview->art[i], parts[i].art, sizeof(preview->art[i]));
+   }
+   return true;
+}
+
+/* Publish the descriptor count once so Undo removes the complete assembly. */
+static bool editor_add_assembly(enum overlay_editor_control kind, unsigned n,
+      float x, float y, unsigned *index)
+{
+   struct editor_group_part parts[ARRAY_SIZE(editor_twins)];
+   unsigned count = editor_group_parts(kind, parts);
+   bool twins = kind == OVERLAY_EDITOR_TWINS;
    char key[64], value[96], group[32];
    unsigned i, id = n;
    float aspect = overlay_editor_aspect();
    float sx = 1 / MAX(1.0f, aspect), sy = MIN(1.0f, aspect);
-   if (n > 65535 - ARRAY_SIZE(parts))
+   if (!count || n > 65535 - count)
       return false;
-   x = MAX(0.44f*sx, MIN(x, 1-0.44f*sx));
-   y = MAX(0.30f*sy, MIN(y, 1-0.15f*sy));
+   if (twins)
+   {
+      x = MAX(0.44f*sx, MIN(x, 1-0.44f*sx));
+      y = MAX(0.30f*sy, MIN(y, 1-0.15f*sy));
+   }
+   for (i = 0; !twins && i < count; i++)
+   {
+      float r = parts[i].radius + 0.01f;
+      x = MAX((r-parts[i].dx)*sx, MIN(x, 1-(r+parts[i].dx)*sx));
+      y = MAX((r-parts[i].dy)*sy, MIN(y, 1-(r+parts[i].dy)*sy));
+   }
    editor_start_change();
-   for (i = 0; i < ARRAY_SIZE(parts); i++)
+   for (i = 0; i < count; i++)
    {
       unsigned j = n+i;
-      if (i == 0 || i == 2)
+      if (i == 0 || (twins && i == 2))
       {
          unsigned k;
          do
          {
-            snprintf(group, sizeof(group), "twin_%u", id++);
+            snprintf(group, sizeof(group), twins ? "twin_%u" : "buttons_%u", id++);
             for (k = 0; k < n && strcmp(group, editor_desc(k, "_group")); k++) {}
          } while (k < n);
       }
-      snprintf(value, sizeof(value), "%s,0.%07u,0.%07u,radial,0.%07u,0.%07u",
+      snprintf(value, sizeof(value), "%s,0.%07u,0.%07u,%s,0.%07u,0.%07u",
             parts[i].binding, (unsigned)((x+parts[i].dx*sx)*10000000 + 0.5),
             (unsigned)((y+parts[i].dy*sy)*10000000 + 0.5),
+            kind == OVERLAY_EDITOR_SHOULDERS ? "rect" : "radial",
             (unsigned)(parts[i].radius*sx*10000000 + 0.5),
             (unsigned)(parts[i].radius*sy*10000000 + 0.5));
       if (!editor_add_field(j, "", value) ||
           !editor_add_field(j, "_normalized", "true") ||
           !editor_add_field(j, "_overlay", parts[i].art) ||
-          (i < 4 && !editor_add_field(j, "_group", group)) ||
-          ((i == 1 || i == 3) && !editor_add_stick_fields(j)))
+          ((!twins || i < 4) && !editor_add_field(j, "_group", group)) ||
+          (twins && (i == 1 || i == 3) && !editor_add_stick_fields(j)))
          return false;
    }
    snprintf(key, sizeof(key), "overlay%u_descs", editor_page);
-   snprintf(value, sizeof(value), "%u", n + (unsigned)ARRAY_SIZE(parts));
-   *index = n+1;
+   snprintf(value, sizeof(value), "%u", n + (unsigned)count);
+   *index = twins ? n+1 : n;
    return editor_set(key, value);
 }
 
 bool overlay_editor_add_control_at(enum overlay_editor_control kind,
       float x, float y, unsigned *new_index)
 {
-   static const struct
-   {
-      const char *binding, *base, *face;
-      float w, h;
-   } controls[] = {
-      { "analog_left", "@shape/dial-135-12", "@shape/knob/23252aff/ffffffff/3/s6", 0.115f, 0.115f },
-      { "analog_l2", "@shape/rounded-rect", "@shape/fader-h/23252aff/ffffffff/3/s5", 0.20f, 0.075f },
-      { "analog_r2", "@shape/rounded-rect", "@shape/fader-v/23252aff/ffffffff/3/s5", 0.075f, 0.20f },
-      { "analog_left", "@shape/dial-135-4", "@shape/knob/252b34ff/ffb34aff/3/s5", 0.115f, 0.115f },
-      { "a", "@shape/capsule/202734ff/8293a5ff/3", "@shape/circle/18c590ff/89ffdaff/3/s4", 0.13f, 0.065f },
-      { "a", NULL, "@shape/circle/da344aff/ff818aff/4/s1", 0.075f, 0.075f },
-      { "analog_left", "@shape/ring", "@shape/thumb", 0.08f, 0.08f },
-      { "analog_right", "@shape/ring", "@shape/thumb", 0.08f, 0.08f },
-      { "dpad_area", NULL, "@shape/pad-classic", 0.16f, 0.16f },
-      { "analog_left", "@shape/stick-socket", "@shape/stick-ball/d41424ff/ffffffff/4", 0.08f, 0.08f }
-   };
    bool stick = kind == OVERLAY_EDITOR_STICK_LEFT || kind == OVERLAY_EDITOR_STICK_RIGHT
          || kind == OVERLAY_EDITOR_ARCADE_STICK;
    float margin = stick ? 1.75f : 1.0f;
@@ -3411,15 +4229,15 @@ bool overlay_editor_add_control_at(enum overlay_editor_control kind,
          n >= 65535 || cap >= 65535 ||
          !(x >= 0 && x <= 1 && y >= 0 && y <= 1))
       return false;
-   if (kind == OVERLAY_EDITOR_TWINS)
-      return editor_add_twins(n, x, y, new_index);
-   if ((unsigned)kind >= ARRAY_SIZE(controls))
+   if (kind >= OVERLAY_EDITOR_TWINS)
+      return editor_add_assembly(kind, n, x, y, new_index);
+   if ((unsigned)kind >= ARRAY_SIZE(editor_controls))
       return false;
    aspect = overlay_editor_aspect();
    sx = 1.0f / MAX(1.0f, aspect);
    sy = MIN(1.0f, aspect);
-   w = sx * controls[kind].w;
-   h = sy * controls[kind].h;
+   w = sx * editor_controls[kind].w;
+   h = sy * editor_controls[kind].h;
    {
       unsigned id = n;
       if (knob)
@@ -3440,14 +4258,14 @@ bool overlay_editor_add_control_at(enum overlay_editor_control kind,
       float rw = rail && (knob || stick) ? w * margin : rail && !horiz && !rocker ? sx * 0.008f : w;
       float rh = rail && (knob || stick) ? h * margin : rail && horiz ? sy * 0.008f : h;
       snprintf(value, sizeof(value), "%s,0.%07u,0.%07u,%s,0.%07u,0.%07u",
-            rail ? "nul" : controls[kind].binding,
+            rail ? "nul" : editor_controls[kind].binding,
             (unsigned)(x * 10000000.0 + 0.5), (unsigned)(y * 10000000.0 + 0.5),
             knob || latch || stick ? "radial" : "rect", (unsigned)(rw * 10000000.0 + 0.5),
             (unsigned)(rh * 10000000.0 + 0.5));
       if (!editor_add_field(i, "", value) ||
             !editor_add_field(i, "_normalized", "true") ||
             (cap != n && !editor_add_field(i, "_group", group)) ||
-            !editor_add_field(i, "_overlay", rail ? controls[kind].base : controls[kind].face))
+            !editor_add_field(i, "_overlay", rail ? editor_controls[kind].base : editor_controls[kind].face))
          return false;
    }
    if (latch)
@@ -4322,7 +5140,7 @@ static void editor_write(retro_task_t *task)
 #ifdef HAVE_RPNG
             if (editor_write_assets(save->doc, dir))
 #endif
-               ok = config_file_write(save->doc, save->path, false);
+               ok = config_file_write_synced(save->doc, save->path, false);
          }
       }
    }

@@ -9356,7 +9356,7 @@ static void lane_views_layout_kept(void)
 {
    static const char *const changes[] = {
       "Large Screen Ratio", "Screen Gap", "Small Screen Position",
-      "Small Screen Size", "place", "swap", "emphasis" };
+      "Small Screen Size", "Rotation", "place", "swap", "emphasis" };
    static uint32_t pixels[128 * 32];
    settings_t *settings           = config_get_ptr();
    video_driver_state_t *video_st = video_state_get_ptr();
@@ -9415,15 +9415,17 @@ static void lane_views_layout_kept(void)
          case 1:  key->gap            += 8;    break;
          case 2:  key->small_position += 1;    break;
          case 3:  key->small_size     += 50;   break;
+         case 4:  key->layout_rotation = (key->layout_rotation + 1) & 3u;
+            break;
          default:
-            vkept_rearrange(&video_st->views_frame, change - 4);
-            vkept_rearrange(&video_st->views_published.core, change - 4);
+            vkept_rearrange(&video_st->views_frame, change - 5);
+            vkept_rearrange(&video_st->views_published.core, change - 5);
             break;
       }
       CHECK(vkept_frame(changes[change], frame, 32),
             "views kept lane: another %s kept the old layout (paused %d)",
             changes[change], (int)paused);
-      CHECK((video_st->views_core_gen != gen) == (change >= 4),
+      CHECK((video_st->views_core_gen != gen) == (change >= 5),
             "views kept lane: another %s moved the map's generation by %u",
             changes[change], video_st->views_core_gen - gen);
       CHECK(video_st->views_published.core_gen == video_st->views_core_gen
@@ -11793,10 +11795,23 @@ static void async_hold_upload(void)
    retro_atomic_store_release_int(&async_in_upload, 0);
 }
 
+#include "../../../gfx/gfx_surface.h"
+
+static unsigned async_compact, async_expanded, async_wrong_pixels;
+
 static uintptr_t async_fake_load(void *data, void *img, bool threaded,
       enum texture_filter_type filter)
 {
    (void)data; (void)img; (void)threaded; (void)filter;
+   if (img && ((struct texture_image*)img)->width == 7)
+   {
+      unsigned j;
+      const uint32_t *p = ((struct texture_image*)img)->pixels;
+      for (j = 0; j < 49; j++)
+         if (p[j] != ((j << 24) | 0xffffffu))
+            async_wrong_pixels++;
+      async_expanded++;
+   }
    async_upload_thread = sthread_get_current_thread_id();
    async_hold_upload();
    return 0x1000 + ++async_uploads;
@@ -11817,12 +11832,29 @@ static void async_fake_unload(void *data, bool threaded, uintptr_t id)
 static unsigned async_mask_calls, async_mask_count;
 
 static bool async_fake_masks(void *data, const struct texture_image *imgs,
-      unsigned count, enum texture_filter_type filter, uintptr_t *ids)
+      unsigned count, enum texture_filter_type filter, uintptr_t *ids, bool r8)
 {
    unsigned i;
    (void)data;
    (void)imgs;
    (void)filter;
+   if (r8)
+   {
+      unsigned j;
+      for (i = 0; i < count; i++)
+      {
+         const uint8_t *p = (const uint8_t*)imgs[i].pixels;
+         for (j = 0; j < 49; j++)
+            if (p[j] != j)
+               async_wrong_pixels++;
+      }
+      async_compact += count;
+      if (filter != TEXTURE_FILTER_LINEAR)
+         return false;
+      for (i = 0; i < count; i++)
+         ids[i] = 0x1000 + ++async_uploads;
+      return true;
+   }
    /* Accept the first pair and force the second down the ordinary path. */
    async_mask_count += count;
    if (++async_mask_calls != 1)
@@ -12006,6 +12038,67 @@ static void lane_async_texture_load(void)
             "load %u delivered handle %lx", i, (unsigned long)async_done_handle[i]);
    }
 
+   /* Change the filter before the first completion. The retry must
+    * still carry R8 bytes, then expand once when the driver declines. */
+   {
+      struct texture_image img = {0};
+      gfx_surface_t *surface = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+      img.width = img.height = 7;
+      img.pixels = (uint32_t*)malloc(49 * sizeof(uint32_t));
+      async_compact = async_expanded = async_wrong_pixels = 0;
+      if (surface && img.pixels)
+      {
+         for (i = 0; i < 49; i++)
+            ((uint8_t*)img.pixels)[i] = (uint8_t)i;
+         CHECK(gfx_surface_take_coverage(surface, &img) && !img.pixels
+               && surface->inflight, "compact mask not posted");
+         surface->filter = TEXTURE_FILTER_NEAREST;
+         for (i = 0; i < 3 && surface->inflight; i++)
+         {
+            run_frames(2);
+            video_thread_wait_idle();
+            video_thread_async_poll();
+         }
+         CHECK(surface->handle && !surface->inflight && !surface->payload
+               && async_compact == 2 && async_expanded == 1 && !async_wrong_pixels,
+               "mask retry: %u compact, %u expanded, %u wrong pixels",
+               async_compact, async_expanded, async_wrong_pixels);
+      }
+      else
+         CHECK(false, "compact fixture allocation failed");
+      free(img.pixels);
+      gfx_surface_free(surface);
+   }
+
+   /* A single RGBA Home still should reach the mask hook even when
+    * there is no adjacent upload in the drain. */
+   {
+      struct texture_image img = {0};
+      gfx_surface_t *surface = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      img.width = img.height = 4;
+      img.pixels = (uint32_t*)malloc(16 * sizeof(uint32_t));
+      async_mask_calls = async_mask_count = 0;
+      if (surface && img.pixels)
+      {
+         memset(img.pixels, 0xff, 16 * sizeof(uint32_t));
+         surface->menu_mask = 1;
+         CHECK(gfx_surface_take_image(surface, &img) && !img.pixels,
+               "single nearest mask not posted");
+         for (i = 0; i < 3 && surface->inflight; i++)
+         {
+            run_frames(2);
+            video_thread_wait_idle();
+            video_thread_async_poll();
+         }
+         CHECK(surface->handle && !surface->inflight && async_mask_calls == 1
+               && async_mask_count == 1, "single nearest mask bypassed mask hook");
+      }
+      else
+         CHECK(false, "single mask fixture allocation failed");
+      free(img.pixels);
+      gfx_surface_free(surface);
+   }
+
    /* Teardown with loads in flight: park the worker on a command so
     * the posts sit in the in-list, then drop threaded video. Every
     * one must be released and answered with 0, none twice. */
@@ -12118,7 +12211,6 @@ static void lane_upload_batch(void)
 /*   and its stream state for real.                                    */
 /* ------------------------------------------------------------------ */
 
-#include "../../../gfx/gfx_surface.h"
 #include "../../../input/input_overlay.h"
 #ifdef HAVE_GL_TEXTURE_LEND
 #include <glsym/glsym.h>

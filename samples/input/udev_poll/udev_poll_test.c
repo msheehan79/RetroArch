@@ -29,7 +29,13 @@
 
 struct udev_monitor;
 struct udev_device;
-static int polls, waits, receives;
+static int polls, waits, receives, device_reads;
+static ssize_t test_read(int fd, void *buf, size_t size)
+{
+   device_reads++;
+   return read(fd, buf, size);
+}
+#define read(fd, buf, size) test_read(fd, buf, size)
 static int test_poll(struct pollfd *fds, nfds_t n, int timeout);
 static int test_epoll_wait(int epfd, struct epoll_event *ev, int max, int t);
 static int test_monitor_fd(struct udev_monitor *m);
@@ -39,6 +45,7 @@ static struct udev_device *test_receive(struct udev_monitor *m);
 #define udev_monitor_get_fd(m)         test_monitor_fd(m)
 #define udev_monitor_receive_device(m) test_receive(m)
 #include "input/drivers/udev_input.c"
+#undef read
 #undef poll
 #undef epoll_wait
 #undef udev_monitor_get_fd
@@ -78,14 +85,23 @@ void linux_set_illuminance_sensor_rate(linux_illuminance_sensor_t *s, unsigned r
 
 enum rarch_display_type video_driver_display_type_get(void) { return RARCH_DISPLAY_NONE; }
 bool video_driver_has_focus(void) { return true; }
-bool video_driver_get_viewport_info(struct video_viewport *vp) { (void)vp; return false; }
+static unsigned viewport_width, translations;
+static bool fail_translation;
+bool video_driver_get_viewport_info(struct video_viewport *vp)
+{
+   vp->dims = vp->full_dims = VIDEO_SCALE_PACK(viewport_width, 480);
+   return viewport_width != 0;
+}
 bool video_driver_translate_coord_viewport(struct video_viewport *vp,
       int mouse_x, int mouse_y, uint32_t *res_pos, uint32_t *res_screen_pos,
       bool report_oob)
 {
-   (void)vp; (void)mouse_x; (void)mouse_y; (void)res_pos;
-   (void)res_screen_pos; (void)report_oob;
-   return false;
+   translations++;
+   if (fail_translation)
+      return false;
+   *res_pos = VIDEO_POS_PACK(report_oob ? -32768 : mouse_x, mouse_y);
+   *res_screen_pos = VIDEO_POS_PACK(VIDEO_SCALE_W(vp->full_dims), mouse_y);
+   return true;
 }
 
 /* what the driver lists: recorded as the menu would be given it */
@@ -201,7 +217,7 @@ static unsigned failures;
 
 static void frame(void)
 {
-   polls = waits = receives = events_read = 0;
+   device_reads = polls = waits = receives = events_read = 0;
    udev_input_poll(test_udev);
 }
 static void send_event(void)
@@ -249,6 +265,66 @@ int main(void)
    frame();
    CHECK(waits == 1 && !polls && events_read == 1,
          "a device event is read in the one wait");
+   /* A burst straddling a read boundary. Both axes, the button and
+    * the wheel must make it through in the same poll. */
+   {
+      struct input_event burst[152] = {0};
+      unsigned i;
+      for (i = 0; i < 150; i += 3)
+      {
+         burst[i].type      = EV_REL;
+         burst[i].code      = REL_X;
+         burst[i].value     = 2;
+         burst[i + 1].type  = EV_REL;
+         burst[i + 1].code  = REL_Y;
+         burst[i + 1].value = -1;
+         /* The zeroed third event is SYN_REPORT. */
+      }
+      burst[150].type  = EV_KEY;
+      burst[150].code  = BTN_LEFT;
+      burst[150].value = 1;
+      burst[151].type  = EV_REL;
+      burst[151].code  = REL_WHEEL;
+      burst[151].value = 1;
+      dev->type        = UDEV_INPUT_MOUSE;
+      dev->handle_cb   = udev_handle_mouse;
+      if (write(device_pipe[1], burst, sizeof(burst)) != (ssize_t)sizeof(burst))
+         abort();
+      frame();
+      CHECK(dev->mouse.rel == VIDEO_POS_PACK(100, -50)
+            && dev->mouse.l && dev->mouse.wu,
+            "motion, click and wheel drained together");
+      CHECK(device_reads <= 2, "152 mouse events took %d reads", device_reads);
+      frame();
+      CHECK(!device_reads && !dev->mouse.rel && !dev->mouse.wu && dev->mouse.l,
+            "no repeated motion, wheel or read on the next poll");
+      viewport_width = 640;
+      frame();
+      udev_mouse_set_x(&dev->mouse, 10, true);
+      udev_mouse_set_y(&dev->mouse, 20, true);
+      CHECK(udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_X, false) == 10
+            && udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_Y, false) == 20
+            && udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_X, true) == 640
+            && udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_PRESSED, false)
+            && translations == 1, "one translation for pointer and screen queries");
+      CHECK(udev_lightgun_aiming_state(test_udev, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X) == -32768
+            && udev_lightgun_aiming_state(test_udev, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y) == 20
+            && translations == 2, "lightgun uses a separate offscreen mapping");
+      udev_mouse_set_x(&dev->mouse, 5, false);
+      CHECK(udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_X, false) == 15
+            && translations == 3, "motion invalidates the point");
+      viewport_width = 800;
+      frame();
+      fail_translation = true;
+      CHECK(!udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_X, true),
+            "failed mapping does not return the previous poll's point");
+      fail_translation = false;
+      CHECK(udev_pointer_state(test_udev, 0, 0, RETRO_DEVICE_ID_POINTER_X, true) == 800
+            && translations == 5, "retry uses the resized viewport without motion");
+      viewport_width = 0;
+      dev->type      = UDEV_INPUT_KEYBOARD;
+      dev->handle_cb = count_event;
+   }
    hotplug('a');
    send_event();
    frame();

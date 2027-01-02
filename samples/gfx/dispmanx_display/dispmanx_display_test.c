@@ -52,11 +52,13 @@ static void fake_font_metrics(void *d, struct font_line_metrics **m)
 static font_renderer_driver_t fake_font = { fake_font_init,
    fake_font_atlas, fake_font_glyph, fake_font_free, NULL, "fake",
    fake_font_metrics };
-int font_renderer_create_default(const font_renderer_driver_t **drv,
+int font_renderer_create_with_preload(const font_renderer_driver_t **drv,
       void **handle, const char *path, unsigned size,
-      enum font_atlas_format fmt)
+      enum font_atlas_format fmt, bool preload_ascii)
 {
    unsigned y, x;
+   if (preload_ascii)
+      return 0;
    (void)path; (void)fmt;
    font_made++;
    font_asked = size;
@@ -81,6 +83,7 @@ settings_t *config_get_ptr(void) { return &settings; }
 bool video_driver_thread_wrapper_active(void) { return false; }
 void video_driver_display_type_set(enum rarch_display_type t) { (void)t; }
 void video_driver_set_output_dims(unsigned dims) { (void)dims; }
+void video_driver_views_publish_caps(unsigned caps) { (void)caps; }
 
 /* The frontend's layout, as a test sets it: the whole screen when no
  * place is set */
@@ -1053,6 +1056,71 @@ static void test_redraw(void)
    lay_dims = 0;
 }
 
+/* Two screens of @w x @h one over the other in the frame */
+static void frame_views(video_frame_info_t *fi, unsigned w, unsigned h,
+      unsigned layout)
+{
+   struct retro_video_view vv[2];
+   video_views_layout_params_t lp;
+   memset(vv, 0, sizeof(vv));
+   vv[0].width  = vv[1].width  = w;
+   vv[0].height = vv[1].height = h;
+   vv[1].y      = h;
+   vv[1].screen = 1;
+   video_views_validate(vv, 2, &fi->views);
+   memset(&lp, 0, sizeof(lp));
+   lp.map           = &fi->views;
+   lp.dims          = VIDEO_SCALE_PACK(1920, 1080);
+   lp.stereo_mode   = VIDEO_STEREO_MODE_2D;
+   lp.screen_layout = layout;
+   video_views_layout(&lp, &fi->views_layout);
+   fi->dims         = lp.dims;
+}
+
+/* A core's views redrawn: composed and sent up again only for what would
+ * change them */
+static void test_views_redraw(void)
+{
+   static const char steps[] = "  l v s f ";
+   struct dispmanx_video *d = (struct dispmanx_video*)open_driver(true,
+         false);
+   uint16_t *f = make_frame(64, 64, 128);
+   video_frame_info_t fi;
+   unsigned i;
+
+   frame_info(&fi);
+   frame_views(&fi, 64, 32, VIDEO_SCREEN_LAYOUT_VERTICAL);
+   dispmanx_frame(d, f, VIDEO_SCALE_PACK(64, 64), 0, 128, NULL, &fi);
+   check(__LINE__, d->views_surface != NULL, "views not drawn");
+   for (i = 0; steps[i]; i++)
+   {
+      uint32_t *mark  = d->views_pixels + d->views_surface->pitch / 4
+         * (VIDEO_SCALE_H(d->views_dims) / 2)
+         + VIDEO_SCALE_W(d->views_dims) / 2;
+      unsigned w      = writes;
+      unsigned n      = submits;
+      bool again      = steps[i] == ' ';
+      fi.frame_repeat = steps[i] != 'f';
+      *mark           = 0xabcdef;
+      if (steps[i] == 'l')
+         frame_views(&fi, 64, 32, VIDEO_SCREEN_LAYOUT_HORIZONTAL);
+      else if (steps[i] == 'v')
+         fi.views.views[0].height = 31;
+      else if (steps[i] == 's')
+         fi.video_smooth = true;
+      dispmanx_frame(d, f, VIDEO_SCALE_PACK(64, 64), 0, 128, NULL, &fi);
+      mark = d->views_pixels + d->views_surface->pitch / 4
+         * (VIDEO_SCALE_H(d->views_dims) / 2)
+         + VIDEO_SCALE_W(d->views_dims) / 2;
+      check(__LINE__, submits > n, "step %u not shown", i);
+      check(__LINE__, (writes == w) == again && (*mark == 0xabcdef) == again,
+            "step %u '%c': views %s", i, steps[i],
+            again ? "composed or sent up again" : "not composed");
+   }
+   dispmanx_free(d);
+   free(f);
+}
+
 int main(void)
 {
    unsigned i;
@@ -1068,6 +1136,7 @@ int main(void)
    test_filtering();
    test_menu();
    test_redraw();
+   test_views_redraw();
 
    for (i = 0; i < MAX_RES; i++)
       check(__LINE__, !res[i].live, "resource %u left alive", i);

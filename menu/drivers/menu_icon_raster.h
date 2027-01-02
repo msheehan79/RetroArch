@@ -387,23 +387,41 @@ static INLINE unsigned ozone_icon_alpha_sum(uint32_t a, uint32_t b,
         + (ozone_icon_color(c) >> 24) + (ozone_icon_color(d) >> 24);
 }
 
-/* Resolve directly into the upload-sized prefix of the mask. A 4x
- * reduction averages all 16 alpha values before rounding, just once. */
-static INLINE unsigned ozone_icon_resolve_size(uint32_t *p, unsigned limit)
+/* Combine four coverage masks for an empty-row test. Read pairs
+ * without requiring alignment beyond a single pixel. */
+#if defined(__LP64__) || defined(_WIN64)
+static INLINE uint64_t ozone_icon_row_bits(const uint32_t *p)
 {
-   uint32_t *out = p;
+   uint64_t a, b;
+   memcpy(&a, p, sizeof(a));
+   memcpy(&b, p + 2, sizeof(b));
+   return a | b;
+}
+#else
+static INLINE uint32_t ozone_icon_row_bits(const uint32_t *p)
+{
+   return p[0] | p[1] | p[2] | p[3];
+}
+#endif
+
+/* Resolve directly into the mask prefix or a strided atlas cell. A 4x
+ * reduction averages all 16 alpha values before rounding, just once. */
+static INLINE unsigned ozone_icon_resolve_into(uint32_t *p, unsigned limit,
+      uint32_t *dst, unsigned stride)
+{
    unsigned x, y;
    if (limit == OZONE_ICON_SIZE / 2)
    {
       for (y = 0; y < OZONE_ICON_SIZE; y += 2)
       {
+         uint32_t *out = dst + (y / 2) * stride;
          const uint32_t *row = p + y * OZONE_ICON_SIZE;
          for (x = 0; x < OZONE_ICON_SIZE; x += 4)
          {
             const uint32_t *q = row + x;
             const uint32_t *r = q + OZONE_ICON_SIZE;
             unsigned sum;
-            if (!(q[0] | q[1] | q[2] | q[3] | r[0] | r[1] | r[2] | r[3]))
+            if (!(ozone_icon_row_bits(q) | ozone_icon_row_bits(r)))
             {
                out[0] = out[1] = 0xffffffu;
                out += 2;
@@ -421,13 +439,25 @@ static INLINE unsigned ozone_icon_resolve_size(uint32_t *p, unsigned limit)
    {
       for (y = 0; y < OZONE_ICON_SIZE; y += 4)
       {
+         uint32_t *out = dst + (y / 4) * stride;
          const uint32_t *row = p + y * OZONE_ICON_SIZE;
          for (x = 0; x < OZONE_ICON_SIZE; x += 4)
          {
+            const uint32_t *block = row + x;
             unsigned i, sum = 0;
+            /* Most of the canvas is transparent. Check all four rows
+             * before counting samples in individual groups. */
+            if (!(ozone_icon_row_bits(block) |
+                  ozone_icon_row_bits(block + OZONE_ICON_SIZE) |
+                  ozone_icon_row_bits(block + 2 * OZONE_ICON_SIZE) |
+                  ozone_icon_row_bits(block + 3 * OZONE_ICON_SIZE)))
+            {
+               *out++ = 0xffffffu;
+               continue;
+            }
             for (i = 0; i < 4; i++)
             {
-               const uint32_t *q = row + x + i * OZONE_ICON_SIZE;
+               const uint32_t *q = block + i * OZONE_ICON_SIZE;
                sum += ozone_icon_alpha_sum(q[0], q[1], q[2], q[3]);
             }
             *out++ = 0xffffffu | (((sum + 8) >> 4) << 24);
@@ -436,7 +466,16 @@ static INLINE unsigned ozone_icon_resolve_size(uint32_t *p, unsigned limit)
       return limit;
    }
    ozone_icon_resolve(p);
+   if (dst != p)
+      for (y = 0; y < OZONE_ICON_SIZE; y++)
+         memcpy(dst + y * stride, p + y * OZONE_ICON_SIZE,
+               OZONE_ICON_SIZE * sizeof(*p));
    return OZONE_ICON_SIZE;
+}
+
+static INLINE unsigned ozone_icon_resolve_size(uint32_t *p, unsigned limit)
+{
+   return ozone_icon_resolve_into(p, limit, p, limit);
 }
 
 #endif

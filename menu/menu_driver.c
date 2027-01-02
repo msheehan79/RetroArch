@@ -19,6 +19,7 @@
 #if defined(HAVE_CONFIG_H)
 #include "../config.h"
 #endif
+#include "../retroarch.h"
 
 #include <retro_timers.h>
 #include <features/features_cpu.h>
@@ -480,7 +481,7 @@ static struct
    int press_x, press_y;
    uint32_t pointer;
    enum menu_pointer_type press_device;
-   bool pressed, dragged, closing, sliding, switch_held;
+   bool pressed, dragged, closing, sliding, switch_held, all_focused;
 } core_grid;
 #endif
 static gfx_surface_t *pad_disc;
@@ -5735,6 +5736,8 @@ unsigned menu_settings_group(const menu_rows_t *list, size_t i)
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CORE_OPTIONS_FLUSH:
          return 346;
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CONTROLS:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SCALING:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_HDR:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
          return 185;
 #ifdef HAVE_SCREENSHOTS
@@ -6237,6 +6240,7 @@ unsigned menu_settings_group(const menu_rows_t *list, size_t i)
       case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_POSITION:
       case MENU_ENUM_LABEL_VIDEO_SCREEN_SMALL_SIZE:
       case MENU_ENUM_LABEL_VIDEO_SCREEN_GAP:
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_ROTATION:
       case MENU_ENUM_LABEL_VIDEO_LAYOUT_NEXT_SETTINGS:
          return 290;
       case MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS:
@@ -6847,6 +6851,36 @@ static void grid_gpu_label(void *ctx, unsigned dims, int x, int y, int height,
          dims, (argb << 8) | 255, TEXT_ALIGN_CENTER, scale, false, 0, false);
 }
 
+#if defined(HAVE_OVERLAY) && defined(HAVE_OZONE)
+/* Borrow the same published frame as the normal grid pass, but before
+ * the menu covers the game. A solid canvas stays on the normal path. */
+bool menu_overlay_canvas_game_frame(gfx_display_t *disp, void *userdata,
+      unsigned dims, font_data_t *font)
+{
+   bool drawn = false;
+   if (!menu_overlay_canvas_visible())
+      return false;
+   if (retro_atomic_fetch_add_int(&canvas_visible, 2) & 1)
+   {
+      const struct canvas_frame *frame = (const struct canvas_frame*)
+            retro_triple_buffer_front(&canvas_exchange);
+      if (frame->game)
+      {
+         struct grid_gpu_ctx ctx;
+         ctx.font     = font;
+         ctx.disp     = disp;
+         ctx.userdata = userdata;
+         if (font)
+            font_driver_bind_block(font, NULL);
+         overlay_canvas_draw(&ctx, dims, grid_gpu_rect, grid_gpu_label, NULL, frame, true);
+         drawn = true;
+      }
+   }
+   retro_atomic_fetch_sub_int(&canvas_visible, 2);
+   return drawn;
+}
+#endif
+
 void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
       enum menu_grid_style style, font_data_t *font,
       const menu_grid_palette_t *palette)
@@ -6860,7 +6894,7 @@ void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
 #ifdef HAVE_GFX_WIDGETS
          && !retro_atomic_load_acquire_int(&widget_anchor)
 #endif
-         && !(retro_atomic_load_acquire_int(&canvas_visible) & 1)
+         && !menu_overlay_canvas_visible()
 #endif
       )
       return;
@@ -6954,6 +6988,8 @@ unsigned menu_setting_choice_count(const struct menu_row_view *entry, unsigned *
  * modes can have bounds too, but do not describe a scale. */
 static bool menu_setting_is_range_for(enum msg_hash_enums id, unsigned type)
 {
+   if (menu_hdr_luminance(id))
+      return type == ST_FLOAT;
    id = menu_analog_label(id);
 #ifdef HAVE_REWIND
    if (type == ST_SIZE)
@@ -7280,7 +7316,7 @@ static void menu_diagram_draw(const struct menu_row_view *entry,
          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_Y)
    {
       bool vertical = id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_Y;
-      unsigned size = settings->video_vp_custom.dims;
+      unsigned size = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings)->dims;
       int pixels = (int)scalar;
       unsigned extent = vertical ? VIDEO_SCALE_H(size) : VIDEO_SCALE_W(size);
       /* Each half of the ruler represents one viewport dimension. */
@@ -8476,7 +8512,7 @@ static void menu_diagram_draw(const struct menu_row_view *entry,
       }
       if (idx == ASPECT_RATIO_CUSTOM)
       {
-         unsigned vp = settings->video_vp_custom.dims;
+         unsigned vp = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings)->dims;
          if (VIDEO_SCALE_W(vp) && VIDEO_SCALE_H(vp))
             ratio = (float)VIDEO_SCALE_W(vp) / VIDEO_SCALE_H(vp);
          else if (window || !entry)
@@ -8503,7 +8539,7 @@ static void menu_diagram_draw(const struct menu_row_view *entry,
                || id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN_X;
          if (id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH
                || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT)
-            size = settings->video_vp_custom.dims;
+            size = VIDEO_ACTIVE_CUSTOM_VIEWPORT(settings)->dims;
          else if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX
                || id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX)
             size = settings->uints.window_auto_dims_max;
@@ -9672,6 +9708,33 @@ void menu_dropdown_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
 }
 
 /* A colour meter uses the same draft for its gradient and marker. */
+/* Allocate three quarters of the track to fine adjustment, retaining
+ * the complete 10,000 nit range at the bright end. */
+static float menu_hdr_knee(enum msg_hash_enums id)
+{
+   return id == MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS ? 400.0f : 1500.0f;
+}
+
+/* A relative luminance scale, independent of the menu's own HDR level. */
+void menu_hdr_ramp(gfx_display_t *disp, void *userdata, unsigned dims,
+      int x, int y, int width, int height, float alpha)
+{
+   float rgba[16];
+   int i;
+   for (i = 0; i < 16; i += 4)
+   {
+      rgba[i] = rgba[i+1] = rgba[i+2] = (i & 4) ? 1.0f : 0.12f;
+      rgba[i+3] = alpha;
+   }
+   gfx_display_draw_quad(disp, userdata, dims, x, y - height/2,
+         VIDEO_SCALE_PACK(width,height), dims, rgba, NULL);
+   /* Mark the transition to the extended range. */
+   for (i = 0; i < 16; i += 4)
+      rgba[i] = rgba[i+1] = rgba[i+2] = 0.15f;
+   gfx_display_draw_quad(disp, userdata, dims, x + width*3/4, y - height/2,
+         VIDEO_SCALE_PACK(MAX(1,height/6),height), dims, rgba, NULL);
+}
+
 float menu_setting_meter_preview(const struct menu_row_view *entry, uint32_t *preview)
 {
    const rarch_setting_t *s;
@@ -9742,6 +9805,12 @@ float menu_setting_meter_preview(const struct menu_row_view *entry, uint32_t *pr
    }
    if (!(value >= s->aux.range.min && value <= s->aux.range.max))
       return -1.0f;
+   if (menu_hdr_luminance(entry->enum_idx))
+   {
+      float knee = menu_hdr_knee(entry->enum_idx);
+      return value <= knee ? 0.75f * (value - s->aux.range.min) / (knee - s->aux.range.min)
+            : 0.75f + 0.25f * (value - knee) / (s->aux.range.max - knee);
+   }
    if (menu_setting_is_gain(entry) && s->aux.range.min < 0 && s->aux.range.max > 0)
       return menu_gain_fraction(value, s->aux.range.min, s->aux.range.max);
    return (value - s->aux.range.min) / (s->aux.range.max - s->aux.range.min);
@@ -9833,6 +9902,21 @@ void menu_setting_meter_draw_row(gfx_display_t *disp, void *userdata,
    fraction = choices || input_travel ? 0.0f : menu_setting_meter_preview(entry, &preview);
    if (!(fraction >= 0.0f && fraction <= 1.0f))
       return;
+
+   if (menu_hdr_luminance(entry->enum_idx))
+   {
+      int pos = (int)(fraction * (width - 2*h) + 0.5f);
+      menu_input_meter_track(entry,x,y,width,MAX(6u,5*h),pos,2*h);
+      menu_hdr_ramp(disp,userdata,dims,x+h,y,width-2*h,4*h,alpha);
+      for (i = 0; i < 16; i += 4)
+      {
+         rgba[i] = rgba[i+1] = rgba[i+2] = fraction > 0.5f ? 0.0f : 1.0f;
+         rgba[i+3] = alpha;
+      }
+      gfx_display_draw_quad(disp,userdata,dims,x+pos,y-(int)(3*h),
+            VIDEO_SCALE_PACK(2*h,6*h),dims,rgba,NULL);
+      return;
+   }
 
    if (menu_picker_channel(entry))
    {
@@ -10255,13 +10339,15 @@ static void bundle_decompressed(retro_task_t *task,
 {
    settings_t        *settings = config_get_ptr();
    if (err)
-      RARCH_ERR("[Bundle] %s", err);
+      RARCH_ERR("[Bundle] %s\n", err);
    else if (task_data)
       command_event(CMD_EVENT_REINIT, NULL);
 
+   /* What did not all get there, as on a full disk, is extracted again
+    * with the next start: no version is 0 */
    configuration_set_uint(settings,
          settings->uints.bundle_assets_extract_last_version,
-         settings->uints.bundle_assets_extract_version_current);
+         err ? 0 : settings->uints.bundle_assets_extract_version_current);
 
    configuration_set_bool(settings, settings->bools.bundle_finished, true);
 
@@ -10958,8 +11044,8 @@ int menu_entry_action(struct menu_row_view *entry, size_t i, enum menu_action ac
    {
       if (menu_quick_edit_action(&action))
          return 0;
-      /* Save slot shortcuts and fullscreen transitions belong to the
-       * native driver, just as in the classic Quick Menu. */
+      /* Delete works even when the driver has no thumbnail path.
+       * Fullscreen transitions still belong to the native driver. */
       if ((action == MENU_ACTION_SCAN || action == MENU_ACTION_SEARCH)
             && menu_st->driver_ctx && menu_st->driver_ctx->entry_action)
       {
@@ -10967,6 +11053,11 @@ int menu_entry_action(struct menu_row_view *entry, size_t i, enum menu_action ac
          if (menu_savestate_row_slot(i, config_get_ptr()->ints.state_slot,
                   &dropdown) != MENU_SAVESTATE_ROW_NONE)
          {
+            if (action == MENU_ACTION_SCAN)
+            {
+               action_delete_savestate(NULL, NULL, 0, 0);
+               return 0;
+            }
             /* The compact view maintains a separate preview. Refresh the
              * native driver's slot before it checks the thumbnail path. */
             if (menu_st->driver_ctx->update_savestate_thumbnail_path)
@@ -14831,18 +14922,49 @@ static unsigned menu_button_name_family(const char *name)
    return MENU_BUTTONS_AUTO;
 }
 
+/* Zero disables requests for menus without button textures. A renderer
+ * may need the other set (e.g. in the binding editor). Keep the current
+ * set visible while the input poll prepares the missing one. */
+enum menu_button_texture_flags
+{
+   MENU_BUTTON_SHAPES = 1,
+   MENU_BUTTON_LETTERS = 2,
+   MENU_BUTTON_KEYS = 4,
+   /* Requests stay set until context teardown. Only missing sets need work. */
+   MENU_BUTTON_REQUEST_SHIFT = 3
+};
+static retro_atomic_int_t menu_button_textures = RETRO_ATOMIC_INT_INITIALIZER(0);
+
+static INLINE int menu_button_texture_set(const struct menu_state *menu, int state)
+{
+   int active = menu_button_uses_keyboard(menu) ? MENU_BUTTON_KEYS
+         : menu->legend_family == MENU_BUTTONS_PLAYSTATION
+         ? MENU_BUTTON_SHAPES : MENU_BUTTON_LETTERS;
+   return active | (state >> MENU_BUTTON_REQUEST_SHIFT);
+}
+
+static INLINE int menu_button_symbol_set(unsigned id)
+{
+   return id >= MENU_SYMBOL_KEY_SLASH ? MENU_BUTTON_KEYS
+         : id >= MENU_SYMBOL_A ? MENU_BUTTON_LETTERS : MENU_BUTTON_SHAPES;
+}
+
 /* The name changes with Plays As, while the bind generation advances
  * every menu frame. Don't scan names on a bind edit. */
 static void menu_button_update(struct menu_state *menu)
 {
    unsigned pad = menu->legend_pad;
    unsigned generation = input_config_plays_as_generation();
-   if (menu->legend_profile == pad + 1
-         && menu->legend_generation == generation)
-      return;
-   menu->legend_profile    = pad + 1;
-   menu->legend_generation = generation;
-   menu->legend_family = menu_button_pad_family(pad);
+   int state = retro_atomic_load_acquire_int(&menu_button_textures);
+   if (menu->legend_profile != pad + 1
+         || menu->legend_generation != generation)
+   {
+      menu->legend_profile    = pad + 1;
+      menu->legend_generation = generation;
+      menu->legend_family = menu_button_pad_family(pad);
+   }
+   if (state && (menu_button_texture_set(menu, state) & ~state))
+      menu_button_textures_init();
 }
 
 unsigned menu_button_pad_family(unsigned pad)
@@ -14956,7 +15078,10 @@ unsigned menu_event(
    unsigned menu_cancel_btn = menu_button_id(MENU_ACTION_CANCEL, settings);
    unsigned ok_current                             =
             BIT256_GET_PTR(p_input, menu_ok_btn)
+         /* Quick Menu taps dispatch on release. A synthetic OK on
+          * press would activate the focused row before a drag starts. */
          || (   !active_pointer_disabled
+             && !menu_quick_active()
              && menu_input->pointer.type != MENU_POINTER_DISABLED
              && !menu_input->select_inhibit
              && (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT)
@@ -14981,6 +15106,17 @@ unsigned menu_event(
       RETRO_DEVICE_ID_JOYPAD_X,
       RETRO_DEVICE_ID_JOYPAD_Y
    };
+
+   bool views_navigation = false;
+#ifdef HAVE_OZONE
+   if (menu_st->driver_ctx == &menu_ctx_ozone && menu_st->entries.list)
+   {
+      const char *label = NULL;
+      menu_entries_get_last_stack(NULL, &label, NULL, NULL, NULL);
+      views_navigation = ozone_player_has_focus(menu_st->userdata)
+            || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_VIDEO_VIEWS_LIST_STR);
+   }
+#endif
 
    if (menu_event_starts_afresh)
    {
@@ -15377,7 +15513,22 @@ unsigned menu_event(
       navigation_reset_delay        = true;
 
       /* Store first direction in order to block "diagonals" */
-      if (!navigation_initial)
+      if (views_navigation && navigation_initial != navigation_current
+            && !(navigation_current & (navigation_current - 1))
+            && (navigation_current & ((1U << RETRO_DEVICE_ID_JOYPAD_UP)
+               | (1U << RETRO_DEVICE_ID_JOYPAD_DOWN)
+               | (1U << RETRO_DEVICE_ID_JOYPAD_LEFT)
+               | (1U << RETRO_DEVICE_ID_JOYPAD_RIGHT))))
+      {
+         /* Rolling the D-pad through a diagonal can consume the edge
+          * of the new direction while the previous one is still held.
+          * Step once when the direction settles, then start its delay. */
+         if (holding && navigation_initial)
+            p_trigger_input->data[0] |= navigation_current;
+         navigation_initial = navigation_current;
+         holding = false;
+      }
+      else if (!navigation_initial)
          navigation_initial         = navigation_current;
 
       if (!holding)
@@ -15675,8 +15826,11 @@ unsigned menu_event(
             ok_trigger = ok_trigger_release;
       }
 
-      /* Prevent holding down left/right with boolean settings */
-      if (switch_current)
+      /* The grid and side player own Left/Right independently of
+       * the boolean value of the selected menu entry. */
+      if (switch_current && views_navigation)
+         switch_trigger = 1;
+      else if (switch_current)
       {
          uint8_t setting_type   = 0;
          struct menu_row_view     entry;
@@ -15898,6 +16052,7 @@ MENU_NOINLINE static int menu_input_post_iterate(
    static uint16_t dy_start_up_max                 = 0;
    static uint16_t dy_start_down_max               = 0;
    static uint8_t press_epoch                      = 0;
+   static bool press_dialog                        = false;
    static bool last_left_pressed                   = false;
    static bool last_right_pressed                  = false;
    static retro_time_t last_left_action_time       = 0;
@@ -15997,6 +16152,8 @@ MENU_NOINLINE static int menu_input_post_iterate(
             accel1                    = 0.0f;
             last_press_direction_time = 0;
             press_epoch               = menu_st->dialog_st.button_epoch;
+            press_dialog              = messagebox_active && !osk_active &&
+                  (menu_st->dialog_st.confirm_cmd || menu_st->dialog_st.button_count);
 
             /* If we are not currently showing the onscreen
              * keyboard or a message box, trigger a 'pointer
@@ -16241,8 +16398,33 @@ MENU_NOINLINE static int menu_input_post_iterate(
          point.action  = action;
          point.gesture = MENU_INPUT_GESTURE_NONE;
 
-         /* On screen keyboard overrides normal menu input... */
-         if (osk_active)
+         /* A dialog owns the entire press, even if another input closes
+          * it before release. Never send that release to the picker or
+          * let a drag or a press from another screen answer a new box. */
+         if (press_dialog || (messagebox_active && !osk_active &&
+               (menu_st->dialog_st.confirm_cmd || menu_st->dialog_st.button_count)))
+         {
+            if (press_dialog && messagebox_active && !osk_active &&
+                  press_epoch == menu_st->dialog_st.button_epoch &&
+                  !(menu_input->pointer.flags & MENU_INP_PTR_FLG_DRAGGED))
+            {
+               if (menu_st->dialog_st.button_count)
+               {
+                  int hover = menu_st->dialog_st.button_hover;
+                  menu_dialog_press(menu_st, hover >= 0 ? hover : 0);
+               }
+               else if (menu_st->dialog_st.confirm_cmd)
+               {
+                  bool ok = menu_st->dialog_st.confirm_hover_ok;
+                  menu_input_pointer_close_messagebox(menu_st);
+                  if (ok)
+                     menu_dialog_confirm(menu_st);
+                  else
+                     menu_dialog_confirm_clear(menu_st);
+               }
+            }
+         }
+         else if (osk_active)
          {
             /* If pointer has been 'dragged', then it counts as
              * a miss. Only register 'release' event if pointer
@@ -16280,39 +16462,9 @@ MENU_NOINLINE static int menu_input_post_iterate(
                }
             }
          }
-         /* Message boxes override normal menu input...
-          * > If a message box is shown, any kind of pointer
-          *   gesture should close it
-          * > If a confirmation box is show, ignore gestures
-          *   outside of Back/OK buttons */
+         /* Any gesture dismisses a plain message. */
          else if (messagebox_active)
-         {
-            /* A confirm dialog is answered by any tap: OK confirms,
-             * anywhere else cancels, so it cannot be left half-closed */
-            unsigned confirm_cmd = menu_st->dialog_st.confirm_cmd;
-            bool hover_ok        = menu_st->dialog_st.confirm_hover_ok;
-            int hover            = menu_st->dialog_st.button_hover;
-
-            /* Named buttons: the one tapped, anywhere else Cancel; a
-             * press that began on a box since replaced chooses nothing */
-            if (menu_st->dialog_st.button_count)
-            {
-               if (press_epoch == menu_st->dialog_st.button_epoch)
-                  menu_dialog_press(menu_st, (hover >= 0) ? hover : 0);
-            }
-            else
-            {
-               menu_input_pointer_close_messagebox(menu_st);
-
-               if (confirm_cmd)
-               {
-                  if (hover_ok)
-                     menu_dialog_confirm(menu_st);
-                  else
-                     menu_dialog_confirm_clear(menu_st);
-               }
-            }
-         }
+            menu_input_pointer_close_messagebox(menu_st);
          /* Normal menu input */
          else
          {
@@ -17287,7 +17439,8 @@ void retroarch_menu_running_finished(bool quit)
             false, false);
 #ifdef HAVE_OVERLAY
    if (menu_st->overlay_reload_pending
-         || (settings && settings->bools.input_overlay_hide_in_menu))
+         || (settings && (settings->bools.input_overlay_hide_in_menu
+               || input_overlay_button_style_changed())))
    {
       menu_st->overlay_reload_pending = false;
       if (!quit && settings)
@@ -18009,7 +18162,7 @@ void menu_input_meter_track(const struct menu_row_view *entry, int x, int y,
    }
    else
 #endif
-   if (menu_shader_slider(entry)
+   if (menu_shader_slider(entry) || menu_hdr_luminance(entry->enum_idx)
 #ifdef HAVE_OZONE
          || (menu_state_get_ptr()->driver_ctx == &menu_ctx_ozone &&
             menu_setting_slider_id(entry->enum_idx))
@@ -18053,6 +18206,8 @@ int menu_response_track(const struct menu_row_view *entry, int x, int y,
  * do not restart audio or resize the menu on every pointer sample. */
 bool menu_setting_slider_id(enum msg_hash_enums id)
 {
+   if (menu_hdr_luminance(id))
+      return true;
    switch (id)
    {
 #ifdef HAVE_MATERIALUI
@@ -18149,7 +18304,13 @@ static float menu_gain_from_fraction(float fraction, float low, float high)
 static void menu_slider_apply(rarch_setting_t *s, float fraction)
 {
    float value = s->aux.range.min + fraction * (s->aux.range.max - s->aux.range.min);
-   if (s->enum_idx == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY)
+   if (menu_hdr_luminance((enum msg_hash_enums)s->enum_idx))
+   {
+      float knee = menu_hdr_knee((enum msg_hash_enums)s->enum_idx);
+      value = fraction <= 0.75f ? s->aux.range.min + fraction * (knee - s->aux.range.min) / 0.75f
+            : knee + (fraction - 0.75f) * 4.0f * (s->aux.range.max - knee);
+   }
+   else if (s->enum_idx == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY)
    {
       float rate = config_get_ptr()->floats.video_refresh_rate;
       /* Keep the starting unit where representable. Below 20% only
@@ -18519,7 +18680,8 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
    /* The Quick Menu panel can still be expanding on press. Follow
     * its drawn bounds on horizontal movement only, so a held pointer
     * or a tap released after the animation keeps its original value. */
-   if (!picker && slider->shader_type && menu_quick_active()
+   if (!picker && (slider->shader_type || menu_hdr_luminance(picker_tracks.drag_id))
+         && menu_quick_active()
          && x != picker_tracks.shader_x)
    {
       unsigned i;
@@ -18527,6 +18689,7 @@ static bool menu_track_input(struct menu_state *menu_st, bool picker)
       {
          const struct picker_track *current = &picker_tracks.visible_tracks[i];
          if (current->shader_type == slider->shader_type &&
+               current->setting_id == slider->setting_id &&
                current->track_row == slider->track_row)
          {
             picker_tracks.drag = *current;
@@ -18681,6 +18844,11 @@ static int generic_menu_iterate(
 #endif
    if (overlay_canvas.selection)
    {
+#ifdef HAVE_OZONE
+      overlay_canvas.game_available = menu_st->driver_ctx == &menu_ctx_ozone &&
+            runloop_state_get_ptr()->current_core_type == CORE_TYPE_PLAIN &&
+            (runloop_state_get_ptr()->flags & RUNLOOP_FLAG_CORE_RUNNING);
+#endif
       /* The canvas normally consumes raw pointer input. Let the OSK
        * handle its own taps until the page name dialog closes. */
       if (overlay_canvas.renaming && menu_input_dialog_get_display_kb())
@@ -19772,6 +19940,7 @@ int generic_menu_entry_action(
          unsigned old_type     = 0;
          uint32_t old_hash     = 0;
          bool keep_cursor      = false;
+         bool slot_row         = false;
          /* Unsorted staged rows retain their positions as the list
           * grows. Playlist views may move rows, so retain their source
           * index below. */
@@ -19818,7 +19987,13 @@ int generic_menu_entry_action(
             }
             if (!preview_path && action == MENU_ACTION_NOOP)
             {
-               old_hash = djb2_calculate(selected->path);
+               /* Slot rows have fixed indices. Their displayed path
+                * changes when a save date becomes an empty marker. */
+               if (old_type == MENU_SETTING_ACTION_STATE_SLOT_RUN ||
+                     old_type == MENU_SETTING_DROPDOWN_SETTING_INT_ITEM ||
+                     old_type == MENU_SETTING_DROPDOWN_SETTING_INT_ITEM_SPECIAL)
+                  menu_savestate_row_slot(old_selection, 0, &slot_row);
+               old_hash = djb2_calculate(slot_row ? selected->label : selected->path);
                keep_cursor = true;
             }
          }
@@ -19883,8 +20058,9 @@ int generic_menu_entry_action(
                      || (rows_in_place && old_selection < new_buf->size))
                   && new_buf->list[old_selection].type == old_type
                   && new_buf->list[old_selection].path
-                  && djb2_calculate(new_buf->list[old_selection].path)
-                     == old_hash)
+                  && (!slot_row || new_buf->list[old_selection].label)
+                  && djb2_calculate(slot_row ? new_buf->list[old_selection].label
+                     : new_buf->list[old_selection].path) == old_hash)
             {
                menu_st->selection_ptr = old_selection;
                if (     menu_st->driver_ctx
@@ -21946,25 +22122,28 @@ int menu_savestate_row_slot(size_t i, int current_slot,
  * slot: part of the key, so the thumbnail turning up changes it */
 #define MENU_SAVESTATE_THUMBNAIL_KEY_MISSING 0x40000000u
 
-bool menu_savestate_thumbnail_path_update(char *s, size_t len,
-      uint64_t *key, int state_slot, bool force)
+uint64_t menu_savestate_thumbnail_key(uint32_t name_hash, int state_slot)
 {
-   const char *name   = runloop_state_get_ptr()->name.savestate;
-   uint32_t name_hash = 5381;
    uint64_t next_key;
    bool present;
-   const char *c;
-
-   for (c = name; *c; c++)
-      name_hash = name_hash * 33 + (uint8_t)*c;
 
    /* Slots run from -1 (Auto): +1 keeps the low word positive */
    next_key = ((uint64_t)name_hash << 32)
             | MENU_SAVESTATE_THUMBNAIL_KEY_VALID
             | (uint32_t)(state_slot + 1);
-   if (     runloop_state_slot_thumbnail_known(name, state_slot, &present)
+   if (     runloop_state_slot_thumbnail_known(name_hash, state_slot, &present)
          && !present)
       next_key |= MENU_SAVESTATE_THUMBNAIL_KEY_MISSING;
+
+   return next_key;
+}
+
+bool menu_savestate_thumbnail_path_update(char *s, size_t len,
+      uint64_t *key, int state_slot, bool force)
+{
+   const char *name = runloop_state_get_ptr()->name.savestate;
+   uint64_t next_key = menu_savestate_thumbnail_key(
+         runloop_savestate_name_hash(name), state_slot);
 
    if (!force && *key == next_key)
       return false;
@@ -22341,6 +22520,7 @@ void menu_dialog_confirm_set(struct menu_state *menu_st, unsigned msg, unsigned 
    menu_st->dialog_st.button_epoch++;
    menu_st->dialog_st.confirm_msg = msg;
    menu_st->dialog_st.confirm_cmd = cmd;
+   menu_st->dialog_st.delete_state_path = NULL;
    menu_st->dialog_st.pending_cmd = CMD_EVENT_NONE;
    menu_st->dialog_st.heading     = (msg == MSG_CORE_FIRMWARE_MISSING);
 }
@@ -23368,19 +23548,14 @@ static INLINE const menu_button_shape_t *menu_button_shape(unsigned id)
 static gfx_surface_t *menu_button_cache[MENU_SYMBOL_KEY_RSHIFT + 1][3];
 
 /* Fill the union of the strokes so overlapping joins stay opaque. */
-static void menu_button_mask(uint8_t *mask, enum menu_button_symbol id)
+static void menu_button_strokes(uint8_t *mask, unsigned side,
+      const float (*quads)[8], unsigned count)
 {
-   const menu_button_shape_t *shape = menu_button_shape(id);
-   const float (*outline)[8] = id >= MENU_SYMBOL_KEY_SLASH ? menu_key_frame : menu_button_ring;
-   unsigned ring = menu_button_outline(id);
    unsigned i;
-   unsigned side = id >= MENU_SYMBOL_KEY_SLASH
-         ? MENU_BUTTON_MASK_SIDE / 2 : MENU_BUTTON_MASK_SIDE;
    unsigned grid = side * 2;
-   memset(mask, 0, side * side);
-   for (i = 0; i < ring + shape->count; i++)
+   for (i = 0; i < count; i++)
    {
-      const float *q = i < ring ? outline[i] : shape->quads[i - ring];
+      const float *q = quads[i];
       static const unsigned order[] = {0, 2, 6, 4, 0};
       float low = MIN(MIN(q[1], q[3]), MIN(q[5], q[7]));
       float high = MAX(MAX(q[1], q[3]), MAX(q[5], q[7]));
@@ -23426,6 +23601,40 @@ static void menu_button_mask(uint8_t *mask, enum menu_button_symbol id)
          }
       }
    }
+}
+
+static void menu_button_mask(uint8_t *mask, enum menu_button_symbol id,
+      uint8_t *frame, unsigned *frame_side)
+{
+   const menu_button_shape_t *shape = menu_button_shape(id);
+   const float (*outline)[8] = id >= MENU_SYMBOL_KEY_SLASH ? menu_key_frame : menu_button_ring;
+   unsigned ring = menu_button_outline(id);
+   unsigned side = id >= MENU_SYMBOL_KEY_SLASH
+         ? MENU_BUTTON_MASK_SIDE / 2 : MENU_BUTTON_MASK_SIDE;
+
+   /* Cache the raw samples so intersecting strokes still form a union.
+    * The ring and key frame have distinct sizes and are used in order. */
+   if (shape->quads == menu_button_ring)
+      ring = shape->count;
+   if (ring && frame)
+   {
+      if (*frame_side != side)
+      {
+         memset(frame, 0, side * side);
+         menu_button_strokes(frame, side, outline, ring);
+         *frame_side = side;
+      }
+      memcpy(mask, frame, side * side);
+   }
+   else
+   {
+      memset(mask, 0, side * side);
+      if (ring)
+         menu_button_strokes(mask, side, outline, ring);
+   }
+   if (shape->quads != menu_button_ring)
+      menu_button_strokes(mask, side, shape->quads, shape->count);
+
    /* Resolve coverage during the first reduction. Round each group
     * of four samples exactly as before averaging the four groups. */
    {
@@ -23438,9 +23647,27 @@ static void menu_button_mask(uint8_t *mask, enum menu_button_symbol id)
       for (y = 0; y < side; y += 2)
       {
          const uint8_t *row = mask + y * side;
-         for (x = 0; x < side; x += 2)
-            *out++ = (alpha[row[x]] + alpha[row[x + 1]]
-                  + alpha[row[side + x]] + alpha[row[side + x + 1]] + 2) / 4;
+         /* Both mask widths are multiples of eight. Four adjacent
+          * pixels need no coverage lookups when both rows are empty. */
+         for (x = 0; x < side; x += 8)
+         {
+            uint64_t top, bottom;
+            memcpy(&top, row + x, sizeof(top));
+            memcpy(&bottom, row + side + x, sizeof(bottom));
+            if (!(top | bottom))
+               memset(out, 0, 4);
+            else
+            {
+               unsigned j;
+               for (j = 0; j < 4; j++)
+               {
+                  const uint8_t *p = row + x + 2 * j;
+                  out[j] = (alpha[p[0]] + alpha[p[1]]
+                        + alpha[p[side]] + alpha[p[side + 1]] + 2) / 4;
+               }
+            }
+            out += 4;
+         }
       }
    }
 }
@@ -23459,18 +23686,27 @@ static void menu_button_reduce(uint8_t *mask, unsigned size)
 
 void menu_button_textures_init(void)
 {
-   unsigned id, level;
+   unsigned id, level, frame_side = 0;
+   uint8_t *frame = NULL;
    uint8_t *mask = NULL;
    uint32_t *pixels = NULL;
    menu_icon_batch_t *batches[3] = {NULL};
    uint32_t *pending[3][MENU_SYMBOL_KEY_RSHIFT + 1] = {{NULL}};
    bool threaded = video_driver_thread_wrapper_active();
    bool rgba = gfx_surface_wants_rgba();
-   for (id = MENU_SYMBOL_CIRCLE; id <= MENU_SYMBOL_KEY_RSHIFT; id++)
+   int state = retro_atomic_load_acquire_int(&menu_button_textures);
+   int sets = menu_button_texture_set(menu_state_get_ptr(), state);
+   unsigned first = (sets & MENU_BUTTON_SHAPES) ? MENU_SYMBOL_CIRCLE
+         : (sets & MENU_BUTTON_LETTERS) ? MENU_SYMBOL_A : MENU_SYMBOL_KEY_SLASH;
+   unsigned last = (sets & MENU_BUTTON_KEYS) ? MENU_SYMBOL_KEY_RSHIFT
+         : (sets & MENU_BUTTON_LETTERS) ? MENU_SYMBOL_Y : MENU_SYMBOL_TRIANGLE;
+   for (id = first; id <= last; id++)
    {
       /* A single 60px level covers the small keyboard legends. */
       unsigned side = 0;
       bool key = id >= MENU_SYMBOL_KEY_SLASH;
+      if (!(sets & menu_button_symbol_set(id)))
+         continue;
       for (level = key ? 1u : 0u; level < (key ? 2u : 3u); level++)
       {
          unsigned size = MENU_BUTTON_SIZE >> level;
@@ -23484,23 +23720,26 @@ void menu_button_textures_init(void)
          {
             if (!mask)
             {
-               mask = (uint8_t*)malloc(MENU_BUTTON_MASK_SIDE * MENU_BUTTON_MASK_SIDE);
+               unsigned area = MENU_BUTTON_MASK_SIDE * MENU_BUTTON_MASK_SIDE
+                     / (key ? 4 : 1);
+               mask = (uint8_t*)malloc(area);
                if (!mask)
                   return;
+               frame = (uint8_t*)malloc(area);
                /* Group equal-sized sprites for single-channel uploads.
                 * Threaded video keeps its asynchronous ownership path. */
                if (!threaded && video_state_get_ptr()->poke
                      && video_state_get_ptr()->poke->load_menu_masks)
                {
                   unsigned j;
-                  for (j = 0; j < ARRAY_SIZE(batches); j++)
+                  for (j = key ? 1u : 0u; j < (key ? 2u : 3u); j++)
                   {
                      unsigned edge = MENU_BUTTON_SIZE >> j;
                      batches[j] = menu_icon_batch_begin(edge * edge, false, true);
                   }
                }
             }
-            menu_button_mask(mask, (enum menu_button_symbol)id);
+            menu_button_mask(mask, (enum menu_button_symbol)id, frame, &frame_side);
             side = key ? MENU_BUTTON_SIZE / 2 : MENU_BUTTON_SIZE;
          }
          while (side > size)
@@ -23509,28 +23748,30 @@ void menu_button_textures_init(void)
             menu_button_reduce(mask, side);
          }
          if (batches[level])
-            img.pixels = menu_icon_batch_pixels(batches[level], NULL);
-         else
          {
-            if (!pixels && !threaded)
-               pixels = (uint32_t*)malloc(MENU_BUTTON_SIZE * MENU_BUTTON_SIZE
-                     * sizeof(*pixels));
-            img.pixels = pixels ? pixels : (uint32_t*)malloc(size * size * sizeof(uint32_t));
+            menu_icon_batch_coverage(batches[level],
+                  gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), mask, size, rgba);
+            continue;
          }
+         if (!pixels && !threaded)
+            pixels = (uint32_t*)malloc(MENU_BUTTON_SIZE * MENU_BUTTON_SIZE
+                  / (key ? 4 : 1) * sizeof(*pixels));
+         img.pixels = pixels ? pixels : (uint32_t*)malloc(size * size * sizeof(uint32_t));
          if (!img.pixels)
             continue;
+         if (threaded)
+         {
+            memcpy(img.pixels, mask, size * size);
+            pending[level][id] = img.pixels;
+            continue;
+         }
          img.width = img.height = size;
          img.supports_rgba = rgba;
          for (i = 0; i < size * size; i++)
             img.pixels[i] = ((uint32_t)mask[i] << 24) | 0xffffffu;
-         if (batches[level])
-            menu_icon_batch_submit(batches[level],
-                  gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img, size);
-         else if (pixels)
+         if (pixels)
             gfx_surface_submit_image_now_borrowed(
                   gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img);
-         else if (threaded)
-            pending[level][id] = img.pixels;
          else if (!gfx_surface_take_image(gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img))
             image_texture_free(&img);
       }
@@ -23539,7 +23780,7 @@ void menu_button_textures_init(void)
     * and receives its own completion, even if the driver cannot batch. */
    if (threaded)
       for (level = 0; level < ARRAY_SIZE(pending); level++)
-         for (id = MENU_SYMBOL_CIRCLE; id <= MENU_SYMBOL_KEY_RSHIFT; id++)
+         for (id = first; id <= last; id++)
             if (pending[level][id])
             {
                struct texture_image img = {0};
@@ -23548,20 +23789,22 @@ void menu_button_textures_init(void)
                img.pixels = pending[level][id];
                img.width = img.height = MENU_BUTTON_SIZE >> level;
                img.supports_rgba = rgba;
-               if (surface)
-                  surface->menu_mask = 1;
-               if (!gfx_surface_take_image(surface, &img))
+               if (!gfx_surface_take_coverage(surface, &img))
                   image_texture_free(&img);
             }
    for (level = 0; level < ARRAY_SIZE(batches); level++)
       menu_icon_batch_end(batches[level]);
    free(pixels);
+   free(frame);
    free(mask);
+   /* Preserve any other request made while preparing these symbols. */
+   retro_atomic_fetch_or_int(&menu_button_textures, sets);
 }
 
 void menu_button_textures_free(void)
 {
    unsigned id, level;
+   retro_atomic_store_release_int(&menu_button_textures, 0);
 #ifdef HAVE_REMOTE_RETROPAD
    gfx_surface_free(pad_preview.shell);
    for (id = 0; id < 4; id++)
@@ -23588,11 +23831,21 @@ void menu_button_textures_free(void)
 
 uintptr_t menu_button_texture(enum menu_button_symbol id, float size)
 {
+   int state, set;
    unsigned level = size <= 30.5f ? 2 : size <= 60.5f ? 1 : 0;
    if (id <= MENU_SYMBOL_NONE || id > MENU_SYMBOL_KEY_RSHIFT || size > MENU_BUTTON_SIZE)
       return 0;
    if (id >= MENU_SYMBOL_KEY_SLASH)
       level = 1;
+   state = retro_atomic_load_acquire_int(&menu_button_textures);
+   set = menu_button_symbol_set(id);
+   if (!(state & set))
+   {
+      int request = set << MENU_BUTTON_REQUEST_SHIFT;
+      if (state && !(state & request))
+         retro_atomic_fetch_or_int(&menu_button_textures, request);
+      return 0;
+   }
    return GFX_SURFACE_HANDLE(menu_button_cache[id][level]);
 }
 

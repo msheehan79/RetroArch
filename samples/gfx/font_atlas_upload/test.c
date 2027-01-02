@@ -28,6 +28,9 @@
 struct font_atlas
 {
    uint8_t *buffer;
+   void *(*storage)(void*, size_t);
+   void (*storage_free)(void*, void*);
+   void *storage_user;
    unsigned width, height;
    unsigned dirty_xy0, dirty_xy1;
    unsigned dirty_rect[FONT_ATLAS_DIRTY_MAX][2];
@@ -119,6 +122,156 @@ static void check_rows(const uint8_t *tex, unsigned w, unsigned y0,
 }
 #define check_texture(tex, w, h, pitch) check_rows(tex, w, 0, h, pitch)
 
+/* ---- PS2 ---------------------------------------------------------- */
+#include "atlas.inc"
+typedef struct { unsigned releases, invalidations, uploads; } GSGLOBAL;
+typedef struct { unsigned Width, Height, Vram; uint32_t *Mem; } GSTEXTURE;
+static bool ps2_fail;
+static void *ps2_alloc(size_t alignment, size_t size)
+{
+   assert(alignment == 16 && !(size & 15));
+   return ps2_fail ? NULL : malloc(size);
+}
+static void gsKit_TexManager_free(GSGLOBAL *gs, GSTEXTURE *t)
+{
+   gs->releases++;
+   t->Vram = 0;
+}
+static void gsKit_TexManager_invalidate(GSGLOBAL *gs, GSTEXTURE *t)
+{
+   gs->invalidations++;
+   t->Vram = 0;
+}
+static void gsKit_TexManager_bind(GSGLOBAL *gs, GSTEXTURE *t)
+{
+   assert((void*)t->Mem == atlas.buffer);
+   if (!t->Vram && !ps2_fail)
+   {
+      gs->uploads++;
+      t->Vram = 1;
+   }
+}
+#define memalign ps2_alloc
+#define u32 uint32_t
+#include "ps2.inc"
+#undef u32
+#undef memalign
+
+static void test_ps2_font(void)
+{
+   GSGLOBAL gs = {0};
+   GSTEXTURE tex = {32, 32, 0, NULL};
+   uint8_t *source;
+   unsigned i;
+   atlas_grown();
+   source = atlas.buffer = (uint8_t*)malloc(1024);
+   memcpy(source, atlas_buf, 1024);
+   assert(ps2_font_bind(&gs, &tex, &atlas));
+   assert(!tex.Mem && !atlas.dirty && gs.uploads == 1);
+   if (!((uintptr_t)source & 15))
+      assert(atlas.buffer == source);
+   assert(ps2_font_bind(&gs, &tex, &atlas) && gs.uploads == 1);
+   atlas.dirty = true;
+   ps2_fail = true;
+   assert(!ps2_font_bind(&gs, &tex, &atlas) && atlas.dirty && !tex.Mem);
+   ps2_fail = false;
+   assert(ps2_font_bind(&gs, &tex, &atlas) && gs.uploads == 2);
+   font_atlas_release(&atlas, atlas.buffer);
+
+   atlas_grown();
+   atlas.width = atlas.height = 33;
+   source = atlas.buffer = (uint8_t*)malloc(1089);
+   memset(source, 0xAA, 1089);
+   ps2_fail = true;
+   assert(!ps2_font_bind(&gs, &tex, &atlas));
+   assert(atlas.buffer == source && atlas.dirty && !gs.releases);
+   ps2_fail = false;
+   assert(ps2_font_bind(&gs, &tex, &atlas));
+   assert(gs.releases == 1 && gs.uploads == 3 && !tex.Mem);
+   assert(tex.Width == 33 && tex.Height == 33);
+   for (i = 0; i < 1104; i++)
+      assert(atlas.buffer[i] == (i < 1089 ? 0xAA : 0));
+   font_atlas_release(&atlas, atlas.buffer);
+}
+
+/* ---- 3DS ---------------------------------------------------------- */
+#ifndef INLINE
+#define INLINE
+#endif
+#include "swizzle.inc"
+typedef struct
+{
+   struct { void *data; unsigned width, height; } texture;
+   void *retired[2];
+   unsigned retired_count;
+} ctr_font_t;
+#define CTR_SET_SCALE_VECTOR(v,w,h,x,y) ((void)0)
+static unsigned next_pow2(unsigned n)
+{
+   unsigned x = 1;
+   while (x < n)
+      x *= 2;
+   return x;
+}
+static bool ctr_fail;
+static unsigned ctr_flushes;
+static void *linearAlloc(size_t size)
+{
+   void *p;
+   if (ctr_fail)
+      return NULL;
+   p = malloc(size);
+   memset(p, 0xEE, size);
+   return p;
+}
+static void GSPGPU_FlushDataCache(void *p, size_t size)
+{
+   assert(p && size);
+   ctr_flushes++;
+}
+#include "ctr.inc"
+
+static void test_ctr_font(void)
+{
+   ctr_font_t font;
+   unsigned x, y;
+   uint8_t *pixels;
+   memset(&font, 0, sizeof(font));
+   atlas_grown();
+   atlas.width = 13;
+   atlas.height = 15;
+   ctr_fail = true;
+   assert(!ctr_font_prepare_texture(&font, &atlas));
+   assert(!font.texture.data && atlas.dirty && !ctr_flushes);
+   ctr_fail = false;
+   assert(ctr_font_prepare_texture(&font, &atlas));
+   pixels = font.texture.data;
+   for (y = 0; y < 16; y++)
+      for (x = 0; x < 16; x++)
+         assert(pixels[ctrgu_swizzle_coords(x, y, 16)] ==
+               (x < 13 && y < 15 ? atlas.buffer[y * 13 + x] : 0));
+   assert(ctr_font_prepare_texture(&font, &atlas) && ctr_flushes == 1);
+   atlas_grown();
+   ctr_fail = true;
+   assert(ctr_font_prepare_texture(&font, &atlas));
+   assert(font.texture.data == pixels && !font.retired_count);
+   ctr_fail = false;
+   assert(ctr_font_prepare_texture(&font, &atlas));
+   assert(font.retired_count == 1 && font.retired[0] == pixels);
+   free(pixels);
+   pixels = font.texture.data;
+   for (y = 0; y < 32; y++)
+      for (x = 0; x < 32; x++)
+         assert(pixels[ctrgu_swizzle_coords(x, y, 32)] == texel(x, y));
+   atlas.buffer[33] = 123;
+   atlas.dirty = true;
+   atlas.dirty_xy0 = VIDEO_SCALE_PACK(1, 1);
+   atlas.dirty_xy1 = VIDEO_SCALE_PACK(2, 2);
+   assert(ctr_font_prepare_texture(&font, &atlas));
+   assert(pixels[ctrgu_swizzle_coords(1, 1, 32)] == 123 && ctr_flushes == 4);
+   free(pixels);
+}
+
 /* ---- GX2 ---------------------------------------------------------- */
 typedef unsigned u32;
 #define GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER 1
@@ -151,10 +304,38 @@ typedef struct
 } wiiu_video_t;
 typedef struct
 {
-   struct
-   {
-      struct { void *image; unsigned width, height, pitch; } surface;
-   } texture;
+   void *image;
+   unsigned width, height, pitch, depth, dim, tileMode, format;
+   unsigned imageSize, alignment;
+} GX2Surface;
+typedef struct { GX2Surface surface; unsigned viewNumSlices, compMap; } GX2Texture;
+typedef struct { float width, height; } GX2_vec2;
+#define GX2_SURFACE_DIM_TEXTURE_2D 1
+#define GX2_TILE_MODE_LINEAR_ALIGNED 1
+#define GX2_SURFACE_FORMAT_UNORM_R8 1
+#define GX2_COMP_SEL(a,b,c,d) 0
+#define GX2_UNIFORM_BLOCK_ALIGNMENT 256
+#define GX2_INVALIDATE_MODE_CPU_UNIFORM_BLOCK 3
+#define GX2InitTextureRegs(t) ((void)0)
+static void GX2CalcSurfaceSizeAndAlignment(GX2Surface *s)
+{
+   s->pitch = s->width + 8;
+   s->imageSize = s->pitch * s->height;
+   s->alignment = 256;
+}
+static unsigned mem1_calls, mem1_fail;
+static void *MEM1_alloc(unsigned size, unsigned alignment)
+{
+   assert(alignment == 256);
+   return ++mem1_calls == mem1_fail ? NULL : malloc(size);
+}
+#define MEM1_free free
+typedef struct
+{
+   GX2Texture texture;
+   GX2_vec2 *ubo_tex;
+   void *retired[4];
+   unsigned retired_count;
    struct font_atlas *atlas;
 } gx2_font_t;
 #include "gx2.inc"
@@ -175,6 +356,24 @@ typedef struct
    gxm_texture_t *texture;
    struct font_atlas *atlas;
 } vita_font_t;
+#define SCE_GXM_TEXTURE_FORMAT_U8_R111 1
+#define gxm_texture_set_filters(t, min_filter, mag_filter) ((void)0)
+static unsigned gxm_creates;
+static gxm_texture_t *gxm_create_texture_format(unsigned w, unsigned h,
+      unsigned format, bool clear)
+{
+   static gxm_texture_t t;
+   size_t size;
+   assert(!clear && format == SCE_GXM_TEXTURE_FORMAT_U8_R111);
+   if (++gxm_creates == 1)
+      return NULL;
+   t.gxm_tex.width  = w;
+   t.gxm_tex.height = h;
+   size = gxm_texture_get_stride(&t) * h;
+   t.gxm_tex.data = malloc(size);
+   memset(t.gxm_tex.data, 0xEE, size);
+   return &t;
+}
 #include "gxm.inc"
 
 /* ---- RSX ---------------------------------------------------------- */
@@ -442,6 +641,8 @@ static void check_two_cells_rgba(const uint8_t *tex)
 
 int main(void)
 {
+   test_ps2_font();
+   test_ctr_font();
    /* GX2: the sprites' bytes, and an image the atlas outgrew */
    {
       static sprite_vertex_t sprites[8];
@@ -455,6 +656,23 @@ int main(void)
       assert(gx2_mode == GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER);
       assert(gx2_at == (const uint8_t*)&sprites[2]);
       assert(gx2_len == 3 * sizeof(sprite_vertex_t));
+
+      atlas_grown();
+      memset(&font, 0, sizeof(font));
+      font.atlas                    = &atlas;
+      /* Fail the image, then the uniform block, then retry. */
+      mem1_fail = 1;
+      assert(!gx2_font_prepare_texture(&font));
+      mem1_fail = 3;
+      assert(!gx2_font_prepare_texture(&font));
+      assert(!font.texture.surface.image && !font.ubo_tex && atlas.dirty);
+      assert(gx2_font_prepare_texture(&font));
+      assert(!atlas.dirty && !font.retired_count);
+      assert(font.ubo_tex->width == 32 && font.ubo_tex->height == 32);
+      check_texture(font.texture.surface.image, 32, 32, 40);
+      assert(gx2_font_prepare_texture(&font) && mem1_calls == 5);
+      free(font.texture.surface.image);
+      free(font.ubo_tex);
 
       atlas_grown();
       memset(&font, 0, sizeof(font));
@@ -482,6 +700,32 @@ int main(void)
       check_two_cells(image, 32);
       assert(gx2_at == image + 26 * 32 + 24 && gx2_len == 5 * 32 + 8);
       free(image);
+   }
+
+   /* GXM: retry the first glyph and initialize even the row padding. */
+   {
+      vita_font_t font;
+      unsigned y;
+      uint8_t *pixels;
+      atlas_grown();
+      font.atlas   = &atlas;
+      font.texture = NULL;
+      assert(!gxm_font_prepare_texture(&font) && atlas.dirty);
+      assert(gxm_font_prepare_texture(&font) && !atlas.dirty);
+      check_texture(font.texture->gxm_tex.data, 32, 32, 32);
+      assert(gxm_font_prepare_texture(&font) && gxm_creates == 2);
+      free(font.texture->gxm_tex.data);
+
+      font.texture = NULL;
+      atlas.width  = 29;
+      assert(gxm_font_prepare_texture(&font));
+      pixels = font.texture->gxm_tex.data;
+      for (y = 0; y < 32; y++, pixels += 32)
+      {
+         assert(!memcmp(pixels, atlas.buffer + y * 29, 29));
+         assert(!pixels[29] && !pixels[30] && !pixels[31]);
+      }
+      free(font.texture->gxm_tex.data);
    }
 
    /* GXM: a texture the atlas outgrew, and an empty dirty box */

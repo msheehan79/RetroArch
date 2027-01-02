@@ -1347,10 +1347,15 @@ static unsigned told_with(enum msg_hash_enums label, const char *path)
 static char tray_discs[2][PATH_MAX_LENGTH];
 static unsigned tray_index, tray_ejects;
 static bool tray_open;
+/* The disc that the core cannot read: it does not close the tray on it */
+static int tray_unreadable = -1;
+static unsigned tray_added;
 static bool tray_set_eject(bool open)
 {
    if (open)
       tray_ejects++;
+   else if ((int)tray_index == tray_unreadable)
+      return false;
    tray_open = open;
    return true;
 }
@@ -1358,6 +1363,13 @@ static bool tray_get_eject(void) { return tray_open; }
 static unsigned tray_get_index(void) { return tray_index; }
 static bool tray_set_index(unsigned i) { tray_index = i; return true; }
 static unsigned tray_get_num(void) { return 2; }
+static bool tray_add(void) { tray_added++; return true; }
+static bool tray_replace(unsigned i, const struct retro_game_info *info)
+{
+   (void)i;
+   (void)info;
+   return false;
+}
 static bool tray_initial(unsigned i, const char *path)
 {
    (void)i;
@@ -1406,6 +1418,54 @@ static void drive_away_disc_checks(void)
    CHECK(disk_control_set_index(&tray, 1, false)
          && tray_index == 1 && tray_ejects == 1,
          "a disc whose folder is there was not asked for");
+
+   /* ... and the one before it goes back in when it cannot be read */
+   tray_unreadable          = 1;
+   tray.record_enabled      = true;
+   CHECK(!disk_control_insert_pending(&tray) && tray_index == 0 && !tray_open
+         && !runloop_state_get_ptr()->pending_disk_control_insert,
+         "an unreadable disc left the tray without the one before it");
+   CHECK(tray.index_record.image_index == 0
+         && string_is_equal(tray.index_record.image_path, tray_discs[0]),
+         "an unreadable disc is the one to start with the next time");
+   CHECK(told_with(MSG_VIRTUAL_DISK_TRAY_CLOSE, "") == 1,
+         "nothing said that the disc could not be put in");
+
+   /* Two on, before the tray closes: back to the one it closed on last */
+   tray_index               = 1;
+   tray_unreadable          = -1;
+   CHECK(disk_control_set_index(&tray, 0, false)
+         && disk_control_set_index(&tray, 1, false)
+         && tray.swap_from == 2, "the disc to go back to is not the last in");
+   CHECK(disk_control_insert_pending(&tray) && tray_index == 1 && !tray_open
+         && !tray.swap_from, "a disc that can be read did not go in");
+
+   /* Its drive is pulled out while the tray is open */
+   CHECK(disk_control_set_index(&tray, 0, false) && tray_open,
+         "the swap did not start");
+   snprintf(tray_discs[0], sizeof(tray_discs[0]), "%s/usb/discs/1.bin", dir);
+   CHECK(!disk_control_insert_pending(&tray) && tray_index == 1 && !tray_open,
+         "the tray closed on a disc that is gone");
+   strlcpy(tray_discs[0], game, sizeof(tray_discs[0]));
+
+   /* Appending: one that is gone is not begun with, and one that the core
+    * refuses leaves the disc that is in */
+   tray.cb.add_image_index     = tray_add;
+   tray.cb.replace_image_index = tray_replace;
+   tray_ejects                 = 0;
+   {
+      char gone[PATH_MAX_LENGTH];
+      snprintf(gone, sizeof(gone), "%s/usb/discs/3.bin", dir);
+      told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, "");
+      CHECK(!disk_control_append_image(&tray, gone)
+            && !tray_ejects && !tray_added && !tray_open
+            && told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, gone) == 1,
+            "a disc that is gone was appended");
+   }
+   CHECK(!disk_control_append_image(&tray, game)
+         && tray_ejects == 1 && tray_added == 1
+         && tray_index == 1 && !tray_open,
+         "a disc that was refused left the tray open");
    runloop_state_get_ptr()->pending_disk_control_insert = 0;
    told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, "");
 }
@@ -1778,6 +1838,73 @@ static bool fw_sub_ident_is(const char *ident)
    return runloop_st->subsystem_current_count == 1
       && subs[0].ident
       && string_is_equal(subs[0].ident, ident);
+}
+
+/* The load that was asked for ended, left the session fw_ran recorded as
+ * it was, and said which file is not there */
+static void missing_check_kept(const char *path, const char *what)
+{
+   unsigned i;
+   for (i = 0; i < 600 && task_content_load_pending(); i++)
+      pump(1);
+   CHECK(!fw_box_up(), "a game that is not there asked for firmware first");
+   fw_record(&fw_now);
+   CHECK(!fw_changes(true) && good_runs_game(), what);
+   CHECK(told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, path) == 1,
+         "the file that is not there was not named");
+}
+
+/* A game that is not there does not cost the one that is running */
+static void mode_missing_keeps(void)
+{
+   content_ctx_info_t info;
+   char gone[300];
+   char away[300];
+   snprintf(game, sizeof(game), "%s/title.bin", dir);
+   snprintf(gone, sizeof(gone), "%s/deleted.bin", dir);
+   snprintf(away, sizeof(away), "%s/usb/games/other.zip#other.bin", dir);
+   write_file(game);
+   staged_trust(good_core);
+   memset(&info, 0, sizeof(info));
+   CHECK(task_push_load_content_from_playlist_from_menu(good_core, game,
+            "first", &info, NULL, NULL), "the first Run was not started");
+   CHECK(wait_for(good_runs_game, 600), "the first Run did not run");
+   fw_record(&fw_ran);
+   told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, "");
+
+   memset(&info, 0, sizeof(info));
+   task_push_load_content_from_playlist_from_menu(good_core, gone, "gone",
+         &info, NULL, NULL);
+   missing_check_kept(gone, "a deleted game's Run closed the running one");
+   memset(&info, 0, sizeof(info));
+   task_push_load_content_from_playlist_from_menu(fw_core, away, "away",
+         &info, NULL, NULL);
+   missing_check_kept(away, "the Run of a game that is away closed the running one");
+   memset(&info, 0, sizeof(info));
+   task_push_load_content_with_new_core_from_menu(good_core, gone, &info,
+         CORE_TYPE_PLAIN, NULL, NULL);
+   missing_check_kept(gone, "Load Content of a deleted game closed the running one");
+   memset(&info, 0, sizeof(info));
+   task_push_load_content_with_core(away, &info, CORE_TYPE_PLAIN, NULL, NULL);
+   missing_check_kept(away, "a load into the running core closed its game");
+
+   /* The running game's own file is gone with its drive, and it is asked
+    * for again */
+   filestream_delete(game);
+   memset(&info, 0, sizeof(info));
+   task_push_load_content_from_playlist_from_menu(good_core, game, "first",
+         &info, NULL, NULL);
+   missing_check_kept(game, "a game whose file is gone closed for itself");
+
+   /* and one that is there is loaded as ever */
+   write_file(gone);
+   memset(&info, 0, sizeof(info));
+   CHECK(task_push_load_content_from_playlist_from_menu(good_core, gone,
+            "there", &info, NULL, NULL), "the last Run was not started");
+   strlcpy(game, gone, sizeof(game));
+   CHECK(wait_for(good_runs_game, 600), "a game that is there did not run");
+   CHECK(!told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, ""),
+         "a game that is there was said not to be");
 }
 
 /* core's Run, cancelled at its box, leaves the session fw_ran
@@ -4114,6 +4241,8 @@ int main(int argc, char *argv[])
          mode_fw_stack();
       else if (string_is_equal(mode, "fw-contentless"))
          mode_fw_contentless();
+      else if (string_is_equal(mode, "missing-keeps"))
+         mode_missing_keeps();
       else if (string_is_equal(mode, "fw-hidden-confirm"))
          mode_fw_hidden_confirm();
       else if (string_is_equal(mode, "fw-null"))

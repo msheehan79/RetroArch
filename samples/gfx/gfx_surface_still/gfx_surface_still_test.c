@@ -153,7 +153,7 @@ static bool st_load_set(const struct texture_image *imgs, unsigned count,
 {
    unsigned i;
    st_sets++;
-   if (st_load_fail || filter != TEXTURE_FILTER_LINEAR || count != 2)
+   if (st_load_fail || filter != TEXTURE_FILTER_LINEAR || (count != 1 && count != 2))
       return false;
    for (i = 0; i < count; i++)
    {
@@ -1127,15 +1127,32 @@ int main(void)
          imgs[i].width = imgs[i].height = 1;
          imgs[i].pixels = pixels + i;
       }
+      CHECK(!gfx_menu_mask_size(imgs, 0), "reject an empty mask set");
+      coverage = gfx_menu_mask_pack(imgs + 1, 1);
+      CHECK(coverage && coverage[0] == 127 && pixels[1] == 0x7fffffffu,
+            "pack a single mask without changing its source");
+      free(coverage);
       coverage = gfx_menu_mask_pack(imgs, 2);
       CHECK(coverage && coverage[0] == 0 && coverage[1] == 127
             && pixels[1] == 0x7fffffffu, "pack white coverage in slot order");
       free(coverage);
       {
          uint8_t padded[4] = {1, 2, 3, 4};
-         CHECK(gfx_menu_mask_write(imgs, 2, 1, padded, 2)
+         CHECK(gfx_menu_mask_write(imgs, 2, 1, padded, 2, false)
                && !padded[0] && padded[1] == 2 && padded[2] == 127
                && padded[3] == 4, "preserve upload pitch padding");
+      }
+      {
+         uint32_t src[2] = {0};
+         uint8_t dst[6] = {0};
+         struct texture_image mask = {0};
+         mask.width = mask.height = 2;
+         mask.pixels = src;
+         memcpy(src, "ABCD", 4);
+         CHECK(gfx_menu_mask_write(&mask, 1, 2, dst, 3, true)
+               && !memcmp(dst, "AB\0CD", 6), "copy R8 rows with padded pitch");
+         CHECK(gfx_menu_mask_write(&mask, 1, 2, dst, 2, true)
+               && !memcmp(dst, "ABCD", 4), "copy tightly packed R8 rows");
       }
       pixels[0] = 0;
       coverage = gfx_menu_mask_pack(imgs, 2);
@@ -1183,6 +1200,54 @@ int main(void)
             "a set yields distinct handles in one handoff");
       gfx_surface_free(stills[1]);
       gfx_surface_free(stills[0]);
+   }
+
+   {
+      uint32_t pixels[7][2] = {{0}};
+      struct texture_image imgs[7] = {{0}};
+      gfx_surface_t *stills[7];
+      unsigned i, before = st_batches, sets = st_sets;
+      uintptr_t next = st_next;
+      /* Two matching pairs, a nearest-filtered singleton and a taller
+       * pair. A declined first pair must not suppress the later sets. */
+      for (i = 0; i < 7; i++)
+      {
+         stills[i] = gfx_surface_new_still(i == 2
+               ? TEXTURE_FILTER_NEAREST : TEXTURE_FILTER_LINEAR);
+         imgs[i].width = 1;
+         imgs[i].height = i < 5 ? 1 : 2;
+         imgs[i].pixels = pixels[i];
+      }
+      st_load_fail = 1;
+      CHECK(gfx_surface_submit_stills_now(stills, imgs, 7, st_load_set) == 6
+            && st_batches == before + 1 && st_sets == sets + 3
+            && !stills[0]->handle && stills[2]->texture_filter == TEXTURE_FILTER_NEAREST,
+            "mixed stills retain compatible sets in one handoff");
+      for (i = 0; i < 7; i++)
+      {
+         CHECK(imgs[i].pixels == pixels[i] && (!i || (stills[i]->handle == next + i - 1
+               && stills[i]->dims == VIDEO_SCALE_PACK(1, imgs[i].height))),
+               "mixed set handles and borrowed pixels stay in order");
+         gfx_surface_free(stills[i]);
+      }
+   }
+
+   {
+      uint32_t pixel = 0x7fffffffu;
+      struct texture_image img = {0};
+      unsigned sets = st_sets;
+      gfx_surface_t *still = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+      img.width = img.height = 1;
+      img.pixels = &pixel;
+      CHECK(gfx_surface_submit_stills_now(&still, &img, 1, st_load_set) == 1
+            && st_sets == sets + 1 && still->handle && img.pixels == &pixel,
+            "offer a single new icon to the mask loader");
+      gfx_surface_free(still);
+      still = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      CHECK(gfx_surface_submit_stills_now(&still, &img, 1, st_load_set) == 1
+            && st_sets == sets + 2 && still->handle && img.pixels == &pixel,
+            "a declined single mask falls back to the ordinary upload");
+      gfx_surface_free(still);
    }
 
    /* The immediate caller owns the descriptor and pixels on both paths. */

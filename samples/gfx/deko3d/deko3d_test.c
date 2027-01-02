@@ -460,26 +460,37 @@ static struct font_line_metrics metrics = { 8.0f, 6.0f, 2.0f };
 static void *fake_init(uint8_t *d, size_t l, unsigned f, float s,
       enum font_atlas_format fmt) { (void)d; (void)l; (void)f; (void)s; (void)fmt; return &atlas; }
 static struct font_atlas *fake_atlas(void *d) { (void)d; return &atlas; }
-static const struct font_glyph *fake_glyph(void *d, uint32_t c) { (void)d; (void)c; return &glyph; }
+static const struct font_glyph *fake_glyph(void *d, uint32_t c)
+{
+   (void)d;
+   if (c != '?' && !atlas_px[8])
+   {
+      unsigned x, y;
+      for (y = 0; y < 4; y++)
+         for (x = 0; x < 4; x++)
+            atlas_px[y * 16 + 8 + x] = 200;
+      atlas.dirty = true;
+   }
+   return &glyph;
+}
 static void fake_free(void *d) { (void)d; }
 static void fake_metrics(void *d, struct font_line_metrics **m) { (void)d; *m = &metrics; }
 static const font_renderer_driver_t fake_font = {
    fake_init, fake_atlas, fake_glyph, fake_free, NULL, "fake", fake_metrics
 };
-int font_renderer_create_default(const font_renderer_driver_t **drv,
-      void **handle, const char *path, unsigned size, enum font_atlas_format fmt)
+int font_renderer_create_with_preload(const font_renderer_driver_t **drv,
+      void **handle, const char *path, unsigned size,
+      enum font_atlas_format fmt, bool preload_ascii)
 {
-   unsigned x, y;
+   if (preload_ascii)
+      return 0;
    (void)path; (void)size; (void)fmt;
    memset(atlas_px, 0, sizeof(atlas_px));
-   for (y = 0; y < 4; y++)
-      for (x = 0; x < 4; x++)
-         atlas_px[y * 16 + 8 + x] = 200;
    memset(&atlas, 0, sizeof(atlas));
    atlas.buffer    = atlas_px;
    atlas.width     = 16;
    atlas.height    = 8;
-   atlas.dirty     = true;
+   atlas.dirty     = false;
    atlas.dirty_xy0 = VIDEO_SCALE_PACK(0, 0);
    atlas.dirty_xy1 = VIDEO_SCALE_PACK(16, 8);
    glyph.dims          = VIDEO_SCALE_PACK(4, 4);
@@ -1080,7 +1091,7 @@ const float *gfx_display_ribbon_ubo(gfx_display_t *p_disp, float yflip)
 static const gfx_display_effect_desc_t *fxd = xmb_effect_descs;
 static void *fxh[6];
 static gfx_display_t fx_disp;
-static gfx_display_mesh_t fx_ribbon, fx_quad;
+static gfx_display_mesh_t fx_ribbon, fx_tail, fx_quad;
 static float fx_ribbon_pos[24];
 static float fx_quad_pos[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
 static float fx_color[16];
@@ -1103,7 +1114,8 @@ static void draws_fx(dk3d_t *dk)
    fx_nops        = 0;
    for (e = 0; e < 6; e++)
    {
-      fx_disp.effect_mesh     = e < 2 ? &fx_ribbon : &fx_quad;
+      fx_disp.effect_parent   = e == 0 ? &fx_ribbon : NULL;
+      fx_disp.effect_mesh     = e == 0 ? &fx_tail : e == 1 ? &fx_ribbon : &fx_quad;
       fx_disp.effect_vertices = e < 2 ? 10 : 4;
       d.effect                = fxh[e];
       d0                      = draws;
@@ -1144,6 +1156,9 @@ static void lane_effects(void)
    fx_ribbon.positions    = fx_ribbon_pos;
    fx_ribbon.vertex_count = 12;
    fx_ribbon.id           = 77;
+   fx_tail.positions      = fx_ribbon_pos + 4;
+   fx_tail.vertex_count   = 10;
+   fx_tail.id             = 78;
    fx_quad.positions      = fx_quad_pos;
    fx_quad.vertex_count   = 4;
    fx_quad.id             = 1;
@@ -1182,7 +1197,7 @@ static void lane_effects(void)
    {
       const op_t *o = &fx_ops[e];
       unsigned n    = e < 2 ? 10 : 4;
-      const float *pos = e < 2 ? fx_ribbon_pos : fx_quad_pos;
+      const float *pos = e == 0 ? fx_tail.positions : e == 1 ? fx_ribbon_pos : fx_quad_pos;
       CHECK(o->vs == fxd[e].dksh_vertex && o->fs == fxd[e].dksh_fragment,
             "effect %u drawn with other programs", e);
       CHECK(o->stride == 8 && o->attribs == 1 && o->count == n
@@ -1222,6 +1237,7 @@ static void lane_effects(void)
             "the menu's quad after the effects");
    }
    /* the next frame: the mesh where it was */
+   CHECK(fx_ops[0].vbo == fx_ops[1].vbo + 16, "ribbon tail shares the sheet buffer");
    ribbon_vbo = fx_ops[0].vbo;
    frame(dk, NULL, 0, 0, 0);
    CHECK(fx_nops == 7 && fx_ops[0].vbo == ribbon_vbo,

@@ -438,6 +438,8 @@ static enum msg_hash_enums action_ok_dl_to_enum(unsigned lbl)
          return MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST;
       case ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST;
+      case ACTION_OK_DL_VIDEO_VIEWS_LIST:
+         return MENU_ENUM_LABEL_DEFERRED_VIDEO_VIEWS_LIST;
       case ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_VIDEO_LAYOUT_NEXT_SETTINGS_LIST;
       case ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST:
@@ -2042,6 +2044,16 @@ int generic_action_ok_displaylist_push(
          dl_type            = DISPLAYLIST_GENERIC;
          break;
       case ACTION_OK_DL_DIRECTORY_PUSH:
+         if (string_is_equal(menu_label,MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_STR) &&
+               menu_quick_shader_collection(label))
+         {
+            info.type          = type;
+            info.directory_ptr = idx;
+            info_path          = label;
+            info_label         = menu_label;
+            dl_type            = DISPLAYLIST_GENERIC;
+            break;
+         }
 #ifdef HAVE_SMBCLIENT
          if (string_is_equal(menu_path, "smb://") && path && *path
                && !strchr(path, '/') && !strchr(path, '\\'))
@@ -2231,6 +2243,7 @@ int generic_action_ok_displaylist_push(
       case ACTION_OK_DL_VIDEO_HDR_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_STEREO_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST:
+      case ACTION_OK_DL_VIDEO_VIEWS_LIST:
       case ACTION_OK_DL_VIDEO_LAYOUT_NEXT_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST:
       case ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST:
@@ -3024,7 +3037,9 @@ static int generic_action_ok(const char *path,
       return menu_session_stage_rom(action_path, len);
    }
 
-   if (path && *path)
+   if (id == ACTION_OK_LOAD_PRESET && path && menu_quick_shader_collection(menu_path))
+      strlcpy(action_path,path,sizeof(action_path));
+   else if (path && *path)
       fill_pathname_join_special(action_path,
             menu_path, path, sizeof(action_path));
    else
@@ -6371,7 +6386,7 @@ static void cb_decompressed(retro_task_t *task,
    }
 
    if (err)
-      RARCH_ERR("%s", err);
+      RARCH_ERR("[Updater] %s\n", err);
 
    if (dec)
    {
@@ -7540,8 +7555,43 @@ static int action_ok_profile_qr(const char *path, const char *label,
 
 int action_delete_savestate(const char *path, const char *label, unsigned type, size_t idx)
 {
+   /* The dialog borrows this text until it closes. */
+   static char prompt[MENU_LABEL_MAX_LENGTH];
+   static char target[PATH_MAX_LENGTH];
    struct menu_state *menu_st = menu_state_get_ptr();
+   const char *action = msg_hash_to_str(MSG_CONFIRM_DELETE_STATE);
+   int current = config_get_ptr()->ints.state_slot;
+   bool dropdown;
+   int slot = menu_savestate_row_slot(menu_st->selection_ptr, current, &dropdown);
+   char number[16];
+
+   /* Match command_event_delete_state even outside the slot picker. */
+   if (!dropdown)
+      slot = current;
+   /* Only probe on an explicit delete request. A preview is optional
+    * and the file may have changed since the picker was populated. */
+   if (!runloop_savestate_name_slot_path(target, sizeof(target),
+            runloop_state_get_ptr()->name.savestate, slot) || !path_is_valid(target))
+   {
+      /* An external removal can leave a cached date and Delete
+       * action visible. Leave already empty slots alone. */
+      if (runloop_state_slot_mtime(runloop_state_get_ptr()->name.savestate, slot))
+      {
+         runloop_savestate_files_changed();
+         command_event_refresh_savestate_thumbnail();
+      }
+      return 0;
+   }
+   if (slot >= 0)
+      snprintf(number, sizeof(number), "#%d", slot);
+   if (action == msg_hash_to_str_us(MSG_CONFIRM_DELETE_STATE))
+      action = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DELETE);
+   snprintf(prompt, sizeof(prompt), "%s\n%s %s", action,
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_STATE_SLOT),
+         slot < 0 ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO) : number);
    menu_dialog_confirm_set(menu_st, MSG_CONFIRM_DELETE_STATE, CMD_EVENT_DELETE_STATE);
+   menu_st->dialog_st.delete_state_path = target;
+   menu_st->dialog_st.confirm_text = prompt;
    return action_ok_dialog_init(menu_st);
 }
 

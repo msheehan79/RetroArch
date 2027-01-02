@@ -1608,6 +1608,58 @@ static bool winraw_take(winraw_input_t *wr, DWORD type, HANDLE device,
    return true;
 }
 
+#ifndef MOUSE_MOVE_NOCOALESCE
+#define MOUSE_MOVE_NOCOALESCE 0x08
+#endif
+
+/* NOCOALESCE describes how Windows delivered the movement. Its X and Y
+ * are still relative deltas, and each is applied in report order. */
+static INLINE bool winraw_relative_motion(const RAWMOUSE *m)
+{
+   return !(m->usFlags & ~MOUSE_MOVE_NOCOALESCE);
+}
+
+/* The first relative movement has already set the pending position
+ * flags. Fold subsequent motion from this mouse into the same frame.
+ * The queue and the frame snapshot belong to this thread, so no poll
+ * can take the delta halfway through this run. Clamp after each report
+ * to preserve reversals at the limits. Lightguns can use the last
+ * movement alone, so leave those on the ordinary path. */
+static unsigned winraw_more_motion(winraw_mouse_t *mouse, BYTE **next,
+      unsigned count, unsigned shift, size_t align)
+{
+   BYTE *p = *next;
+   unsigned i;
+   int x, y;
+   int packed;
+
+   if (retro_atomic_load_relaxed_int(&mouse->device) == RETRO_DEVICE_LIGHTGUN)
+      return 0;
+
+   packed = retro_atomic_load_relaxed_int(&mouse->dlt);
+   x      = VIDEO_POS_X(packed);
+   y      = VIDEO_POS_Y(packed);
+   for (i = 0; i < count; i++)
+   {
+      const RAWINPUT *ri = (const RAWINPUT*)p;
+      const RAWMOUSE *m;
+      if (ri->header.dwType != RIM_TYPEMOUSE || ri->header.hDevice != mouse->hnd)
+         break;
+      m = (const RAWMOUSE*)((const BYTE*)&ri->data + shift);
+      if (!winraw_relative_motion(m) || m->usButtonFlags)
+         break;
+      x = VIDEO_POS_CLAMP(x + m->lLastX);
+      y = VIDEO_POS_CLAMP(y + m->lLastY);
+      p += (ri->header.dwSize + align - 1) & ~(align - 1);
+   }
+   if (i)
+   {
+      retro_atomic_store_release_int(&mouse->dlt, (int)VIDEO_POS_PACK(x, y));
+      *next = p;
+   }
+   return i;
+}
+
 /* Everything waiting in this thread's raw input queue, in as few
  * reads as it takes: one, unless there is more than a buffer's worth.
  * Only for the thread the window is on. */
@@ -1674,6 +1726,21 @@ static void winraw_drain(winraw_input_t *wr)
             wr->drained++;
             winraw_take(wr, ri->header.dwType, ri->header.hDevice,
                   payload);
+            if (ri->header.dwType == RIM_TYPEMOUSE && i + 1 < n
+                  && wr->last_mouse_index < wr->mouse_cnt)
+            {
+               winraw_mouse_t *mouse = &g_mice[wr->last_mouse_index];
+               const RAWMOUSE *m = (const RAWMOUSE*)payload;
+               if (mouse->hnd == ri->header.hDevice
+                     && winraw_relative_motion(m)
+                     && (m->lLastX || m->lLastY))
+               {
+                  unsigned extra = winraw_more_motion(mouse, &p,
+                        n - i - 1, shift, align);
+                  i           += extra;
+                  wr->drained += extra;
+               }
+            }
          }
       }
 
@@ -2006,7 +2073,7 @@ static void winraw_publish_pointers(winraw_input_t *wr)
       enum winraw_mouse_position_source source;
 
       /* the frame's motion, both halves in one take */
-      dlt = retro_atomic_exchange_int(&g_mice[i].dlt, 0);
+      dlt = winraw_mouse_take_pending(&g_mice[i].dlt);
       dx  = VIDEO_POS_X(dlt);
       dy  = VIDEO_POS_Y(dlt);
 
@@ -2070,7 +2137,7 @@ static void winraw_publish_pointers(winraw_input_t *wr)
          g_mice[i].window.generation = 0;
       }
 
-      wheel = retro_atomic_exchange_int(&g_mice[i].whl, 0);
+      wheel = winraw_mouse_take_pending(&g_mice[i].whl);
       held  = winraw_mouse_buttons_snapshot(&g_mice[i].buttons, wr->kb_focus);
       /* Drain every mouse, but only write frames the frontend lent us. */
       if (i >= count)
@@ -2229,7 +2296,7 @@ static void winraw_poll(void *data)
          wr->rect_delay  = 0;
       }
    }
-   else if (retro_atomic_exchange_int(&wr->map_pending, 0))
+   else if (winraw_mouse_take_pending(&wr->map_pending))
       winraw_init_mouse_xy_mapping(wr);
 
    /* Sync coordinates when window regains focus */

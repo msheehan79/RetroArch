@@ -51,6 +51,7 @@
 #include "../font_driver.h"
 #include "../video_views.h"
 #include "../video_views_cpu.h"
+#include "../video_views_held.h"
 #include "../../verbosity.h"
 
 #include "../../configuration.h"
@@ -826,12 +827,10 @@ typedef struct omap_video
 
    /* A core's views, composed into the page the plane scales to the
     * screen: straight in at 32 bits a pixel, through a buffer at 16 */
+   video_views_held_t views_held;   /* what cur_page holds */
    video_views_cpu_t views_cpu;
    uint32_t *views_pixels;
    size_t views_pixels_size;
-   /* Both eyes side by side, for anaglyph and interlaced */
-   uint32_t *views_canvas;
-   size_t views_canvas_size;
    /* For get_flags: a map is drawn whole: the last frame's, or with
     * none what one would get */
    retro_atomic_int_t views_fallback;
@@ -855,7 +854,6 @@ static void omap_free(void *data)
    free(vid->menu.frame);
    video_views_cpu_free(&vid->views_cpu);
    free(vid->views_pixels);
-   free(vid->views_canvas);
 
    free(vid);
 }
@@ -874,8 +872,8 @@ static void omap_init_font(omap_video_t *vid)
    if (!video_font_enable)
       return;
 
-   if (!(font_renderer_create_default(&vid->font_driver, &vid->font,
-               *path_font ? path_font : NULL, video_font_size, FONT_ATLAS_FORMAT_A8)))
+   if (!(font_renderer_create_with_preload(&vid->font_driver, &vid->font,
+               *path_font ? path_font : NULL, video_font_size, FONT_ATLAS_FORMAT_A8, false)))
    {
       RARCH_ERR("[Omap] Font init failed.\n");
       return;
@@ -1045,6 +1043,7 @@ static void *omap_init(const video_info_t *video)
    retro_atomic_store_release_int(&vid->views_fallback,
          omap_views_whole(vid, config_get_ptr()->uints.video_stereo_mode,
             vid->omap->nat_dims) ? 1 : 0);
+   video_driver_views_publish_caps(VIDEO_VIEWS_CAP_ROTATION);
    return vid;
 
 fail_omapfb:
@@ -1087,7 +1086,7 @@ static bool omap_views_whole(const omap_video_t *vid, unsigned stereo,
  * it. */
 static bool omap_views_dims(omap_video_t *vid, const void *frame,
       unsigned dims, const video_frame_info_t *info,
-      float *scale, unsigned *cdims)
+      float *scale, unsigned *cdims, unsigned *rot)
 {
    omapfb_data_t *omap = vid->omap;
    bool whole          = false;
@@ -1100,7 +1099,9 @@ static bool omap_views_dims(omap_video_t *vid, const void *frame,
       double room = (double)omap->current_state->mi.size
          / ((double)omap->num_pages * omap->bpp
                * VIDEO_SCALE_AREA(info->dims));
-      *scale      = video_views_cpu_scale(&info->views, layout);
+      *rot        = (video_driver_get_rotation_snapshot()
+            + layout->turn) & 3u;
+      *scale      = video_views_cpu_scale_rot(&info->views, layout, *rot);
       if (     layout->stereo_mode != VIDEO_STEREO_MODE_INTERLACED
             && (double)*scale * *scale > room)
          *scale   = (float)sqrt(room) * 0.999f;
@@ -1113,9 +1114,7 @@ static bool omap_views_dims(omap_video_t *vid, const void *frame,
             && !omap_views_grow(&vid->views_pixels, &vid->views_pixels_size,
                (size_t)VIDEO_SCALE_AREA(*cdims) * sizeof(uint32_t)))
          views    = false;
-      else if (layout->offscreen
-            && !omap_views_grow(&vid->views_canvas, &vid->views_canvas_size,
-               (size_t)2 * VIDEO_SCALE_AREA(*cdims) * sizeof(uint32_t)))
+      else if (!video_views_cpu_ready(&vid->views_cpu, layout, *cdims))
          views    = false;
    }
    else if (info && !info->views.num_views)
@@ -1128,7 +1127,8 @@ static bool omap_views_dims(omap_video_t *vid, const void *frame,
 
 /* The views composed into the page, straight from the frame */
 static void omap_views_draw(omap_video_t *vid, const void *frame,
-      unsigned pitch, const video_frame_info_t *info, float scale)
+      unsigned pitch, const video_frame_info_t *info, float scale,
+      unsigned rot)
 {
    const video_views_layout_t *layout = &info->views_layout;
    unsigned w     = VIDEO_SCALE_W(vid->dims);
@@ -1142,12 +1142,11 @@ static void omap_views_draw(omap_video_t *vid, const void *frame,
       RARCH_LOG("[Omap] Views drawn straight from the frame.\n");
    }
    /* Each view turned in its own place, as the layout laid them out */
-   vid->views_cpu.rot = video_driver_get_rotation_snapshot();
+   vid->views_cpu.rot = rot;
    video_views_cpu_compose(&vid->views_cpu, &info->views, layout,
          frame, pitch, direct ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGB565,
          info->video_smooth ? SCALER_TYPE_BILINEAR : SCALER_TYPE_POINT,
-         scale, vid->dims, out, w,
-         layout->offscreen ? vid->views_canvas : NULL);
+         scale, vid->dims, out, w);
    if (!direct)
       conv_argb8888_rgb565(vid->omap->cur_page->buf, out, w,
             VIDEO_SCALE_H(vid->dims), w * sizeof(uint16_t),
@@ -1161,8 +1160,10 @@ static bool omap_frame(void *data, const void *frame,
    unsigned width, height;
    float views_scale   = 1.0f;
    unsigned views_dims = 0;
+   unsigned views_rot  = 0;
    omap_video_t  *vid = (omap_video_t*)data;
-   bool views;
+   unsigned core_dims  = dims;
+   bool views, held;
 #ifdef HAVE_MENU
    bool menu_is_alive = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
 #endif
@@ -1172,7 +1173,7 @@ static bool omap_frame(void *data, const void *frame,
 
    /* The plane's mode is the views' while they draw */
    views  = omap_views_dims(vid, frame, dims, video_info,
-         &views_scale, &views_dims);
+         &views_scale, &views_dims, &views_rot);
    if (views)
       dims = views_dims;
    width  = VIDEO_SCALE_W(dims);
@@ -1182,6 +1183,7 @@ static bool omap_frame(void *data, const void *frame,
          && (height > 4)
          && (dims != vid->dims))
    {
+      vid->views_held.frame.held_src = NULL;
       RARCH_LOG("[Omap] Mode set (resolution changed by core).\n");
 
       if (omapfb_set_mode(vid->omap, width, height) != 0)
@@ -1194,11 +1196,27 @@ static bool omap_frame(void *data, const void *frame,
    }
 
    vid->views_on = views;
-   omapfb_prepare(vid->omap);
-   if (views)
-      omap_views_draw(vid, frame, pitch, video_info, views_scale);
+   /* The frame drawn again with nothing over it: the page holds its
+    * views, and goes up */
+   held = views && !vid->menu.active && !msg
+      && video_views_held_is(&vid->views_held, vid->omap->cur_page,
+         vid->dims, views_rot, video_info->video_smooth, frame, core_dims,
+         pitch, video_info);
+   if (held)
+      omapfb_page_flip(vid->omap);
    else
-      omapfb_blit_frame(vid->omap, frame, width, height, pitch);
+   {
+      omapfb_prepare(vid->omap);
+      if (views)
+         omap_views_draw(vid, frame, pitch, video_info, views_scale,
+               views_rot);
+      else
+         omapfb_blit_frame(vid->omap, frame, width, height, pitch);
+      video_views_held_set(&vid->views_held, vid->omap->cur_page, vid->dims,
+            views_rot, video_info->video_smooth,
+            (views && !vid->menu.active && !msg) ? frame : NULL, core_dims,
+            pitch, video_info);
+   }
 
 #ifdef HAVE_MENU
    menu_driver_frame(menu_is_alive, video_info);

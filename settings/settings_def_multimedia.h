@@ -26,6 +26,58 @@ S_BOOL(multimedia_builtin_imageviewer_enable, USE_BUILTIN_IMAGE_VIEWER,
 #endif
 #endif
 
+S_BOOL(media_player_beside_menu, MEDIA_PLAYER_BESIDE_MENU,
+      "media_player_beside_menu",
+      false, SD_FLAG_NONE, 0, 0,
+      "Play Media Beside Menu",
+      "Open a movie or song from the Ozone file browser beside the menu. Press RetroPad Y for playback controls and Back to resume browsing. Resume a game to keep playing in picture-in-picture.")
+
+S_UINT(media_player_pip_divisor, MEDIA_PLAYER_PIP_DIVISOR,
+      "media_player_pip_divisor",
+      3, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 2, 4, 1, 0,
+      setting_action_ok_uint, NULL,
+      "PiP Size",
+      "Select to cycle between a quarter, a third and half of the screen width and height in Menu + Media.")
+
+S_UINT(media_player_pip_corner, MEDIA_PLAYER_PIP_CORNER,
+      "media_player_pip_corner",
+      0, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, 3, 1, 0,
+      setting_action_ok_uint, NULL,
+      "Picture-in-Picture Corner",
+      "Select Menu + Media again to move the picture. Resume a game to see it. Press Y in the menu for controls.")
+
+S_UINT(media_player_side_volume, MEDIA_PLAYER_SIDE_VOLUME,
+      "media_player_side_volume",
+      100, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, 100, 5, 0,
+      setting_action_ok_uint, setting_get_string_representation_percentage,
+      "Media Volume",
+      "Change the side player's volume without affecting game audio.")
+
+S_UINT(media_player_game_share, MEDIA_PLAYER_GAME_SHARE,
+      "media_player_game_share",
+      60, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 30, 70, 10, 0,
+      setting_action_ok_uint, setting_get_string_representation_percentage,
+      "Game Screen Share",
+      "Select Game + Media again to change the split. Open a movie or song from Load Content, then resume the game.")
+
+S_BOOL(media_player_swap_panes, MEDIA_PLAYER_SWAP_PANES,
+      "media_player_swap_panes",
+      false, SD_FLAG_NONE, 0, 0,
+      "Swap Panes",
+      "In Game + Media, place the game on the right in landscape or below the player in portrait.")
+
+S_BOOL(media_player_split_game, MEDIA_PLAYER_SPLIT_GAME,
+      "media_player_split_game",
+      false, SD_FLAG_NONE, 0, 0,
+      "Game + Media",
+      "Open a movie or song from Load Content, then resume the game. Press Y in the menu for controls.")
+
+S_BOOL(media_player_split_queue, MEDIA_PLAYER_SPLIT_QUEUE,
+      "media_player_split_queue",
+      false, SD_FLAG_NONE, 0, 0,
+      "Show Playback Queue Beside Media",
+      "In Ozone, browse music and movies beside the player in landscape. Use Up and Down to browse, OK to play or Back to return to the controls.")
+
 S_BOOL(media_player_continuous, MEDIA_PLAYER_CONTINUOUS,
       "media_player_continuous",
       true, SD_FLAG_NONE, 0, 0,

@@ -351,6 +351,7 @@ typedef struct settings
       unsigned video_screen_small_position;
       unsigned video_screen_small_size;
       unsigned video_screen_gap;
+      unsigned video_screen_rotation;
       unsigned video_split_screens;
       unsigned video_split_gap;
       unsigned video_screen_corner[RETRO_VIDEO_VIEWS_MAX];
@@ -444,6 +445,10 @@ typedef struct settings
       unsigned menu_icon_thumbnails;
       unsigned gfx_thumbnail_upscale_threshold;
       unsigned menu_thumbnail_preview_threads;
+      unsigned media_player_game_share;
+      unsigned media_player_side_volume;
+      unsigned media_player_pip_corner;
+      unsigned media_player_pip_divisor;
       unsigned media_player_seek_seconds;
       unsigned media_player_controls_scale;
       unsigned ozone_grid_slider;
@@ -559,6 +564,11 @@ typedef struct settings
       unsigned input_overlay_show_inputs_port;
       unsigned input_overlay_dpad_diagonal_sensitivity;
       unsigned input_overlay_abxy_diagonal_sensitivity;
+      unsigned input_overlay_editor_map_size;
+      unsigned input_overlay_editor_map_corner;
+      unsigned input_overlay_editor_button_style;
+      unsigned input_overlay_editor_grid_divisions;
+      unsigned input_overlay_editor_snap_radius;
       unsigned input_overlay_analog_recenter_zone;
       unsigned input_overlay_dpad_method;
       unsigned input_overlay_abxy_method;
@@ -655,6 +665,7 @@ typedef struct settings
       size_t rewind_buffer_size;
    } sizes;
 
+   video_viewport_settings_t video_vp_custom_vertical;
    video_viewport_settings_t video_vp_custom; /* int alignment */
 
    struct
@@ -920,6 +931,7 @@ typedef struct settings
       bool video_record_hw_encoder;
       bool video_gpu_screenshot;
       bool video_allow_rotate;
+      bool video_custom_viewport_vertical;
       bool video_shared_context;
       bool video_force_srgb_disable;
       bool video_fps_show;
@@ -1005,6 +1017,8 @@ typedef struct settings
       bool input_overlay_hide_when_gamepad_connected;
       bool input_overlay_show_mouse_cursor;
       bool input_overlay_allow_animated_images;
+      bool input_overlay_use_editor_button_style;
+      bool input_overlay_editor_labels;
       bool input_overlay_auto_rotate;
       bool input_overlay_auto_scale;
       bool input_osk_overlay_auto_scale;
@@ -1235,6 +1249,8 @@ typedef struct settings
       bool quick_menu_show_options;
       bool quick_menu_show_core_options_flush;
       bool quick_menu_show_controls;
+      bool quick_menu_show_scaling;
+      bool quick_menu_show_hdr;
       bool quick_menu_show_game_screens;
       bool quick_menu_show_cheats;
       bool quick_menu_show_shaders;
@@ -1330,6 +1346,10 @@ typedef struct settings
       /* Multimedia */
       bool multimedia_builtin_mediaplayer_enable;
       bool multimedia_builtin_imageviewer_enable;
+      bool media_player_beside_menu;
+      bool media_player_split_game;
+      bool media_player_swap_panes;
+      bool media_player_split_queue;
       bool media_player_continuous;
       bool media_player_crt_switch;
       bool media_player_refresh_rate;
@@ -1482,6 +1502,7 @@ typedef struct settings
       bool ozone_reduce_motion;
       bool ozone_collapse_sidebar;
       bool ozone_custom_icons;
+      bool ozone_home_detailed_landscapes;
       bool ozone_show_sidebar;
       bool ozone_truncate_playlist_name;
       bool ozone_sort_after_truncate_playlist_name;
@@ -2140,6 +2161,12 @@ void config_set_overlay_path(const char *path);
 #endif
 
 settings_t *config_get_ptr(void);
+
+/* Select by content orientation, independent of display rotation.
+ * Keep the caller's const qualification on the selected viewport. */
+#define VIDEO_CUSTOM_VIEWPORT(settings, core_rotation) \
+   (((settings)->bools.video_custom_viewport_vertical && ((core_rotation) & 1u)) \
+      ? &(settings)->video_vp_custom_vertical : &(settings)->video_vp_custom)
 
 #ifdef HAVE_LAKKA
 const char *config_get_all_timezones(void);

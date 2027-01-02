@@ -721,6 +721,10 @@ static size_t menu_tiles_last_start(const menu_tile_page_t *page)
 
 #include "menu_quick.inc"
 
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI)
+static void menu_quick_icons_visible(menu_tiles_theme_t *theme);
+#endif
+
 bool menu_tiles_grid_active(void)
 {
    return tiles.available && tiles.grid;
@@ -773,6 +777,17 @@ static bool menu_tiles_scroll_rows(int rows)
 
 bool menu_tiles_scroll(int rows)
 {
+   if (menu_quick_active())
+   {
+      struct menu_state *st = menu_state_get_ptr();
+      if (rows)
+         quick_drag.glide = 0;
+      if (rows && !quick_compare && !quick_main.upscale_compare && !quick_drag.sorting &&
+            !(st->input_state.pointer.flags & MENU_INP_PTR_FLG_PRESSED))
+         quick_scroll_to(st, (quick_custom_list() ? (int64_t)quick_editor.index :
+               (int64_t)st->selection_ptr) + rows);
+      return true;
+   }
    if (rows)
    {
       tiles.offset = tiles.pull = 0;
@@ -2390,7 +2405,7 @@ bool menu_tiles_right_click(unsigned pos, unsigned dims)
 bool menu_tiles_pointer(int x, int y, unsigned dims, bool down,
       enum menu_input_pointer_gesture gesture, int *result)
 {
-   if (retro_atomic_load_acquire_int(&quick_visible))
+   if (menu_quick_active())
       return quick_pointer(x,y,dims,down,gesture,result);
    return menu_tiles_handle_pointer(x, y, dims, down, gesture, result,
          tiles_flick.distance || tiles.pull);
@@ -2454,9 +2469,18 @@ bool menu_tiles_update(struct menu_media_controls *media, unsigned dims, bool fu
           <= media->settings_depth));
    if (quick_update(st, dims, blocked, false))
    {
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI)
+      /* Only direct video defers these. Finish before drawing this frame. */
+      if (media->pending_quick && quick_icons_dirty)
+      {
+         quick_icons_dirty = false;
+         menu_quick_icons_visible(media->pending_quick);
+      }
+#endif
       if (tiles.available)
          menu_tiles_reset_browser();
-      return true;
+      /* Let the driver update pointer state for its own dialog. */
+      return !menu_quick_backdrop();
    }
    if (blocked || w < 160 || h < 120 || !menu_tiles_context(&list, &path))
    {
@@ -2478,6 +2502,15 @@ bool menu_tiles_update(struct menu_media_controls *media, unsigned dims, bool fu
          tiles_return_path = 0;
       return false;
    }
+#if defined(HAVE_OZONE) || defined(HAVE_XMB)
+   /* Prepare once, after Quick Menu and inactive frames have returned,
+    * before publishing the first file browser page. */
+   if (media->pending_tiles)
+   {
+      menu_tile_icons_build(media->pending_tiles, false);
+      media->pending_tiles = NULL;
+   }
+#endif
    if (tiles_path != (uintptr_t)path)
       menu_tiles_clear_marks();
    if (!tiles.sort.actions && tiles_single_drop.count)
@@ -3889,6 +3922,11 @@ static retro_time_t tiles_reveal_at;
 bool menu_tiles_begin_frame(void)
 {
    tiles_list_search_x = -1;
+#ifdef HAVE_OVERLAY
+   /* A canvas may have opened since the last Quick Menu update. */
+   if (menu_overlay_canvas_visible())
+      return false;
+#endif
    if (!retro_atomic_load_acquire_int(&tiles_active))
    {
       tiles_reveal_at = 0;
