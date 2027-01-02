@@ -2244,7 +2244,7 @@ static void lane_cache_prefix(void)
       if (!m)
          break;
       playlist_config_set_path(&m->playlist_config, pl_path);
-      strlcpy(m->cache_path, cache_path, sizeof(m->cache_path));
+      m->cache_path = cache_path;
       m->flags = PL_THUMB_MATCH_FLAG_RESOLVE;
       if (pass)
       {
@@ -2316,7 +2316,7 @@ static void lane_cancel_batch(void)
    fixture_init();
    CHECK(write_text(cache_path, "original"), "seed cache before save");
    playlist_config_set_path(&m->playlist_config, pl_path);
-   strlcpy(m->cache_path, cache_path, sizeof(m->cache_path));
+   m->cache_path = cache_path;
    filestream_atomic_temp_name(m->path, sizeof(m->path), cache_path);
    m->flags = PL_THUMB_MATCH_FLAG_SAVE;
    m->status = PL_THUMB_MATCH_SERIALIZE;
@@ -4138,7 +4138,7 @@ static void lane_cache_pages(void)
          break;
       retired_bytes = 0;
       refuse_reserve = pass != 0;
-      strlcpy(m->cache_path, FIX "/pages.thumbs", sizeof(m->cache_path));
+      m->cache_path = FIX "/pages.thumbs";
       m->results = gfx_thumbnail_results_new();
       pl_thumb_match_cache_open(m);
       while (m->status == PL_THUMB_MATCH_CACHE_READ)
@@ -4174,7 +4174,7 @@ static void lane_cache_lend(void)
    if (!m)
       return;
    path_mkdir(FIX);
-   strlcpy(m->cache_path, FIX "/lent.lpl.thumbs", sizeof(m->cache_path));
+   m->cache_path = FIX "/lent.lpl.thumbs";
    CHECK(write_text(m->cache_path, data), "write lent cache");
    m->results = gfx_thumbnail_results_new();
    pl_thumb_match_cache_open(m);
@@ -4282,7 +4282,7 @@ static void lane_repeated_database(void)
    lend.count = sizeof(names) / sizeof(names[0]);
    m->system_art = &art;
    memset(long_name, 'x', sizeof(long_name) - 1);
-   strlcpy(m->dir_database, "db.v1", sizeof(m->dir_database));
+   pl_thumb_match_database_dir(m, "db.v1");
    for (i = 0; i < lend.count; i++)
    {
       entries[i].row = &rows[i];
@@ -4336,6 +4336,7 @@ static void lane_repeated_database(void)
    }
    CHECK(m->rdb_count == 4 && m->want_count == 8
          && m->rdbs != &m->first_rdb && m->rdbs[0] == m->stem
+         && m->rdbs[1] == m->stem + strlen(m->stem) + 1
          && entries[6].anchor.rdb == 0
          && entries[4].anchor.rdb == 0 && !entries[5].anchor.crc
          && entries[0].anchor.rdb == 0 && entries[1].anchor.rdb == 0
@@ -4726,7 +4727,6 @@ static void lane_borrowed_stem(void)
       return;
    row.path = "roms/Game.zip";
    entry.row = &row;
-   entry.rec = PL_THUMB_MATCH_NONE;
    m->entries = &entry;
    m->entry_count = 1;
    m->systems = systems;
@@ -4747,7 +4747,6 @@ static void lane_borrowed_stem(void)
       long_path[sizeof(long_path) - 1] = 0;
       row.path = long_path;
       row.label = "Game";
-      entry.rec = PL_THUMB_MATCH_NONE;
       m->pos = 0;
       pl_thumb_match_resolve(m);
       found = gfx_thumbnail_results_find(m->results, row.path, "Game", "Sys", 0);
@@ -4930,7 +4929,7 @@ static void lane_folder_paths(void)
    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
    {
       unsigned t;
-      strlcpy(m->dir_thumbnails, i ? "thumbs/" : "", sizeof(m->dir_thumbnails));
+      m->dir_thumbnails = i ? "thumbs/" : "";
       for (t = 0; t < GFX_THUMBNAIL_RESULT_TYPES; t++)
       {
          fill_pathname_join_special(expected, m->dir_thumbnails, names[i],
@@ -4942,6 +4941,53 @@ static void lane_folder_paths(void)
       }
    }
    free(m);
+}
+
+/* Fill the name buffer, then the last eight bytes after the playlist
+ * path. A third name must stay valid outside both buffers. */
+static void lane_system_storage(void)
+{
+   char path[PATH_MAX_LENGTH];
+   char first[NAME_MAX_LENGTH];
+   playlist_lend_row_t rows[3] = {0};
+   playlist_lend_t lend = {0};
+   pl_thumb_match_entry_t entries[3] = {0};
+   retro_task_t *task;
+   pl_thumb_match_t *m;
+   size_t i;
+   memset(path, 'p', sizeof(path));
+   path[sizeof(path) - 9] = 0;
+   memset(first, 'A', sizeof(first) - 1);
+   first[sizeof(first) - 1] = 0;
+   task = pl_thumb_match_task_new(path, "thumbs");
+   CHECK(task, "create a task with eight spare path bytes");
+   if (!task)
+      return;
+   m = (pl_thumb_match_t*)task->state;
+   playlist_config_set_path(&m->playlist_config, path);
+   lend.rows = rows;
+   lend.count = ARRAY_SIZE(rows);
+   m->lend = &lend;
+   m->entries = entries;
+   rows[0].db_name = first;
+   rows[1].db_name = "Console.rdb";
+   rows[2].db_name = "Extra.rdb";
+   for (i = 0; i < lend.count; i++)
+   {
+      rows[i].path = "game.zip";
+      pl_thumb_match_key(m);
+   }
+   CHECK(m->system_count == 3 && m->inline_systems == 2
+         && m->systems[0] == m->name
+         && m->systems[1] == m->playlist_config.path + sizeof(path) - 8
+         && !strcmp(m->systems[1], "Console")
+         && !strcmp(m->systems[2], "Extra")
+         && !strcmp(m->playlist_config.path, path),
+         "system names preserve the playlist path at the exact fit");
+   m->entries = NULL;
+   m->lend = NULL;
+   pl_thumb_match_deinit(m);
+   free(task);
 }
 
 static void lane_history_system(void)
@@ -4966,11 +5012,11 @@ static void lane_history_system(void)
       rows[i].path = i < 2 ? "First/game.zip" :
             (i == 2 ? "bare.zip" : "Second/game.zip");
       rows[i].core_path = (i == 1 || i == 4) ? "named" : "folder";
-      m->name[0] = '\0';
+      m->path[0] = '\0';
       pl_thumb_match_key(m);
    }
    CHECK(m->folder_core == &cores[1] && m->resolved_core == &cores[0]
-         && !*m->name && m->entry_count == 4 && m->system_count == 3
+         && !*m->path && m->entry_count == 4 && m->system_count == 3
          && entries[0].system == 0 && entries[1].system == 1
          && entries[2].system == 2 && entries[3].system == 1
          && string_is_equal(m->systems[0], "First")
@@ -4980,7 +5026,7 @@ static void lane_history_system(void)
 #ifdef HAVE_LIBRETRODB
    CHECK(!m->system_art, "no database directory needs no artwork flags");
 #endif
-   for (i = 0; i < m->system_count; i++)
+   for (i = m->inline_systems; i < m->system_count; i++)
       free(m->systems[i]);
    free(m->systems);
 #ifdef HAVE_LIBRETRODB
@@ -4993,9 +5039,9 @@ static void lane_collection_system(void)
 {
    pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
    char repeated[] = "Third.rdb";
-   playlist_lend_row_t rows[6] = {0};
+   playlist_lend_row_t rows[7] = {0};
    playlist_lend_t lend = {0};
-   pl_thumb_match_entry_t entries[6] = {0};
+   pl_thumb_match_entry_t entries[7] = {0};
    size_t i;
    CHECK(m != NULL, "collection matcher allocation");
    if (!m)
@@ -5005,26 +5051,28 @@ static void lane_collection_system(void)
    m->entries = entries;
    m->lend    = &lend;
    lend.rows  = rows;
-   lend.count = 6;
+   lend.count = 7;
    rows[0].db_name = "Other.rdb";
    rows[2].db_name = "Third.rdb";
    rows[3].db_name = "";
    rows[4].db_name = repeated;
-   rows[5].db_name = "Other.rdb";
+   rows[5].db_name = "Third.rdb";
+   rows[6].db_name = "Other.rdb";
 #ifdef HAVE_LIBRETRODB
-   strlcpy(m->dir_database, "db", sizeof(m->dir_database));
-   strlcpy(m->dir_thumbnails, FIX "/missing-art", sizeof(m->dir_thumbnails));
+   pl_thumb_match_database_dir(m, "db");
+   m->dir_thumbnails = FIX "/missing-art";
    rows[2].crc32 = "00000000|crc";
-   rows[4].crc32 = "12345678|crc";
+   rows[5].crc32 = "12345678|crc";
 #endif
    for (i = 0; i < lend.count; i++)
    {
       rows[i].path = "game.zip";
-      m->name[0] = '\0';
+      m->path[0] = '\0';
       pl_thumb_match_key(m);
       if (!i)
       {
          CHECK(m->systems == &m->first_system
+               && m->first_system == m->name
                && string_is_equal(m->first_system, "Other"),
                "first system uses task storage");
 #ifdef HAVE_LIBRETRODB
@@ -5032,12 +5080,13 @@ static void lane_collection_system(void)
 #endif
       }
       if (i == 4)
-         CHECK(!*m->name, "repeat skips system name extraction");
+         CHECK(!*m->path, "repeat skips system name extraction");
    }
-   CHECK(m->system_count == 3 && m->entry_count == 6
+   CHECK(m->system_count == 3 && m->entry_count == 7
          && entries[0].system == 0 && entries[1].system == 1
          && entries[2].system == 2 && entries[3].system == 1
-         && entries[4].system == 2 && entries[5].system == 0
+         && entries[4].system == 2 && entries[5].system == 2 && entries[6].system == 0
+         && m->systems[1] == m->name + sizeof("Other")
          && string_is_equal(m->systems[1], "MAME")
          && string_is_equal(m->collection_db, "MAME 2003.lpl"),
          "collection fallback survives explicit systems");
@@ -5046,10 +5095,10 @@ static void lane_collection_system(void)
          && m->system_art[0] == PL_THUMB_ART_UNKNOWN
          && m->system_art[1] == PL_THUMB_ART_UNKNOWN
          && m->system_art[2] == PL_THUMB_ART_MISSING
-         && !entries[4].anchor.crc && !m->want_count,
+         && !entries[5].anchor.crc && !m->want_count,
          "probe only systems with usable anchors and discard missing artwork anchors");
 #endif
-   for (i = 0; i < m->system_count; i++)
+   for (i = m->inline_systems; i < m->system_count; i++)
       free(m->systems[i]);
    free(m->systems);
 #ifdef HAVE_LIBRETRODB
@@ -5169,7 +5218,7 @@ static void lane_borrow_hit_anchor(void)
    pl_thumb_match_select_rdb(&m);
    ctx.m = &m;
    ctx.oom = false;
-   strlcpy(m.dir_database, "db", sizeof(m.dir_database));
+   pl_thumb_match_database_dir(&m, "db");
    oom_hits = 0;
    oom_size = sizeof(pl_thumb_title_block_t);
    CHECK(!pl_thumb_match_rdb_record(&ctx, crc, 4, serial, 3, name, 5, 0, NULL)
@@ -5204,6 +5253,51 @@ static void lane_borrow_hit_anchor(void)
          && !strcmp(m.hits[0].name, "Title"),
          "hit borrows playlist anchor and owns transient database title");
    pl_thumb_match_drop_playlist(&m);
+}
+
+/* Once the scan ends, two lookup pointers can hold one hit. */
+static void lane_hit_workspace(void)
+{
+   size_t n;
+   for (n = 31; n <= 33; n++)
+   {
+      pl_thumb_match_t m = {0};
+      size_t i;
+      m.lend = (playlist_lend_t*)calloc(1, sizeof(*m.lend));
+      m.entries = (pl_thumb_match_entry_t*)calloc(64, sizeof(*m.entries));
+      m.want = (const pl_thumb_match_anchor_t**)malloc(64 * sizeof(*m.want));
+      m.hits = (pl_thumb_match_hit_t*)calloc(n, sizeof(*m.hits));
+      if (!m.lend || !m.entries || !m.want || !m.hits)
+      {
+         CHECK(false, "allocate hit workspace fixture");
+         pl_thumb_match_drop_playlist(&m);
+         return;
+      }
+      m.lend->count = m.entry_count = m.want_count = 64;
+      m.hit_cap = m.hit_count = n;
+      for (i = 0; i < n; i++)
+      {
+         m.entries[i].anchor.crc = (uint32_t)(n - i);
+         m.hits[i].anchor = &m.entries[i].anchor;
+         m.hits[i].name = "hit";
+      }
+      pl_thumb_match_rdb(&m);
+      CHECK(!m.want && (n <= 32 ? m.scratch && m.sort.dst == m.scratch
+                                : !m.scratch && !m.sort.dst),
+            "reuse the lookup array only when all hits fit");
+      if (n == 31)
+      {
+         pl_thumb_match_hit_sort(&m);
+         pl_thumb_match_drop_playlist(&m);
+         continue;
+      }
+      while (m.status == PL_THUMB_MATCH_HIT_SORT)
+         pl_thumb_match_hit_sort(&m);
+      CHECK(m.status == PL_THUMB_MATCH_LIST && !m.scratch
+            && m.hits[0].anchor->crc == 1 && m.hits[n - 1].anchor->crc == n,
+            "release the workspace after sorting hits");
+      pl_thumb_match_drop_playlist(&m);
+   }
 }
 
 static void lane_cancel_hit_merge(void)
@@ -5251,6 +5345,7 @@ int main(void)
    lane_lazy_crc_sort();
    lane_spare_entries();
    lane_borrow_hit_anchor();
+   lane_hit_workspace();
    lane_cancel_hit_merge();
 #endif
    lane_collection_system();
@@ -5264,6 +5359,7 @@ int main(void)
    lane_lazy_results_sort();
    lane_indirect_results();
    lane_query_growth();
+   lane_system_storage();
    lane_history_system();
    lane_cache_lend();
    lane_cache_pages();

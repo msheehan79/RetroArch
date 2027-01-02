@@ -70,6 +70,11 @@
 #include <retro_timers.h>
 #include <encodings/utf.h>
 
+#if defined(__SWITCH2__) && defined(HAVE_DYNAMIC)
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
+
 #include <libretro.h>
 #ifdef HAVE_RMP4
 #include <formats/rh264.h>
@@ -230,6 +235,7 @@ bool android_get_vfs_authorized_locations(
 #include "defaults.h"
 #include "msg_hash.h"
 #include "paths.h"
+#include "playlist.h"
 #include "file_path_special.h"
 #include "ui/ui_companion_driver.h"
 #include "verbosity.h"
@@ -1158,7 +1164,7 @@ static void core_preload_task_cb(retro_task_t *task,
    if (h->generation != core_preload_generation)
    {
       if (h->lib)
-         dylib_close(h->lib);
+         runloop_core_dylib_close(h->lib);
       h->lib = NULL;
       return;
    }
@@ -1173,7 +1179,7 @@ static void core_preload_task_free(retro_task_t *task)
    if (!h)
       return;
    if (h->lib)
-      dylib_close(h->lib);
+      runloop_core_dylib_close(h->lib);
    if (h->path)
       free(h->path);
    free(h);
@@ -1186,7 +1192,7 @@ static void core_preload_reset(void)
 {
    if (core_preload_slot_lib)
    {
-      dylib_close(core_preload_slot_lib);
+      runloop_core_dylib_close(core_preload_slot_lib);
       core_preload_slot_lib = NULL;
    }
    if (core_preload_slot_path)
@@ -1350,7 +1356,7 @@ static dylib_t libretro_get_system_info_lib(const char *path,
 
    if (!proc)
    {
-      dylib_close(lib);
+      runloop_core_dylib_close(lib);
       return NULL;
    }
 
@@ -1985,7 +1991,7 @@ static bool validate_per_core_options(char *s,
       char new_path[PATH_MAX_LENGTH];
       fill_pathname_join_special(new_path,
             config_directory, core_name, sizeof(new_path));
-      if (!path_is_directory(new_path))
+      if (!path_is_directory(new_path) && !path_dir_is_away(config_directory))
          path_mkdir(new_path);
    }
 
@@ -2032,12 +2038,14 @@ static void runloop_init_core_options_path(
 {
    runloop_state_t *runloop_st    = &runloop_state;
 
+   config_missed_clear(CONFIG_MISSED_OPTIONS);
+
    /* Check whether game-specific options exist */
    if (   game_specific_options
        && validate_per_core_options(s, len, false,
          runloop_st->system.info.library_name,
          path_basename_nocompression(path_get(RARCH_PATH_BASENAME)))
-       && path_is_valid(s))
+       && config_missed_presence(CONFIG_MISSED_OPTIONS, s) > 0)
    {
       RARCH_LOG("[Core] %s \"%s\".\n",
             msg_hash_to_str(MSG_GAME_SPECIFIC_CORE_OPTIONS_FOUND_AT),
@@ -2051,7 +2059,7 @@ static void runloop_init_core_options_path(
    /* Check whether folder-specific options exist */
    else if (   game_specific_options
             && validate_folder_options(s, len, false)
-            && path_is_valid(s))
+            && config_missed_presence(CONFIG_MISSED_OPTIONS, s) > 0)
    {
       RARCH_LOG("[Core] %s \"%s\".\n",
             msg_hash_to_str(MSG_FOLDER_SPECIFIC_CORE_OPTIONS_FOUND_AT),
@@ -2082,9 +2090,11 @@ static void runloop_init_core_options_path(
                core_name, core_name);
 
          /* If we can use per-core options, check whether an options
-          * file already exists */
+          * file already exists. When its share does not say, there may
+          * be one: the values of the global one are not for it. */
          if (per_core_options)
-            per_core_options_exist = path_is_valid(per_core_options_path);
+            per_core_options_exist = config_missed_presence(
+                  CONFIG_MISSED_OPTIONS, per_core_options_path) != 0;
       }
 
       /* If not using per-core options, or if a per-core options
@@ -2141,7 +2151,13 @@ static core_option_manager_t *runloop_init_core_options(
    if (*options_path && (opt = core_option_manager_new(options_path,
                src_options_path, options_v2,
                categories_enabled)))
+   {
+      /* What the content has of its own may differ from these: they are
+       * not saved as the core's */
+      if (config_missed_notify(CONFIG_MISSED_OPTIONS, MSG_CORE_OPTIONS_UNREAD))
+         opt->values_unread = true;
       ui_companion_driver_notify_core_options();
+   }
    return opt;
 }
 
@@ -2169,7 +2185,11 @@ static core_option_manager_t *runloop_init_core_variables(
 
    if (*options_path && (opt = core_option_manager_new_vars(options_path,
                src_options_path, vars)))
+   {
+      if (config_missed_notify(CONFIG_MISSED_OPTIONS, MSG_CORE_OPTIONS_UNREAD))
+         opt->values_unread = true;
       ui_companion_driver_notify_core_options();
+   }
    return opt;
 }
 
@@ -5966,7 +5986,7 @@ bool libretro_get_system_info(
 
 #ifdef HAVE_DYNAMIC
    if (lib)
-      dylib_close(lib);
+      runloop_core_dylib_close(lib);
 #endif
    return true;
 }
@@ -6020,8 +6040,7 @@ bool runloop_init_libretro_symbols(
                      RARCH_ERR("[Core] %s: \"%s\"\nError(s): %s\n", _msg, path, err);
                   else
                      RARCH_ERR("[Core] %s: \"%s\"\n", _msg, path);
-                  runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
-                        MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+                  runloop_core_open_failed_tell(path);
                   return false;
                }
                lib_handle_local = *lib_handle_p;
@@ -6215,6 +6234,43 @@ void runloop_state_free(runloop_state_t *runloop_st)
    runloop_st->video_swap_interval_auto             = 1;
 }
 
+#if defined(__SWITCH2__) && defined(HAVE_DYNAMIC)
+/* libounce's libstdc++ has no TLS: std::call_once() keeps its last
+ * callable in a global std::function, and the next call_once() or the
+ * exit calls into the core that set it. Emptied before that core is
+ * unmapped: [2] is the manager, [3] the invoker. Under the lock that
+ * call_once() fills it with, as another core or the graphics library
+ * can be in one; it lets go before the callable runs. */
+void runloop_core_dylib_close(dylib_t lib)
+{
+   uintptr_t *f = (uintptr_t*)dlsym(RTLD_DEFAULT, "_ZSt14__once_functor");
+   pthread_mutex_t *(*once_mutex)(void) = (pthread_mutex_t *(*)(void))
+      dlsym(RTLD_DEFAULT, "_ZSt16__get_once_mutexv");
+   if (f && once_mutex)
+   {
+      pthread_mutex_t *lock = once_mutex();
+      pthread_mutex_lock(lock);
+      f[2] = f[3] = 0;
+      pthread_mutex_unlock(lock);
+   }
+   dylib_close(lib);
+}
+#endif
+
+void runloop_core_open_failed_tell(const char *path)
+{
+   char msg[PATH_MAX_LENGTH];
+   size_t _len = strlcpy(msg,
+         msg_hash_to_str(MSG_FAILED_TO_OPEN_LIBRETRO_CORE), sizeof(msg));
+   if (path && *path && !path_is_share(path) && !path_is_valid(path))
+      _len = snprintf(msg, sizeof(msg), "%s \"%s\"",
+            msg_hash_to_str(MSG_NOT_FOUND_OR_DRIVE_AWAY), path);
+   if (_len >= sizeof(msg))
+      _len = sizeof(msg) - 1;
+   runloop_msg_queue_push(msg, _len, 1, 180, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+}
+
 /**
  * uninit_libretro_symbols:
  *
@@ -6251,7 +6307,7 @@ static void uninit_libretro_symbols(
 
 #ifdef HAVE_DYNAMIC
    if (lib_handle_local)
-      dylib_close(lib_handle_local);
+      runloop_core_dylib_close(lib_handle_local);
 #ifdef HAVE_CORE_LOAD_CHECK
    core_load_check_unloaded();
 #endif
@@ -6903,7 +6959,7 @@ static bool event_init_content(
    {
 #ifdef HAVE_MENU
       /* Single-click playlist return */
-      if (settings->bools.input_menu_singleclick_playlists)
+      if (menu_playlist_direct_launch(settings))
          menu_state_get_ptr()->flags |= MENU_ST_FLAG_PENDING_CLOSE_CONTENT;
 
       /* Return from empty Quick Menu if core is manually loaded and needs reloading */
@@ -6922,6 +6978,7 @@ static bool event_init_content(
 
    if (!event_load_save_files(runloop_st->flags & RUNLOOP_FLAG_IS_SRAM_LOAD_DISABLED))
       RARCH_LOG("[SRAM] %s\n", msg_hash_to_str(MSG_SKIPPING_SRAM_LOAD));
+   content_saves_elsewhere_check();
 
 #ifdef HAVE_SMBCLIENT
    if (     !smb_url_path_fits(runloop_st->name.savefile)
@@ -7796,6 +7853,7 @@ bool runloop_event_init_core(
 
    /* A game's files are its own from here */
    kept_sender_stop();
+   playlist_late_retry(false);
 
    /* Init core info files */
    command_event(CMD_EVENT_CORE_INFO_INIT, NULL);
@@ -7952,6 +8010,8 @@ bool runloop_event_init_core(
    video_st->hdr_main_held = false;
 
    /* Set save redirection paths */
+   if (type != CORE_TYPE_DUMMY)
+      config_dirs_away_check();
    runloop_path_set_redirect(settings, old_savefile_dir, old_savestate_dir);
 
    /* Set core environment.  A core declares no-game support from
@@ -8053,7 +8113,10 @@ bool runloop_event_init_core(
       configuration_set_int(settings, settings->ints.state_slot, runloop_st->entry_state_slot);
 
    if (type == CORE_TYPE_DUMMY)
+   {
       kept_sender_start();
+      playlist_late_retry(true);
+   }
 
    return true;
 }
@@ -8229,6 +8292,7 @@ bool core_options_create_override(bool game_specific)
    runloop_state_t *runloop_st = &runloop_state;
    const char *_msg            = NULL;
    config_file_t *conf         = NULL;
+   enum msg_hash_enums err     = MSG_ERROR_SAVING_CORE_OPTIONS_FILE;
 
    options_path[0]             = '\0';
 
@@ -8255,6 +8319,17 @@ bool core_options_create_override(bool game_specific)
                options_path,
                sizeof(options_path), true))
          goto error;
+   }
+
+   /* Neither from values that are not the user's, nor over a file that
+    * has them */
+   if (     !runloop_st->core_options
+         || runloop_st->core_options->conf_unread
+         || runloop_st->core_options->values_unread
+         || config_file_is_missed(options_path))
+   {
+      err = MSG_FILE_UNREAD_NOT_SAVED;
+      goto error;
    }
 
    /* Open config file */
@@ -8291,7 +8366,7 @@ bool core_options_create_override(bool game_specific)
    return true;
 
 error:
-   _msg = msg_hash_to_str(MSG_ERROR_SAVING_CORE_OPTIONS_FILE);
+   _msg = msg_hash_to_str(err);
    runloop_msg_queue_push(_msg, strlen(_msg), 1, 100, true, NULL,
          MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
 
@@ -8312,6 +8387,8 @@ bool core_options_remove_override(bool game_specific)
    const char *current_options_path = NULL;
    config_file_t *conf              = NULL;
    bool folder_options_active       = false;
+   bool unread                      = false;
+   int there;
    size_t i;
 
    new_options_path[0]              = '\0';
@@ -8337,8 +8414,9 @@ bool core_options_remove_override(bool game_specific)
       goto error;
 
    /* Remove current options file, if required */
-   if (path_is_valid(current_options_path))
-      filestream_delete(current_options_path);
+   if (     (there = path_presence(current_options_path)) < 0
+         || (there && filestream_delete(current_options_path) != 0))
+      goto error;
 
    /* An option that the 'parent' file does not have is at its default
     * there. What it was here is not to be saved as the core's. */
@@ -8357,7 +8435,7 @@ bool core_options_remove_override(bool game_specific)
        && validate_folder_options(
           new_options_path,
           sizeof(new_options_path), false)
-       && path_is_valid(new_options_path))
+       && path_presence(new_options_path) != 0)
       folder_options_active = true;
 
    /* > If a folder-specific config does not exist,
@@ -8391,13 +8469,9 @@ bool core_options_remove_override(bool game_specific)
       goto error;
 
    /* > If we have a valid file, load it */
-   if (   folder_options_active
-       || path_is_valid(new_options_path))
+   if ((conf = config_file_new_present(new_options_path, &unread)))
    {
       size_t j;
-
-      if (!(conf = config_file_new_from_path_to_string(new_options_path)))
-         goto error;
 
       for (i = 0; i < coreopts->size; i++)
       {
@@ -8427,6 +8501,8 @@ bool core_options_remove_override(bool game_specific)
     * can be of the file that was removed */
    else
       conf = config_file_new_alloc();
+   /* One that could not be read is not written over with the defaults */
+   coreopts->values_unread = unread;
 
 #ifdef HAVE_CHEEVOS
    rcheevos_validate_config_settings();
@@ -8453,8 +8529,9 @@ bool core_options_remove_override(bool game_specific)
       if (conf)
       {
          config_file_free(coreopts->conf);
-         coreopts->conf = conf;
-         conf           = NULL;
+         coreopts->conf        = conf;
+         coreopts->conf_unread = unread;
+         conf                  = NULL;
       }
    }
 
@@ -8662,8 +8739,28 @@ void runloop_core_options_save(void)
       path = opt->conf_path;
    if (     (path && path_is_unanswered(path))
          || !runloop_core_options_write(&path))
+   {
+      size_t i;
       RARCH_ERR("[Core] Failed to save core options to \"%s\".\n",
             path ? path : "UNKNOWN");
+      /* Said on the screen when a change is lost with it, unless the
+       * start of the content said that none is saved */
+      for (i = 0; opt && !opt->values_unread && i < opt->size; i++)
+      {
+         char msg[256];
+         size_t _len;
+         if (opt->opts[i].index == opt->opts[i].saved_index)
+            continue;
+         _len = snprintf(msg, sizeof(msg), "%s \"%s\"",
+               msg_hash_to_str(MSG_CORE_OPTIONS_FLUSH_FAILED),
+               path ? path_basename_nocompression(path) : "");
+         runloop_msg_queue_push(msg,
+               (_len < sizeof(msg)) ? _len : sizeof(msg) - 1,
+               2, 180, false, NULL,
+               MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+         break;
+      }
+   }
 }
 
 #ifdef HAVE_CONFIGFILE
@@ -9924,7 +10021,7 @@ static enum runloop_state_enum runloop_check_state(
                retroarch_menu_running_finished(false);
          }
          else
-            retroarch_menu_running();
+            menu_driver_open_from_game();
       }
       /* Initial menu toggle on startup; a stream being received has the
        * screen instead, and the menu comes back when it ends */
@@ -10140,7 +10237,7 @@ static enum runloop_state_enum runloop_check_state(
          p_disp->flags |= GFX_DISP_FLAG_MSG_FORCE;
 
          generic_action_ok_displaylist_push("", NULL,
-               "", 0, 0, 0, ACTION_OK_DL_CONTENT_SETTINGS);
+               "", 0, menu_st->selection_ptr, 0, ACTION_OK_DL_CONTENT_SETTINGS);
 
          menu_st->selection_ptr  = 0;
          menu_st->flags         &= ~MENU_ST_FLAG_PENDING_QUICK_MENU;
@@ -10300,7 +10397,7 @@ static enum runloop_state_enum runloop_check_state(
          menu_st->flags &= ~MENU_ST_FLAG_PREVENT_POPULATE;
 
          /* Single-click playlist return */
-         if (settings->bools.input_menu_singleclick_playlists && reset_navigation)
+         if (menu_playlist_direct_launch(settings) && reset_navigation)
          {
             size_t new_selection = menu_st->selection_ptr;
             menu_entries_pop_stack(&new_selection, 0, 0);
@@ -11548,6 +11645,10 @@ int runloop_iterate(void)
 
    recording_gpu_poll();
    runloop_msg_queue_drain_deferred();
+#ifdef HAVE_MENU
+   retroarch_late_lists_poll(
+         runloop_st->current_core_type != CORE_TYPE_DUMMY);
+#endif
 #ifdef HAVE_CORE_LOAD_CHECK
    if (     (runloop_st->frame_work & RUNLOOP_WORK_CORE_PARK)
          && !runloop_st->quit_pending)
@@ -11983,7 +12084,7 @@ int runloop_iterate(void)
        * each frame and Preemptive Frames cannot build a replay window. */
       if ((!want_runahead && runloop_st->runahead_state_owned) ||
           (runloop_st->core_options && runloop_st->core_options->updated))
-         serialization_clear_history();
+         serialization_clear_prediction();
 
       if (!want_runahead)
          video_screen_images_show_main();
@@ -12762,7 +12863,7 @@ bool core_set_controller_port_device(retro_ctx_controller_info_t *pad)
          sizeof(input_st->touchpad_requested));
 
 #if defined(HAVE_RUNAHEAD)
-   serialization_clear_history();
+   serialization_clear_prediction();
 #if defined(HAVE_DYNAMIC) || defined(HAVE_DYLIB)
    runahead_remember_controller_port_device(runloop_st, pad->port, pad->device);
 #endif
@@ -12937,7 +13038,7 @@ bool core_unserialize(retro_ctx_serialize_info_t *info)
       return false;
 
 #ifdef HAVE_RUNAHEAD
-   serialization_clear_history();
+   serialization_clear_prediction();
 #endif
 #ifdef HAVE_NETWORKING
    netplay_driver_ctl(RARCH_NETPLAY_CTL_LOAD_SAVESTATE, info);
@@ -13088,7 +13189,7 @@ void core_reset(void)
    runloop_state_t *runloop_st    = &runloop_state;
 
 #ifdef HAVE_RUNAHEAD
-   serialization_clear_history();
+   serialization_clear_prediction();
 #endif
 
    /* Drop video-driver caches of core-owned GPU resources before

@@ -11,7 +11,7 @@ enum ozone_home_id
    OZ_HOME_IMPORT, OZ_HOME_LIBRARY, OZ_HOME_FAVORITES, OZ_HOME_HISTORY,
    OZ_HOME_NETPLAY, OZ_HOME_UPDATE, OZ_HOME_SETTINGS, OZ_HOME_QUIT,
    OZ_HOME_MENU, OZ_HOME_CIRCLE, OZ_HOME_BACK, OZ_HOME_GRID, OZ_HOME_COLLECTION,
-   OZ_HOME_CARD, OZ_HOME_FILTER, OZ_HOME_SORT, OZ_HOME_EDIT, OZ_HOME_ROUNDED, OZ_HOME_COUNT
+   OZ_HOME_CARD, OZ_HOME_FILTER, OZ_HOME_SORT, OZ_HOME_EDIT, OZ_HOME_ROUNDED, OZ_HOME_OVERLAYS, OZ_HOME_COUNT
 };
 
 typedef struct ozone_home_item
@@ -58,11 +58,13 @@ typedef struct ozone_grid
    unsigned matches, next, choice_count, choice, filter, sort, focus, popup;
    float zoom, grid_left;
    retro_time_t zoom_time;
+   unsigned zoom_shape, zoom_track;
    int zoom_x, zoom_y, zoom_w, zoom_pad, zoom_margin;
    int tab_x, tab_y, tab_w, bottom, menu_x, menu_y, menu_w, line;
    int scroll_rows, drag_pixels, offset;
    float position, destination, velocity;
    retro_time_t scroll_time, sample_time;
+   char query[256];
    bool lists, dirty, reading, tracking, scrolling, pending_favorites;
 } ozone_grid_t;
 

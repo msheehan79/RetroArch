@@ -23,13 +23,18 @@
 #include "menu_cbs.h"
 #include "menu_dirwalk.h"
 #include "menu_displaylist.h"
+#include "menu_setting.h"
 #include "../frontend/frontend_driver.h"
 #include "../frontend/clipboard.h"
 #include "../runloop.h"
 #include "menu_media_controls.h"
 #include "../gfx/video_driver.h"
+#include "../gfx/video_shader_parse.h"
 #include "../gfx/gfx_display.h"
 #include "../gfx/gfx_surface.h"
+#ifdef HAVE_AUDIOMIXER
+#include "../gfx/gfx_music_player.h"
+#endif
 #include "../msg_hash_lbl_str.h"
 #include "../configuration.h"
 #include "../defaults.h"
@@ -45,7 +50,10 @@ struct menu_media_queue
    char **names;
    char *directory;
    size_t count, position;
-   bool music;
+#ifdef HAVE_AUDIOMIXER
+   gfx_music_player_t *prepared;
+   bool attempted;
+#endif
 };
 
 bool menu_media_open_dvd_file(gfx_thumbnail_t *primary,
@@ -133,22 +141,68 @@ static int menu_media_name_compare(const void *left, const void *right)
    return strcmp(a, b);
 }
 
-static bool menu_media_queue_item(const struct menu_row *item, bool music)
+static bool menu_media_queue_item(const struct menu_row *item)
 {
    enum image_type_enum type;
    if (!item->path || item->type == FILE_TYPE_DIRECTORY)
       return false;
-   if (music)
-      return menu_media_music_supported(item->path);
    type = image_texture_get_type(item->path);
-   return image_type_is_movie(type);
+   return image_type_is_movie(type) || menu_media_music_supported(item->path);
 }
+
+#ifdef HAVE_AUDIOMIXER
+static void menu_media_queue_discard(menu_media_queue_t *q)
+{
+   if (q->prepared) gfx_music_player_close(q->prepared);
+   q->prepared = NULL;
+   q->attempted = false;
+}
+
+void menu_media_queue_prepare(menu_media_queue_t *q, gfx_music_player_t *player)
+{
+   const char *name;
+   char *path;
+   size_t size;
+   if (!q) return;
+   if (!config_get_ptr()->bools.media_player_continuous || !player)
+   {
+      if (q->attempted)
+      {
+         gfx_music_player_link(player, NULL);
+         menu_media_queue_discard(q);
+      }
+      return;
+   }
+   if (q->position + 1 >= q->count) return;
+   if (!q->attempted)
+   {
+      if (!gfx_music_player_near_end(player) ||
+            strcmp(path_basename(gfx_music_player_path(player)), q->names[q->position]))
+         return;
+      /* A failed open can leave an offer unclaimed. Retire it before
+       * preparing another file or publishing a new queue slot. */
+      if (q->prepared) menu_media_queue_discard(q);
+      q->attempted = true;
+      name = q->names[q->position + 1];
+      if (!menu_media_music_supported(name)) return;
+      size = strlen(q->directory) + strlen(name) + 2;
+      if (!(path = (char*)malloc(size))) return;
+      fill_pathname_join_special(path, q->directory, name, size);
+      q->prepared = gfx_music_player_prepare_next(path);
+      free(path);
+   }
+   if (q->prepared) gfx_music_player_link(player, q->prepared);
+}
+#endif
 
 void menu_media_queue_free(menu_media_queue_t *queue)
 {
    size_t i;
    if (!queue)
       return;
+#ifdef HAVE_AUDIOMIXER
+   menu_media_queue_discard(queue);
+#endif
    for (i = 0; i < queue->count; i++)
       free(queue->names[i]);
    free(queue->names);
@@ -162,7 +216,6 @@ menu_media_queue_t *menu_media_queue_new(struct menu_state *menu_st)
    menu_rows_t *list, *stack;
    const char *selected, *directory;
    size_t i;
-   bool music;
    if (!menu_st || !menu_st->entries.list)
       return NULL;
    list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
@@ -170,8 +223,7 @@ menu_media_queue_t *menu_media_queue_new(struct menu_state *menu_st)
    if (!list || !stack || !stack->size || menu_st->selection_ptr >= list->size)
       return NULL;
    selected = list->list[menu_st->selection_ptr].path;
-   music = menu_media_music_supported(selected);
-   if (!menu_media_queue_item(&list->list[menu_st->selection_ptr], music))
+   if (!menu_media_queue_item(&list->list[menu_st->selection_ptr]))
       return NULL;
    directory = stack->list[stack->size - 1].path;
    if (!directory || !*directory || list->size > (size_t)-1 / sizeof(char *))
@@ -179,13 +231,12 @@ menu_media_queue_t *menu_media_queue_new(struct menu_state *menu_st)
    queue = (menu_media_queue_t *)calloc(1, sizeof(*queue));
    if (!queue)
       return NULL;
-   queue->music = music;
    queue->names = (char **)calloc(list->size, sizeof(char *));
    queue->directory = menu_media_name_copy(directory);
    if (!queue->names || !queue->directory)
       goto failed;
    for (i = 0; i < list->size; i++)
-      if (menu_media_queue_item(&list->list[i], queue->music))
+      if (menu_media_queue_item(&list->list[i]))
       {
          const char *name = list->list[i].path;
          char *copy = menu_media_name_copy(name);
@@ -248,9 +299,16 @@ bool menu_media_queue_step(
          return false;
    }
    for (i = 0; i < list->size; i++)
-      if (menu_media_queue_item(&list->list[i], queue->music)
+      if (menu_media_queue_item(&list->list[i])
             && string_is_equal(list->list[i].path, queue->names[next]))
       {
+#ifdef HAVE_AUDIOMIXER
+         if (direction > 0 && queue->attempted && queue->prepared)
+            gfx_music_player_offer(&queue->prepared);
+         else
+            menu_media_queue_discard(queue);
+         queue->attempted = false;
+#endif
          queue->position = next;
          menu_st->selection_ptr = i;
          if (menu_st->driver_ctx && menu_st->driver_ctx->navigation_set)
@@ -533,6 +591,7 @@ opened:
 #endif
 #include "../tasks/task_image_art_path.h"
 #include <memory/mem_stats.h>
+#include <retro_atomic.h>
 #include "menu_icon_policy.h"
 
 static struct menu_icon_policy icon_policy = {256, 0, 256, 256};
@@ -553,6 +612,10 @@ struct menu_icon_batch
    bool sprite_masks;
    unsigned canvas;
    unsigned capacity;
+#ifdef HAVE_THREADS
+   retro_atomic_int_t uploaded;
+   bool queued;
+#endif
 };
 
 void menu_icon_configure(void)
@@ -587,7 +650,7 @@ unsigned menu_icon_limit(size_t count)
 
 /* A single ink needs only a coverage average. Include transparent
  * pixels in the colour check to preserve their RGB on empty blocks.
- * Keep the two common scales constant in the inner loops. */
+ * Keep the common scales constant in the inner loops. */
 static bool menu_icon_reduce_mask(uint32_t *p, unsigned w, unsigned h,
       unsigned step)
 {
@@ -614,6 +677,19 @@ static bool menu_icon_reduce_mask(uint32_t *p, unsigned w, unsigned h,
             unsigned a = (row[x] >> 24) + (row[x + 1] >> 24)
                        + (row[x + w] >> 24) + (row[x + w + 1] >> 24);
             *out++ = rgb | (((a + 2) >> 2) << 24);
+         }
+      }
+      else if (step == 3)
+      {
+         for (x = 0; x < w; x += 3)
+         {
+            unsigned i, a = 0;
+            for (i = 0; i < 3; i++)
+            {
+               const uint32_t *q = row + x + i * w;
+               a += (q[0] >> 24) + (q[1] >> 24) + (q[2] >> 24);
+            }
+            *out++ = rgb | (((a + 4) / 9) << 24);
          }
       }
       else
@@ -644,7 +720,7 @@ void menu_icon_reduce(struct texture_image *image, unsigned limit)
    uint32_t *p = image->pixels, *out = p;
    if (step <= 1 || !w || !h || w % step || h % step)
       return;
-   if ((step == 2 || step == 4) && menu_icon_reduce_mask(p, w, h, step))
+   if (step <= 4 && menu_icon_reduce_mask(p, w, h, step))
    {
       image->width  /= step;
       image->height /= step;
@@ -771,18 +847,25 @@ void menu_qr_icons_load(gfx_surface_t **icons)
 {
    struct texture_image image = {0};
    unsigned i;
-   image.pixels = (uint32_t*)malloc(64 * 64 * sizeof(*image.pixels));
-   if (!image.pixels)
-      return;
+   bool threaded = video_driver_thread_wrapper_active();
    image.supports_rgba = gfx_surface_wants_rgba();
    for (i = 0; i < MENU_QR_ICON_COUNT; i++)
    {
       gfx_surface_t *surface = gfx_surface_still(&icons[i], gfx_display_texture_filter());
       if (!surface || surface->handle || surface->inflight)
          continue;
+      if (!image.pixels)
+         image.pixels = (uint32_t*)malloc(64 * 64 * sizeof(*image.pixels));
+      if (!image.pixels)
+         return;
       image.width = image.height = 64;
       menu_qr_icon_render(image.pixels, MENU_SETTING_QR_SHARE + i);
-      menu_icon_submit(surface, &image, 0);
+      /* Queue owned pixels alongside the other threaded uploads.
+       * A synchronous upload can race the renderer on its own thread. */
+      if (threaded)
+         gfx_surface_take_image(surface, &image);
+      else
+         menu_icon_submit(surface, &image, 0);
    }
    free(image.pixels);
 }
@@ -793,19 +876,27 @@ menu_icon_batch_t *menu_icon_batch_begin(unsigned canvas_pixels, bool masks,
 {
 #ifdef HAVE_THREADS
    bool parallel = masks && image_texture_set_has_pool();
-   /* Parallel masks need one full canvas per slot (at most 2 MiB).
-    * Serial batches pack reduced masks into at most 1 MiB. */
-   if (canvas_pixels && canvas_pixels <= 256 * 256
-         && (parallel || video_driver_thread_wrapper_active()))
+   /* Allow a 256-square canvas plus XMB's eight crossing counts per
+    * row. Serial batches pack reduced masks into at most 1 MiB. */
+   if (canvas_pixels && canvas_pixels <= 256 * 258
+         && (parallel || (!masks && sprite_masks) || video_driver_thread_wrapper_active()))
    {
       menu_icon_batch_t *batch;
       unsigned capacity = 8 * canvas_pixels;
       if (!parallel && capacity > 512 * 512)
-         capacity = 512 * 512;
+      {
+         /* Only the current raster needs a full canvas. Leave room
+          * for seven reduced icons at either the list or grid limit.
+          * Larger images still flush before the next reservation. */
+         unsigned side = MAX(icon_policy.limit, icon_policy.grid_limit);
+         capacity = MIN(512 * 512, canvas_pixels + 7 * side * side);
+      }
       batch = (menu_icon_batch_t*)malloc(sizeof(*batch)
             + capacity * sizeof(uint32_t));
       if (batch)
       {
+         retro_atomic_int_init(&batch->uploaded, 0);
+         batch->queued = false;
          batch->sprite_masks = sprite_masks;
          batch->parallel = parallel;
          batch->canvas   = canvas_pixels;
@@ -844,22 +935,63 @@ static void menu_icon_render_mask(unsigned i, void *data)
       menu_icon_reduce(img, limit);
    }
 }
-#endif
 
-static void menu_icon_batch_flush(menu_icon_batch_t *batch)
+static void menu_icon_batch_render(menu_icon_batch_t *batch)
 {
-#ifdef HAVE_THREADS
    unsigned i;
-   if (!batch->count)
-      return;
    for (i = 0; i < batch->count; i++)
       if (batch->masks[i].render)
       {
          image_texture_set_run_pooled(batch->count, menu_icon_render_mask, batch);
          break;
       }
-   if (gfx_surface_submit_stills_now(batch->slots, batch->images,
-            batch->count, batch->sprite_masks ? menu_icon_load_masks : NULL) != batch->count)
+}
+
+static unsigned menu_icon_batch_upload(menu_icon_batch_t *batch)
+{
+   return gfx_surface_submit_stills_now(batch->slots, batch->images,
+         batch->count, batch->sprite_masks ? menu_icon_load_masks : NULL);
+}
+
+static uintptr_t menu_icon_batch_post(void *data)
+{
+   menu_icon_batch_t *batch = (menu_icon_batch_t*)data;
+   unsigned uploaded = menu_icon_batch_upload(batch);
+   retro_atomic_store_release_int(&batch->uploaded, (int)uploaded);
+   return 0;
+}
+
+static uintptr_t menu_icon_batch_fence(void *data)
+{
+   (void)data;
+   return 0;
+}
+#endif
+
+void menu_icon_batch_flush(menu_icon_batch_t *batch)
+{
+#ifdef HAVE_THREADS
+   unsigned i, uploaded;
+   if (!batch || !batch->count)
+      return;
+   if (batch->queued)
+   {
+      int done = retro_atomic_load_acquire_int(&batch->uploaded);
+      if (done < 0)
+      {
+         /* Deferred commands precede a later mailbox command. */
+         video_thread_run_blocking(menu_icon_batch_fence, NULL);
+         done = retro_atomic_load_acquire_int(&batch->uploaded);
+      }
+      uploaded = (unsigned)done;
+      batch->queued = false;
+   }
+   else
+   {
+      menu_icon_batch_render(batch);
+      uploaded = menu_icon_batch_upload(batch);
+   }
+   if (uploaded != batch->count)
       for (i = 0; i < batch->count; i++)
       {
          struct texture_image *img = &batch->images[i];
@@ -870,6 +1002,29 @@ static void menu_icon_batch_flush(menu_icon_batch_t *batch)
    batch->count = batch->used = 0;
 #else
    (void)batch;
+#endif
+}
+
+void menu_icon_batch_advance(menu_icon_batch_t **current, menu_icon_batch_t **spare)
+{
+#ifdef HAVE_THREADS
+   menu_icon_batch_t *batch = *current;
+   if (!*spare || (batch->count < ARRAY_SIZE(batch->slots)
+            && batch->capacity - batch->used >= batch->canvas))
+      return;
+   menu_icon_batch_render(batch);
+   /* Finish the previous upload only after rasterizing the next
+    * group. Its surfaces are now safe to retry and its pixels reusable. */
+   menu_icon_batch_flush(*spare);
+   retro_atomic_store_release_int(&batch->uploaded, -1);
+   if (!video_thread_run_queued(menu_icon_batch_post, batch))
+      menu_icon_batch_post(batch);
+   batch->queued = true;
+   *current = *spare;
+   *spare = batch;
+#else
+   (void)current;
+   (void)spare;
 #endif
 }
 
@@ -934,6 +1089,9 @@ void menu_icon_batch_end(menu_icon_batch_t *batch)
 #include "menu_tiles.inc"
 #if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI) || defined(HAVE_PIX16) || defined(HAVE_RGUI)
 #include "drivers/menu_system_art.inc"
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_PIX16) || defined(HAVE_MATERIALUI)
+#include "menu_quick_icons.inc"
+#endif
 #endif
 
 #if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_PIX16)
@@ -1300,6 +1458,8 @@ static uint32_t *menu_tile_icons_build(menu_tile_icon_set_t *icons, bool pixel_g
    uint32_t *scratch = (uint32_t*)malloc(pixel_count * sizeof(*scratch));
    menu_icon_batch_t *batch;
    unsigned i;
+   /* A context reset can rebuild the theme without a destroy. */
+   menu_quick_icons_free(theme);
    *theme = menu_tiles_default_theme;
    if (!scratch)
       return NULL;
@@ -1317,6 +1477,7 @@ static uint32_t *menu_tile_icons_build(menu_tile_icon_set_t *icons, bool pixel_g
       menu_icon_batch_submit(batch, surface, &img, icon_policy.grid_limit);
    }
    menu_icon_batch_end(batch);
+   menu_quick_icons_init(theme);
    theme->userdata = icons;
    theme->icon_texture = menu_tile_texture;
    theme->play_backplate = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_PLAY_DISC]);
@@ -1353,6 +1514,7 @@ void menu_tile_icons_free(menu_tile_icon_set_t *icons)
       gfx_surface_free(icons->surfaces[i]);
       icons->surfaces[i] = NULL;
    }
+   menu_quick_icons_free(&icons->theme);
    icons->theme = menu_tiles_default_theme;
 }
 

@@ -84,6 +84,7 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_PLAYLIST_VIEW_OPTIONS,
    DISPLAYLIST_PLAYLIST_VIEW_SORT,
    DISPLAYLIST_PLAYLIST_VIEW_GROUP,
+   DISPLAYLIST_PLAYLIST_VIEW_EDIT,
 
    DISPLAYLIST_DROPDOWN_LIST_SCAN_METHOD,
    DISPLAYLIST_DROPDOWN_LIST_SCAN_USE_DB,
@@ -320,6 +321,7 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_ACCOUNTS_KICK_LIST,
    DISPLAYLIST_BROWSE_URL_LIST,
    DISPLAYLIST_BROWSE_URL_START,
+   DISPLAYLIST_MANAGE_DRIVES,
    DISPLAYLIST_LOAD_CONTENT_LIST,
    DISPLAYLIST_LOAD_CONTENT_SPECIAL,
    DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST,
@@ -337,6 +339,8 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_ADD_CONTENT_LIST,
    DISPLAYLIST_CONFIGURATIONS_LIST,
    DISPLAYLIST_SCAN_DIRECTORY_LIST,
+   DISPLAYLIST_LINK_PLAY,
+   DISPLAYLIST_NETPLAY_HUB,
    DISPLAYLIST_NETPLAY_ROOM_LIST,
    DISPLAYLIST_ARCHIVE_ACTION,
    DISPLAYLIST_ARCHIVE_ACTION_DETECT_CORE,
@@ -433,6 +437,10 @@ void menu_displaylist_info_free(menu_displaylist_info_t *info);
 void menu_displaylist_validation_dump(rarch_setting_t *list_settings);
 #endif
 
+#ifdef HAVE_NETWORKING
+const char *menu_link_play_hint(void);
+#endif
+
 unsigned menu_displaylist_build_list(
       menu_rows_t *list,
       settings_t *settings,
@@ -441,6 +449,7 @@ unsigned menu_displaylist_build_list(
 
 void menu_displaylist_info_init(menu_displaylist_info_t *info);
 
+void menu_displaylist_quick_sort_rows(menu_rows_t *list, settings_t *settings);
 bool menu_displaylist_ctl(enum menu_displaylist_ctl_state type, menu_displaylist_info_t *info, settings_t *settings);
 
 bool menu_displaylist_has_subsystems(void);

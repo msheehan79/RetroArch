@@ -205,6 +205,7 @@ typedef struct d3d9_video
 
    size_t overlays_size;
 
+   unsigned max_texture_dims; /* VIDEO_SCALE_PACK, fixed for the device */
    unsigned cur_mon_id;
    unsigned dev_rotation;
 
@@ -309,9 +310,21 @@ typedef struct d3d9_video
 #endif
 } d3d9_video_t;
 
+/* Read once before sharing the device with a core. Font creation
+ * can then set the atlas growth limit without taking a device turn. */
+static INLINE unsigned d3d9_texture_limits(LPDIRECT3DDEVICE9 dev)
+{
+   D3DCAPS9 caps;
+   if (     SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(dev, &caps))
+         && caps.MaxTextureWidth > 0 && caps.MaxTextureHeight > 0)
+      return VIDEO_SCALE_PACK(caps.MaxTextureWidth, caps.MaxTextureHeight);
+   return 0;
+}
+
 /* The menu's vertex ring: dynamic, so a lock that starts it over
  * (DISCARD) gets fresh memory and one that appends (NOOVERWRITE) does
- * not wait for the draws still reading what came before */
+ * not wait for the draws still reading what came before. A frame goes on
+ * where the last one stopped: only a full ring starts over. */
 #define D3D9_MENU_VBUF_SIZE 8192
 
 static INLINE bool d3d9_menu_vbuf_create(d3d9_video_t *d3d)
@@ -356,6 +369,34 @@ static INLINE void d3d9_menu_vbuf_unmap(d3d9_video_t *d3d)
 {
    IDirect3DVertexBuffer9_Unlock(
          (LPDIRECT3DVERTEXBUFFER9)d3d->menu_display.buffer);
+}
+
+/* A shader pass's four vertices, @size bytes: written again only when
+ * the frame changes size, but then with the last frames' draws still
+ * to read them. Dynamic, so that the write gets fresh memory and does
+ * not wait for those. */
+static INLINE bool d3d9_pass_vbuf_create(LPDIRECT3DDEVICE9 dev, UINT size,
+      LPDIRECT3DVERTEXBUFFER9 *out)
+{
+   if (SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(dev, size,
+               D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+               D3DPOOL_DEFAULT, out, NULL)))
+      return true;
+   *out = NULL;
+   return false;
+}
+
+static INLINE bool d3d9_pass_vbuf_write(LPDIRECT3DVERTEXBUFFER9 vbuf,
+      const void *verts, UINT size)
+{
+   void *p = NULL;
+   if (     FAILED(IDirect3DVertexBuffer9_Lock(vbuf, 0, 0, &p,
+                  D3DLOCK_DISCARD))
+         || !p)
+      return false;
+   memcpy(p, verts, size);
+   IDirect3DVertexBuffer9_Unlock(vbuf);
+   return true;
 }
 
 bool d3d9_create_device(void *dev,

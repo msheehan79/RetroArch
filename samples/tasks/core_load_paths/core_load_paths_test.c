@@ -1281,6 +1281,8 @@ static void mode_fw_twice(void)
    CHECK(fw_boxes == 1, "the firmware box was asked more than once");
 }
 
+static char fw_told_msg[PATH_MAX_LENGTH];
+
 /* Drains the queue: whether it said harness/fw.bin is missing */
 static bool fw_told(void)
 {
@@ -1291,7 +1293,10 @@ static bool fw_told(void)
    while ((entry = runloop_notice_take(&runloop_st->notices, true)))
       if (     string_starts_with(entry->msg, missing)
             && strstr(entry->msg, "harness/fw.bin"))
+      {
+         strlcpy(fw_told_msg, entry->msg, sizeof(fw_told_msg));
          found = true;
+      }
    return found;
 }
 
@@ -1326,6 +1331,171 @@ static bool fw_null_load(const char *content)
    return fw_told();
 }
 
+/* Takes the queue: how many of its messages have both in them */
+static unsigned told_with(enum msg_hash_enums label, const char *path)
+{
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   const struct runloop_notice *entry;
+   unsigned n = 0;
+   while ((entry = runloop_notice_take(&runloop_st->notices, true)))
+      if (     strstr(entry->msg, msg_hash_to_str(label))
+            && strstr(entry->msg, path))
+         n++;
+   return n;
+}
+
+static char tray_discs[2][PATH_MAX_LENGTH];
+static unsigned tray_index, tray_ejects;
+static bool tray_open;
+static bool tray_set_eject(bool open)
+{
+   if (open)
+      tray_ejects++;
+   tray_open = open;
+   return true;
+}
+static bool tray_get_eject(void) { return tray_open; }
+static unsigned tray_get_index(void) { return tray_index; }
+static bool tray_set_index(unsigned i) { tray_index = i; return true; }
+static unsigned tray_get_num(void) { return 2; }
+static bool tray_initial(unsigned i, const char *path)
+{
+   (void)i;
+   (void)path;
+   return true;
+}
+static bool tray_get_path(unsigned i, char *s, size_t len)
+{
+   return strlcpy(s, tray_discs[i], len) < len;
+}
+
+/* Two discs, the second on the drive that is gone */
+static void drive_away_disc_checks(void)
+{
+   static disk_control_interface_t tray;
+   memset(&tray, 0, sizeof(tray));
+   tray.cb.set_eject_state   = tray_set_eject;
+   tray.cb.get_eject_state   = tray_get_eject;
+   tray.cb.get_image_index   = tray_get_index;
+   tray.cb.set_image_index   = tray_set_index;
+   tray.cb.get_num_images    = tray_get_num;
+   tray.cb.set_initial_image = tray_initial;
+   tray.cb.get_image_path    = tray_get_path;
+   strlcpy(tray_discs[0], game, sizeof(tray_discs[0]));
+   snprintf(tray_discs[1], sizeof(tray_discs[1]), "%s/usb/discs/2.zip#a/2.bin",
+         dir);
+   told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, "");
+
+   CHECK(!disk_control_set_index(&tray, 1, false)
+         && tray_index == 0 && !tray_ejects && !tray_open,
+         "a disc that is gone took the place of the one in the tray");
+   CHECK(told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, tray_discs[1]) == 1,
+         "the disc that is gone was not named");
+
+   /* The one to start with is kept for when the drive is back */
+   tray.record_enabled           = true;
+   tray.index_record.image_index = 1;
+   strlcpy(tray.index_record.image_path, tray_discs[1],
+         sizeof(tray.index_record.image_path));
+   CHECK(!disk_control_verify_initial_index(&tray, false, true)
+         && tray.index_record.image_index == 1 && !tray.record_enabled,
+         "the disc last used was forgotten with its drive");
+
+   /* Only deleted, the core is asked as ever */
+   snprintf(tray_discs[1], sizeof(tray_discs[1]), "%s/no-such-disc.bin", dir);
+   CHECK(disk_control_set_index(&tray, 1, false)
+         && tray_index == 1 && tray_ejects == 1,
+         "a disc whose folder is there was not asked for");
+   runloop_state_get_ptr()->pending_disk_control_insert = 0;
+   told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, "");
+}
+
+/* A core option changed after its file went with the drive */
+static void drive_away_option_checks(void)
+{
+   static const struct retro_variable vars[] = {
+      { "away_speed", "Speed; one|two" }, { NULL, NULL }
+   };
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   core_option_manager_t *was  = runloop_st->core_options;
+   const char *set             = path_get(RARCH_PATH_CORE_OPTIONS);
+   char was_path[PATH_MAX_LENGTH];
+   char path[PATH_MAX_LENGTH];
+   strlcpy(was_path, set ? set : "", sizeof(was_path));
+   path_clear(RARCH_PATH_CORE_OPTIONS);
+   snprintf(path, sizeof(path), "%s/usb/config/core/core.opt", dir);
+   runloop_st->core_options = core_option_manager_new_vars(path, NULL, vars);
+   CHECK(runloop_st->core_options != NULL, "no options to change");
+   if (runloop_st->core_options)
+   {
+      told_with(MSG_CORE_OPTIONS_FLUSH_FAILED, "");
+      runloop_core_options_save();
+      CHECK(told_with(MSG_CORE_OPTIONS_FLUSH_FAILED, "") == 0,
+            "options nobody changed were said to be lost");
+      runloop_st->core_options->opts[0].index = 1;
+      runloop_core_options_save();
+      CHECK(told_with(MSG_CORE_OPTIONS_FLUSH_FAILED, "core.opt") == 1,
+            "a changed option that was not saved was not told");
+      core_option_manager_free(runloop_st->core_options);
+   }
+   runloop_st->core_options = was;
+   if (*was_path)
+      path_set(RARCH_PATH_CORE_OPTIONS, was_path);
+}
+
+/* The folders and the core that went with a drive, whose mount point is
+ * gone too */
+static void drive_away_checks(void)
+{
+   settings_t *settings = config_get_ptr();
+   char usb[PATH_MAX_LENGTH];
+   char path[PATH_MAX_LENGTH];
+   char was[DIR_MAX_LENGTH];
+   snprintf(usb, sizeof(usb), "%s/usb/config", dir);
+   fill_pathname_join(path, usb, "core/core.cfg", sizeof(path));
+   strlcpy(was, settings->paths.directory_menu_config, sizeof(was));
+   strlcpy(settings->paths.directory_menu_config, usb,
+         sizeof(settings->paths.directory_menu_config));
+   config_missed_clear(CONFIG_MISSED_OVERRIDES);
+   config_missed_clear(CONFIG_MISSED_OPTIONS);
+   told_with(MSG_CONFIG_DIRECTORY_AWAY, usb);
+
+   CHECK(config_missed_presence(CONFIG_MISSED_OVERRIDES, path) < 0,
+         "an override on a drive that is gone counts as not there");
+   CHECK(config_file_is_missed(path), "and could be written over");
+   CHECK(config_missed_notify(CONFIG_MISSED_OVERRIDES, MSG_OVERRIDES_UNREAD),
+         "the overrides of a drive that is gone were not missed");
+   CHECK(told_with(MSG_CONFIG_DIRECTORY_AWAY, usb) == 1,
+         "the folder that is gone was not told");
+   fill_pathname_join(path, usb, "core/core.opt", sizeof(path));
+   CHECK(config_missed_presence(CONFIG_MISSED_OPTIONS, path) < 0
+         && config_missed_notify(CONFIG_MISSED_OPTIONS, MSG_CORE_OPTIONS_UNREAD),
+         "the options of a drive that is gone were not missed");
+   CHECK(told_with(MSG_CONFIG_DIRECTORY_AWAY, usb) == 0,
+         "one folder was told of twice");
+
+   /* Back, without the file: there is none, and it can be made */
+   CHECK(path_mkdir(usb), "no folder to come back");
+   CHECK(!config_file_is_missed(path), "a file that is not there is kept");
+   CHECK(config_missed_presence(CONFIG_MISSED_OPTIONS, path) == 0,
+         "a file that is not in a folder that is there is missed");
+   remove(usb);
+   snprintf(usb, sizeof(usb), "%s/usb", dir);
+   remove(usb);
+   config_missed_clear(CONFIG_MISSED_OVERRIDES);
+   config_missed_clear(CONFIG_MISSED_OPTIONS);
+   strlcpy(settings->paths.directory_menu_config, was,
+         sizeof(settings->paths.directory_menu_config));
+
+   snprintf(path, sizeof(path), "%s/usb/core.so", dir);
+   runloop_core_open_failed_tell(path);
+   CHECK(told_with(MSG_NOT_FOUND_OR_DRIVE_AWAY, path) == 1,
+         "a core that is not there was not named");
+   runloop_core_open_failed_tell(game);
+   CHECK(told_with(MSG_FAILED_TO_OPEN_LIBRETRO_CORE, "") == 1,
+         "a core that is there was said not to be");
+}
+
 /* With menu_driver "null" nothing can ask: a load whose core's
  * firmware is missing runs, and says so */
 static void mode_fw_null(void)
@@ -1333,6 +1503,7 @@ static void mode_fw_null(void)
    settings_t *settings = config_get_ptr();
    char other[300];
    char fw[PATH_MAX_LENGTH];
+   char was[DIR_MAX_LENGTH];
    bool raised          = false;
    unsigned i;
    for (i = 0; i < 1200 && !is_plain() && !quitting(); i++)
@@ -1351,17 +1522,30 @@ static void mode_fw_null(void)
    CHECK(fw_null_load(other),
          "missing firmware was not told for the companion load");
 
+   /* Its folder is gone with the drive: that is told with it */
+   snprintf(fw, sizeof(fw), "%s/usb/system", dir);
+   strlcpy(was, settings->paths.directory_system, sizeof(was));
+   strlcpy(settings->paths.directory_system, fw,
+         sizeof(settings->paths.directory_system));
+   CHECK(fw_null_load(game) && strstr(fw_told_msg, fw),
+         "the system folder that is gone was not told");
+   strlcpy(settings->paths.directory_system, was,
+         sizeof(settings->paths.directory_system));
+   drive_away_checks();
+   drive_away_disc_checks();
+   drive_away_option_checks();
+
    /* The file is there, or the notification is off: nothing to tell.
     * Each load runs other content than the one before it. */
    snprintf(fw, sizeof(fw), "%s/system/harness", dir);
    path_mkdir(fw);
    strlcat(fw, "/fw.bin", sizeof(fw));
    write_file(fw);
-   CHECK(!fw_null_load(game), "firmware on disk was told missing");
+   CHECK(!fw_null_load(other), "firmware on disk was told missing");
    remove(fw);
    configuration_set_bool(settings,
          settings->bools.core_firmware_notification_enable, false);
-   CHECK(!fw_null_load(other),
+   CHECK(!fw_null_load(game),
          "missing firmware was told with its notification off");
 }
 

@@ -220,8 +220,19 @@ struct gl2
 #ifdef HAVE_GL_MENU_BLOOM
    gl_menu_bloom_t *menu_bloom;
 #endif
+   /* Put back after a draw with states of its own, without asking GL:
+    * the framebuffer the UI is drawn into, -1 where only GL knows, and
+    * whether the menu has blending and the scissor test on */
+   GLint ui_fbo;
+   bool ui_blend;
+   bool ui_scissor;
+   GLint max_texture_size; /* GL_MAX_TEXTURE_SIZE; 0 until asked */
    const shader_backend_t *shader;
    void *shader_data;
+#if defined(HAVE_MENU) && defined(HAVE_GLSL)
+   char *preview_path;
+   bool preview_active;
+#endif
    void *renderchain_data;
    void *ctx_data;
    const gfx_ctx_driver_t *ctx_driver;

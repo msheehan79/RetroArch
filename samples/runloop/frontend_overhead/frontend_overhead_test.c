@@ -5452,7 +5452,7 @@ static void lane_sticks_read_once(void)
 #if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
 /* Whether the menu's input has @bit with the right stick as held and
  * the menu list's first entry typed @type. */
-static bool menu_stick_bit(unsigned type, unsigned bit)
+static bool menu_stick_sample(unsigned type, unsigned bit, unsigned *action)
 {
    input_bits_t bits;
    input_driver_state_t *input_st = input_state_get_ptr();
@@ -5467,13 +5467,23 @@ static bool menu_stick_bit(unsigned type, unsigned bit)
    input_driver_poll();
    BIT256_CLEAR_ALL(bits);
    input_driver_collect_system_input(input_st, config_get_ptr(), &bits);
+   if (action)
+   {
+      input_bits_t trigger = bits;
+      *action = menu_event(config_get_ptr(), &bits, &trigger, false);
+   }
    list->list[0].type = had;
    return BIT256_GET(bits, bit) != 0;
 }
+
+static bool menu_stick_bit(unsigned type, unsigned bit)
+{
+   return menu_stick_sample(type, bit, NULL);
+}
 #endif
 
-/* In a playlist the menu's right stick cycles thumbnails; elsewhere it
- * is the D-pad. */
+/* The right stick cycles playlist thumbnails, zooms the core grid and
+ * acts as the D-pad in ordinary lists. */
 static void lane_menu_playlist_stick(void)
 {
 #if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
@@ -5521,6 +5531,41 @@ static void lane_menu_playlist_stick(void)
    CHECK(menu_stick_bit(FILE_TYPE_NONE, RETRO_DEVICE_ID_JOYPAD_RIGHT)
          && !menu_stick_bit(FILE_TYPE_NONE, RARCH_ANALOG_RIGHT_X_PLUS),
          "menu playlist stick: outside a playlist the right stick was not the D-pad");
+
+#if defined(HAVE_RGUI) || defined(HAVE_PIX16) || defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI)
+   {
+      menu_rows_t *stack = MENU_LIST_GET(menu_state_get_ptr()->entries.list, 0);
+      CHECK(stack && stack->size, "core grid stick: no menu stack");
+      if (stack && stack->size)
+      {
+         char **label = &stack->list[stack->size - 1].label;
+         char *saved = *label;
+         unsigned action = MENU_ACTION_NOOP;
+         *label = (char*)msg_hash_to_str(MENU_ENUM_LABEL_CORE_LIST);
+         CHECK(menu_stick_sample(FILE_TYPE_CORE_CATEGORY, RARCH_ANALOG_RIGHT_X_PLUS, &action)
+               && action == MENU_ACTION_CYCLE_THUMBNAIL_PRIMARY
+               && !menu_stick_bit(FILE_TYPE_CORE_CATEGORY, RETRO_DEVICE_ID_JOYPAD_RIGHT),
+               "core grid stick: right should enlarge without navigating");
+         syn_axes[2] = -30000;
+         CHECK(menu_stick_sample(FILE_TYPE_CORE_CATEGORY, RARCH_ANALOG_RIGHT_X_MINUS, &action)
+               && action == MENU_ACTION_CYCLE_THUMBNAIL_SECONDARY,
+               "core grid stick: left should shrink");
+         *label = (char*)msg_hash_to_str(MENU_ENUM_LABEL_DEFERRED_CORE_UPDATER_LIST);
+         syn_axes[2] = 0;
+         syn_axes[3] = -30000;
+         CHECK(menu_stick_sample(FILE_TYPE_CORE_BACK, RARCH_ANALOG_RIGHT_Y_MINUS, &action)
+               && action == MENU_ACTION_CYCLE_THUMBNAIL_PRIMARY,
+               "core downloader stick: up should enlarge");
+         syn_axes[3] = 30000;
+         CHECK(menu_stick_sample(FILE_TYPE_CORE_BACK, RARCH_ANALOG_RIGHT_Y_PLUS, &action)
+               && action == MENU_ACTION_CYCLE_THUMBNAIL_SECONDARY,
+               "core downloader stick: down should shrink");
+         syn_axes[3] = 0;
+         syn_axes[2] = 30000;
+         *label = saved;
+      }
+   }
+#endif
 
    {
       struct menu_state *menu = menu_state_get_ptr();
@@ -10783,6 +10828,14 @@ static void lane_hw_context_restart(void)
          (int)RETRO_HW_CONTEXT_OPENGL);
    hw_lane_resets = hw_lane_destroys   = 0;
 
+   /* The request alone has no live context to destroy. Let the first
+    * reinit supply it before exercising a restart of a live context. */
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+   CHECK(video_st->hw_context_live && hw_lane_resets == 1 && !hw_lane_destroys,
+         "hw restart: a fresh request must reset without a destroy");
+   hw_lane_resets = hw_lane_destroys = 0;
+
    before = video_driver_is_hw_context();
    command_event(CMD_EVENT_REINIT, NULL);
    run_loop_frames(2);
@@ -10800,6 +10853,7 @@ static void lane_hw_context_restart(void)
          "hw restart: the core's context was not reset exactly once");
 
    /* as the lanes after this found it */
+   video_st->hw_context_live = false;
    memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
    retro_atomic_store_release_int(&video_st->hw_context_type,
          (int)RETRO_HW_CONTEXT_NONE);
@@ -12808,6 +12862,8 @@ static void instance_hw_context_restarts(void)
    video_st->hw_render.context_destroy = instance_hw_context_destroy;
    retro_atomic_store_release_int(&video_st->hw_context_type,
          (int)RETRO_HW_CONTEXT_OPENGL);
+   /* Start with a context already handed to the core. */
+   video_st->hw_context_live = true;
    instance_hw_resets = instance_hw_destroys = 0;
 
    command_event(CMD_EVENT_REINIT, NULL);
@@ -12826,6 +12882,7 @@ static void instance_hw_context_restarts(void)
 #endif
 
    /* as the steps after this found it */
+   video_st->hw_context_live = false;
    memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
    retro_atomic_store_release_int(&video_st->hw_context_type,
          (int)RETRO_HW_CONTEXT_NONE);

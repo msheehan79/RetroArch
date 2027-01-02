@@ -1498,32 +1498,6 @@ static bool d3d11_init_texture(D3D11Device device, d3d11_texture_t* texture)
    return d3d11_init_texture_ex(device, texture, true);
 }
 
-/* Bytes a pixel of @format takes, for the formats a frame or a texture
- * update arrives in; 0 for any other */
-static unsigned d3d11_format_bytes(DXGI_FORMAT format)
-{
-   switch (format)
-   {
-      case DXGI_FORMAT_B8G8R8A8_UNORM:
-      case DXGI_FORMAT_B8G8R8X8_UNORM:
-      case DXGI_FORMAT_R8G8B8A8_UNORM:
-      case DXGI_FORMAT_R10G10B10A2_UNORM:
-         return 4;
-      case DXGI_FORMAT_B5G6R5_UNORM:
-      case DXGI_FORMAT_B4G4R4A4_UNORM:
-      case DXGI_FORMAT_B5G5R5A1_UNORM:
-         return 2;
-      case DXGI_FORMAT_A8_UNORM:
-      case DXGI_FORMAT_R8_UNORM:
-         return 1;
-      case DXGI_FORMAT_R16G16B16A16_FLOAT:
-         return 8;
-      default:
-         break;
-   }
-   return 0;
-}
-
 /* SRVs retain their resources independently of the producer's handle.
  * History owns its SRV references; the producer reuses only versions the
  * active viewer chain no longer names. Staging textures never rotate. */
@@ -1612,36 +1586,14 @@ static void d3d11_update_texture(
          D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped_texture);
    if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
    {
-      unsigned bytes = d3d11_format_bytes(texture->desc.Format);
-      if (     !bytes || !width || !height
-            || width > INT_MAX / bytes || height > INT_MAX
-            || pitch > INT_MAX)
+      if (!(data = dxgi_upload_rows(width, height, &pitch, format, data,
+                  texture->desc.Format, &texture->upload_data,
+                  &texture->upload_size)))
          return;
-      if (     format != texture->desc.Format
-            || format == DXGI_FORMAT_R10G10B10A2_UNORM)
-      {
-         unsigned row_pitch = width * bytes;
-         size_t size;
-         if (height > (size_t)-1 / row_pitch)
-            return;
-         size = (size_t)row_pitch * height;
-         if (size > texture->upload_size)
-         {
-            void *grown = realloc(texture->upload_data, size);
-            if (!grown)
-               return;
-            texture->upload_data = grown;
-            texture->upload_size = size;
-         }
-         dxgi_copy(width, height, format, pitch, data,
-               texture->desc.Format, row_pitch, texture->upload_data);
-         data  = texture->upload_data;
-         pitch = row_pitch;
-      }
       texture->media_history.copies = 0;
       ctx->lpVtbl->UpdateSubresource(ctx,
             (D3D11Resource)texture->handle, 0, &frame_box, data,
-            pitch ? pitch : width * bytes, 0);
+            pitch, 0);
       if (texture->desc.MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS)
          ctx->lpVtbl->GenerateMips(ctx, texture->view);
       return;
@@ -2777,7 +2729,7 @@ static void d3d11_font_update_atlas_region(
       D3D11DeviceContext ctx, d3d11_font_t *font, unsigned xy0, unsigned xy1);
 
 /* (Re)makes the font texture at the atlas's size and uploads all of
- * it: at init, and when the atlas has grown. The context keeps a
+ * it: on first draw, and when the atlas has grown. The context keeps a
  * released texture alive for draws already recorded against it. When
  * the new texture cannot be made the old one stays, and the cells it
  * holds keep being uploaded into it. */
@@ -2843,9 +2795,11 @@ static void * d3d11_font_init(void* data, const char* font_path,
    want_a16 = (d3d11->flags & D3D11_ST_FLAG_HDR_ENABLE) ? true : false;
 #endif
 
-   if (!font_renderer_create_default(
+   /* Layout and drawing populate the atlas on demand. Upload dirty
+    * glyphs before drawing instead of rasterizing all ASCII at init. */
+   if (!font_renderer_create_with_preload(
              &font->font_driver, &font->font_data, font_path, font_size,
-             want_a16 ? FONT_ATLAS_FORMAT_A16 : FONT_ATLAS_FORMAT_A8))
+             want_a16 ? FONT_ATLAS_FORMAT_A16 : FONT_ATLAS_FORMAT_A8, false))
    {
       free(font);
       return NULL;
@@ -2865,8 +2819,8 @@ static void * d3d11_font_init(void* data, const char* font_path,
          max_tex = 4096;
       font->atlas->max_dims = VIDEO_SCALE_PACK(max_tex, max_tex);
    }
-   d3d11_font_make_texture(d3d11, font);
-
+   /* Measuring text needs the CPU atlas only. The first draw creates
+    * the texture at the size reached during layout. */
    return font;
 }
 
@@ -3084,6 +3038,8 @@ static void d3d11_font_render_msg(
             || font->texture.desc.Height != font->atlas->height)
          d3d11_font_make_texture(d3d11, font);
    }
+   if (!font->texture.view)
+      return;
 
    font_driver_resolve_params(params, &rp);
    x          = rp.x;
@@ -5666,6 +5622,7 @@ static void d3d11_gfx_free(void* data)
    Release(d3d11->pyrowave_capture);
 #endif
    Release(d3d11->swapChain);
+   Release(d3d11->factory);
    /* Direct3D 11 puts off destroying what is released until the
     * context is flushed, and the context can outlive this driver (it
     * is cached for a hardware-rendered core). A swap chain that is
@@ -6081,14 +6038,17 @@ static bool d3d11_init_swapchain(d3d11_video_t* d3d11,
          d3d11->hdr.max_fall,
          d3d11->hdr.display_peak);
 
-   memset(&d3d11->back_buffer, 0, sizeof(d3d11->back_buffer));
-   d3d11->back_buffer.desc.Width              = width;
-   d3d11->back_buffer.desc.Height             = height;
-   d3d11->back_buffer.desc.Format             = d3d11_back_buffer_format(d3d11, false);
-   d3d11->back_buffer_req                     = d3d11->back_buffer.desc.Format;
-   d3d11->back_buffer.desc.BindFlags          = D3D11_BIND_RENDER_TARGET;
-   d3d11_release_texture(&d3d11->back_buffer);
-   d3d11_init_texture(d3d11->device, &d3d11->back_buffer);
+   /* SDR draws directly into the swap chain. A later switch to HDR
+    * creates the composite target in the resize path. */
+   if (d3d11->flags & D3D11_ST_FLAG_HDR_ENABLE)
+   {
+      d3d11->back_buffer.desc.Width              = width;
+      d3d11->back_buffer.desc.Height             = height;
+      d3d11->back_buffer.desc.Format             = d3d11_back_buffer_format(d3d11, false);
+      d3d11->back_buffer_req                     = d3d11->back_buffer.desc.Format;
+      d3d11->back_buffer.desc.BindFlags          = D3D11_BIND_RENDER_TARGET;
+      d3d11_init_texture(d3d11->device, &d3d11->back_buffer);
+   }
 #endif
 
 #ifdef HAVE_RECORD_PYROWAVE_D3D11
@@ -6616,10 +6576,12 @@ static void *d3d11_gfx_init(const video_info_t* video)
                countof(desc), &d3d11->sprites.shader,
                D3D11_FEATURE_LEVEL_HINT_DONTCARE))
          goto error;
+      /* Font and linear draws switch only the pixel shader. Keep the
+       * active sprite layout, vertex shader and geometry shader. */
       if (!d3d11_init_shader(
                d3d11->device, shader,
-               sizeof(shader), NULL, "VSMain", "PSMainA8", "GSMain", desc,
-               countof(desc), &d3d11->sprites.shader_font,
+               sizeof(shader), NULL, NULL, "PSMainA8", NULL,
+               NULL, 0, &d3d11->sprites.shader_font,
                D3D11_FEATURE_LEVEL_HINT_DONTCARE))
          goto error;
 #ifdef HAVE_DXGI_HDR
@@ -6631,20 +6593,20 @@ static void *d3d11_gfx_init(const video_info_t* video)
          goto error;
       if (!d3d11_init_shader(
                d3d11->device, shader,
-               sizeof(shader), NULL, "VSMain", "PSMainA8HDR", "GSMain", desc,
-               countof(desc), &d3d11->sprites.shader_font_hdr,
+               sizeof(shader), NULL, NULL, "PSMainA8HDR", NULL,
+               NULL, 0, &d3d11->sprites.shader_font_hdr,
                D3D11_FEATURE_LEVEL_HINT_DONTCARE))
          goto error;
       if (!d3d11_init_shader(
                d3d11->device, shader,
-               sizeof(shader), NULL, "VSMain", "PSMainA16HDR", "GSMain", desc,
-               countof(desc), &d3d11->sprites.shader_font_a16_hdr,
+               sizeof(shader), NULL, NULL, "PSMainA16HDR", NULL,
+               NULL, 0, &d3d11->sprites.shader_font_a16_hdr,
                D3D11_FEATURE_LEVEL_HINT_DONTCARE))
          goto error;
       if (!d3d11_init_shader(
                d3d11->device, shader,
-               sizeof(shader), NULL, "VSMain", "PSMainLinearHDR", "GSMain",
-               desc, countof(desc), &d3d11->sprites.shader_linear_hdr,
+               sizeof(shader), NULL, NULL, "PSMainLinearHDR", NULL,
+               NULL, 0, &d3d11->sprites.shader_linear_hdr,
                D3D11_FEATURE_LEVEL_HINT_DONTCARE))
          goto error;
 
@@ -7807,7 +7769,7 @@ static void *d3d11_frame_mem_alloc(void *data, size_t size, uintptr_t *id,
          || (d3d11->format != DXGI_FORMAT_B8G8R8X8_UNORM
             && d3d11->format != DXGI_FORMAT_B5G6R5_UNORM))
       return NULL;
-   bpp = d3d11_format_bytes(d3d11->format);
+   bpp = dxgi_format_bytes(d3d11->format);
    while ((uint64_t)edge * edge * bpp < size && edge < 16384)
       edge <<= 1;
    if ((uint64_t)edge * edge * bpp < size)
@@ -7895,7 +7857,7 @@ static bool d3d11_frame_mem_map(void *data, uintptr_t id,
    if (mapping->pitch > (size_t)-1 / mapping->height)
       return false;
    mapping->size = mapping->pitch * (mapping->height - 1)
-      + (size_t)mapping->width * d3d11_format_bytes(d3d11->frame_mem[i].format);
+      + (size_t)mapping->width * dxgi_format_bytes(d3d11->frame_mem[i].format);
    mapping->format = d3d11->frame_mem[i].format == DXGI_FORMAT_B8G8R8X8_UNORM
       ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565;
    return mapping->data && !((uintptr_t)mapping->data & 15);
@@ -7924,7 +7886,7 @@ static bool d3d11_frame_mem_push(d3d11_video_t *d3d11,
             || d3d11->frame_mem[i].mapped.RowPitch != pitch)
          continue;
       base = (uintptr_t)d3d11->frame_mem[i].mapped.pData;
-      bpp = d3d11_format_bytes(d3d11->format);
+      bpp = dxgi_format_bytes(d3d11->format);
       size = (size_t)pitch * (d3d11->frame_mem[i].height - 1)
          + (size_t)d3d11->frame_mem[i].width * bpp;
       if (src < base || src - base >= size)
@@ -8036,7 +7998,7 @@ static bool d3d11_get_current_software_framebuffer(void *data,
                && d3d11->format != DXGI_FORMAT_B5G6R5_UNORM))
       return false;
    hist = &d3d11->chain.history[0];
-   bpp  = d3d11_format_bytes(d3d11->format);
+   bpp  = dxgi_format_bytes(d3d11->format);
    dims = VIDEO_SCALE_PACK(fb->width, fb->height);
    /* The loan is the size asked for, which history[0] need not be: a
     * core may push a window inside it, history[0] at the window's size */
@@ -8110,7 +8072,7 @@ static int d3d11_sw_lend_find(d3d11_video_t *d3d11, const void *frame,
    unsigned k;
    unsigned lend_w = VIDEO_SCALE_W(d3d11->sw_lend.dims);
    unsigned lend_h = VIDEO_SCALE_H(d3d11->sw_lend.dims);
-   unsigned bpp    = d3d11_format_bytes(d3d11->sw_lend.format);
+   unsigned bpp    = dxgi_format_bytes(d3d11->sw_lend.format);
    if (!d3d11->sw_lend.mapped_bits || !width || !height || !bpp)
       return -1;
    for (k = 0; k < D3D11_SW_LEND_SLOTS; k++)
@@ -12013,6 +11975,11 @@ static bool d3d11_gfx_frame_body(
       }
       else
       {
+         if (d3d11->back_buffer.handle)
+         {
+            d3d11_release_texture(&d3d11->back_buffer);
+            memset(&d3d11->back_buffer, 0, sizeof(d3d11->back_buffer));
+         }
          dxgi_swapchain_color_space(
                d3d11->swapChain,
                &d3d11->chain_color_space,
@@ -12802,10 +12769,10 @@ pick_views:
 #ifdef HAVE_MENU
    if (d3d11->flags & D3D11_ST_FLAG_MENU_ENABLE)
    {
-      bool stats = menu_driver_frame_before_texture(menu_is_alive, video_info);
+      bool post_menu = menu_driver_frame_before_texture(menu_is_alive, video_info);
       d3d11_menu_texture_draw(d3d11);
-      if (stats)
-         menu_driver_frame_stats(video_info);
+      if (post_menu)
+         menu_driver_frame_after_texture(video_info);
    }
    else
 #endif

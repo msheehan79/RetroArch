@@ -165,6 +165,7 @@ typedef struct d3d8_video
 
    overlay_t *overlays;
    size_t overlays_size;
+   unsigned max_texture_dims;
    unsigned cur_mon_id;
    unsigned dev_rotation;
    math_matrix_4x4 mvp_rotate; /* float alignment */
@@ -379,6 +380,48 @@ d3d8_vertex_buffer_lock(LPDIRECT3DVERTEXBUFFER8 vertbuf)
    void *buf = NULL;
    IDirect3DVertexBuffer8_Lock(vertbuf, 0, 0, (BYTE**)&buf, 0);
    return buf;
+}
+
+/* The menu's vertices: a ring, each draw's after the last one's. What the
+ * GPU may still read is never written, so no lock waits for it, and a full
+ * ring goes on in memory the driver gives it anew. The Xbox has one
+ * memory and no such locks: there the lock waits. */
+#ifdef _XBOX
+#define D3D8_MENU_VERTICES   1024
+#define D3D8_MENU_VBO_USAGE  D3DUSAGE_WRITEONLY
+#define D3D8_MENU_LOCK_NEXT  0
+#define D3D8_MENU_LOCK_FIRST 0
+#else
+#define D3D8_MENU_VERTICES   4096
+#define D3D8_MENU_VBO_USAGE  (D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC)
+#define D3D8_MENU_LOCK_NEXT  (D3DLOCK_NOOVERWRITE | D3DLOCK_NOSYSLOCK)
+#define D3D8_MENU_LOCK_FIRST (D3DLOCK_DISCARD | D3DLOCK_NOSYSLOCK)
+#endif
+
+/* Room for @count vertices, locked, the first of them the buffer's
+ * *@start: NULL where the ring is smaller than that. */
+static Vertex *d3d8_menu_vertices_lock(LPDIRECT3DVERTEXBUFFER8 vbo,
+      int size, int *offset, unsigned count, unsigned *start)
+{
+   BYTE *verts    = NULL;
+   DWORD flags    = D3D8_MENU_LOCK_NEXT;
+   unsigned first = (unsigned)*offset;
+
+   if (!vbo || !count || count > (unsigned)size)
+      return NULL;
+   if (first + count > (unsigned)size)
+   {
+      first       = 0;
+      flags       = D3D8_MENU_LOCK_FIRST;
+   }
+   /* Nothing moves where the lock fails: the next one is as this was */
+   if (FAILED(IDirect3DVertexBuffer8_Lock(vbo,
+               first * sizeof(Vertex), count * sizeof(Vertex),
+               &verts, flags)) || !verts)
+      return NULL;
+   *start         = first;
+   *offset        = (int)(first + count);
+   return (Vertex*)verts;
 }
 
 bool d3d8_reset(void *data, void *d3dpp)
@@ -1156,17 +1199,19 @@ static void gfx_display_d3d8_draw(gfx_display_ctx_draw_t *draw,
       }
    }
 
-   if ((d3d->menu_display.offset + draw->coords->vertices )
-         > (unsigned)d3d->menu_display.size)
+   /* Triangle strips. A mesh is the ribbon's, which is nothing without
+    * its shader. */
+   if (     draw->coords->vertices < 3
+         || (draw->effect
+            && (((const gfx_display_effect_desc_t*)draw->effect)->flags
+               & GFX_EFFECT_MESH)))
       return;
    vbo                           = (LPDIRECT3DVERTEXBUFFER8)d3d->menu_display.buffer;
    dev                           = d3d->dev;
-   pv                            = (Vertex*)d3d8_vertex_buffer_lock(vbo);
-
-   if (!pv)
+   if (!(pv = d3d8_menu_vertices_lock(vbo, d3d->menu_display.size,
+               &d3d->menu_display.offset, draw->coords->vertices, &start)))
       return;
 
-   pv          += d3d->menu_display.offset;
    vertex       = draw->coords->vertex;
    tex_coord    = clipped_uv ? clipped_uv : draw->coords->tex_coord;
    color        = draw->coords->color;
@@ -1310,25 +1355,12 @@ static void gfx_display_d3d8_draw(gfx_display_ctx_draw_t *draw,
    IDirect3DDevice8_SetTextureStageState(dev, 0,
          (D3DTEXTURESTAGESTATETYPE)D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
-   start = d3d->menu_display.offset;
-
-   /* Menu draws issued by gfx_display always pass a triangle-strip layout
-    * (4 vertices = 2 triangles for a quad).  D3D8 expects PrimitiveCount,
-    * not vertex count, hence (vertices - 2).  Guard against vertices < 3
-    * which would underflow the unsigned subtraction and pass a huge
-    * primitive count to the GPU. */
-   if (draw->coords->vertices < 3)
-   {
-      d3d->menu_display.offset += draw->coords->vertices;
-      return;
-   }
+   /* D3D8 is told primitives, not vertices */
    count = draw->coords->vertices - 2;
 
    IDirect3DDevice8_BeginScene(dev);
    IDirect3DDevice8_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, start, count);
    IDirect3DDevice8_EndScene(dev);
-
-   d3d->menu_display.offset += draw->coords->vertices;
 }
 
 /* Set up render state for one of the menu pipeline draws (XMB
@@ -1495,7 +1527,7 @@ typedef struct
  * whole surface (required right after the texture is recreated, when
  * it has no previous contents). Managed pool textures track locked
  * sub-rects natively, so only that region is transferred. */
-static void d3d8_font_upload_atlas(d3d8_font_t *font,
+static bool d3d8_font_upload_atlas(d3d8_font_t *font,
       unsigned xy0, unsigned xy1, bool full)
 {
    D3DLOCKED_RECT lr;
@@ -1507,7 +1539,7 @@ static void d3d8_font_upload_atlas(d3d8_font_t *font,
    unsigned y1 = VIDEO_SCALE_H(xy1);
 
    if (!font->texture)
-      return;
+      return false;
 
    if (     full
          || x1 <= x0 || y1 <= y0
@@ -1525,7 +1557,7 @@ static void d3d8_font_upload_atlas(d3d8_font_t *font,
    rect.bottom = (LONG)y1;
 
    if (FAILED(IDirect3DTexture8_LockRect(font->texture, 0, &lr, &rect, 0)))
-      return;
+      return false;
 
    /* lr.pBits addresses the top-left of the locked rect */
    for (j = 0; j < y1 - y0; j++)
@@ -1538,6 +1570,7 @@ static void d3d8_font_upload_atlas(d3d8_font_t *font,
    }
 
    IDirect3DTexture8_UnlockRect(font->texture, 0);
+   return true;
 }
 
 static void *d3d8_font_init(void *data,
@@ -1550,42 +1583,16 @@ static void *d3d8_font_init(void *data,
    if (!font)
       return NULL;
 
-   if (!font_renderer_create_default(
+   if (!font_renderer_create_with_preload(
             &font->font_driver, &font->font_data,
-            font_path, font_size, FONT_ATLAS_FORMAT_A8))
+            font_path, font_size, FONT_ATLAS_FORMAT_A8, false))
    {
       free(font);
       return NULL;
    }
 
-   font->atlas      = font->font_driver->get_atlas(font->font_data);
-   /* The atlas may grow, up to the largest texture the device takes;
-    * the draw remakes the texture when the atlas's size has changed */
-   {
-      D3DCAPS8 caps;
-      if (     SUCCEEDED(IDirect3DDevice8_GetDeviceCaps(d3d->dev, &caps))
-            && caps.MaxTextureWidth  > 0
-            && caps.MaxTextureHeight > 0)
-         font->atlas->max_dims = VIDEO_SCALE_PACK(
-               caps.MaxTextureWidth, caps.MaxTextureHeight);
-   }
-   font->tex_dims   = VIDEO_SCALE_PACK(font->atlas->width,
-         font->atlas->height);
-
-   /* D3D8 doesn't universally support D3DFMT_A8 as a texture format,
-    * so expand the A8 atlas into A8R8G8B8 (white RGB, alpha = atlas
-    * sample).  The colour modulation against the per-vertex diffuse
-    * is done by the default fixed-function texture stage state. */
-   font->texture = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
-         VIDEO_SCALE_W(font->tex_dims),
-         VIDEO_SCALE_H(font->tex_dims), 1,
-         0, D3D8_ARGB8888_FORMAT,
-         D3DPOOL_MANAGED, 0, 0, 0, NULL, NULL, false);
-
-   if (font->texture)
-      d3d8_font_upload_atlas(font, 0, 0, true);
-
-   font->atlas->dirty = false;
+   font->atlas           = font->font_driver->get_atlas(font->font_data);
+   font->atlas->max_dims = d3d->max_texture_dims;
    return font;
 }
 
@@ -1682,18 +1689,51 @@ static INLINE Vertex *d3d8_font_get_scratch(
       font->scratch_verts    = tmp;
       font->scratch_capacity = new_cap;
    }
-   memset(font->scratch_verts, 0, needed * sizeof(Vertex));
    return font->scratch_verts;
 }
 
-/* Render a single line of glyphs from `m` of length `msg_len` at
- * (line_x, line_y) in [0..1] coords, with the supplied colour.
- * Used for both the drop-shadow pass and the main text pass. */
-/* Draws @vert_count glyph vertices from @verts with the atlas bound and
- * the coverage modulated by the per-vertex colour. */
-static void d3d8_font_draw_verts(d3d8_video_t *d3d, d3d8_font_t *font,
-      Vertex *verts, unsigned vert_count)
+/* Keep the managed ARGB texture for devices without A8 support.
+ * A new texture needs all cells, even when only one glyph is dirty. */
+static bool d3d8_font_prepare_texture(d3d8_video_t *d3d, d3d8_font_t *font)
 {
+   unsigned dims = VIDEO_SCALE_PACK(font->atlas->width, font->atlas->height);
+   if (!font->texture || font->tex_dims != dims)
+   {
+      if (font->texture)
+         IDirect3DTexture8_Release(font->texture);
+      font->texture = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
+            font->atlas->width, font->atlas->height, 1, 0,
+            D3D8_ARGB8888_FORMAT, D3DPOOL_MANAGED, 0, 0, 0, NULL, NULL, false);
+      if (!font->texture)
+         return false;
+      if (!d3d8_font_upload_atlas(font, 0, 0, true))
+      {
+         IDirect3DTexture8_Release(font->texture);
+         font->texture = NULL;
+         return false;
+      }
+      font->tex_dims = dims;
+   }
+   else if (font->atlas->dirty)
+   {
+      unsigned r, xy0, xy1;
+      for (r = 0; r < font_atlas_dirty_rects(font->atlas); r++)
+      {
+         font_atlas_dirty_rect(font->atlas, r, &xy0, &xy1);
+         if (!d3d8_font_upload_atlas(font, xy0, xy1, false))
+            return false;
+      }
+   }
+   font->atlas->dirty = false;
+   return true;
+}
+
+/* Shadow and foreground share the same texture and scene. */
+static void d3d8_font_draw_line(d3d8_video_t *d3d, d3d8_font_t *font,
+      Vertex *shadow, unsigned vs, Vertex *foreground, unsigned vf)
+{
+   if (!d3d8_font_prepare_texture(d3d, font))
+      return;
    IDirect3DDevice8_SetTexture(d3d->dev, 0,
          (IDirect3DBaseTexture8*)font->texture);
    IDirect3DDevice8_SetTextureStageState(d3d->dev, 0,
@@ -1718,11 +1758,12 @@ static void d3d8_font_draw_verts(d3d8_video_t *d3d, d3d8_font_t *font,
          (D3DTEXTURESTAGESTATETYPE)D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
    IDirect3DDevice8_BeginScene(d3d->dev);
-   IDirect3DDevice8_DrawPrimitiveUP(d3d->dev,
-         D3DPT_TRIANGLELIST,
-         vert_count / 3,
-         verts,
-         sizeof(Vertex));
+   if (vs)
+      IDirect3DDevice8_DrawPrimitiveUP(d3d->dev,
+            D3DPT_TRIANGLELIST, vs / 3, shadow, sizeof(Vertex));
+   if (vf)
+      IDirect3DDevice8_DrawPrimitiveUP(d3d->dev,
+            D3DPT_TRIANGLELIST, vf / 3, foreground, sizeof(Vertex));
    IDirect3DDevice8_EndScene(d3d->dev);
 }
 
@@ -1806,47 +1847,9 @@ static void d3d8_font_render_msg(
     * the WORLD transform alone produces clip space. */
    d3d8_set_world(d3d->dev, &topdown_ortho_d3d);
 
-   /* Refresh the atlas if the glyph cache has grown or new glyphs
-    * have been emitted since the last frame. */
-   /* Asked for before anything is laid out: it may have grown, which
-    * marks it dirty, and the texture is remade below at its new size
-    * before any texture coordinate is taken from it */
-   if (font->font_driver && font->font_data)
-      font->atlas = font->font_driver->get_atlas(font->font_data);
-
-   if (font->atlas->dirty)
-   {
-      bool respecified = false;
-
-      if (font->tex_dims != VIDEO_SCALE_PACK(font->atlas->width,
-               font->atlas->height))
-      {
-         if (font->texture)
-            IDirect3DTexture8_Release(font->texture);
-
-         respecified      = true;
-         font->tex_dims   = VIDEO_SCALE_PACK(font->atlas->width,
-               font->atlas->height);
-         font->texture    = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
-               VIDEO_SCALE_W(font->tex_dims),
-               VIDEO_SCALE_H(font->tex_dims), 1,
-               0, D3D8_ARGB8888_FORMAT,
-               D3DPOOL_MANAGED, 0, 0, 0, NULL, NULL, false);
-      }
-
-      if (respecified)
-         d3d8_font_upload_atlas(font, 0, 0, true);
-      else
-      {
-         unsigned r, xy0, xy1;
-         for (r = 0; r < font_atlas_dirty_rects(font->atlas); r++)
-         {
-            font_atlas_dirty_rect(font->atlas, r, &xy0, &xy1);
-            d3d8_font_upload_atlas(font, xy0, xy1, false);
-         }
-      }
-      font->atlas->dirty = false;
-   }
+   /* Growth happens before layout. Upload after the line has requested
+    * its glyphs so the first draw includes newly cached text. */
+   font->atlas = font->font_driver->get_atlas(font->font_data);
 
    {
       bool has_drop                    = drop_x || drop_y;
@@ -1923,12 +1926,12 @@ static void d3d8_font_render_msg(
          (void)(count); \
          vs = vf = 0; \
          line_ok = ((bytes) > 0 \
-               && (verts_s = d3d8_font_get_scratch(font, (bytes) * 12))); \
+               && (verts_s = d3d8_font_get_scratch(font, (bytes) * (has_drop ? 12 : 6)))); \
          if (!line_ok) \
             break; \
-         verts_f   = verts_s + (bytes) * 6; \
-         inv_tex_w = 1.0f / (float)VIDEO_SCALE_W(font->tex_dims); \
-         inv_tex_h = 1.0f / (float)VIDEO_SCALE_H(font->tex_dims); \
+         verts_f   = verts_s + (has_drop ? (bytes) * 6 : 0); \
+         inv_tex_w = 1.0f / (float)font->atlas->width; \
+         inv_tex_h = 1.0f / (float)font->atlas->height; \
          if (text_align == TEXT_ALIGN_RIGHT) \
             fx -= (float)((line_width) * scale) / (float)width; \
          else if (text_align == TEXT_ALIGN_CENTER) \
@@ -1974,10 +1977,8 @@ static void d3d8_font_render_msg(
 #define FONT_LAYOUT_LINE_END() \
       do \
       { \
-         if (vs) \
-            d3d8_font_draw_verts(d3d, font, verts_s, vs); \
-         if (vf) \
-            d3d8_font_draw_verts(d3d, font, verts_f, vf); \
+         if (vs || vf) \
+            d3d8_font_draw_line(d3d, font, verts_s, vs, verts_f, vf); \
       } while (0)
 #include "../font_layout.h"
 #undef D3D8_FONT_QUAD
@@ -2446,6 +2447,14 @@ static bool d3d8_init_base(void *data, const video_info_t *info)
             d3d->cur_mon_id)
       )
       return false;
+   {
+      D3DCAPS8 caps;
+      d3d->max_texture_dims = 0;
+      if (     SUCCEEDED(IDirect3DDevice8_GetDeviceCaps(d3d->dev, &caps))
+            && caps.MaxTextureWidth > 0 && caps.MaxTextureHeight > 0)
+         d3d->max_texture_dims = VIDEO_SCALE_PACK(
+               caps.MaxTextureWidth, caps.MaxTextureHeight);
+   }
    return true;
 }
 
@@ -2588,10 +2597,10 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
 
 
    d3d->menu_display.offset = 0;
-   d3d->menu_display.size   = 1024;
+   d3d->menu_display.size   = D3D8_MENU_VERTICES;
    d3d->menu_display.buffer = d3d8_vertex_buffer_new(
          d3d->dev, d3d->menu_display.size * sizeof(Vertex),
-         D3DUSAGE_WRITEONLY,
+         D3D8_MENU_VBO_USAGE,
          D3DFVF_XYZ | D3DFVF_TEX1 | D3DFVF_DIFFUSE,
          D3DPOOL_DEFAULT);
 
@@ -4089,7 +4098,6 @@ static bool d3d8_frame(void *data, const void *frame,
 #endif
       d3d8_overlay_render(d3d, width, height, d3d->menu, false);
 
-      d3d->menu_display.offset = 0;
       IDirect3DDevice8_SetStreamSource(d3d->dev,
             0, d3d->menu_display.buffer, sizeof(Vertex));
 
@@ -4121,8 +4129,6 @@ static bool d3d8_frame(void *data, const void *frame,
     * Widgets are drawn in screen-space using the same gfx_display
     * ctx the menu uses, so all the prep here mirrors the
     * pre-menu_driver_frame setup above:
-    *   - reset menu_display.offset (gfx_display_d3d8_draw streams
-    *     vertices into a ring at this offset)
     *   - bind the menu_display vertex buffer
     *   - full-screen viewport (widgets are positioned in screen
     *     pixels, not in the game viewport)
@@ -4133,12 +4139,10 @@ static bool d3d8_frame(void *data, const void *frame,
     *     left a different format bound
     *
     * gfx_widgets_frame ultimately calls gfx_display_d3d8_draw and
-    * d3d8_font_render_line, both of which wrap their own
-    * BeginScene/EndScene around each DrawPrimitiveUP, so we
-    * deliberately don't add an outer scene-wrap here. */
+    * d3d8_font_draw_line. Both manage their own scenes, so the
+    * widget pass does not open an outer scene. */
    if (widgets_active)
    {
-      d3d->menu_display.offset = 0;
       IDirect3DDevice8_SetStreamSource(d3d->dev,
             0, d3d->menu_display.buffer, sizeof(Vertex));
       IDirect3DDevice8_SetViewport(d3d->dev, (D3DVIEWPORT8*)&screen_vp);
@@ -4157,9 +4161,7 @@ static bool d3d8_frame(void *data, const void *frame,
    if (msg && *msg)
    {
       IDirect3DDevice8_SetViewport(d3d->dev, (D3DVIEWPORT8*)&screen_vp);
-      /* d3d8_font_render_msg wraps its own BeginScene/EndScene
-       * around each DrawPrimitiveUP, matching the per-draw scene
-       * convention used by gfx_display_d3d8_draw. */
+      /* The font renderer opens one scene per visible line. */
       font_driver_render_msg(d3d, msg, strlen(msg), NULL, NULL);
    }
 
@@ -4954,7 +4956,7 @@ static bool d3d8_has_windowed(void *data) { return true; }
  * otherwise fire for text-only notifications.  d3d8_frame calls
  * gfx_widgets_frame each frame after the overlay block, so all
  * the widget rendering (which goes through gfx_display_d3d8_draw
- * + d3d8_font_render_line) is wired up. */
+ * + d3d8_font_draw_line) is wired up. */
 static bool d3d8_gfx_widgets_enabled(void *data)
 {
    (void)data;

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <compat/strl.h>
 #include <retro_atomic.h>
 #include <retro_timers.h>
 #include <features/features_cpu.h>
@@ -47,12 +48,14 @@ struct relay
    bool       after;       /* only once the server has answered it */
    bool       gone;        /* and take no connection from then on */
    bool       silent;      /* or take them, and answer none */
-   unsigned   redials;     /* connections made after that */
    unsigned   asked;       /* requests made on the cut one after that */
    retro_atomic_int_t cut; /* it came to that */
    retro_atomic_int_t client;
    retro_atomic_int_t accepts;
+   retro_atomic_int_t redials; /* connections made after that */
 };
+
+#define REDIALS(r) ((unsigned)retro_atomic_load_acquire_int(&(r).redials))
 
 static const char *server;
 static const char *relay_host;
@@ -64,6 +67,10 @@ static uint16_t    relay_port;
 static bool        one_port;
 static uint16_t    one_port_nr;
 static uint32_t    first_id;
+/* A silent relay answers the connections made after the one it cut */
+static bool        silent_once;
+#else
+#define silent_once false
 #endif
 
 static int dial(const char *host, uint16_t port, bool listener)
@@ -217,10 +224,10 @@ static void relay_run(void *data)
       int client = (int)accept(r->listener, NULL, NULL);
       if (client < 0)
          break;
-      mute = r->silent && relay_has_cut(r);
+      mute = r->silent && !silent_once && relay_has_cut(r);
       /* The one relay_stop() makes asks for nothing */
       if (mute && relay_ignore(r, client))
-         r->redials++;
+         retro_atomic_fetch_add_int(&r->redials, 1);
       else if (retro_atomic_load_acquire_int(&r->quit))
       {
          socket_close(client);
@@ -256,6 +263,7 @@ static bool relay_start(struct relay *r, unsigned cut_at, bool after,
    retro_atomic_int_init(&r->cut, 0);
    retro_atomic_int_init(&r->client, -1);
    retro_atomic_int_init(&r->accepts, 0);
+   retro_atomic_int_init(&r->redials, 0);
    r->cut_at = cut_at;
    r->after  = after;
    r->gone   = gone;
@@ -716,16 +724,16 @@ static int with_a_silence(unsigned last)
 #ifdef HAVE_NFSCLIENT
       /* The first request is the mount's */
       if (cut && n > 1 && path_presence(temp) == 0)
-         CHECK(!r.redials, "a silent server is not dialled again for a create");
+         CHECK(!REDIALS(r), "a silent server is not dialled again for a create");
 #endif
       if (cut && whole)
       {
 #if defined(HAVE_RETROSMB) || defined(HAVE_NFSCLIENT)
-         CHECK(!r.redials, "a silent server is not dialled again");
+         CHECK(!REDIALS(r), "a silent server is not dialled again");
          CHECK(!r.asked, "nor asked for more");
 #else
          /* libsmb2 has to see whether the old save was moved aside */
-         if (r.redials)
+         if (REDIALS(r))
             again++;
          CHECK(again <= 1, "a silent server is dialled again once at most");
 #endif
@@ -769,7 +777,7 @@ static int with_a_silent_read(void)
       relay_stop(&r);
       cut = relay_has_cut(&r);
       /* The last read counts: others were sent right behind the earlier */
-      if (cut && r.redials)
+      if (cut && REDIALS(r))
          kept = r.asked != 0;
    }
    CHECK(!kept, "a silent connection is not asked again");
@@ -869,7 +877,8 @@ static int with_a_silent_presence(void)
 {
    struct relay r;
    char save[600];
-   unsigned i, n, cuts = 0;
+   unsigned i, n;
+   unsigned cuts[2] = {0, 0};
    struct rnfs_ctx *c = their_client();
 
    CHECK(c, "another client");
@@ -893,46 +902,52 @@ static int with_a_silent_presence(void)
    CHECK(share_setup(false, false), "settings");
    relay_stop(&r);
 
-   /* Silent server on an already-established pooled connection must not
-    * redial for a second timeout during a presence probe. */
-   for (n = 1; n <= 30; n++)
+   /* An established connection goes silent, and then so does the server or
+    * not: the probe is made once more, over a new connection. */
+   for (i = 0; i < 2; i++)
    {
-      int first, second;
-      share_timeout = 1;
-      CHECK(share_setup(true, false), "settings for the relay");
-      CHECK(relay_start(&r, n, false, false, true), "relay");
-      first = path_presence(save);
-      if (first != 1)
+      silent_once = i != 0;
+      for (n = 1; n <= 30; n++)
       {
+         int first, second;
+         bool early;
+         share_timeout = 1;
+         CHECK(share_setup(true, false), "settings for the relay");
+         CHECK(relay_start(&r, n, false, false, true), "relay");
+         first  = path_presence(save);
+         early  = relay_has_cut(&r);
+         second = early ? -1 : path_presence(save);
          share_timeout = 5;
          CHECK(share_setup(false, false), "settings");
          relay_stop(&r);
-         continue;
+         if (early)
+            continue;
+         CHECK(first == 1, "present before the connection goes silent");
+         if (!relay_has_cut(&r))
+         {
+            CHECK(second == 1, "presence probe succeeds past cut points");
+            break;
+         }
+         CHECK(!r.asked, "a silent connection is not asked again");
+         if (silent_once)
+            CHECK(second == 1, "present when only the old connection is silent");
+         else
+         {
+            CHECK(second == -1, "a silent server's answer is unknown");
+            CHECK(REDIALS(r) <= 1, "a silent server is dialled again once at most");
+         }
+         cuts[i]++;
       }
-      second = path_presence(save);
-      share_timeout = 5;
-      CHECK(share_setup(false, false), "settings");
-      relay_stop(&r);
-      if (relay_has_cut(&r))
-      {
-         CHECK(second == -1, "a silent presence probe returns unknown");
-         CHECK(!r.redials && !r.asked,
-               "a silent presence probe does not redial");
-         cuts++;
-      }
-      else
-      {
-         CHECK(second == 1, "presence probe succeeds past cut points");
-         break;
-      }
+      CHECK(cuts[i] > 0, "presence probe cut on an established connection");
    }
-   CHECK(cuts > 0, "presence probe cut on an established connection");
+   silent_once = false;
 
    CHECK(filestream_delete(save) == 0, "delete probed save");
    CHECK(rnfs_rmdir(c, "probe") == 0, "remove probe folder");
    rnfs_free(c);
-   printf("ok:   presence probe reconnects on idle close and stops after one silent timeout (%u cuts)\n",
-         cuts);
+   printf("ok:   presence probe reconnects once, after an idle close or a silence"
+         " (%u cuts on a silent server, %u on a silent connection)\n",
+         cuts[0], cuts[1]);
    return 0;
 }
 #endif
@@ -1001,13 +1016,17 @@ static int with_a_quiet_server(void)
    CHECK(relay_start(&r, 1, false, false, true), "relay");
    CHECK(!path_is_quiet(save) && !path_is_unanswered(save),
          "not quiet before it was asked");
+   began = cpu_features_get_time_usec();
+   CHECK(!path_is_valid(save), "a silent server has no file");
+   CHECK(cpu_features_get_time_usec() - began < 3500000,
+         "it is waited for once by each");
    for (i = 0; i < 6 && !path_is_quiet(save); i++)
       CHECK(!path_is_valid(save), "a silent server has no file");
    CHECK(path_is_unanswered(save), "a silent server does not answer");
    CHECK(i >= 1 && path_is_quiet(save), "a silent server is quiet after a few waits");
 
    retro_sleep(100);   /* the relay counts one once it is hung up */
-   redials = r.redials;
+   redials = REDIALS(r);
    began   = cpu_features_get_time_usec();
    for (i = 0; i < 50; i++)
    {
@@ -1017,10 +1036,10 @@ static int with_a_quiet_server(void)
       CHECK(path_presence_soon(save) == -1, "nor says whether it is there");
    }
    CHECK(cpu_features_get_time_usec() - began < 1000000, "all told at once");
-   CHECK(r.redials == redials, "and not asked");
+   CHECK(REDIALS(r) == redials, "and not asked");
    CHECK(path_presence(save) == -1, "asked before a write, it still says nothing");
    relay_stop(&r);
-   CHECK(r.redials > redials, "but it was asked");
+   CHECK(REDIALS(r) > redials, "but it was asked");
 
    CHECK(path_is_quiet(save), "still quiet as it comes back");
    CHECK(relay_start(&r, 0, false, false, false), "relay");

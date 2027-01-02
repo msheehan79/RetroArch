@@ -80,7 +80,7 @@ bool menu_driver_frame_before_texture(bool menu_is_alive, video_frame_info_t *vi
    stub_menu_bound = stub_bound_window;
    return false;
 }
-void menu_driver_frame_stats(video_frame_info_t *info) { (void)info; }
+void menu_driver_frame_after_texture(video_frame_info_t *info) { (void)info; }
 
 void rglgen_resolve_symbols(rglgen_proc_address_t proc) { (void)proc; }
 
@@ -290,7 +290,7 @@ void gl_glsl_set_media_aspect(void *data, float aspect)
 void gl_glsl_set_viewer_hdr(bool enabled) { (void)enabled; }
 
 struct gl_planar_sample;
-bool gl_glsl_set_media_planar(void *data, const struct gl_planar_sample *sample)
+bool gl_glsl_set_media_planar(void *data, const struct gl_planar_sample *sample, bool ask)
 { (void)data; (void)sample; return false; }
 bool gl_glsl_media_planar_pays(void *data, unsigned source_dims, unsigned dims)
 { (void)data; (void)source_dims; (void)dims; return false; }

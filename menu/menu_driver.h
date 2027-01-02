@@ -218,6 +218,7 @@ enum menu_settings_type
    MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_SORT_MODE,
    MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_SORT,
    MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_GROUP,
+   MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_EDIT,
 
    MENU_SETTING_DROPDOWN_ITEM_SCAN_METHOD,
    MENU_SETTING_DROPDOWN_ITEM_SCAN_USE_DB,
@@ -700,6 +701,9 @@ struct menu_state
    uint8_t overlay_clip_held;
    bool overlay_parameter_left; /* Scoped to pointer-up dispatch. */
    bool overlay_canvas_direct; /* Skip the underlying parameter list on Back. */
+   size_t overlay_picker_depth;
+   unsigned overlay_picker_assignment; /* Scope + 1, or zero for a template. */
+   unsigned overlay_canvas_action;
    bool overlay_canvas_pending; /* Enter once, after the preset loads. */
    bool overlay_reload_pending; /* Apply the editor preset on menu exit. */
 #endif
@@ -836,6 +840,10 @@ struct menu_state
       int16_t output[2][2];
       bool clicked[2];
    } stick_preview;
+#if defined(HAVE_NETWORKING) && defined(HAVE_OZONE)
+   /* Compatible rooms grouped by the filters that would exclude them. */
+   unsigned ozone_room_counts[8];
+#endif
    /* The list on screen lists the controllers: kept while two of them
     * show one name (menu_driver_pads_list_made()) */
    bool pads_listed;
@@ -962,6 +970,8 @@ void menu_explore_free(void);
 void menu_explore_set_state(explore_state_t *state);
 #endif
 
+bool menu_driver_has_playlist_actions(void);
+bool menu_playlist_direct_launch(const settings_t *settings);
 const char *menu_driver_ident(void);
 
 /* Two connected controllers came to show one name, or no longer do. */
@@ -975,7 +985,7 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data);
 
 void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info);
 bool menu_driver_frame_before_texture(bool menu_is_alive, video_frame_info_t *video_info);
-void menu_driver_frame_stats(video_frame_info_t *video_info);
+void menu_driver_frame_after_texture(video_frame_info_t *video_info);
 
 int menu_driver_deferred_push_content_list(menu_rows_t *list);
 
@@ -1093,7 +1103,8 @@ bool menu_grid_open(unsigned *draft);
 unsigned menu_grid_preview(const unsigned *draft);
 bool menu_grid_captures_pointer(void);
 
-#define MENU_HOME_SHORTCUTS 9
+#define MENU_HOME_SHORTCUTS 10
+#define MENU_HOME_DEFAULT_ORDER "0123459678"
 enum menu_home_button_shape
 {
    MENU_HOME_CIRCLE, MENU_HOME_ROUNDED, MENU_HOME_SQUARE, MENU_HOME_SHAPES
@@ -1153,8 +1164,8 @@ bool menu_grid_placement_key(bool down, unsigned code);
 void menu_grid_placement_tiles(int left, int top, int pitch, int size,
       unsigned columns, unsigned count, int sidebar);
 void menu_grid_placement_open(unsigned screen, unsigned focus);
-void menu_grid_slider_layout(int w, int top, int bottom, int pad,
-      int *x, int *y, int *length);
+unsigned menu_grid_slider_layout(int w, int top, int bottom, int pad,
+      int *x, int *y, int *length, unsigned *track);
 float menu_grid_placement_value(unsigned screen, unsigned field);
 typedef struct menu_home_card
 {
@@ -1874,6 +1885,7 @@ bool menu_volume_preview(video_frame_info_t *frame);
 #ifdef HAVE_OVERLAY
 bool menu_widget_placement_preview(video_frame_info_t *frame);
 bool menu_media_placement_active(void);
+int menu_media_placement_start(bool playback);
 int menu_media_placement_open(const char *, const char *, unsigned, size_t, size_t);
 int menu_tracker_placement_open(const char *, const char *, unsigned, size_t, size_t);
 int menu_unlock_placement_open(const char *, const char *, unsigned, size_t, size_t);
@@ -1897,6 +1909,8 @@ bool menu_mixer_load_slot(unsigned slot, const char *source);
 #endif
 bool menu_webm_uri(const char *text);
 bool menu_driver_paste_load_content(void);
+unsigned menu_content_drives_append(menu_rows_t *list, bool manage);
+unsigned menu_content_bookmarks_append(menu_rows_t *list);
 struct retro_transfer_callback;
 bool menu_core_transfer_register(const struct retro_transfer_callback *cb);
 bool menu_core_transfer_shortcut(bool paste);
@@ -1931,6 +1945,7 @@ bool menu_driver_fullscreen_viewer(void);
  * and back from its pages, or back to the list it was opened from
  * where it has none. */
 bool menu_driver_dismiss_fullscreen(void);
+void menu_driver_open_from_game(void);
 #if defined(HAVE_NETWORKING) && defined(HAVE_NETWORKGAMEPAD)
 bool menu_remote_pad_prompt(const char *initial);
 #ifdef HAVE_RQR
@@ -1938,6 +1953,7 @@ bool menu_remote_pad_qr(const char *target);
 #endif
 #endif
 
+int menu_playlist_entry_action(void *userdata, size_t i, bool run);
 int generic_menu_entry_action(void *userdata, struct menu_row_view *entry, size_t i, enum menu_action action);
 
 void menu_entries_build_scroll_indices(
@@ -2054,6 +2070,7 @@ bool menu_savestate_thumbnail_path_update(char *s, size_t len,
  * last walk, still current, saw no thumbnail for its slot. A driver
  * treats it as a missing file without asking the disk. */
 bool menu_savestate_thumbnail_known_missing(uint64_t key);
+void menu_quick_preview_reset(void);
 
 size_t menu_update_fullscreen_thumbnail_label(
       char *s, size_t len,

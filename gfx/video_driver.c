@@ -2596,7 +2596,7 @@ bool video_shader_deferred_notify(retro_task_callback_t cb, void *user_data)
          && d->state != SHADER_LOAD_COMPILING)
       return false;
    /* the preset itself is up */
-   if (d->views && !d->next)
+   if ((d->views || d->preview) && !d->next)
       return false;
    task_notify_set(&d->done, cb, user_data);
    return true;
@@ -2742,11 +2742,13 @@ void video_driver_shader_deferred_cancel(const char *why)
    video_driver_t *vid             = video_st->current_video;
 
 #ifdef SHADER_LOAD_STEPPER
+   d->preview = false;
    /* waited for after all, and nothing follows it */
    shader_load_next_free(d);
    if (d->read || d->begin == SHADER_LOAD_BEGIN_WANTED)
    {
       /* The driver has not heard of it yet */
+      retro_atomic_store_relaxed_int(&d->cancel, 0);
       video_driver_shader_read_drop(&d->read);
       video_shader_deferred_parsed_free(d);
       shader_precompile_stop(d);
@@ -2865,7 +2867,7 @@ static bool shader_load_drop_main(video_driver_state_t *video_st,
          return false;
    }
    /* or it was through before it was told */
-   else if (d->state == SHADER_LOAD_DONE && !d->views)
+   else if (d->state == SHADER_LOAD_DONE && !d->views && !d->preview)
       video_screen_shaders_main_changed(&video_st->screen_shaders);
    if (!wrapped)
       video_driver_shader_deferred_take(d, true);
@@ -2875,6 +2877,7 @@ static bool shader_load_drop_main(video_driver_state_t *video_st,
    video_driver_shader_stepper_held = false;
    retro_atomic_store_relaxed_int(&d->cancel, 0);
    shader_load_views_left(video_st, d);
+   d->preview     = false;
    d->driver_data = NULL;
    d->state       = SHADER_LOAD_IDLE;
    return true;
@@ -2898,6 +2901,18 @@ void video_driver_shader_deferred_tick(void)
    {
       if (shader_load_drop_main(video_st, d))
          video_shader_load_follow(d);
+      return;
+   }
+   /* A selection change drops work without waiting for a compiler.
+    * An explicit load in d->next always takes precedence above. */
+   if (d->preview && retro_atomic_load_acquire_int(&d->cancel))
+   {
+      if (d->read || d->begin == SHADER_LOAD_BEGIN_WANTED)
+      {
+         video_driver_shader_deferred_cancel("Preview ended.");
+      }
+      else
+         shader_load_drop_main(video_st, d);
       return;
    }
    video_driver_views_load_may(video_st);
@@ -2933,7 +2948,7 @@ void video_driver_shader_deferred_tick(void)
 #ifdef SHADER_LOAD_STEPPER
    if (d->read)
    {
-      if (!video_driver_shader_read_take(&d->read, true, &d->parsed,
+      if (!video_driver_shader_read_take(&d->read, !d->preview, &d->parsed,
                &d->last_pass, &d->include_cache))
          return;
       if (d->parsed)
@@ -3008,7 +3023,7 @@ void video_driver_shader_deferred_tick(void)
          pass   = d->current_pass;
          passes = d->total_passes;
       }
-      if (dispwidget_get_ptr()->active && passes > 0 && !d->views)
+      if (dispwidget_get_ptr()->active && passes > 0 && !d->views && !d->preview)
       {
          char label[32];
          snprintf(label, sizeof(label), "%s %u/%u",
@@ -3028,8 +3043,10 @@ void video_driver_shader_deferred_tick(void)
       shader_precompile_stop(d);
       shader_stepper_stop(d);
 #endif
-      /* Not the preset's: nothing to tell */
-      if (d->views)
+      /* Temporary chains have no menu, history or configuration commit. */
+      if (d->preview)
+         d->preview = false;
+      else if (d->views)
          d->views = false;
       else if (d->state == SHADER_LOAD_DONE)
       {
@@ -6057,8 +6074,8 @@ static int video_hw_context_shared = -1;
 void video_driver_free_hw_context(void)
 {
    video_driver_state_t *video_st       = &video_driver_st;
-   bool had_context                     =
-      video_st->hw_render.context_type != RETRO_HW_CONTEXT_NONE;
+   bool had_context                     = video_st->hw_context_live;
+   video_st->hw_context_live            = false;
 
    /* The driver can outlive this: a staged content close keeps it up
     * and presenting dupes of the last frame until the next session's
@@ -6080,7 +6097,7 @@ void video_driver_free_hw_context(void)
             && video_st->poke->hw_context_destroying)
          video_st->poke->hw_context_destroying(video_st->data);
    }
-   if (     video_st->hw_render.context_destroy
+   if (     (had_context && video_st->hw_render.context_destroy)
 #ifdef CORE_INSTANCE_HAVE_CONSOLES
          || video_session_hw_active()
 #endif
@@ -6093,7 +6110,7 @@ void video_driver_free_hw_context(void)
       if (had_context)
          video_session_hw_context_destroy();
 #endif
-      if (video_st->hw_render.context_destroy)
+      if (had_context && video_st->hw_render.context_destroy)
          video_st->hw_render.context_destroy();
 #ifdef HAVE_THREADS
       video_thread_core_context_release();
@@ -13012,6 +13029,7 @@ static void video_driver_build_info_base(video_frame_info_t *video_info)
       video_info->menu.backdrop_blur                          = settings->bools.menu_backdrop_blur;
       video_info->menu.disable_search_button                  = settings->bools.menu_disable_search_button;
       video_info->menu.xmb_hide_submenu_background_icons       = !settings->bools.menu_xmb_submenu_background_icons;
+      video_info->menu.xmb_hide_selection_glow                 = !settings->bools.menu_xmb_selection_glow;
       video_info->menu.flags = 0;
       if (settings->bools.menu_rgui_shadows)
          video_info->menu.flags |= VIDEO_MENU_FLAG_RGUI_SHADOWS;
@@ -15741,6 +15759,7 @@ static bool video_driver_frame_present(const void *data, unsigned width,
    bool convert_deferred          = false;
    bool convert_lent              = false;
    retro_time_t new_time;
+   retro_time_t render_frame_time = 0;
    retro_perf_tick_t new_mark;
    video_frame_info_t video_info;
    size_t _len                    = 0;
@@ -16422,8 +16441,13 @@ status_done:
             &video_info, rotation, menu_is_alive, worker_redraw);
 
    if (video_info.scanline_sync && !video_info.input_driver_nonblock_state)
+   {
+      render_frame_time = cpu_features_get_time_usec() - new_time;
       video_driver_scanline_before_frame(video_st,
-            video_info.frame_time_target, runloop_st->core_run_time);
+            video_info.frame_time_target, runloop_st->core_run_time + render_frame_time);
+      /* Add the difference potential to wait time after frame */
+      render_frame_time = cpu_features_get_time_usec() - new_time;
+   }
 
    /* The vtable and the handle have independent lifetimes:
     * driver_uninit() releases video_st->data and leaves
@@ -16502,6 +16526,14 @@ status_done:
                &video_info))
       {
          consumed = !video_info.frame_not_consumed;
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+         if (consumed
+#ifdef HAVE_THREADS
+               && !video_st->thread_wrapper_active
+#endif
+            )
+            win32_window_reveal();
+#endif
          if (!worker_redraw)
             video_st->main_flags |= VIDEO_FLAG_ACTIVE;
          if (repeat == true && !video_info.frame_repeat && consumed
@@ -16636,7 +16668,7 @@ status_done:
 
    if (video_info.scanline_sync && !video_info.input_driver_nonblock_state)
       video_driver_scanline_after_frame(video_st,
-            video_info.frame_time_target, runloop_st->core_run_time);
+            video_info.frame_time_target, runloop_st->core_run_time + render_frame_time);
    return consumed;
 }
 
@@ -17785,6 +17817,7 @@ void video_driver_scanline_init(void)
          VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
    video_st->scanline[SCANLINE_TARGET] = 0;
    video_st->scanline[SCANLINE_HOLD]   = 0;
+   video_st->scanline[SCANLINE_TIME]   = 0;
 }
 
 /* The beam position through the display server; a server without
@@ -17798,53 +17831,82 @@ VIDEO_NOINLINE static void video_driver_scanline_before_frame(video_driver_state
       uint16_t frame_time_target,
       uint16_t core_run_time)
 {
-   int16_t scanline_target;
-   uint16_t scanline_hold;
-   uint16_t scanline_active;
-   uint16_t scanline_total;
-   uint16_t scanline_blank;
+   uint16_t core_run_time_prev = video_st->scanline[SCANLINE_TIME];
+   uint16_t core_run_time_diff = 0;
+
+   /* Balance frame times by waiting the difference towards the longer frame */
+   if (     core_run_time_prev > core_run_time
+         && core_run_time_prev < frame_time_target)
+   {
+      core_run_time_diff = core_run_time_prev - core_run_time;
+      core_run_time      = core_run_time_prev - (core_run_time_diff / 10);
+   }
+
+   if (core_run_time_diff)
+   {
+      retro_time_t deadline = cpu_features_get_time_usec() + core_run_time_diff;
+      while (cpu_features_get_time_usec() < deadline) {}
+   }
+
+   video_st->scanline[SCANLINE_TIME] = core_run_time;
+}
+
+VIDEO_NOINLINE static void video_driver_scanline_after_frame(video_driver_state_t *video_st,
+      uint16_t frame_time_target,
+      uint16_t core_run_time)
+{
+   retro_perf_tick_t mark;
+   retro_perf_tick_t span;
+   retro_time_t deadline    = 0;
+   int16_t scanline         = 0;
+   int16_t scanline_last    = -1;
+   int scanline_target      = video_st->scanline[SCANLINE_TARGET];
+   uint16_t scanline_active = video_st->scanline[SCANLINE_ACTIVE];
+   uint16_t scanline_hold   = video_st->scanline[SCANLINE_HOLD];
+   uint16_t scanline_total  = video_st->scanline[SCANLINE_TOTAL];
+   uint16_t scanline_blank  = (video_st->scanline[SCANLINE_TOTAL] >= scanline_active)
+         ? video_st->scanline[SCANLINE_TOTAL] - scanline_active : 0;
+   uint8_t wraps            = 0;
+   bool wait                = (scanline_target) ? true : false;
 
    /* Output lines are read on first use when Scanline Sync was
     * switched on after the driver came up, so nothing is fetched
     * while it is off; an unknown output size is retried about once
     * a second */
-   if (     !video_st->scanline[SCANLINE_ACTIVE]
-         && !video_st->scanline[SCANLINE_HOLD])
+   if (     !scanline_active
+         && !scanline_hold)
    {
       video_driver_scanline_init();
       if (!video_st->scanline[SCANLINE_ACTIVE])
-         video_st->scanline[SCANLINE_HOLD] = 60;
+         scanline_hold = 60;
    }
 
-   scanline_target = video_st->scanline[SCANLINE_TARGET];
-   scanline_hold   = video_st->scanline[SCANLINE_HOLD];
-   scanline_active = video_st->scanline[SCANLINE_ACTIVE];
-   scanline_total  = video_st->scanline[SCANLINE_TOTAL];
-   scanline_blank  = (video_st->scanline[SCANLINE_TOTAL] >= scanline_active)
-         ? video_st->scanline[SCANLINE_TOTAL] - scanline_active : 0;
-
    /* Allow change */
-   if (!scanline_hold && scanline_active)
+   if (!scanline_hold && scanline_active && frame_time_target)
    {
-      int16_t corelines       = scanline_total * ((double)core_run_time / (double)frame_time_target);
-      int16_t scanline_prev   = scanline_target;
-      int16_t scanline_offset = config_get_ptr()->uints.video_scanline_sync_offset;
+      /* More lines than 16 bits hold when one frame takes many
+       * refreshes of a tall mode */
+      int corelines           = scanline_total * ((double)core_run_time / (double)frame_time_target);
+      int scanline_offset     = config_get_ptr()->uints.video_scanline_sync_offset;
 
+      /* Automatic offset */
       if (!scanline_offset)
       {
-         scanline_offset = (VIDEO_SCALE_W(frame_cache_dims) + VIDEO_SCALE_H(frame_cache_dims)) / ((double)frame_time_target / 1000);
+         /* A mode can have no blanking lines: simpledrm's do not */
+         double scanline_ratio = 1 + (scanline_blank
+               ? (double)(scanline_total / scanline_blank) / 100 : 0);
 
-         if (scanline_offset < scanline_blank || (video_driver_is_hw_context() && scanline_offset > scanline_blank))
+         scanline_offset       = (VIDEO_SCALE_W(frame_cache_dims) * VIDEO_SCALE_H(frame_cache_dims))
+               / ((double)frame_time_target / scanline_ratio);
+
+         if (     (scanline_offset < scanline_blank)
+               || (video_driver_is_hw_context() && scanline_offset > scanline_blank))
             scanline_offset = scanline_blank;
       }
-
       video_st->scanline[SCANLINE_OFFSET] = scanline_offset;
 
+      /* Target calculation */
       scanline_target = scanline_active - corelines - scanline_offset;
-
-      /* Average balancing */
-      if (scanline_target > 0)
-         scanline_target = (scanline_target + scanline_prev) / 2;
 
       /* Avoid targeting blanking period by a safe margin,
        * because wait will fail and fall to the next frame */
@@ -17856,10 +17918,7 @@ VIDEO_NOINLINE static void video_driver_scanline_before_frame(video_driver_state
       if (scanline_target <= 0)
       {
          if (scanline_target < -(scanline_active / 10))
-         {
-            scanline_hold += 1;
-            scanline_hold += -((double)scanline_active / (double)scanline_target * 2);
-         }
+            scanline_hold += 1 - ((double)scanline_active / (double)scanline_target * 5);
          scanline_target = 0;
       }
    }
@@ -17868,27 +17927,14 @@ VIDEO_NOINLINE static void video_driver_scanline_before_frame(video_driver_state
 
    video_st->scanline[SCANLINE_TARGET] = scanline_target;
    video_st->scanline[SCANLINE_HOLD]   = scanline_hold;
-}
-
-VIDEO_NOINLINE static void video_driver_scanline_after_frame(video_driver_state_t *video_st,
-      uint16_t frame_time_target,
-      uint16_t core_run_time)
-{
-   retro_time_t deadline    = 0;
-   retro_perf_tick_t mark;
-   retro_perf_tick_t span;
-   uint16_t scanline_target = video_st->scanline[SCANLINE_TARGET];
-   uint16_t scanline_active = video_st->scanline[SCANLINE_ACTIVE];
-   int16_t scanline_last    = -1;
-   int16_t scanline         = 0;
-   uint8_t wraps            = 0;
-   bool wait                = (scanline_target) ? true : false;
 
    /* Invalid target skips wait */
    if (     !frame_time_target
          || !scanline_target
          || !scanline_active
-         || scanline_target >= scanline_active)
+         || scanline_target >= scanline_active
+         || scanline_hold
+      )
       return;
 
    /* Use CPU friendlier sleep as much as possible with a safe headroom,
@@ -17914,19 +17960,19 @@ VIDEO_NOINLINE static void video_driver_scanline_after_frame(video_driver_state_
    {
       scanline = video_driver_scanline_get();
 
-      /* Disable if unsupported */
+      /* No beam to wait for: leave the pacing to what else there is,
+       * and ask the display again in about a second */
       if (scanline < 0)
       {
-         scanline = 0;
+         video_st->scanline[SCANLINE_TARGET] = 0;
+         video_st->scanline[SCANLINE_ACTIVE] = 0;
+         video_st->scanline[SCANLINE_HOLD]   = 60;
          break;
       }
 
       /* Never wait for a missed target */
       if (scanline >= scanline_target)
-      {
-         wait = false;
          break;
-      }
 
       /* The beam wrapped: it went back above the target */
       if (scanline < scanline_last && ++wraps > 1)
@@ -17938,9 +17984,6 @@ VIDEO_NOINLINE static void video_driver_scanline_after_frame(video_driver_state_
             : (cpu_features_get_time_usec() >= deadline))
          break;
    }
-
-   /* Store effective scanline for averaging */
-   video_st->scanline[SCANLINE_TARGET] = scanline;
 }
 
 #ifdef HAVE_OPENXR

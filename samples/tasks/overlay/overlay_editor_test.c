@@ -12,10 +12,12 @@
 
 #include "../../../libretro-common/formats/png/rpng_internal.h"
 #include "../../../input/overlay_editor.h"
+#include <lists/string_list.h>
 #include "../../../input/overlay_v2_motion.h"
 #include "../../../input/overlay_v2_art.h"
 #include "../../../input/overlay_v2_builtin.h"
 #include "../../../input/input_driver.h"
+#include "../../../input/overlay_assignment.h"
 #include "../../../configuration.h"
 #include "../../../retroarch.h"
 #include "../../../paths.h"
@@ -26,6 +28,7 @@ static settings_t settings;
 static unsigned activated;
 static unsigned encoded;
 
+const char *input_overlay_assigned(void) { return NULL; }
 const char *config_overlay_path(void) { return settings.paths.path_overlay; }
 const char *config_overlay_directory(void) { return settings.paths.directory_overlay; }
 unsigned config_overlay_area_method(bool abxy, unsigned *sensitivity)
@@ -1373,6 +1376,51 @@ bool overlay_editor_test(const char *dir)
                REQUIRE(overlay_editor_undo());
             }
          }
+         else if (!strncmp(overlay_builtin_pads[pad].path, "builtin:one-handed-", 19))
+         {
+            unsigned page;
+            REQUIRE(overlay_editor_page_count() == 8);
+            for (page = 0; page < 8; page++)
+            {
+               REQUIRE(overlay_editor_select_page(page) && overlay_editor_rotation_partner() == (page ^ 1));
+               REQUIRE(overlay_editor_count() == (page < 4 ? 25 : 29));
+               REQUIRE(!strcmp(overlay_editor_value(13, OVERLAY_EDIT_BINDING,
+                           value, sizeof(value)), "overlay_next"));
+            }
+         }
+         else if (!strcmp(overlay_builtin_pads[pad].path, "builtin:palm") ||
+               !strcmp(overlay_builtin_pads[pad].path, "builtin:scummvm-mouse"))
+         {
+            static const char *const palm[] = { "overlay_next", "menu_toggle", "start",
+               "up", "left", "r", "right", "down", "y", "x", "b", "a" };
+            static const char *const mouse[] = { "overlay_next", "menu_toggle", "start", "select" };
+            bool handheld = !strcmp(overlay_builtin_pads[pad].path, "builtin:palm");
+            unsigned k, page;
+            REQUIRE(overlay_editor_page_count() == 4);
+            for (page = 0; page < 4; page++)
+            {
+               bool shown = (page < 2) == handheld;
+               REQUIRE(overlay_editor_select_page(page) && overlay_editor_rotation_partner() == (page ^ 1));
+               REQUIRE(overlay_editor_count() == (shown ? (handheld ? ARRAY_SIZE(palm) : ARRAY_SIZE(mouse)) : 1));
+               REQUIRE(!strcmp(overlay_editor_value(0, OVERLAY_EDIT_SHAPE, value, sizeof(value)),
+                           page < 2 ? "hotkey_hide" : "hotkey_show"));
+               for (k = 0; k < overlay_editor_count(); k++)
+                  REQUIRE(!strcmp(overlay_editor_value(k, OVERLAY_EDIT_BINDING,
+                              value, sizeof(value)), handheld ? palm[k] : mouse[k]));
+            }
+         }
+         else if (!strcmp(overlay_builtin_pads[pad].path, "builtin:flip-phone"))
+         {
+            static const char *const keys[] = {
+               "select", "menu_toggle", "start", "x", "up", "a", "left", "l2",
+               "right", "y", "down", "b", "l", "r2", "r"
+            };
+            unsigned k;
+            REQUIRE(overlay_editor_count() == ARRAY_SIZE(keys));
+            for (k = 0; k < ARRAY_SIZE(keys); k++)
+               REQUIRE(!strcmp(overlay_editor_value(k, OVERLAY_EDIT_BINDING,
+                           value, sizeof(value)), keys[k]));
+         }
          else if (!strncmp(overlay_builtin_pads[pad].path, "builtin:leverless", 17))
          {
             static const char *const keys[] = {"left", "down", "right", "up",
@@ -1839,6 +1887,39 @@ bool overlay_editor_include(const char *dir)
    strlcpy(led, overlay_editor_value(0, OVERLAY_EDIT_LED, value, sizeof(value)), sizeof(led));
    was = activated;
    REQUIRE(overlay_editor_save() && editor_wait(was));
+   REQUIRE(!overlay_editor_save_as("../outside"));
+   REQUIRE(!overlay_editor_save_as("bad\\name"));
+   REQUIRE(!overlay_editor_save_as(".cfg"));
+   /* The copy belongs beside its artwork. Point the library at a regular
+    * file so registration fails independently of the preset write. */
+   strlcpy(settings.paths.directory_overlay, base, sizeof(settings.paths.directory_overlay));
+   was = activated;
+   REQUIRE(overlay_editor_save_as("Recovered") && editor_wait(was));
+   REQUIRE(!strcmp(path_basename(config_overlay_path()), "Recovered.cfg"));
+   REQUIRE(path_is_valid(config_overlay_path()));
+   strlcpy(settings.paths.directory_overlay, dir, sizeof(settings.paths.directory_overlay));
+   REQUIRE(!overlay_editor_manage(config_overlay_path(), "Unlisted"));
+   was = activated;
+   REQUIRE(overlay_editor_save() && editor_wait(was));
+   {
+      struct string_list *layouts = overlay_editor_layouts();
+      REQUIRE(layouts && layouts->size && !strcmp(layouts->elems[0].data, config_overlay_path()));
+      string_list_free(layouts);
+   }
+   was = activated;
+   REQUIRE(overlay_editor_save_as("My Layout.cfg") && editor_wait(was));
+   REQUIRE(!strcmp(path_basename(config_overlay_path()), "My Layout.cfg"));
+   REQUIRE(path_is_valid(path));
+   was = activated;
+   REQUIRE(overlay_editor_save_as("My Layout") && editor_wait(was));
+   REQUIRE(!strcmp(path_basename(config_overlay_path()), "My Layout-2.cfg"));
+   {
+      struct string_list *layouts = overlay_editor_layouts();
+      REQUIRE(layouts && layouts->size >= 2);
+      REQUIRE(!strcmp(layouts->elems[0].data, config_overlay_path()));
+      REQUIRE(!strcmp(path_basename(layouts->elems[1].data), "My Layout.cfg"));
+      string_list_free(layouts);
+   }
    overlay_editor_close();
    if (!overlay_editor_open())
       for (n = 0; overlay_editor_loading() && n < 1000; n++)
@@ -1853,6 +1934,94 @@ bool overlay_editor_include(const char *dir)
       REQUIRE(!strcmp(had[2 + i], overlay_editor_value(i, OVERLAY_EDIT_Y, value, sizeof(value))));
    }
    overlay_editor_close();
+   strlcpy(path, config_overlay_path(), sizeof(path));
+   REQUIRE(!overlay_editor_manage(path, "My Layout"));
+   REQUIRE(!overlay_editor_manage(path, "../bad"));
+   REQUIRE(!overlay_editor_manage(base, NULL));
+   /* The file browser and library can spell the same Windows path
+    * with different directory separators. */
+   {
+      char browser[PATH_MAX_LENGTH];
+      REQUIRE(!overlay_editor_path_equal("pads.zip#abc/d.cfg", "pads.zip#abc\\d.cfg"));
+      REQUIRE(!overlay_editor_path_equal("pads/A.cfg", "pads/a.cfg"));
+      strlcpy(browser, path, sizeof(browser));
+#ifdef _WIN32
+      REQUIRE(overlay_editor_path_equal("pads#1/a.cfg", "pads#1\\a.cfg"));
+      {
+         size_t pos = path_basename(browser) - browser;
+         REQUIRE(pos > 0);
+         browser[pos - 1] = browser[pos - 1] == '/' ? '\\' : '/';
+      }
+#else
+      REQUIRE(!overlay_editor_path_equal("pads/a.cfg", "pads\\a.cfg"));
+#endif
+      REQUIRE(overlay_assignment_set(OVERLAY_ASSIGN_GAME, "/a/demo.rom", browser));
+   }
+   REQUIRE(overlay_assignment_set(OVERLAY_ASSIGN_GAME, "/b/demo.rom", "builtin:snes"));
+   REQUIRE(overlay_assignment_set(OVERLAY_ASSIGN_CORE, "demo", path));
+   REQUIRE(overlay_assignment_set(OVERLAY_ASSIGN_SYSTEM, "demo", "builtin:nes"));
+   REQUIRE(overlay_editor_manage(path, "Renamed"));
+   REQUIRE(!path_is_valid(path));
+   strlcpy(path, config_overlay_path(), sizeof(path));
+   REQUIRE(!strcmp(path_basename(path), "Renamed.cfg"));
+   {
+      config_file_t *rules;
+      char *game = overlay_assignment_key(OVERLAY_ASSIGN_GAME, "/a/demo.rom");
+      char *other = overlay_assignment_key(OVERLAY_ASSIGN_GAME, "/b/demo.rom");
+      char *core = overlay_assignment_key(OVERLAY_ASSIGN_CORE, "demo");
+      char *system = overlay_assignment_key(OVERLAY_ASSIGN_SYSTEM, "demo");
+      REQUIRE(overlay_assignment_file(base) && (rules = config_file_new(base)));
+      REQUIRE(!strcmp(config_get_entry(rules, game)->value, path));
+      REQUIRE(!strcmp(config_get_entry(rules, core)->value, path));
+      REQUIRE(!strcmp(config_get_entry(rules, other)->value, "builtin:snes"));
+      REQUIRE(!strcmp(config_get_entry(rules, system)->value, "builtin:nes"));
+      config_file_free(rules);
+      REQUIRE(overlay_assignment_set(OVERLAY_ASSIGN_GAME, "/b/demo.rom", NULL));
+      REQUIRE((rules = config_file_new(base)) && !config_get_entry(rules, other));
+      config_file_free(rules);
+      free(game);
+      free(other);
+      free(core);
+      free(system);
+   }
+   REQUIRE(overlay_editor_target("builtin:blank", true));
+   REQUIRE(overlay_editor_open() && overlay_editor_draft());
+   REQUIRE(!overlay_editor_count() && overlay_editor_add(&i));
+   REQUIRE(!overlay_editor_save() && !strcmp(path, config_overlay_path()));
+   REQUIRE(overlay_editor_fit_page() && overlay_editor_aspect() < 1);
+   REQUIRE(overlay_editor_rotation_partner() == 0);
+   REQUIRE(overlay_editor_undo() && overlay_editor_page_count() == 1);
+   REQUIRE(!overlay_editor_has_rotation_override());
+   REQUIRE(overlay_editor_redo() && overlay_editor_rotation_partner() == 0);
+   {
+      float x, y, w, h, new_x;
+      REQUIRE(overlay_editor_bounds(0, true, &x, &y, &w, &h));
+      REQUIRE(overlay_editor_adjust(0, OVERLAY_EDIT_X, 1));
+      REQUIRE(overlay_editor_bounds(0, true, &new_x, &y, &w, &h) && new_x != x);
+      REQUIRE(overlay_editor_select_page(0) && overlay_editor_rotation_partner() == 1);
+      REQUIRE(overlay_editor_bounds(0, true, &new_x, &y, &w, &h) && fabs(new_x - x) < 0.00001);
+   }
+   was = activated;
+   REQUIRE(overlay_editor_save_as("New Layout") && editor_wait(was));
+   REQUIRE(!overlay_editor_draft() && overlay_editor_open() && overlay_editor_count() == 1);
+   REQUIRE(overlay_editor_target(NULL, false));
+   if (!overlay_editor_open())
+      for (n = 0; overlay_editor_loading() && n < 1000; n++)
+         task_queue_check();
+   REQUIRE(overlay_editor_open() && overlay_editor_page_count() == 2);
+   REQUIRE(overlay_editor_select_page(0) && overlay_editor_rotation_partner() == 1);
+   REQUIRE(overlay_editor_select_page(1) && overlay_editor_rotation_partner() == 0);
+   overlay_editor_close();
+   REQUIRE(overlay_editor_manage(path, NULL) && !path_is_valid(path));
+   REQUIRE(!overlay_editor_manage(path, NULL));
+   {
+      char *core = overlay_assignment_key(OVERLAY_ASSIGN_CORE, "demo");
+      config_file_t *rules = config_file_new(base);
+      REQUIRE(rules && !config_get_entry(rules, core));
+      config_file_free(rules);
+      free(core);
+   }
+   REQUIRE(path_is_valid(config_overlay_path()));
    task_queue_deinit();
    return true;
 }

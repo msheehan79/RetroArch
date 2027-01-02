@@ -9046,6 +9046,14 @@ static size_t setting_get_string_representation_uint_playlist_sublabel_last_play
    return _len;
 }
 
+static size_t setting_get_string_representation_uint_playlist_entry_action(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   return setting ? setting_copy_message(*setting->value.target.unsigned_integer
+         ? MENU_ENUM_LABEL_VALUE_PLAYLIST_SHOW_OPTIONS
+         : MENU_ENUM_LABEL_VALUE_PLAYLIST_RUN_CONTENT, s, len) : 0;
+}
+
 static size_t setting_get_string_representation_uint_playlist_inline_core_display_type(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -9319,6 +9327,19 @@ static size_t setting_get_string_representation_uint_cloud_sync_sync_mode(
 #endif
 
 #if defined(HAVE_OVERLAY)
+static size_t setting_get_string_representation_uint_osk_theme(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   static const enum msg_hash_enums themes[] = {
+      MENU_ENUM_LABEL_VALUE_OSK_THEME_CLASSIC,
+      MENU_ENUM_LABEL_VALUE_OSK_THEME_DARK,
+      MENU_ENUM_LABEL_VALUE_OSK_THEME_LIGHT,
+      MENU_ENUM_LABEL_VALUE_OSK_THEME_TRANSLUCENT
+   };
+   unsigned value = setting ? *setting->value.target.unsigned_integer : 0;
+   return setting_copy_message(themes[value < ARRAY_SIZE(themes) ? value : 0], s, len);
+}
+
 static size_t setting_get_string_representation_uint_input_overlay_show_inputs(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -13680,7 +13701,7 @@ static void write_handler_logging_verbosity(rarch_setting_t *setting)
       rarch_log_file_init(
             settings->bools.log_to_file,
             settings->bools.log_to_file_timestamp,
-            settings->paths.log_dir);
+            retroarch_log_dir());
       verbosity_enable();
    }
    else
@@ -14257,7 +14278,7 @@ static void general_write_handler(rarch_setting_t *setting)
          {
             bool log_to_file           = settings->bools.log_to_file;
             bool log_to_file_timestamp = settings->bools.log_to_file_timestamp;
-            const char *log_dir        = settings->paths.log_dir;
+            const char *log_dir        = retroarch_log_dir();
             bool logging_to_file       = is_logging_to_file();
 
             if (log_to_file && !logging_to_file)
@@ -14276,7 +14297,7 @@ static void general_write_handler(rarch_setting_t *setting)
          {
             bool log_to_file           = settings->bools.log_to_file;
             bool log_to_file_timestamp = settings->bools.log_to_file_timestamp;
-            const char *log_dir        = settings->paths.log_dir;
+            const char *log_dir        = retroarch_log_dir();
 
             rarch_log_file_deinit();
             rarch_log_file_init(

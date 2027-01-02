@@ -46,37 +46,59 @@ static void check_metadata_draw(void *data, const char *text, size_t text_len,
       } \
    } while (0)
 
-static void check_home_masks(void)
+static void check_reduced_masks(void)
 {
    unsigned i;
    uint32_t *full = (uint32_t*)malloc(OZONE_ICON_SIZE * OZONE_ICON_SIZE * sizeof(*full));
-   uint32_t *half = (uint32_t*)malloc(OZONE_ICON_SIZE * OZONE_ICON_SIZE * sizeof(*half));
-   CHECK(full && half, "Home mask allocation");
-   for (i = 0; full && half && i < OZ_HOME_COUNT; i++)
+   uint32_t *reduced = (uint32_t*)malloc(OZONE_ICON_SIZE * OZONE_ICON_SIZE * sizeof(*reduced));
+   CHECK(full && reduced, "mask allocation");
+   for (i = 0; full && reduced && i < OZ_HOME_COUNT + MENU_GLYPH_COUNT; i++)
    {
-      unsigned x, y, j = 0;
-      unsigned icon = ozone_home_style[i].shape;
-      unsigned slot = ozone_home_icon_slot(i);
-      CHECK(slot <= i && ozone_home_style[slot].shape == icon,
-            "Home mask owner has the same shape");
-      CHECK(ozone_sidebar_mask(full, icon, OZONE_ICON_SIZE) == OZONE_ICON_SIZE,
-            "native Home mask size");
-      CHECK(ozone_sidebar_mask(half, icon, OZONE_ICON_SIZE / 2) == OZONE_ICON_SIZE / 2,
-            "half Home mask size");
-      for (y = 0; y < OZONE_ICON_SIZE; y += 2)
-         for (x = 0; x < OZONE_ICON_SIZE; x += 2)
+      unsigned step;
+      if (i < OZ_HOME_COUNT)
+      {
+         unsigned slot = ozone_home_icon_slot(i);
+         CHECK(slot <= i && ozone_home_style[slot].shape == ozone_home_style[i].shape,
+               "Home mask owner has the same shape");
+      }
+      for (step = 2; step <= 4; step *= 2)
+      {
+         unsigned side = OZONE_ICON_SIZE / step;
+         unsigned x, y, j = 0;
+         if (i < OZ_HOME_COUNT)
          {
-            const uint32_t *q = full + y * OZONE_ICON_SIZE + x;
-            unsigned sum = (q[0] >> 24) + (q[1] >> 24)
-                         + (q[OZONE_ICON_SIZE] >> 24) + (q[OZONE_ICON_SIZE + 1] >> 24);
-            full[j++] = 0xffffffu | (((sum + 2) >> 2) << 24);
+            unsigned icon = ozone_home_style[i].shape;
+            CHECK(ozone_sidebar_mask(full, icon, OZONE_ICON_SIZE) == OZONE_ICON_SIZE,
+                  "native Home mask size");
+            CHECK(ozone_sidebar_mask(reduced, icon, side) == side,
+                  "reduced Home mask size");
          }
-      CHECK(!memcmp(full, half, j * sizeof(*half)), "Home mask reduction matches full coverage");
+         else
+         {
+            unsigned glyph = i - OZ_HOME_COUNT;
+            CHECK(menu_settings_icon_render(full, glyph, OZONE_ICON_SIZE) == OZONE_ICON_SIZE,
+                  "native settings mask size");
+            CHECK(menu_settings_icon_render(reduced, glyph, side) == side,
+                  "reduced settings mask size");
+         }
+         for (y = 0; y < OZONE_ICON_SIZE; y += step)
+            for (x = 0; x < OZONE_ICON_SIZE; x += step)
+            {
+               unsigned dx, dy, sum = 0;
+               unsigned count = step * step;
+               for (dy = 0; dy < step; dy++)
+                  for (dx = 0; dx < step; dx++)
+                     sum += full[(y + dy) * OZONE_ICON_SIZE + x + dx] >> 24;
+               full[j++] = 0xffffffu | (((sum + count / 2) / count) << 24);
+            }
+         CHECK(!memcmp(full, reduced, j * sizeof(*reduced)),
+               "mask reduction matches full coverage");
+      }
    }
    CHECK(ozone_home_icon_slot(OZ_HOME_MENU) == OZ_HOME_RECENT
          && ozone_home_icon_slot(OZ_HOME_COLLECTION) == OZ_HOME_LIBRARY,
          "duplicate Home masks share one owner");
-   free(half);
+   free(reduced);
    free(full);
 }
 
@@ -755,13 +777,18 @@ static void check_shared_icons(ozone_handle_t *ozone)
       ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_HISTORY] = NULL;
       ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_RESUME] = NULL;
       ozone_generate_icons(ozone->icons_textures, OZONE_ENTRIES_ICONS_TEXTURE_LAST,
-            false, false, &scratch, ozone);
+            false, false, &scratch, ozone, NULL);
       CHECK(ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_FOLDER] == &folder,
             "entry uses the generated Home folder");
       CHECK(ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_HISTORY] == &tab &&
             ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_RESUME] == &play,
             "built-in shapes reuse sidebar and pending entry uploads");
+      ozone->tab_textures[OZONE_TAB_TEXTURE_MAIN_MENU] = &tab;
+      ozone->textures[OZONE_TEXTURE_RETROARCH] = i ? &other : &tab;
       ozone_detach_icons(ozone);
+      CHECK(ozone->tab_textures[OZONE_TAB_TEXTURE_MAIN_MENU] == &tab &&
+            ozone->textures[OZONE_TEXTURE_RETROARCH] == (i ? &other : NULL),
+            "detach a borrowed logo and preserve a separate custom logo");
       CHECK(!ozone->home.icons[OZ_HOME_HISTORY] &&
             !ozone->icons_textures[OZONE_ENTRIES_ICONS_TEXTURE_FOLDER] &&
             ozone->home.icons[OZ_HOME_LOAD] == &folder &&
@@ -1288,10 +1315,15 @@ static void check_footer_font_refresh(ozone_handle_t *ozone)
          "page caption leaves the controls to the active bindings");
    ozone->depth = 2;
    ozone->footer_labels.pad_find.x = 130 + ozone->footer_labels.page_navigation.width;
-   CHECK(ozone_footer_pages_fit(ozone, 40, 35, 1.6f, 8),
+   CHECK(ozone->footer_labels.resume.width > 0 && ozone->footer_labels.resume.str
+         == ozone->footer_labels.confirm[OZONE_CONFIRM_RESUME].str,
+         "Resume icon has a measured caption");
+   CHECK(!ozone_footer_pages_fit(ozone, 40, 35, 1.6f, 8, false),
+         "disabled quick scroll hides the page controls");
+   CHECK(ozone_footer_pages_fit(ozone, 40, 35, 1.6f, 8, true),
          "two navigation controls and caption fit with one pixel to spare");
    ozone->footer_labels.pad_find.x -= 2;
-   CHECK(!ozone_footer_pages_fit(ozone, 40, 35, 1.6f, 8),
+   CHECK(!ozone_footer_pages_fit(ozone, 40, 35, 1.6f, 8, true),
          "drop both controls with the caption before they overlap Press to Find");
    ozone->depth = 0;
    original_width = ozone->footer_labels.back.width;
@@ -1334,7 +1366,7 @@ static void check_compact_reset(ozone_handle_t *ozone)
 {
    ozone_footer_label_t *reset = &ozone->footer_labels.reset_to_default;
    ozone->last_scale_factor = 1.0f;
-   ozone->footer_labels.ok.width = ozone->footer_labels.back.width = 30;
+   ozone->footer_labels.confirm[OZONE_CONFIRM_OK].width = ozone->footer_labels.back.width = 30;
    ozone->footer_labels.reset_short.width = 45;
    reset->width = 210;
    reset->show = true;
@@ -1674,26 +1706,26 @@ static void check_confirmation(ozone_handle_t *ozone)
          == OZONE_CONFIRM_OK, "stale selection reads an entry past the list");
 
    ozone->last_scale_factor = 1.0f;
-   ozone->footer_labels.ok.width = 100;
    ozone->footer_labels.back.width = 60;
    for (kind = 0; kind < OZONE_CONFIRM_LAST; kind++)
       ozone->footer_labels.confirm[kind].width = 20 + kind * 20;
    for (swap = 0; swap < 2; swap++)
    {
-      ozone_layout_footer(ozone, 1280, 40, 35, 1.6f, 51, swap != 0, false);
-      ok_x = ozone->footer_labels.ok.x;
-      back_x = ozone->footer_labels.back.x;
       for (kind = 0; kind < OZONE_CONFIRM_LAST; kind++)
       {
          ozone->confirm_action = (enum ozone_confirm_action)kind;
          ozone_layout_footer(ozone, 1280, 40, 35, 1.6f, 51, swap != 0, false);
-         CHECK(ozone->footer_labels.ok.x == ok_x
-               && ozone->footer_labels.back.x == back_x,
-               "changing the action verb moves primary controls");
+         ok_x = ozone->footer_labels.ok.x;
+         back_x = ozone->footer_labels.back.x;
+         CHECK((swap ? back_x - ok_x : ok_x - back_x) ==
+               51 + (swap ? ozone->footer_labels.confirm[kind].width : 60),
+               "primary controls reserve space for a hidden verb");
          CHECK(ozone_footer_action(ozone, (unsigned)(ok_x + 5)) == MENU_ACTION_OK,
                "changing the action verb changes pointer dispatch");
       }
       ozone->confirm_action = OZONE_CONFIRM_OK;
+      ozone_layout_footer(ozone, 1280, 40, 35, 1.6f, 51, swap != 0, false);
+      ok_x = ozone->footer_labels.ok.x;
       CHECK(ozone_footer_action(ozone, (unsigned)(ok_x + 62)) == MENU_ACTION_NOOP,
             "reserved space beyond a short label triggers confirmation");
       ozone_layout_footer(ozone, 1280, 40, 35, 1.6f, 51, swap != 0, true);
@@ -1865,7 +1897,7 @@ static void check_more(ozone_handle_t *ozone)
    ozone->dimensions.entry_icon_padding = 15;
    ozone->fonts.footer.line_height = 30;
    ozone->fonts.entries_label.line_height = 30;
-   ozone->footer_labels.ok.width = 60;
+   ozone->footer_labels.confirm[OZONE_CONFIRM_OK].width = 60;
    ozone->footer_labels.back.width = 60;
    ozone->footer_labels.more.width = 60;
    ozone->footer_labels.search.show = true;
@@ -2349,6 +2381,16 @@ static void check_primary_fit(ozone_handle_t *ozone)
             "footer offers an empty overflow panel");
       CHECK(ozone->footer_labels.ok.x >= 40 && ozone->footer_labels.back.x >= 40,
             "primary-only footer is not constrained");
+      CHECK(ozone->footer_labels.primary_width == 236,
+            "primary labels reserve space for an empty More panel");
+      ozone->footer_labels.back.width = 32;
+      ozone->footer_labels.search.show = true;
+      ozone_layout_footer(ozone, 640, 40, 35, 1.6f, 51, swap != 0, false);
+      CHECK(ozone->footer_labels.primary_width == 299
+            && ozone->footer_labels.more.show && ozone->footer_labels.more.x >= 40,
+            "long confirm label cannot use space left by short Back label");
+      CHECK(ozone_footer_action(ozone, (unsigned)(ozone->footer_labels.ok.x + 334))
+            == MENU_ACTION_OK, "extended confirm label is not clickable");
    }
 }
 
@@ -2466,6 +2508,14 @@ static void check_sidebar_artwork(ozone_handle_t *ozone)
    ozone->dimensions.thumbnail_bar_width = 200;
    ozone->animations.thumbnail_bar_position = 200;
    ozone->animations.left_thumbnail_alpha = 1.0f;
+   ozone->thumbnails.left.status = ozone->thumbnails.right.status = GFX_THUMBNAIL_STATUS_AVAILABLE;
+   ozone->thumbnails.left.alpha = ozone->thumbnails.right.alpha = 1.0f;
+   ozone->thumbnails.left.dims = ozone->thumbnails.right.dims = VIDEO_SCALE_PACK(100, 150);
+   ozone->thumbnails.stream_delay = OZONE_THUMBNAIL_STREAM_DELAY;
+   ozone_update_thumbnail_image(ozone);
+   CHECK(ozone->thumbnails.right.delay_timer == OZONE_THUMBNAIL_STREAM_DELAY
+         && ozone->thumbnails.left.delay_timer == OZONE_THUMBNAIL_STREAM_DELAY,
+         "playlist previews can start on the first frame after selection changes");
    ozone->thumbnails.left.status = ozone->thumbnails.right.status = GFX_THUMBNAIL_STATUS_AVAILABLE;
    ozone->thumbnails.left.alpha = ozone->thumbnails.right.alpha = 1.0f;
    ozone->thumbnails.left.dims = ozone->thumbnails.right.dims = VIDEO_SCALE_PACK(100, 150);
@@ -3256,8 +3306,8 @@ static void check_home_dock_press(ozone_handle_t *ozone)
 
 static void check_classic_edit(ozone_handle_t *ozone)
 {
-   ozone_classic_t *e = &ozone->classic_editor;
-   ozone_classic_state_t saved, restored;
+   menu_main_editor_t *e = &ozone->classic_editor;
+   menu_main_state_t saved, restored;
    settings_t *settings;
    menu_rows_t rows = {0};
    static const enum msg_hash_enums ids[] = {
@@ -3272,10 +3322,10 @@ static void check_classic_edit(ozone_handle_t *ozone)
    settings = config_get_ptr();
    kiosk = settings->bools.kiosk_mode_enable;
    settings->bools.kiosk_mode_enable = false;
-   ozone_classic_read(&saved, settings);
+   menu_main_read(&saved, settings, false);
    memset(ozone, 0, sizeof(*ozone));
-   ozone_classic_defaults(e->history);
-   ozone_classic_write(e->history, settings);
+   menu_main_defaults(e->history);
+   menu_main_write(e->history, settings, false);
    for (i = 0; i < ARRAY_SIZE(ids); i++)
    {
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)calloc(1, sizeof(*cbs));
@@ -3283,46 +3333,46 @@ static void check_classic_edit(ozone_handle_t *ozone)
       menu_rows_append(&rows, "Row", "row", MENU_SETTING_ACTION, 0, i);
       rows.list[i].actiondata = cbs;
    }
-   ozone_classic_arrange(e, &rows);
-   ozone_classic_index(e);
+   menu_main_arrange(e, &rows);
+   menu_main_index(e);
    CHECK(e->count == 3 && ozone_classic_marked(&rows), "Classic keeps its recovery row");
    e->open = true;
    e->row = 40;
    e->width = 400;
    e->visible = 3;
    e->press = 0;
-   ozone_classic_release(e, 40, 180);
+   menu_main_release(e, 40, 180);
    CHECK(e->selection == 2 && e->at == 1 && !e->history[1].hidden,
          "dragging Classic rows moves without toggling");
-   ozone_classic_input(e, MENU_ACTION_OK);
-   e->selection = e->count + OZ_CLASSIC_UNDO;
-   ozone_classic_input(e, MENU_ACTION_OK);
+   menu_main_input(e, MENU_ACTION_OK);
+   e->selection = e->count + MENU_MAIN_UNDO;
+   menu_main_input(e, MENU_ACTION_OK);
    CHECK(e->at == 1 && !e->history[e->at].hidden, "undo keeps the previous move");
-   e->selection = e->count + OZ_CLASSIC_REDO;
-   ozone_classic_input(e, MENU_ACTION_OK);
+   e->selection = e->count + MENU_MAIN_REDO;
+   menu_main_input(e, MENU_ACTION_OK);
    CHECK(e->history[e->at].hidden, "redo restores hidden command");
-   e->selection = e->count + OZ_CLASSIC_MODE;
-   ozone_classic_input(e, MENU_ACTION_OK);
-   ozone_classic_input(e, MENU_ACTION_RIGHT);
+   e->selection = e->count + MENU_MAIN_MODE;
+   menu_main_input(e, MENU_ACTION_OK);
+   menu_main_input(e, MENU_ACTION_RIGHT);
    CHECK(e->advanced && e->history[e->at].scale[0] == 110 &&
          settings->uints.ozone_classic_icon_size == 100, "preview leaves saved settings unchanged");
-   e->selection = 3 + OZ_CLASSIC_APPLY;
-   ozone_classic_input(e, MENU_ACTION_OK);
-   ozone_classic_read(&restored, settings);
+   e->selection = 3 + MENU_MAIN_APPLY;
+   menu_main_input(e, MENU_ACTION_OK);
+   menu_main_read(&restored, settings, false);
    CHECK(!e->open && e->refresh && restored.scale[0] == 110, "Classic Apply saves sizes");
    e->history[0] = restored;
    e->at = e->last = 0;
-   ozone_classic_arrange(e, &rows);
-   ozone_classic_index(e);
+   menu_main_arrange(e, &rows);
+   menu_main_index(e);
    CHECK(rows.size == 3 && e->count == 3 && ozone_classic_marked(&rows) &&
-         ozone_home_row(&rows, ids[1]) == 0 && rows.list[0].entry_idx == 1 &&
-         ozone_home_row(&rows, ids[0]) < 0, "hidden rows are editable and actions follow moves");
+         menu_main_row(&rows, ids[1]) == 0 && rows.list[0].entry_idx == 1 &&
+         menu_main_row(&rows, ids[0]) < 0, "hidden rows are editable and actions follow moves");
    e->advanced = false;
-   e->selection = e->count + OZ_CLASSIC_RESET;
-   ozone_classic_input(e, MENU_ACTION_OK);
+   e->selection = e->count + MENU_MAIN_RESET;
+   menu_main_input(e, MENU_ACTION_OK);
    CHECK(!e->history[e->at].hidden && e->history[e->at].scale[0] == 100,
          "Reset restores Classic defaults");
-   ozone_classic_input(e, MENU_ACTION_CANCEL);
+   menu_main_input(e, MENU_ACTION_CANCEL);
    CHECK(!e->at && e->history[0].hidden == restored.hidden && e->history[0].scale[0] == 110,
          "Cancel discards the reset");
    for (i = 0; i < 3; i++)
@@ -3336,15 +3386,15 @@ static void check_classic_edit(ozone_handle_t *ozone)
       menu_rows_append(&rows, "Row", "row", MENU_SETTING_ACTION, 0, i);
       rows.list[rows.size - 1].actiondata = cbs;
    }
-   ozone_classic_defaults(e->history);
-   ozone_classic_arrange(e, &rows);
-   CHECK(ozone_classic_marked(&rows) && ozone_home_row(&rows, OZ_CLASSIC_EDIT) + 1 ==
-         ozone_home_row(&rows, MENU_ENUM_LABEL_RESTART_RETROARCH),
+   menu_main_defaults(e->history);
+   menu_main_arrange(e, &rows);
+   CHECK(ozone_classic_marked(&rows) && menu_main_row(&rows, OZ_CLASSIC_EDIT) + 1 ==
+         menu_main_row(&rows, MENU_ENUM_LABEL_RESTART_RETROARCH),
          "Classic editor precedes Restart and remains discoverable");
-   CHECK(ozone_home_row(&rows, MENU_ENUM_LABEL_SHOW_WIMP) + 1 ==
-         ozone_home_row(&rows, OZ_CLASSIC_EDIT), "Desktop precedes Classic editor");
+   CHECK(menu_main_row(&rows, MENU_ENUM_LABEL_SHOW_WIMP) + 1 ==
+         menu_main_row(&rows, OZ_CLASSIC_EDIT), "Desktop precedes Classic editor");
    menu_rows_deinitialize(&rows);
-   ozone_classic_write(&saved, settings);
+   menu_main_write(&saved, settings, false);
    settings->bools.kiosk_mode_enable = kiosk;
    if (init)
       retroarch_config_deinit();
@@ -3618,6 +3668,23 @@ static void check_home_game_context(ozone_handle_t *ozone)
       ozone_grid_back(h);
       CHECK(!h->grid && h->lower && !h->browser.filter,
             "Back returns to the Home dock and clears the Favorites filter");
+      h->return_depth = 2;
+      h->active = false;
+      h->tile = 1;
+      ozone->depth = 2;
+      ozone_home_suspend(h);
+      ozone_home_restore_game(ozone);
+      CHECK(h->return_depth == 2 && !h->grid && !h->active,
+            "The Quick Menu keeps a recent Home launch suspended");
+      ozone->depth = 1;
+      ozone_home_restore_game(ozone);
+      CHECK(!h->return_depth && !h->active && !h->classic && !h->lower && !h->tile,
+            "Back rebuilds Home with the newly running game first");
+      h->classic = true;
+      ozone_home_suspend(h);
+      ozone_home_restore_game(ozone);
+      CHECK(h->classic && !h->return_depth,
+            "Classic launches have no hidden Home playlist to unwind");
    }
    config_get_ptr()->uints.menu_ozone_main_menu_layout = layout;
    ozone_home_clear(h);
@@ -3665,6 +3732,21 @@ static void check_home_playlist_selection(ozone_handle_t *ozone)
       CHECK(order && order[0] == 0 && order[1] == 2 && order[2] == 1,
             "explicit descending order overrides the merged default");
       b->sort = 0;
+      strlcpy(b->query, "sOuLs", sizeof(b->query));
+      ozone_grid_rebuild(h, view);
+      CHECK(b->matches == 1 && ((unsigned*)b->order)[0] == 2,
+            "search matches displayed titles and keeps the original index");
+      strlcpy(b->query, "halo", sizeof(b->query));
+      ozone_grid_rebuild(h, view);
+      CHECK(b->matches == 1 && ((unsigned*)b->order)[0] == 0,
+            "search falls back to filenames");
+      strlcpy(b->query, "absent", sizeof(b->query));
+      ozone_grid_rebuild(h, view);
+      CHECK(b->order && !b->matches, "empty search results stay empty");
+      ozone_grid_back(h);
+      CHECK(!*b->query && b->dirty && b->selected == 2,
+            "Back clears search and keeps selected playlists");
+      ozone_grid_rebuild(h, view);
       playlist_free(view);
    }
    ozone_grid_input(ozone, MENU_ACTION_OK);
@@ -3988,6 +4070,190 @@ static void check_pad_label(void *ctx, unsigned dims, int x, int y,
 }
 #endif
 
+static size_t dropdown_choice;
+static unsigned dropdown_type;
+static size_t dropdown_value;
+static unsigned dropdown_cancelled;
+
+static int dropdown_ok(const char *path, const char *label, unsigned type,
+      size_t idx, size_t entry_idx)
+{
+   CHECK(string_is_equal(label, "123") && string_is_equal(path, "choice"),
+         "dropdown confirmation passes the original setting label and path");
+   dropdown_type = type;
+   dropdown_value = entry_idx;
+   dropdown_choice = idx;
+   return 0;
+}
+
+static int dropdown_cancel(const char *path, const char *label, unsigned type, size_t idx)
+{
+   dropdown_cancelled++;
+   return 0;
+}
+
+static void check_dropdown(ozone_handle_t *ozone)
+{
+   struct menu_state *st = menu_state_get_ptr();
+   menu_list_t *saved = st->entries.list;
+   const menu_ctx_driver_t *driver = st->driver_ctx;
+   void *userdata = st->userdata;
+   size_t selection = st->selection_ptr;
+   menu_input_pointer_t pointer = st->input_state.pointer;
+   settings_t *settings = config_get_ptr();
+   menu_list_t lists = {0};
+   menu_rows_t rows = {0};
+   menu_rows_t *ptr = &rows;
+   struct menu_row items[20] = {{0}};
+   menu_file_list_cbs_t cbs = {0};
+   ozone_dropdown_t *d = &ozone->dropdown;
+   size_t i;
+   int x, y;
+   if (!settings)
+      retroarch_config_init();
+   memset(ozone, 0, sizeof(*ozone));
+   lists.menu_stack = lists.selection_buf = &ptr;
+   lists.menu_stack_size = lists.selection_buf_size = 1;
+   rows.list = items;
+   rows.size = ARRAY_SIZE(items);
+   cbs.action_ok = dropdown_ok;
+   cbs.action_cancel = dropdown_cancel;
+   for (i = 0; i < rows.size; i++)
+   {
+      items[i].path = "choice";
+      items[i].label = "123";
+      items[i].actiondata = &cbs;
+   }
+   st->entries.list = &lists;
+   st->driver_ctx = &menu_ctx_ozone;
+   st->userdata = ozone;
+   st->selection_ptr = 0;
+   ozone->last_dims = VIDEO_SCALE_PACK(800, 400);
+   ozone->dimensions.header_height = ozone->dimensions.footer_height = 40;
+   ozone->dimensions.entry_height = 32;
+   d->depth = 2;
+   d->anchor = 340;
+   ozone_dropdown_layout(ozone, rows.size, 0);
+   CHECK(d->y >= 40 && d->y + d->visible * d->row <= 360,
+         "dropdown stays between the header and footer");
+   x = d->x + 10;
+   y = d->y + 10;
+   st->input_state.pointer.type = MENU_POINTER_MOUSE;
+   st->input_state.pointer.flags = 0;
+   st->input_state.pointer.pos = VIDEO_POS_PACK(x, y + d->row);
+   ozone_dropdown_pointer(ozone);
+   CHECK(st->selection_ptr == 1, "mouse hover moves choice focus");
+   ozone_menu_entry_action(ozone, NULL, 1, MENU_ACTION_DOWN);
+   ozone_dropdown_pointer(ozone);
+   CHECK(st->selection_ptr == 2, "stationary pointer leaves gamepad focus alone");
+   CHECK(ozone_wheel_scroll(ozone, 30) && st->selection_ptr == rows.size - 1
+         && d->first + d->visible == rows.size, "wheel stops at last choice");
+   ozone_wheel_scroll(ozone, -30);
+   CHECK(!st->selection_ptr && !d->first, "wheel returns to first choice");
+   dropdown_choice = OZONE_ENTRY_NONE;
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   st->input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+   st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+   st->input_state.pointer.pos = VIDEO_POS_PACK(x, y - d->row);
+   ozone_dropdown_pointer(ozone);
+   ozone_pointer_up(ozone, x, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(d->first == 1 && dropdown_choice == OZONE_ENTRY_NONE,
+         "touch drag scrolls without activating the release row");
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   ozone_pointer_up(ozone, x, y + d->row, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(dropdown_choice == OZONE_ENTRY_NONE, "press and release must match");
+   ozone_pointer_down(ozone, x, y + d->row, 0, NULL, NULL, 0);
+   ozone_pointer_up(ozone, x, y + d->row, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(dropdown_choice == 2, "tap commits the displayed row after scrolling");
+   st->input_state.pointer.type = MENU_POINTER_MOUSE;
+   st->input_state.pointer.flags = 0;
+   x = d->x + d->width - 1;
+   y = d->y + d->visible * d->row - 1;
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   ozone_pointer_up(ozone, x, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(d->first + d->visible == rows.size && dropdown_choice == 2,
+         "scrollbar press reaches the bottom without choosing an item");
+   x = d->x + 10;
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   ozone_pointer_up(ozone, x, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(dropdown_choice == rows.size - 1, "mouse click commits the last row");
+   ozone_pointer_down(ozone, 5, y, 0, NULL, NULL, 0);
+   ozone_pointer_up(ozone, 5, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(dropdown_cancelled == 1 && dropdown_choice == rows.size - 1, "outside click only cancels");
+   ozone_pointer_up(ozone, 5, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(dropdown_cancelled == 1, "unpaired release cannot dismiss another popup");
+   dropdown_choice = OZONE_ENTRY_NONE;
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   ozone_wheel_scroll(ozone, -3);
+   ozone_wheel_scroll(ozone, 3);
+   ozone_pointer_up(ozone, x, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(dropdown_choice == OZONE_ENTRY_NONE, "wheel reversal cancels an outstanding press");
+   ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+   d->depth = 0;
+   ozone_pointer_up(ozone, x, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+   CHECK(!d->captured && dropdown_choice == OZONE_ENTRY_NONE,
+         "closing with a controller absorbs the remaining pointer release");
+
+   for (i = 1; i <= 3; i++)
+   {
+      int width = 320 * i, height = 560 * i;
+      ozone->dimensions.header_height = ozone->dimensions.footer_height = 40 * i;
+      ozone->dimensions.entry_height = 32 * i;
+      ozone->dimensions.entry_padding_horizontal_full = 48 * i;
+      ozone->dimensions.spacer_5px = 5 * i;
+      ozone->last_dims = VIDEO_SCALE_PACK(width, height);
+      d->visible = 0;
+      d->anchor = -100;
+      ozone_dropdown_layout(ozone, 10000, 7543);
+      CHECK(d->first + d->visible / 2 == 7543 && d->width >= width / 2
+            && d->x >= 0 && d->x + d->width <= width
+            && d->y >= ozone->dimensions.header_height, "portrait popup centres a deep choice");
+      d->anchor = height;
+      ozone_dropdown_layout(ozone, 10000, 9999);
+      CHECK(d->first + d->visible == 10000 &&
+            d->y + (int)d->visible * d->row <= height - ozone->dimensions.footer_height,
+            "bottom-edge popup is inside the viewport at each scale");
+   }
+   {
+      static const struct { unsigned display, type; } cases[] = {
+         { DISPLAYLIST_DROPDOWN_LIST, MENU_SETTING_DROPDOWN_SETTING_CORE_OPTIONS_ITEM },
+         { DISPLAYLIST_DROPDOWN_LIST_SPECIAL, MENU_SETTING_DROPDOWN_SETTING_CORE_OPTIONS_ITEM_SPECIAL },
+         { DISPLAYLIST_DROPDOWN_LIST_VIDEO_SHADER_PARAMETER, MENU_SETTING_DROPDOWN_ITEM_VIDEO_SHADER_PARAM },
+         { DISPLAYLIST_DROPDOWN_LIST_INPUT_RETROPAD_BIND, MENU_SETTING_DROPDOWN_ITEM_INPUT_RETROPAD_BIND },
+         { DISPLAYLIST_DROPDOWN_LIST_AUDIO_DEVICE, MENU_SETTING_DROPDOWN_ITEM_AUDIO_DEVICE }
+      };
+      menu_displaylist_info_t info = {0};
+      ozone_node_t node = {0};
+      info.list = &rows;
+      items[0].userdata = &node;
+      for (i = 0; i < ARRAY_SIZE(cases); i++)
+      {
+         d->depth = 0;
+         st->selection_ptr = 0;
+         ozone_list_push(NULL, ozone, &info, cases[i].display);
+         CHECK(d->depth == rows.size, "specialised dropdown opens over the parent");
+         items[1].type = cases[i].type;
+         items[1].entry_idx = 42 + i;
+         ozone_dropdown_layout(ozone, rows.size, 0);
+         x = d->x + 10;
+         y = d->y + d->row + 10;
+         ozone_pointer_down(ozone, x, y, 0, NULL, NULL, 0);
+         ozone_pointer_up(ozone, x, y, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+         CHECK(dropdown_choice == 1 && dropdown_type == cases[i].type && dropdown_value == 42 + i,
+               "specialised choice preserves its action type and original value");
+      }
+      free(ozone->entries_old);
+   }
+   st->input_state.pointer = pointer;
+   st->entries.list = saved;
+   st->driver_ctx = driver;
+   st->userdata = userdata;
+   st->selection_ptr = selection;
+   memset(ozone, 0, sizeof(*ozone));
+   if (!settings)
+      retroarch_config_deinit();
+}
+
 int main(void)
 {
    static const unsigned widths[] = {320, 640, 1280, 1920};
@@ -3995,6 +4261,7 @@ int main(void)
    size_t i;
    if (!ozone)
       return 1;
+   check_dropdown(ozone);
 #ifdef HAVE_REMOTE_RETROPAD
    {
       struct menu_row_view entry;
@@ -4068,7 +4335,65 @@ int main(void)
       CHECK(menu_pad_testing(),
             "test consumes navigation and confirm");
       menu_entry_action(&entry, 0, MENU_ACTION_CANCEL);
-      CHECK(!menu_pad_testing(), "Back ends testing on release");
+      CHECK(menu_pad_testing(), "a Back tap is test input");
+      {
+         struct menu_state *menu = menu_state_get_ptr();
+         retro_time_t saved_time = menu->input_time_us;
+         bool init = !config_get_ptr();
+         settings_t *settings;
+         unsigned swap;
+         bool old_swap;
+         unsigned saved_dims = video_driver_get_output_dims();
+         menu_ctx_pointer_t point = {0};
+         if (init) retroarch_config_init();
+         settings = config_get_ptr();
+         old_swap = settings->bools.input_menu_swap_ok_cancel_buttons;
+         video_driver_set_output_dims(VIDEO_SCALE_PACK(640, 480));
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_DOWN, &point);
+         point.gesture = MENU_INPUT_GESTURE_SWIPE_DOWN;
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_UP, &point);
+         CHECK(menu_pad_testing(), "swipe should not dismiss controller test");
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_DOWN, &point);
+         point.gesture = MENU_INPUT_GESTURE_LONG_PRESS;
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_UP, &point);
+         CHECK(menu_pad_testing(), "long press should not dismiss controller test");
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_DOWN, &point);
+         point.gesture = MENU_INPUT_GESTURE_TAP;
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_UP, &point);
+         CHECK(!menu_pad_testing(), "tap dismisses controller test");
+         menu_entry_action(&entry, 0, MENU_ACTION_OK);
+         for (swap = 0; swap < 2; swap++)
+         {
+            unsigned back = swap ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+            input_bits_t held = {{0}};
+            input_bits_t pressed = {{0}};
+            if (swap) menu_entry_action(&entry, 0, MENU_ACTION_OK);
+            settings->bools.input_menu_swap_ok_cancel_buttons = swap != 0;
+            menu->input_time_us = 100;
+            BIT256_SET(held, back);
+            menu_event(settings, &held, &pressed, false);
+            menu->input_time_us += 500000;
+            BIT256_CLEAR(held, back);
+            menu_event(settings, &held, &pressed, false);
+            CHECK(menu_pad_testing(), "short Back press and release keep testing");
+            menu->input_time_us += 100000;
+            BIT256_SET(held, back);
+            menu_event(settings, &held, &pressed, false);
+            menu->input_time_us += 999999;
+            menu_event(settings, &held, &pressed, false);
+            CHECK(menu_pad_testing(), "separate Back holds do not accumulate");
+            menu_driver_ctl(RARCH_MENU_CTL_POINTER_DOWN, &point);
+            menu->input_time_us++;
+            CHECK(menu_event(settings, &held, &pressed, false) == MENU_ACTION_NOOP
+                  && !menu_pad_testing(), "one second of Back ends only the test");
+            CHECK(menu_driver_ctl(RARCH_MENU_CTL_POINTER_UP, &point)
+                  && !point.retcode, "controller test consumes release after Back");
+         }
+         video_driver_set_output_dims(saved_dims);
+         settings->bools.input_menu_swap_ok_cancel_buttons = old_swap;
+         menu->input_time_us = saved_time;
+         if (init) retroarch_config_deinit();
+      }
       memset(ozone, 0, sizeof(*ozone));
       CHECK(string_is_equal(menu_button_default_label(RETRO_DEVICE_ID_JOYPAD_B,
                   MENU_BUTTONS_XBOX), "A")
@@ -4111,7 +4436,7 @@ int main(void)
    check_sidebar_label_collision();
    check_header_ticker(ozone);
    check_icon_masks();
-   check_home_masks();
+   check_reduced_masks();
    check_unicode_headers(ozone);
    check_playlist_header_icon(ozone);
    check_sidebar_name_borrow(ozone);

@@ -103,6 +103,42 @@ enum video_sdl_display_server_mode
    VIDEO_SDL_DISPLAY_SERVER_ALWAYS
 };
 
+/* Files that go with a core and its content, on a share that did not
+ * answer as the content was started, or in a folder that is gone with its
+ * drive */
+enum config_missed_kind
+{
+   CONFIG_MISSED_OVERRIDES = 0,
+   CONFIG_MISSED_REMAPS,
+   CONFIG_MISSED_SCREENS,
+   CONFIG_MISSED_OPTIONS,
+   CONFIG_MISSED_PRESETS,
+   CONFIG_MISSED_KINDS
+};
+
+/* Whether the one at @path is not to be written over: what is in it is not
+ * among the settings in use. */
+bool config_file_is_missed(const char *path);
+
+void config_missed_add(enum config_missed_kind kind, const char *path);
+
+/* Before those of @kind are looked for again */
+void config_missed_clear(enum config_missed_kind kind);
+
+/* path_presence_soon() for one of them, which is missed when that is not
+ * known */
+int config_missed_presence(enum config_missed_kind kind, const char *path);
+
+/* Whether any of @kind are missed, which it says on the screen */
+bool config_missed_notify(enum config_missed_kind kind,
+      enum msg_hash_enums label);
+
+/* A folder for what is saved that was not there when the config was
+ * loaded, as on a drive that is not plugged in, stays in the config while
+ * another is used. As a content starts: uses those that are back, and says
+ * on the screen which are not. */
+void config_dirs_away_check(void);
+
 enum override_type
 {
    OVERRIDE_NONE = 0,
@@ -411,6 +447,11 @@ typedef struct settings
       unsigned media_player_seek_seconds;
       unsigned media_player_controls_scale;
       unsigned ozone_grid_slider;
+      unsigned ozone_grid_slider_track;
+      unsigned xmb_core_slider_thumb;
+      unsigned xmb_core_slider_track;
+      unsigned ozone_core_slider_thumb;
+      unsigned ozone_core_slider_track;
       unsigned ozone_image_layout[10];
       unsigned media_control_layout[MEDIA_SLOT_COUNT];
       unsigned media_control_appearance[MEDIA_SLOT_COUNT];
@@ -426,6 +467,11 @@ typedef struct settings
       unsigned menu_xmb_animation_horizontal_highlight;
       unsigned menu_xmb_animation_move_up_down;
       unsigned menu_xmb_layout;
+      unsigned xmb_playlist_layout;
+      unsigned xmb_main_hidden;
+      unsigned xmb_main_icon_size;
+      unsigned xmb_main_row_height;
+      unsigned xmb_main_spacing;
       unsigned menu_xmb_controls;
       unsigned menu_xmb_shader_pipeline;
       unsigned menu_xmb_alpha_factor;
@@ -497,6 +543,7 @@ typedef struct settings
       unsigned menu_file_browser_extension_display;
 
       unsigned playlist_entry_remove_enable;
+      unsigned playlist_entry_action;
       unsigned playlist_show_inline_core_name;
       unsigned playlist_show_history_icons;
       unsigned playlist_sublabel_runtime_type;
@@ -507,6 +554,7 @@ typedef struct settings
       unsigned camera_dims;
 
 #ifdef HAVE_OVERLAY
+      unsigned input_osk_overlay_theme;
       unsigned input_overlay_show_inputs;
       unsigned input_overlay_show_inputs_port;
       unsigned input_overlay_dpad_diagonal_sensitivity;
@@ -729,6 +777,8 @@ typedef struct settings
       float ozone_padding_factor;
       /* All Games, Playlists, Core Downloader and Load Core. */
       float ozone_grid_layout[4][3];
+      /* Core Downloader and Load Core: grid zoom, icon size, list zoom. */
+      float xmb_core_layout[2][3];
       float ozone_thumbnail_scale_factor;
       float ozone_font_scale_factor_global;
       float ozone_font_scale_factor_title;
@@ -1024,6 +1074,7 @@ typedef struct settings
       bool menu_widget_scale_auto;
       bool menu_show_start_screen;
       bool menu_pause_libretro;
+      bool menu_quick_classic;
       bool menu_savestate_resume;
       bool menu_insert_disk_resume;
       bool menu_auto_insert_disk;
@@ -1031,6 +1082,7 @@ typedef struct settings
       bool menu_timedate_12hour;
       bool menu_battery_level_enable;
       bool menu_core_enable;
+      bool qr_code_enable;
       bool menu_show_sublabels;
       bool menu_show_sublabels_current_selection_only;
       bool menu_show_confirm;
@@ -1058,6 +1110,7 @@ typedef struct settings
       bool menu_show_core_updater;
       bool menu_show_load_core;
       bool menu_show_load_content;
+      bool menu_show_start_session;
       bool menu_show_load_disc;
       bool menu_show_dump_disc;
 #ifdef HAVE_LAKKA
@@ -1099,6 +1152,7 @@ typedef struct settings
       bool menu_rgui_particle_effect_screensaver;
       bool menu_xmb_controls_auto;
       bool menu_xmb_shadows_enable;
+      bool menu_xmb_selection_glow;
       bool menu_xmb_plastic_effect_enable;
       bool menu_xmb_ribbon_bloom_enable;
       bool menu_xmb_ribbon_particles_enable;
@@ -1496,7 +1550,11 @@ typedef struct settings
       char menu_driver[32];
       char menu_ozone_color_theme[32];
       char ozone_home_shortcuts[32];
+      char ozone_net_layout[12][32];
       char ozone_classic_order[33];
+      char xmb_main_order[33];
+      char menu_quick_order[2048];
+      char menu_shader_favorites[4096];
       char cheevos_username[32];
       char cheevos_token[32];
       char cheevos_leaderboards_enable[32];
@@ -1509,8 +1567,8 @@ typedef struct settings
       char ui_companion_driver[32];
       char desktop_menu_hidden_playlists[PATH_MAX_LENGTH]; /* comma-separated .lpl names */
       char desktop_menu_highlight_color[32];              /* "#rrggbb" */
-      char midi_input[32];
-      char midi_output[32];
+      char midi_input[NAME_MAX_LENGTH];
+      char midi_output[NAME_MAX_LENGTH];
       char ai_service_backend[32];
 #ifdef HAVE_LAKKA
       char cpu_main_gov[32];
@@ -1965,7 +2023,9 @@ unsigned config_keychain_reapply(void);
  *
  * Writes a config file override to disk.
  *
- * Returns: true (1) on success, (-1) if nothing to write, otherwise returns false (0).
+ * Returns: true (1) on success, (-1) if nothing to write, (-2) if there may
+ * be one that could not be read as the content was started, which is left
+ * as it is, otherwise returns false (0).
  **/
 int8_t config_save_overrides(enum override_type type,
       void *data, bool remove, const char *path);

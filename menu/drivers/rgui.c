@@ -213,6 +213,8 @@ typedef struct
    uint16_t hover_color;
    uint16_t normal_color;
    uint16_t title_color;
+   uint16_t quick_background;
+   uint16_t quick_tile;
    uint16_t bg_dark_color;
    uint16_t bg_light_color;
    uint16_t border_dark_color;
@@ -3634,6 +3636,9 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
    }
    if (GFX_WEB_MOVIE(&rgui->media_gpu) || rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
    {
+#ifdef HAVE_AUDIOMIXER
+      menu_media_queue_prepare(rgui->media.queue, (struct gfx_music_player*)rgui->media_gpu.music_player);
+#endif
       gfx_thumbnail_set_repeat(&rgui->media_gpu, !once);
       gfx_thumbnail_animate(&rgui->media_gpu, now);
       if (!rgui->media.settings_open && gfx_thumbnail_take_completed(&rgui->media_gpu) && once)
@@ -3654,6 +3659,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
       video_player_set_threads(gfx_thumbnail_anim_threads_wanted());
       gfx_media_cpu_set_repeat(rgui->media_player, !once);
 #ifdef HAVE_AUDIOMIXER
+      menu_media_queue_prepare(rgui->media.queue, gfx_media_cpu_music(rgui->media_player));
       gfx_media_cpu_set_music_dims(rgui->media_player, rgui_media_music_dims());
 #endif
       if (gfx_media_cpu_poll(rgui->media_player, now) == VIDEO_PLAYER_ENDED)
@@ -4691,6 +4697,10 @@ static void rgui_prepare_colors(
    rgui->colors.hover_color             = argb32_to_pixel_platform_format(theme_colors.hover_color);
    rgui->colors.normal_color            = argb32_to_pixel_platform_format(theme_colors.normal_color);
    rgui->colors.title_color             = argb32_to_pixel_platform_format(theme_colors.title_color);
+   rgui->colors.quick_background = argb32_to_pixel_platform_format(
+         MIN(theme_colors.bg_dark_color, (theme_colors.bg_dark_color & 0xFFFFFFu) | 0xC7000000u));
+   rgui->colors.quick_tile = argb32_to_pixel_platform_format(
+         MIN(theme_colors.bg_light_color, (theme_colors.bg_light_color & 0xFFFFFFu) | 0xD4000000u));
    rgui->colors.bg_dark_color           = argb32_to_pixel_platform_format(theme_colors.bg_dark_color);
    rgui->colors.bg_light_color          = argb32_to_pixel_platform_format(theme_colors.bg_light_color);
    rgui->colors.border_dark_color       = argb32_to_pixel_platform_format(theme_colors.border_dark_color);
@@ -6819,7 +6829,9 @@ static bool rgui_media_icon(rgui_t *rgui, unsigned dims, unsigned index,
    if (left < 0 || top < 0 || left+size > (int)VIDEO_SCALE_W(dims) ||
          top+size > (int)VIDEO_SCALE_H(dims))
       return false;
-   icon += MEDIA_ICON_STYLE(GFX_MEDIA_STYLE(view->layout, index))*MEDIA_ICON_BASE_COUNT;
+   icon = (enum menu_media_icon)(icon
+         + MEDIA_ICON_STYLE(GFX_MEDIA_STYLE(view->layout, index))
+         * MEDIA_ICON_BASE_COUNT);
    rows = rgui->media_icon_rows[icon];
    if (rgui->media_icon_size[icon] != size)
    {
@@ -6860,6 +6872,23 @@ static bool rgui_media_icon(rgui_t *rgui, unsigned dims, unsigned index,
    return true;
 }
 
+static void rgui_media_slider_fill(rgui_t *rgui, unsigned dims,
+      gfx_media_rect_t r, int radius, uint16_t color)
+{
+   int i;
+   for (i = 0; i < radius; i++)
+   {
+      int dx = menu_media_inset(radius, i);
+      rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims,
+            r.x + dx, r.y + i, r.w - 2*dx, 1, color);
+      rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims,
+            r.x + dx, r.y + r.h - 1 - i, r.w - 2*dx, 1, color);
+   }
+   if (r.h > 2*radius)
+      rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims,
+            r.x, r.y + radius, r.w, r.h - 2*radius, color);
+}
+
 RGUI_NOINLINE static void rgui_media_draw(rgui_t *rgui, unsigned dims)
 {
    const gfx_media_view_t *view;
@@ -6874,6 +6903,35 @@ RGUI_NOINLINE static void rgui_media_draw(rgui_t *rgui, unsigned dims)
    gfx_media_receive_slot(&rgui->media.mailbox.slots);
    view = menu_media_view(&rgui->media);
    rgui_media_subtitle_draw(rgui, dims);
+   gfx_media_receive_slot(&rgui->media.pick_slots);
+   {
+      const menu_media_pick_view_t *p = &rgui->media.pick_views[
+            gfx_media_read_slot(&rgui->media.pick_slots)];
+      if (p->rows)
+      {
+         bar = p->panel;
+         bar.h /= (int)p->rows + 1;
+         limit = (bar.w - 6) / MAX(1, rgui->font_width_stride);
+         for (i = 0; i <= p->rows; i++, bar.y += bar.h)
+         {
+            rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims,
+                  bar.x, bar.y, bar.w, bar.h, i == p->focus + 1 ?
+                  rgui->colors.bg_light_color : rgui->colors.shadow_color);
+            strlcpy(caption, p->label[i], sizeof(caption));
+            if (utf8len(caption) > limit)
+               *(char*)utf8skip(caption, limit) = 0;
+            if (bar.h >= (int)rgui->font_height_stride)
+               rgui_blit_line(rgui, bar.x + 3, bar.y + (bar.h - rgui->font_height_stride) / 2,
+                     caption, rgui->colors.normal_color, rgui->colors.shadow_color);
+         }
+         return;
+      }
+   }
+#if defined(HAVE_OVERLAY) && defined(HAVE_GFX_WIDGETS)
+   /* The editor draws the draft transport over the live frame. */
+   if (menu_media_placement_active())
+      return;
+#endif
    if (!view->visible || !view->layout.unit) return;
    bar = view->layout.panel;
    if ((menu_media_fill(view->layout.style, true) >> 24) != 0)
@@ -6882,8 +6940,10 @@ RGUI_NOINLINE static void rgui_media_draw(rgui_t *rgui, unsigned dims)
             rgui->colors.shadow_color);
    bar = view->layout.timeline;
    if (!view->image)
-      rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims, bar.x, bar.y, bar.w, bar.h,
-            rgui->colors.bg_light_color);
+   {
+      int radius = menu_media_track_rect(&bar, view->layout.timeline_style);
+      rgui_media_slider_fill(rgui, dims, bar, radius, rgui->colors.bg_light_color);
+   }
    position = view->dragging ? view->drag_us : view->playback.position_us;
    if (!view->image && view->playback.duration_us > 0)
    {
@@ -6892,11 +6952,15 @@ RGUI_NOINLINE static void rgui_media_draw(rgui_t *rgui, unsigned dims)
       if (fraction < 0.0) fraction = 0.0;
       if (fraction > 1.0) fraction = 1.0;
       bar.w = (int)(bar.w * fraction);
-      rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims, bar.x, bar.y, bar.w, bar.h,
-            rgui->colors.hover_color);
-      if (menu_media_timeline_thumb(view,bar.w,&thumb))
-         rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride, dims,
-               thumb.x, thumb.y, thumb.w, thumb.h, rgui->colors.normal_color);
+      rgui_media_slider_fill(rgui, dims, bar,
+            MEDIA_ICON_STYLE(view->layout.timeline_style) == MEDIA_TRACK_ROUNDED
+            ? MIN(bar.w, bar.h) / 2 : 0, rgui->colors.hover_color);
+      if (menu_media_timeline_thumb(view, bar.w, &thumb))
+      {
+         int radius = menu_media_thumb_rect(&thumb, &view->layout.timeline, bar.w,
+               view->layout.timeline_style);
+         rgui_media_slider_fill(rgui, dims, thumb, radius, rgui->colors.normal_color);
+      }
    }
    menu_media_controls_time(elapsed, sizeof(elapsed), position, view->playback.duration_us);
    menu_media_controls_time(duration, sizeof(duration), view->playback.duration_us,
@@ -7339,6 +7403,83 @@ static void rgui_grid_rect(void *ctx, unsigned dims, int x, int y,
          x, y, w, h, argb32_to_pixel_platform_format(argb));
 }
 
+static void rgui_update_savestate_thumbnail_image(void *data);
+
+static bool rgui_quick_preview(void *data, int slot, int x, int y, int w, int h)
+{
+   rgui_t *rgui = (rgui_t*)data;
+   thumbnail_t *thumb = &rgui->mini_left_thumbnail;
+   int sw, sh, width, height, i, j;
+   if (menu_savestate_thumbnail_path_update(rgui->savestate_thumbnail_file_path,
+            sizeof(rgui->savestate_thumbnail_file_path), &rgui->savestate_thumbnail_key,
+            slot, false))
+   {
+      rgui_reset_savestate_thumbnail(rgui);
+      rgui_update_savestate_thumbnail_image(rgui);
+   }
+   if (!thumb->is_valid || !thumb->data ||
+         !string_is_equal(thumb->path, rgui->savestate_thumbnail_file_path))
+      return false;
+   sw = VIDEO_SCALE_W(thumb->dims);
+   sh = VIDEO_SCALE_H(thumb->dims);
+   if (!sw || !sh)
+      return false;
+   width  = MIN(w, h*sw/sh);
+   height = MIN(h, w*sh/sw);
+   x += (w-width)/2;
+   y += (h-height)/2;
+   for (j = 0; j < height; j++)
+   {
+      const uint16_t *src = thumb->data + (j*sh/height)*sw;
+      uint16_t *dst = rgui->frame_buf.data + (y+j)*rgui->frame_buf.stride + x;
+      for (i = 0; i < width; i++)
+         dst[i] = src[i*sw/width];
+   }
+   return true;
+}
+
+static void rgui_quick_rect(void *data, int x, int y, int w, int h, unsigned role)
+{
+   rgui_t *rgui = (rgui_t*)data;
+   uint16_t color = role == QUICK_ACCENT ? rgui->colors.hover_color :
+         role == QUICK_TEXT ? rgui->colors.normal_color :
+         role == QUICK_SELECTED ? rgui->colors.border_dark_color :
+         role == QUICK_TILE ? rgui->colors.quick_tile : rgui->colors.quick_background;
+   rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride,
+         disp_get_ptr()->framebuf_dims, x, y, w, h, color);
+}
+
+static void rgui_quick_text(void *data, int x, int y, int width, const char *s, unsigned role)
+{
+   rgui_t *rgui = (rgui_t*)data;
+   unsigned dims = disp_get_ptr()->framebuf_dims;
+   int row = MIN(VIDEO_SCALE_H(dims)/12, VIDEO_SCALE_W(dims)/8);
+   char line[192];
+   width = MIN(width, (int)VIDEO_SCALE_W(dims)-x);
+   if (width <= 0 || !rgui->font_width_stride)
+      return;
+   if (role == QUICK_HINT)
+   {
+      gfx_animation_ctx_ticker_t ticker = {0};
+      ticker.len       = width / rgui->font_width_stride;
+      if (!ticker.len)
+         return;
+      ticker.idx       = anim_get_ptr()->ticker_idx;
+      ticker.type_enum = (enum gfx_animation_ticker_type)config_get_ptr()->uints.menu_ticker_type;
+      ticker.spacer    = RGUI_TICKER_SPACER;
+      ticker.s         = line;
+      ticker.s_len     = sizeof(line);
+      ticker.str       = s;
+      ticker.selected  = true;
+      gfx_animation_ticker(&ticker);
+   }
+   else
+      utf8cpy(line, sizeof(line), s, width/rgui->font_width_stride);
+   rgui_blit_line(rgui, x, y + MAX(0,(row-(int)rgui->font_height_stride)/2), line,
+         role == QUICK_ACCENT ? rgui->colors.hover_color : rgui->colors.normal_color,
+         rgui->colors.shadow_color);
+}
+
 static void rgui_render(void *data, unsigned dims,
       bool is_idle)
 {
@@ -7390,6 +7531,7 @@ static void rgui_render(void *data, unsigned dims,
 #endif
    const char *msgbox             = NULL;
    uint16_t *own_frame            = NULL;
+   bool quick;
 
    /* Sanity check */
    if (!rgui || !rgui->frame_buf.data)
@@ -7467,7 +7609,9 @@ static void rgui_render(void *data, unsigned dims,
          && !*rgui->media_requested_path && menu_media_selected_is_image(menu_st))
       return;
 
-   if (menu_settings_take_redraw())
+   quick = menu_quick_software_update(p_disp->framebuf_dims,
+         show_fs_thumbnail || (msgbox && *msgbox) || (rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER));
+   if (menu_settings_take_redraw() || quick)
       rgui->flags |= RGUI_FLAG_FORCE_REDRAW;
 #ifdef HAVE_REMOTE_RETROPAD
    if (menu_pad_visible())
@@ -7592,6 +7736,19 @@ static void rgui_render(void *data, unsigned dims,
          upscale_level);
 
    rgui->file_image_presented = false;
+   if (quick)
+   {
+      menu_quick_canvas_t canvas;
+      canvas.data = rgui;
+      canvas.rect = rgui_quick_rect;
+      canvas.cell_width = rgui->font_width_stride;
+      canvas.text = rgui_quick_text;
+      canvas.preview = rgui_quick_preview;
+      rgui_color_rect(rgui->frame_buf.data, rgui->frame_buf.stride,
+            p_disp->framebuf_dims, 0, 0, fb_width, VIDEO_SCALE_H(p_disp->framebuf_dims), 0);
+      menu_quick_software_draw(&canvas);
+      goto draw_cursor;
+   }
 
    /* Render background */
    rgui_render_background(rgui, p_disp->framebuf_dims, fb_pitch);
@@ -8078,7 +8235,11 @@ static void rgui_render(void *data, unsigned dims,
          switch (entry_value_type)
          {
             case RGUI_ENTRY_VALUE_TEXT:
-               if (menu_entry_is_settings_link(entry) && entry_title_max_len >= 3
+               /* Direct Quick Menu actions and settings links both use
+                * the localized More value. Give them one marker. */
+               if (!badge && !entry->file_metadata &&
+                     string_is_equal(entry_value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE)) &&
+                     entry_title_max_len >= 3
                      && value_end_x >= 2 * rgui->font_width_stride)
                {
                   unsigned i;
@@ -8592,6 +8753,7 @@ static void rgui_render(void *data, unsigned dims,
    menu_grid_draw(rgui, p_disp->framebuf_dims, MENU_GRID_RGUI, rgui_grid_rect, rgui_grid_label,
          rgui_canvas_span, &rgui->grid_palette);
 
+draw_cursor:
    if (rgui->flags & RGUI_FLAG_SHOW_MOUSE)
    {
       bool cursor_visible   = video_fullscreen

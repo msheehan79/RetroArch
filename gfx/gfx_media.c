@@ -551,6 +551,7 @@ static bool gfx_media_build_layout(gfx_media_layout_t *layout,
    layout->extra = NULL;
    layout->custom = false;
    layout->style = 0;
+   layout->timeline_style = 0;
    memset(layout->button_style, 0, sizeof(layout->button_style));
    layout->clock = layout->timeline;
    layout->clock.y = layout->panel.y;
@@ -671,6 +672,7 @@ static void gfx_media_customize(gfx_media_layout_t *l,
       return;
    memset(native, 0xff, sizeof(native));
    l->style = t->style;
+   l->timeline_style = (unsigned short)t->appearance[MEDIA_SLOT_TIMELINE];
    for (i = 0; i < l->button_count; i++)
    {
       unsigned slot = i < base ? i : i == end ? MEDIA_SLOT_SHADER :
@@ -878,7 +880,7 @@ static bool gfx_media_dispatch(gfx_media_controls_t *c, unsigned button, unsigne
    if (c->target.image) return false;
    if (button == 0)
    {
-      if (c->playback.paused && c->playback.duration_us > 0
+      if (c->playback.paused && c->playback.seekable && c->playback.duration_us > 0
             && c->playback.position_us >= c->playback.duration_us
             && !gfx_media_button_seek(c, 0, now)) return false;
       return c->target.pause(c->target.user, !c->playback.paused, now);
@@ -891,6 +893,8 @@ static bool gfx_media_dispatch(gfx_media_controls_t *c, unsigned button, unsigne
       unsigned i, current;
       if (!c->playback.seekable || gfx_media_audio_count(&c->target) < 2)
          return false;
+      if (c->target.open_picker)
+         return c->target.open_picker(c->target.settings_user, GFX_PICK_AUDIO);
       current = gfx_media_audio_current(&c->target);
       for (i = 0; i < c->target.audio_track_count; i++)
       {
@@ -907,6 +911,8 @@ static bool gfx_media_dispatch(gfx_media_controls_t *c, unsigned button, unsigne
    }
    if (c->target.subtitle_tracks && button + 1 + (c->target.shaders ? 1 : 0) == c->layout.button_count)
    {
+      if (c->target.open_picker)
+         return c->target.open_picker(c->target.settings_user, GFX_PICK_SUBTITLE);
       c->subtitle_requested = true;
       return true;
    }
@@ -942,6 +948,8 @@ static bool gfx_media_button(gfx_media_controls_t *c, unsigned button, int64_t n
 static bool gfx_media_activate_slot(gfx_media_controls_t *c, unsigned index, int64_t now)
 {
    unsigned interval = GFX_MEDIA_INTERVAL(c->layout, index);
+   if (GFX_MEDIA_BINDING(c->layout, index) == 3 && c->target.dvd_command && c->target.open_picker)
+      return c->target.open_picker(c->target.settings_user, GFX_PICK_DVD);
    return gfx_media_dispatch(c, GFX_MEDIA_BINDING(c->layout, index),
          interval ? interval : c->seek_seconds, now);
 }
@@ -1337,9 +1345,10 @@ static int gfx_media_cpu_start(void *user, unsigned width,
          || !gfx_anim_preview_mem_ok(p->session, pixels))
       return -1;
    /* Wanted within a box smaller than the frame, from a source that
-    * gives its planes: those into the slots, made into pixels at the
-    * box's size when presented - the decode converts no pixel the
-    * caller does not keep */
+    * gives its planes: those, read where the decoder keeps them or
+    * packed into the slots, made into pixels at the box's size when
+    * presented - the decode converts no pixel the caller does not
+    * keep */
    if (     cw && chh && (width > cw || height > chh)
          && image_transfer_anim_stream_can_planar(p->session->stream,
                p->session->type))
@@ -1373,7 +1382,8 @@ static int gfx_media_cpu_start(void *user, unsigned width,
       p->downscale_src_dims = VIDEO_SCALE_PACK(width, height);
       p->downscale_out_dims = VIDEO_SCALE_PACK(dw, dh);
       p->num_slots  = num_slots;
-      return VIDEO_PLAYER_I420;
+      return VIDEO_PLAYER_I420 | VIDEO_PLAYER_BORROW_PLANES
+           | VIDEO_PLAYER_BORROW_STRIDED;
    }
    p->downscale_src_dims = 0;
    for (i = 0; i < num_slots; i++)
@@ -1484,6 +1494,11 @@ gfx_media_cpu_t *gfx_media_cpu_new_music(const char *path,
    return p;
 }
 
+struct gfx_music_player *gfx_media_cpu_music(gfx_media_cpu_t *p)
+{
+   return p ? p->music : NULL;
+}
+
 void gfx_media_cpu_set_music_dims(gfx_media_cpu_t *p, unsigned dims)
 {
    if (p && p->music) p->music_dims = dims;
@@ -1499,6 +1514,11 @@ enum video_player_state gfx_media_cpu_poll(gfx_media_cpu_t *p, int64_t wall_us)
    {
       unsigned width = VIDEO_SCALE_W(p->music_dims), height = VIDEO_SCALE_H(p->music_dims);
       size_t bytes = (size_t)width * height * sizeof(uint32_t);
+      if (gfx_music_player_take_completed(p->music))
+      {
+         p->ended = p->completed_pending = true;
+         return VIDEO_PLAYER_ENDED;
+      }
       if (bytes > p->music_capacity)
       {
          free(p->slots[0]);
@@ -1554,7 +1574,12 @@ bool gfx_media_cpu_take_completed(gfx_media_cpu_t *p)
 bool gfx_media_cpu_pause(gfx_media_cpu_t *p, bool paused, int64_t wall_us)
 {
 #if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
-   if (p && p->music) return gfx_music_player_pause(p->music, paused);
+   if (p && p->music)
+   {
+      if (!gfx_music_player_pause(p->music, paused)) return false;
+      if (!paused) p->ended = p->completed_pending = false;
+      return true;
+   }
 #endif
    return p && gfx_media_player_set_paused(p->session, p->player,
          paused, true, wall_us);
@@ -1565,7 +1590,12 @@ bool gfx_media_cpu_seek(gfx_media_cpu_t *p, int64_t target_us,
 {
    bool result;
 #if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
-   if (p && p->music) return gfx_music_player_seek(p->music, target_us);
+   if (p && p->music)
+   {
+      if (!gfx_music_player_seek(p->music, target_us)) return false;
+      p->ended = p->completed_pending = false;
+      return true;
+   }
 #endif
    result = p && gfx_media_player_seek(p->session, p->player, target_us,
          mix_rate, s16, wall_us);

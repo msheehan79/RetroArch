@@ -1,4 +1,16 @@
 # Future
+- VIDEO: Scanline Sync no longer crashes on a display mode without blanking lines, and no longer waits out a whole frame on a display that cannot report its beam, such as with variable refresh on
+- H.264: Interlaced video plays. Its frames are coded in pairs of macroblocks, each pair as a frame or as two fields (MBAFF), and most field pairs were refused, so a movie stopped after a few frames or showed half-decoded ones. Macroblocks stored as raw samples no longer have the blocks next to them smoothed too much
+- D3D12: A movie's frames take less time and memory to show. They are converted straight from where the decoder's planes were written, without being copied into a texture first
+- VULKAN: A frame after repeats, as in 20 and 30 fps games, no longer waits for the GPU to be done with the last repeat, and a frame a core draws into RetroArch's memory is shown from there, not copied by the GPU first, on devices that sample frames where they are written
+- D3D12: The menu no longer waits for the GPU for every font it makes again when its size or layout changes, nor does a frame when a hardware core moves to new textures
+- GL/GLCORE: Movies and pictures shown with a shader preset no longer have OpenGL asked for its state a dozen times or more a frame, which can make its driver thread catch up each time, nor is it asked once a frame while a game runs with a GLSL preset
+- GL/GLCORE: The menu's glow, backdrop blur, 3D models and game preview no longer ask OpenGL for its state while they draw, which can make its driver thread catch up each time
+- GLCORE: Movies in the menu are uploaded and drawn without asking OpenGL for its state, which made its driver thread catch up several times a frame. GL asks less when a movie's frame is uploaded
+- GLCORE: The menu, its text and touch overlays no longer have the driver make three vertex buffers for each thing drawn, a hundred or more a frame: they share one that stays mapped, where the driver has that (OpenGL 4.4, or ARB/EXT_buffer_storage)
+- D3D9: A frame of another size no longer waits for the GPU to be done with the shader passes' vertices, as games that switch resolution have it do, and the menu's vertex ring is started over when it is full instead of with each frame
+- D3D8: The menu and widgets no longer wait for the GPU for each thing they draw, dozens of times a frame, and a screen of more than 256 of them no longer loses the rest
+- D3D10: Uploads of the menu image, new letters of a font, overlays, and frames for presets that keep earlier ones no longer wait for the GPU when it still reads the last upload, as D3D11's do not
 - D3D11/D3D12: Black Frame Insertion with waitable swapchains no longer turns Maximum Frame Latency off: each black frame was presented without waiting for its turn, so after a few frames nothing waited any more and the picture could come later than set
 - D3D11: Fast-forward with waitable swapchains no longer waits for each frame to leave the GPU, as with D3D12: it stays one frame ahead. A paused picture whose window changes size no longer costs the next frame a wait of up to a second
 - AUDIO: A damaged Ogg Vorbis file can no longer make the decoder write past the end of a codebook while it is opened

@@ -71,6 +71,7 @@
 #include "../../configuration.h"
 #include "../../input/overlay_v2_builtin.h"
 #include "../../input/overlay_editor.h"
+#include "../../input/input_driver.h"
 #include "../../core_info.h"
 #include "../../core_session.h"
 #include "../../audio/audio_driver.h"
@@ -389,10 +390,14 @@ static enum msg_hash_enums action_ok_dl_to_enum(unsigned lbl)
          return MENU_ENUM_LABEL_DEFERRED_INPUT_MAPPING_SETTINGS_LIST;
       case ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_INPUT_PERIPHERAL_SETTINGS_LIST;
+      case ACTION_OK_DL_MANAGE_DRIVES:
+         return MSG_MANAGE_DRIVES;
       case ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST:
          return MENU_ENUM_LABEL_DEFERRED_INPUT_BEHAVIOR_SETTINGS_LIST;
       case ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST:
          return MENU_ENUM_LABEL_DEFERRED_NETPLAY_REQUEST_DEVICES_LIST;
+      case ACTION_OK_DL_LINK_PLAY:
+         return MSG_LINK_PLAY;
       case ACTION_OK_DL_REMOTE_PAD_MENU:
          return MSG_REMOTE_PAD_MENU;
       case ACTION_OK_DL_REMOTE_PAD_LAYOUT:
@@ -810,6 +815,47 @@ static int menu_session_stage_rom(const char *path, size_t len)
    return 0;
 }
 
+#ifdef HAVE_OVERLAY
+/* Keep the assignment destination on the stack, including while browsing
+ * files. The ordinary library has no scope and keeps its management tiles. */
+static const char *const overlay_scope_paths[OVERLAY_ASSIGN_COUNT] = {
+   "builtin:assign-game", "builtin:assign-core", "builtin:assign-system"
+};
+
+const char *menu_overlay_picker_path(unsigned scope)
+{
+   return scope && scope <= OVERLAY_ASSIGN_COUNT
+         ? overlay_scope_paths[scope - 1] : OVERLAY_V2_PICKER_PATH;
+}
+
+unsigned menu_overlay_picker_scope(const char *path)
+{
+   unsigned i;
+   for (i = 0; i < OVERLAY_ASSIGN_COUNT; i++)
+      if (string_is_equal(path, overlay_scope_paths[i]))
+         return i + 1;
+   return 0;
+}
+
+bool menu_overlay_is_chooser(const char *path)
+{
+   return string_is_equal(path, OZ_OVERLAY_TEMPLATE_PATH)
+         || menu_overlay_picker_scope(path) != 0;
+}
+
+bool menu_overlay_apply_assignment(unsigned scope, const char *path)
+{
+   bool ok = input_overlay_assign(scope, path);
+   const char *msg = msg_hash_to_str(!ok ? MSG_OZONE_LAYOUT_ASSIGN_ERROR :
+         path ? MSG_OZONE_LAYOUT_ASSIGNED : MSG_OZONE_LAYOUT_CLEARED);
+   runloop_msg_queue_push(msg, strlen(msg), 1, 150, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, ok ? MESSAGE_QUEUE_CATEGORY_INFO : MESSAGE_QUEUE_CATEGORY_ERROR);
+   if (ok)
+      menu_driver_request_entries_refresh();
+   return ok;
+}
+#endif
+
 int generic_action_ok_displaylist_push(
       const char *path, const char *new_path,
       const char *label, unsigned type,
@@ -866,9 +912,20 @@ int generic_action_ok_displaylist_push(
    {
 #ifdef HAVE_REMOTE_RETROPAD
       bool toolbar = string_is_equal(label, "remote_pad_toolbar");
-      overlay_editor_remote(toolbar || string_is_equal(label, "remote_pad_editor"),
+      overlay_editor_remote(toolbar || string_is_equal(label, "remote_pad_editor")
+            || string_is_equal(label, "remote_pad_editor_from"),
             toolbar ? path : NULL);
 #endif
+      menu_st->overlay_canvas_action = 0;
+      if (string_is_equal(label, "remote_pad_editor_from") || string_is_equal(label, "overlay_editor_from"))
+      {
+         if (!overlay_editor_target(path, entry_idx != 0 && entry_idx != MSG_OVERLAY_QR_SHARE_PAGE
+                  && entry_idx != MSG_OZONE_LAYOUT_TRY))
+            return -1;
+         menu_st->overlay_canvas_action = (unsigned)entry_idx;
+      }
+      else if (!overlay_editor_target(NULL, false))
+         return -1;
       menu_st->overlay_canvas_pending = action_type == ACTION_OK_DL_OVERLAY_EDITOR_LIST;
    }
 #endif
@@ -1329,6 +1386,13 @@ int generic_action_ok_displaylist_push(
          info_path = NULL;
          dl_type = DISPLAYLIST_GENERIC;
          break;
+      case ACTION_OK_DL_PLAYLIST_VIEW_EDIT:
+         info_label = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_EDIT_STR;
+         info.enum_idx = MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_EDIT;
+         info.directory_ptr = idx;
+         info_path = NULL;
+         dl_type = DISPLAYLIST_GENERIC;
+         break;
       case ACTION_OK_DL_RPL_ENTRY:
          fill_pathname_expand_special(menu->deferred_path, label, sizeof(menu->deferred_path));
          info_label = MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR;
@@ -1374,7 +1438,7 @@ int generic_action_ok_displaylist_push(
 #ifdef HAVE_OVERLAY
          if (type != FILE_TYPE_OVERLAY_BROWSE)
          {
-            info_path = OVERLAY_V2_PICKER_PATH;
+            info_path = menu_overlay_is_chooser(path) ? path : OVERLAY_V2_PICKER_PATH;
             break;
          }
 #endif
@@ -1394,7 +1458,7 @@ int generic_action_ok_displaylist_push(
             }
 #endif
             action_ok_get_file_browser_start_path(
-                  expanded,
+                  !strncmp(expanded, "builtin:", 8) ? NULL : expanded,
                   settings->paths.directory_overlay,
                   parent_dir, sizeof(parent_dir), true);
          }
@@ -1403,18 +1467,23 @@ int generic_action_ok_displaylist_push(
          break;
       case ACTION_OK_DL_OSK_OVERLAY_PRESET:
          filebrowser_clear_type();
-            info.directory_ptr = idx;
-            info_label         = MENU_ENUM_LABEL_OSK_OVERLAY_PRESET_STR;
-            info.enum_idx      = MENU_ENUM_LABEL_OSK_OVERLAY_PRESET;
-            dl_type            = DISPLAYLIST_FILE_BROWSER_SELECT_FILE;
-
-            action_ok_get_file_browser_start_path(
-                  settings->paths.path_osk_overlay,
-                  settings->paths.directory_osk_overlay,
-                  parent_dir, sizeof(parent_dir), true);
-
-            info_path       = parent_dir;
+         info.directory_ptr = idx;
+         info_label         = MENU_ENUM_LABEL_OSK_OVERLAY_PRESET_STR;
+         info.enum_idx      = MENU_ENUM_LABEL_OSK_OVERLAY_PRESET;
+         dl_type            = DISPLAYLIST_FILE_BROWSER_SELECT_FILE;
+#ifdef HAVE_OVERLAY
+         if (type != FILE_TYPE_OSK_BROWSE)
+         {
+            info_path = OVERLAY_V2_OSK_PICKER_PATH;
             break;
+         }
+#endif
+         action_ok_get_file_browser_start_path(
+               settings->paths.path_osk_overlay,
+               settings->paths.directory_osk_overlay,
+               parent_dir, sizeof(parent_dir), true);
+         info_path = parent_dir;
+         break;
       case ACTION_OK_DL_VIDEO_FONT:
          filebrowser_set_type(FILEBROWSER_SELECT_VIDEO_FONT);
          info.directory_ptr = idx;
@@ -2143,8 +2212,10 @@ int generic_action_ok_displaylist_push(
       case ACTION_OK_DL_INPUT_PORT_SETUP_SETTINGS_LIST:
       case ACTION_OK_DL_INPUT_MAPPING_SETTINGS_LIST:
       case ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST:
+      case ACTION_OK_DL_MANAGE_DRIVES:
       case ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST:
       case ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST:
+      case ACTION_OK_DL_LINK_PLAY:
       case ACTION_OK_DL_REMOTE_PAD_MENU:
       case ACTION_OK_DL_REMOTE_PAD_LAYOUT:
       case ACTION_OK_DL_REMOTE_PAD_RECEIVE:
@@ -2302,7 +2373,7 @@ int generic_action_ok_displaylist_push(
          info.enum_idx      = MENU_ENUM_LABEL_CONTENT_SETTINGS;
          menu_entries_append(menu_stack, info_path, info_label,
                MENU_ENUM_LABEL_CONTENT_SETTINGS,
-               0, 0, 0, NULL);
+               0, idx, 0, NULL);
          dl_type            = DISPLAYLIST_CONTENT_SETTINGS;
          break;
    }
@@ -2373,10 +2444,12 @@ static const ok_dl_map_t ok_dl_map[] = {
    { MENU_ENUM_LABEL_INPUT_PORT_SETUP_SETTINGS, ACTION_OK_DL_INPUT_PORT_SETUP_SETTINGS_LIST },
    { MENU_ENUM_LABEL_INPUT_MAPPING_SETTINGS, ACTION_OK_DL_INPUT_MAPPING_SETTINGS_LIST },
    { MENU_ENUM_LABEL_INPUT_PERIPHERAL_SETTINGS, ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST },
+   { MSG_MANAGE_DRIVES, ACTION_OK_DL_MANAGE_DRIVES },
    { MENU_ENUM_LABEL_INPUT_BEHAVIOR_SETTINGS, ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST },
 #ifdef HAVE_NETWORKING
    { MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICES, ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST },
    { MENU_ENUM_LABEL_START_NET_RETROPAD, ACTION_OK_DL_REMOTE_PAD_MENU },
+   { MSG_LINK_PLAY, ACTION_OK_DL_LINK_PLAY },
    { MSG_REMOTE_PAD_LAYOUT, ACTION_OK_DL_REMOTE_PAD_LAYOUT },
    { MSG_REMOTE_PAD_RECEIVE, ACTION_OK_DL_REMOTE_PAD_RECEIVE },
    { MENU_ENUM_LABEL_NETWORK_REMOTE_USERS, ACTION_OK_DL_NETWORK_REMOTE_USERS_LIST },
@@ -3148,6 +3221,47 @@ static int generic_action_ok(const char *path,
          ret        = set_path_generic(menu_label, action_path);
          break;
       case ACTION_OK_SET_PATH_OVERLAY:
+#ifdef HAVE_OVERLAY
+         if (menu_st->overlay_picker_depth)
+         {
+            menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+            size_t depth = menu_st->overlay_picker_depth;
+            unsigned assignment = menu_st->overlay_picker_assignment;
+            menu_st->overlay_picker_depth = 0;
+            menu_st->overlay_picker_assignment = 0;
+            if (depth < stack->size)
+            {
+               const struct menu_row *picker = &stack->list[depth - 1];
+               bool remote = string_is_equal(picker->label, msg_hash_to_str(MSG_REMOTE_PAD_LAYOUT));
+               unsigned scope = menu_overlay_picker_scope(picker->path);
+               if (remote || string_is_equal(picker->path, OVERLAY_V2_PICKER_PATH)
+                     || (!assignment && (string_is_equal(picker->path, OZ_OVERLAY_HOME_PATH)
+                           || string_is_equal(picker->path, OZ_OVERLAY_TEMPLATE_PATH)))
+                     || (scope && scope == assignment))
+               {
+                  while (stack->size > depth)
+                  {
+                     size_t before = stack->size;
+                     menu_entries_pop_stack(&menu_st->selection_ptr, 0, false);
+                     if (stack->size >= before)
+                        return -1;
+                  }
+                  if (assignment)
+                  {
+                     if (menu_overlay_apply_assignment(assignment - 1, action_path) && scope)
+                        menu_entries_pop_stack(&menu_st->selection_ptr, 0, true);
+                     return 0;
+                  }
+                  return generic_action_ok_displaylist_push(action_path, NULL,
+                        remote ? "remote_pad_editor_from" : "overlay_editor_from",
+                        MENU_SETTING_ACTION, menu_st->selection_ptr, MSG_OZONE_LAYOUT_COPY,
+                        ACTION_OK_DL_OVERLAY_EDITOR_LIST);
+               }
+            }
+            /* A stale picker must never replace the global overlay. */
+            return -1;
+         }
+#endif
          flush_char = MENU_ENUM_LABEL_DEFERRED_ONSCREEN_OVERLAY_SETTINGS_LIST_STR;
          retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_OVERLAY_PRESET, NULL);
          ret        = set_path_generic(menu_label, action_path);
@@ -3224,11 +3338,21 @@ static int action_ok_builtin_overlay(const char *path, const char *label,
       unsigned type, size_t idx, size_t entry_idx)
 {
    int ret;
-   if (entry_idx >= ARRAY_SIZE(overlay_builtin_pads))
+   if (type == FILE_TYPE_OSK_BUILTIN)
+   {
+      if (entry_idx >= ARRAY_SIZE(overlay_builtin_keyboards))
+         return -1;
+      ret = set_path_generic(MENU_ENUM_LABEL_OSK_OVERLAY_PRESET_STR,
+            overlay_builtin_keyboards[entry_idx].path);
+      menu_entries_flush_stack(MENU_ENUM_LABEL_DEFERRED_OSK_OVERLAY_SETTINGS_LIST_STR, 0);
+      return ret;
+   }
+   if (entry_idx > ARRAY_SIZE(overlay_builtin_pads)
+         || (entry_idx == ARRAY_SIZE(overlay_builtin_pads) && !path_is_valid(path)))
       return -1;
    retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_OVERLAY_PRESET, NULL);
    ret = set_path_generic(MENU_ENUM_LABEL_OVERLAY_PRESET_STR,
-         overlay_builtin_pads[entry_idx].path);
+         entry_idx == ARRAY_SIZE(overlay_builtin_pads) ? path : overlay_builtin_pads[entry_idx].path);
    menu_entries_flush_stack(MENU_ENUM_LABEL_DEFERRED_ONSCREEN_OVERLAY_SETTINGS_LIST_STR, 0);
    return ret;
 }
@@ -3745,7 +3869,7 @@ refused:
 #endif
 
    /* Single-click playlist return */
-   if (settings->bools.input_menu_singleclick_playlists)
+   if (menu_playlist_direct_launch(settings))
       menu_state_get_ptr()->flags |= MENU_ST_FLAG_PENDING_CLOSE_CONTENT;
 
    if (playlist_initialized && tmp_playlist)
@@ -4704,7 +4828,8 @@ static int generic_action_ok_remap_file_operation(const char *path,
    if (action_type < ACTION_OK_REMAP_FILE_REMOVE_CORE)
    {
       const char *_msg;
-      if (  *remap_file_path
+      bool missed = config_file_is_missed(remap_file_path);
+      if (  *remap_file_path && !missed
           && input_remapping_save_file(remap_file_path))
       {
          switch (action_type)
@@ -4727,7 +4852,8 @@ static int generic_action_ok_remap_file_operation(const char *path,
       }
       else
       {
-         _msg = msg_hash_to_str(MSG_ERROR_SAVING_REMAP_FILE);
+         _msg = msg_hash_to_str(missed
+               ? MSG_FILE_UNREAD_NOT_SAVED : MSG_ERROR_SAVING_REMAP_FILE);
          runloop_msg_queue_push(_msg, strlen(_msg), 1, 100, true, NULL,
                MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
          RARCH_ERR("[Remap] %s: \"%s\".\n", _msg, remap_file_path);
@@ -4987,6 +5113,10 @@ static void menu_override_file_report(int ret)
       case -1:
          msg_str = msg_hash_to_str(MSG_OVERRIDES_NOT_SAVED);
          msg_cat = MESSAGE_QUEUE_CATEGORY_WARNING;
+         break;
+      case -2:
+         msg_str = msg_hash_to_str(MSG_FILE_UNREAD_NOT_SAVED);
+         msg_cat = MESSAGE_QUEUE_CATEGORY_ERROR;
          break;
       default:
          msg_str = msg_hash_to_str(MSG_OVERRIDES_ERROR_SAVING);
@@ -5429,11 +5559,13 @@ static int action_ok_remote_pad_layout(const char *path, const char *label,
       unsigned type, size_t idx, size_t entry_idx)
 {
    settings_t *settings = config_get_ptr();
-   if (entry_idx <= ARRAY_SIZE(overlay_builtin_pads) + 1)
+   if (entry_idx <= ARRAY_SIZE(overlay_builtin_pads) + 1
+         || (entry_idx == ARRAY_SIZE(overlay_builtin_pads) + 2 && path_is_valid(path)))
    {
       struct menu_state *menu_st = menu_state_get_ptr();
       const char *preset = !entry_idx ? settings->paths.path_overlay :
-         entry_idx == 1 ? "" : overlay_builtin_pads[entry_idx - 2].path;
+         entry_idx == 1 ? "" : entry_idx == ARRAY_SIZE(overlay_builtin_pads) + 2
+         ? path : overlay_builtin_pads[entry_idx - 2].path;
       configuration_set_string(settings, settings->paths.remote_pad_overlay, preset);
       menu_entries_pop_stack(&menu_st->selection_ptr, 0, true);
       menu_driver_request_entries_refresh();
@@ -6607,7 +6739,8 @@ static const char *download_dir_for_transfer(
                   settings->paths.directory_video_shader, dirname, len);
 
             if (     !path_is_directory(buf)
-                  && !path_mkdir(buf))
+                  && (path_dir_is_away(settings->paths.directory_video_shader)
+                     || !path_mkdir(buf)))
                return NULL;
 
             return buf;
@@ -6805,7 +6938,7 @@ void cb_generic_download(retro_task_t *task,
        */
       path_basedir_wrapper(output_path);
 
-      if (!path_mkdir(output_path))
+      if (path_dir_is_away(dir_path) || !path_mkdir(output_path))
       {
          err = msg_hash_to_str(MSG_FAILED_TO_CREATE_THE_DIRECTORY);
          goto finish;
@@ -7097,7 +7230,7 @@ static int action_ok_download_generic(const char *path,
       strlcpy(s2, transf->sink_path, sizeof(s2));
       path_basedir_wrapper(s2);
 
-      if (path_mkdir(s2))
+      if (!path_dir_is_away(s2) && path_mkdir(s2))
       {
          _len = strlcpy(s2, msg_hash_to_str(MSG_DOWNLOADING), sizeof(s2));
          _len += strlcpy(s2 + _len, ": ", sizeof(s2) - _len);
@@ -9055,6 +9188,19 @@ static int action_ok_playlist_view_choice(const char *path,
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
    bool group = type == MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_GROUP;
+   if (type == MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_EDIT)
+   {
+      settings_t *settings = config_get_ptr();
+      if (idx >= XMB_PLAYLIST_LAYOUT_LAST || settings->bools.kiosk_mode_enable)
+         return 0;
+      configuration_set_uint(settings, settings->uints.xmb_playlist_layout, (unsigned)idx);
+      /* Return to the same entry without changing playlist data or grouping. */
+      action_cancel_pop_default(NULL, NULL, 0, 0);
+      action_cancel_pop_default(NULL, NULL, 0, 0);
+      menu_st->flags &= ~MENU_ST_FLAG_PREVENT_POPULATE;
+      menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+      return 0;
+   }
    if (!playlist)
       return 0;
    if (group)
@@ -9846,6 +9992,12 @@ static int action_ok_playlist_view_group(const char *path,
    return generic_action_ok_displaylist_push(path, NULL, label, type,
          idx, entry_idx, ACTION_OK_DL_PLAYLIST_VIEW_GROUP);
 }
+static int action_ok_playlist_view_edit(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   return generic_action_ok_displaylist_push(path, NULL, label, type,
+         idx, entry_idx, ACTION_OK_DL_PLAYLIST_VIEW_EDIT);
+}
 
 static int action_ok_playlist_sort_mode(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
@@ -10109,6 +10261,19 @@ static int action_ok_manual_content_scan_start(const char *path,
 }
 
 #ifdef HAVE_NETWORKING
+#ifdef HAVE_OZONE
+static int action_ok_clear_room_filters(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   settings_t *settings = config_get_ptr();
+   configuration_set_bool(settings, settings->bools.netplay_show_only_connectable, false);
+   configuration_set_bool(settings, settings->bools.netplay_show_only_installed_cores, false);
+   configuration_set_bool(settings, settings->bools.netplay_show_passworded, true);
+   menu_driver_request_entries_refresh();
+   return 0;
+}
+#endif
+
 static int action_ok_netplay_enable_host(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
@@ -10156,31 +10321,24 @@ static void action_ok_netplay_enable_client_hostname_cb(void *userdata,
       menu_input_dialog_end();
 }
 
+static int action_ok_netplay_enter_address(const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx)
+{
+   menu_input_ctx_line_t hostname = {0};
+   hostname.label         = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NETPLAY_IP_ADDRESS);
+   hostname.label_setting = "no_setting";
+   hostname.cb            = action_ok_netplay_enable_client_hostname_cb;
+   return menu_input_dialog_start(&hostname) ? 0 : -1;
+}
+
 static int action_ok_netplay_enable_client(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx)
 {
-   settings_t *settings       = config_get_ptr();
-   const char *netplay_server = settings->paths.netplay_server;
-
-   if (netplay_server && *netplay_server)
-   {
-      action_ok_netplay_enable_client_hostname_cb(NULL, netplay_server);
-      return 0;
-   }
-   else
-   {
-      menu_input_ctx_line_t hostname = {0};
-
-      hostname.label         =
-         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NETPLAY_IP_ADDRESS);
-      hostname.label_setting = "no_setting";
-      hostname.cb            = action_ok_netplay_enable_client_hostname_cb;
-
-      if (menu_input_dialog_start(&hostname))
-         return 0;
-   }
-
-   return -1;
+   const char *netplay_server = config_get_ptr()->paths.netplay_server;
+   if (!*netplay_server)
+      return action_ok_netplay_enter_address(path, label, type, idx, entry_idx);
+   action_ok_netplay_enable_client_hostname_cb(NULL, netplay_server);
+   return 0;
 }
 
 static int action_ok_netplay_disconnect(const char *path,
@@ -11114,6 +11272,7 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
          {MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER, action_ok_playlist_view_folder},
          {MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT, action_ok_playlist_view_sort},
          {MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP, action_ok_playlist_view_group},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_EDIT, action_ok_playlist_view_edit},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_SORT_MODE,          action_ok_playlist_sort_mode},
 #ifdef HAVE_NETWORKING
          {MENU_ENUM_LABEL_UPDATE_CORE_INFO_FILES,              action_ok_update_core_info_files},
@@ -11121,6 +11280,10 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
          {MENU_ENUM_LABEL_UPDATE_DATABASES,                    action_ok_update_databases},
          {MENU_ENUM_LABEL_UPDATE_AUTOCONFIG_PROFILES,          action_ok_update_autoconfig_profiles},
          {MENU_ENUM_LABEL_UPDATE_ASSETS,                       action_ok_update_assets},
+#ifdef HAVE_OZONE
+         {MSG_OZONE_JOIN_ADDRESS,                              action_ok_netplay_enter_address},
+         {MSG_OZONE_FILTER_CLEAR,                              action_ok_clear_room_filters},
+#endif
          {MENU_ENUM_LABEL_NETPLAY_ENABLE_HOST,                 action_ok_netplay_enable_host},
          {MENU_ENUM_LABEL_NETPLAY_ENABLE_CLIENT,               action_ok_netplay_enable_client},
          {MENU_ENUM_LABEL_NETPLAY_DISCONNECT,                  action_ok_netplay_disconnect},
@@ -11325,6 +11488,7 @@ static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_LEFT_THUMBNAIL_MODE,action_ok_playlist_left_thumbnail_mode},
          {MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER, action_ok_playlist_view_folder},
          {MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT, action_ok_playlist_view_sort},
+         {MENU_ENUM_LABEL_PLAYLIST_VIEW_EDIT, action_ok_playlist_view_edit},
          {MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP, action_ok_playlist_view_group},
          {MENU_ENUM_LABEL_PLAYLIST_MANAGER_SORT_MODE,          action_ok_playlist_sort_mode},
          {MENU_ENUM_LABEL_MANUAL_CONTENT_SCAN_SYSTEM_NAME,     action_ok_manual_content_scan_system_name},
@@ -11506,6 +11670,7 @@ static int menu_cbs_init_bind_ok_compare_type(menu_file_list_cbs_t *cbs,
             break;
          case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_SORT:
          case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_GROUP:
+         case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_EDIT:
             BIND_ACTION_OK(cbs, action_ok_playlist_view_choice);
             break;
          case MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_SORT_MODE:
@@ -11858,6 +12023,10 @@ static int menu_cbs_init_bind_ok_compare_type(menu_file_list_cbs_t *cbs,
             BIND_ACTION_OK(cbs, action_ok_set_path_video_font);
             break;
 #ifdef HAVE_OVERLAY
+         case FILE_TYPE_OSK_BROWSE:
+            BIND_ACTION_OK(cbs, action_ok_osk_overlay_preset);
+            break;
+         case FILE_TYPE_OSK_BUILTIN:
          case FILE_TYPE_OVERLAY_BUILTIN:
             BIND_ACTION_OK(cbs, action_ok_builtin_overlay);
             break;

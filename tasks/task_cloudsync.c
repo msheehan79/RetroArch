@@ -185,6 +185,10 @@ typedef struct
     * (task_cloud_sync_check_emptied()), as keys ending in a slash. What
     * is under them is left out of the diff. */
    cloud_manifest_t *unread;
+   /* The empty ones in the walk that nothing was deleted from since the
+    * last sync, and when that was */
+   cloud_manifest_t *emptied;
+   int64_t local_date;
    /* What to ask a server without a manifest for, and how far that is
     * (task_cloud_sync_find_server_files()) */
    cloud_manifest_t *find;
@@ -691,7 +695,9 @@ static void task_cloud_sync_journal_settle(task_cloud_sync_state_t *sync_state)
 {
    char                   *path;
    const cloud_manifest_t *local = sync_state->updated_local_manifest;
-   RFILE                  *file  = NULL;
+   char                   *text  = NULL;
+   size_t                  _len  = 0;
+   size_t                  cap   = 1;
    size_t                  i;
 
    if (sync_state->journal_file)
@@ -704,23 +710,30 @@ static void task_cloud_sync_journal_settle(task_cloud_sync_state_t *sync_state)
    cloud_manifest_sort(sync_state->journal);
    sync_state->journal_was = sync_state->journal->size;
    for (i = 0; i < sync_state->journal->size; i++)
+      cap += strlen(sync_state->journal->list[i].hash)
+           + strlen(sync_state->journal->list[i].key) + 2;
+   for (i = 0; i < sync_state->journal->size; i++)
    {
       const struct cloud_file *item = &sync_state->journal->list[i];
       const struct cloud_file *row  = cloud_manifest_find(local, item->key);
       if (row && task_cloud_sync_journal_has(sync_state, item->key, row->hash))
          continue;
-      if (!file && !(file = filestream_open(path, RETRO_VFS_FILE_ACCESS_WRITE,
-                  RETRO_VFS_FILE_ACCESS_HINT_NONE)))
+      if (!text && !(text = (char*)malloc(cap)))
       {
          free(path);
          return;
       }
-      filestream_printf(file, "%s %s\n", item->hash, item->key);
+      _len        += strlcpy(text + _len, item->hash, cap - _len);
+      text[_len++] = ' ';
+      _len        += strlcpy(text + _len, item->key, cap - _len);
+      text[_len++] = '\n';
    }
-   if (file)
-      filestream_close(file);
-   else
+   /* Whole or not at all: the one there says no less, should it stay */
+   if (!text)
       filestream_delete(path);
+   else if (!filestream_write_file_atomic(path, text, (int64_t)_len))
+      RARCH_WARN(CSPFX "Could not write \"%s\".\n", path);
+   free(text);
    free(path);
 }
 
@@ -736,6 +749,8 @@ static void task_cloud_sync_read_local_manifest(task_cloud_sync_state_t *sync_st
    {
       RFILE *rfile = filestream_open(manifest_path,
             RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      if (!path_get_mtime(manifest_path, &sync_state->local_date))
+         sync_state->local_date = 0;
       if (!rfile)
       {
          RARCH_ERR(CSPFX "Could not open local manifest.\n");
@@ -849,6 +864,7 @@ struct tcs_walk_dir
 {
    struct RDIR *dir;
    size_t       len;
+   bool         any;    /* there is something in it */
 };
 
 #define CS_WALK_ROOT(s) ((s)->walk_bufs)
@@ -891,6 +907,7 @@ static bool task_cloud_sync_walk_push(task_cloud_sync_state_t *sync_state,
    }
    sync_state->walk[sync_state->walk_depth].dir = dir;
    sync_state->walk[sync_state->walk_depth].len = len;
+   sync_state->walk[sync_state->walk_depth].any = false;
    sync_state->walk_depth++;
    return true;
 }
@@ -917,6 +934,27 @@ static bool task_cloud_sync_walk_unread(task_cloud_sync_state_t *sync_state)
    return strlcat(CS_WALK_ALT(sync_state), "/", PATH_MAX_LENGTH)
             < PATH_MAX_LENGTH
          && cloud_manifest_append(sync_state->unread, NULL,
+               CS_WALK_ALT(sync_state), NULL);
+}
+
+/* The directory at CS_WALK_PATH(sync_state) has nothing in it. Deleting a
+ * file dates its directory: one that is older than the last sync did not
+ * lose its files since, and is what is left where a drive was mounted.
+ * False when it could not be noted. */
+static bool task_cloud_sync_walk_empty(task_cloud_sync_state_t *sync_state)
+{
+   int64_t date;
+   if (     !sync_state->local_date
+         || !path_get_mtime(CS_WALK_PATH(sync_state), &date)
+         || date >= sync_state->local_date)
+      return true;
+   task_cloud_sync_walk_key(sync_state);
+   pathname_make_slashes_portable(CS_WALK_ALT(sync_state));
+   /* A root's may have its slash */
+   return (  string_ends_with(CS_WALK_ALT(sync_state), "/")
+          || strlcat(CS_WALK_ALT(sync_state), "/", PATH_MAX_LENGTH)
+            < PATH_MAX_LENGTH)
+         && cloud_manifest_append(sync_state->emptied, NULL,
                CS_WALK_ALT(sync_state), NULL);
 }
 
@@ -975,8 +1013,9 @@ static void task_cloud_sync_drop_unfinished(
 
 /* The last file added to the walk, at @dir's entry: one of the size and
  * date that it was last synced with has the hash that it had then, and is
- * not read. */
-static void task_cloud_sync_walk_known(task_cloud_sync_state_t *sync_state,
+ * not read. A link to a file or a directory that is not there is left
+ * alone, with what was in it. False when that could not be noted. */
+static bool task_cloud_sync_walk_known(task_cloud_sync_state_t *sync_state,
       struct RDIR *dir)
 {
    cloud_manifest_t        *current = sync_state->current_manifest;
@@ -985,23 +1024,31 @@ static void task_cloud_sync_walk_known(task_cloud_sync_state_t *sync_state,
          sync_state->local_manifest, row->key);
    int64_t                  bytes   = -1;
    int64_t                  mtime   = 0;
+   bool                     there   = retro_dirent_stat(dir, &bytes, &mtime);
 
-   if (!retro_dirent_stat(dir, &bytes, &mtime))
-      return;
+   if (!there)
+   {
+      /* Nor does it say so where it has no dates */
+      if (path_get_size(row->path) >= 0)
+         return true;
+      return cloud_manifest_append(sync_state->unread, NULL, row->key, NULL)
+         && task_cloud_sync_walk_unread(sync_state);
+   }
 #ifdef _WIN32
    /* The entry of a link has the link's date, and no size, and that of
     * a file with more than one name may be out of date */
    if (     path_get_size(row->path) != bytes
          || !path_get_mtime(row->path, &mtime))
-      return;
+      return true;
 #endif
    if (bytes < 0 || mtime <= 0)
-      return;
+      return true;
    row->bytes = bytes;
    row->mtime = mtime;
    if (     known && known->mtime == mtime && known->bytes == bytes
          && !string_is_empty(known->hash))
       row->hash = strdup(known->hash);
+   return true;
 }
 
 /* One entry of the walk: the next name in the deepest open directory,
@@ -1025,11 +1072,13 @@ static bool task_cloud_sync_walk_step(task_cloud_sync_state_t *sync_state)
       bool cut = retro_dirent_error(top->dir);
       retro_closedir(top->dir);
       sync_state->walk_depth--;
-      if (!cut)
+      if (!cut && top->any)
          return true;
-      if (!sync_state->walk_depth)
+      if (cut && !sync_state->walk_depth)
          return false;
       path[top->len] = '\0';
+      if (!cut)
+         return task_cloud_sync_walk_empty(sync_state);
       return task_cloud_sync_walk_unread(sync_state);
    }
    name = retro_dirent_get_name(top->dir);
@@ -1037,7 +1086,8 @@ static bool task_cloud_sync_walk_step(task_cloud_sync_state_t *sync_state)
          && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
       return true;
 
-   len = top->len;
+   top->any = true;
+   len      = top->len;
    if (len && path[len - 1] != '/' && path[len - 1] != '\\')
       path[len++] = '/';
    len += strlcpy(path + len, name, PATH_MAX_LENGTH - len);
@@ -1072,8 +1122,7 @@ static bool task_cloud_sync_walk_step(task_cloud_sync_state_t *sync_state)
    if (!cloud_manifest_append(sync_state->current_manifest, path,
          CS_WALK_ALT(sync_state), NULL))
       return false;
-   task_cloud_sync_walk_known(sync_state, top->dir);
-   return true;
+   return task_cloud_sync_walk_known(sync_state, top->dir);
 }
 
 /* Root names are literals; paths must survive changes to the main-thread
@@ -1212,67 +1261,98 @@ static void task_cloud_sync_forget_root(cloud_manifest_t *list,
  * one its files were deleted from, and the diff would delete the
  * server's. With less than a quarter left it is a conflict: left alone on
  * both sides until the player keeps the local side, which deletes them,
- * or the server's, which brings them back. False when out of memory. */
-static bool task_cloud_sync_check_emptied(task_cloud_sync_state_t *sync_state)
+ * or the server's, which brings them back. @key is the directory's, with
+ * its slash, and @path what to call it. One that is empty and @away is no
+ * conflict where the server has lost what was in it too, but is left alone
+ * as well: taken for known here, those deletes would not be followed when
+ * it is back, and its files sent again. False when out of memory. */
+static bool task_cloud_sync_check_emptied_dir(
+      task_cloud_sync_state_t *sync_state, const char *key, const char *path,
+      bool away)
 {
    const cloud_manifest_t *server  = sync_state->server_manifest;
    const cloud_manifest_t *current = sync_state->current_manifest;
    cloud_manifest_t       *local   = sync_state->local_manifest;
-   const struct tcs_root  *root;
+   size_t i, s = 0, c = 0, known = 0, left = 0;
+   bool   gone = false;
 
-   if (!server || !local || sync_state->conflict_resolution == 1)
+   /* All three are sorted */
+   for (i = 0; i < local->size; i++)
+   {
+      const struct cloud_file *row = &local->list[i];
+      /* an ignored name is never in the listing */
+      if (     string_is_empty(row->hash)
+            || !string_starts_with(row->key, key)
+            || !task_cloud_sync_key_in_scope(sync_state, row->key)
+            || task_cloud_sync_should_ignore_file(row->key))
+         continue;
+      while (     s < server->size
+            && cloud_manifest_compare(&server->list[s], row) < 0)
+         s++;
+      /* only what the server could lose */
+      if (     s >= server->size
+            || cloud_manifest_compare(&server->list[s], row) != 0)
+         continue;
+      if (string_is_empty(server->list[s].hash))
+      {
+         gone = true;
+         continue;
+      }
+      known++;
+      while (     c < current->size
+            && cloud_manifest_compare(&current->list[c], row) < 0)
+         c++;
+      if (     c < current->size
+            && cloud_manifest_compare(&current->list[c], row) == 0)
+         left++;
+   }
+
+   if (left * 4 >= known)
+   {
+      if (known || !gone || !away)
+         return true;
+      RARCH_LOG(CSPFX "The server has deleted what was in \"%s\", which is empty here. Is it mounted?\n",
+            path);
+      return cloud_manifest_append(sync_state->unread, NULL, key, NULL);
+   }
+
+   if (sync_state->conflict_resolution == 2)
+   {
+      RARCH_LOG(CSPFX "%u of %u files are gone from \"%s\", keeping the server's.\n",
+            (unsigned)(known - left), (unsigned)known, path);
+      /* Never synced, as far as the diff knows: the server has them */
+      task_cloud_sync_forget_root(local, key);
+      return true;
+   }
+
+   RARCH_WARN(CSPFX "%u of %u files are gone from \"%s\", leaving the server's alone. Is it mounted?\n",
+         (unsigned)(known - left), (unsigned)known, path);
+   sync_state->conflicts = true;
+   return cloud_manifest_append(sync_state->unread, NULL, key, NULL);
+}
+
+static bool task_cloud_sync_check_emptied(task_cloud_sync_state_t *sync_state)
+{
+   const struct tcs_root *root;
+   size_t i;
+
+   if (     !sync_state->server_manifest || !sync_state->local_manifest
+         || sync_state->conflict_resolution == 1)
       return true;
 
    for (root = sync_state->dirlist; root->name; root++)
    {
       char   key[32];
-      size_t i, s = 0, c = 0, known = 0, left = 0;
       size_t _len = strlcpy(key, root->name, sizeof(key));
       strlcpy_lit(key + _len, "/", sizeof(key) - _len);
+      if (!task_cloud_sync_check_emptied_dir(sync_state, key, root->path, false))
+         return false;
+   }
 
-      /* All three are sorted */
-      for (i = 0; i < local->size; i++)
-      {
-         const struct cloud_file *row = &local->list[i];
-         /* an ignored name is never in the listing */
-         if (     string_is_empty(row->hash)
-               || !task_cloud_sync_key_in_scope(sync_state, row->key)
-               || !string_starts_with(row->key, key)
-               || task_cloud_sync_should_ignore_file(row->key))
-            continue;
-         while (     s < server->size
-               && cloud_manifest_compare(&server->list[s], row) < 0)
-            s++;
-         /* only what the server could lose */
-         if (     s >= server->size
-               || cloud_manifest_compare(&server->list[s], row) != 0
-               || string_is_empty(server->list[s].hash))
-            continue;
-         known++;
-         while (     c < current->size
-               && cloud_manifest_compare(&current->list[c], row) < 0)
-            c++;
-         if (     c < current->size
-               && cloud_manifest_compare(&current->list[c], row) == 0)
-            left++;
-      }
-
-      if (left * 4 >= known)
-         continue;
-
-      if (sync_state->conflict_resolution == 2)
-      {
-         RARCH_LOG(CSPFX "%u of %u files are gone from \"%s\", keeping the server's.\n",
-               (unsigned)(known - left), (unsigned)known, root->path);
-         /* Never synced, as far as the diff knows: the server has them */
-         task_cloud_sync_forget_root(local, key);
-         continue;
-      }
-
-      RARCH_WARN(CSPFX "%u of %u files are gone from \"%s\", leaving the server's alone. Is it mounted?\n",
-            (unsigned)(known - left), (unsigned)known, root->path);
-      sync_state->conflicts = true;
-      if (!cloud_manifest_append(sync_state->unread, NULL, key, NULL))
+   for (i = 0; i < sync_state->emptied->size; i++)
+   {
+      const char *key = CS_FILE_KEY(&sync_state->emptied->list[i]);
+      if (!task_cloud_sync_check_emptied_dir(sync_state, key, key, true))
          return false;
    }
    return true;
@@ -1365,6 +1445,7 @@ static void task_cloud_sync_build_current_manifest(
             || !(sync_state->updated_server_manifest = (cloud_manifest_t *)calloc(1, sizeof(cloud_manifest_t)))
             || !(sync_state->updated_local_manifest  = (cloud_manifest_t *)calloc(1, sizeof(cloud_manifest_t)))
             || !(sync_state->unread                  = (cloud_manifest_t *)calloc(1, sizeof(cloud_manifest_t)))
+            || !(sync_state->emptied                 = (cloud_manifest_t *)calloc(1, sizeof(cloud_manifest_t)))
             || !(sync_state->walk_bufs               = (char*)malloc(4 * PATH_MAX_LENGTH)))
       {
          sync_state->failures = true;
@@ -2037,9 +2118,11 @@ static bool task_cloud_sync_hash_current(task_cloud_sync_state_t *sync_state,
  * the caller holding a file it must not replace or remove: non-destructive
  * mode promises a local copy of anything it displaces, and without the
  * backup there is nothing to fall back on. Where it is now is put in
- * @kept, if not NULL, to be freed. */
+ * @kept, if not NULL, to be freed. With @moved the caller replaces the
+ * file, which is then left in place where it has to be copied: @moved is
+ * set when it is gone from there. */
 static bool task_cloud_sync_backup_file(struct cloud_file *file,
-      const char *dir_core_assets, char **kept)
+      const char *dir_core_assets, char **kept, bool *moved)
 {
    struct tm   tm_;
    size_t      len;
@@ -2079,23 +2162,45 @@ static bool task_cloud_sync_backup_file(struct cloud_file *file,
    else if (!path_mkdir(new_dir))
       RARCH_ERR(CSPFX "Could not create backup directory \"%s\".\n", new_dir);
    else if (filestream_rename(file->path, new_path) == 0)
+   {
       ok = true;
+      if (moved)
+         *moved = true;
+   }
    /* A rename cannot cross volumes, or leave a SAF tree on Android, and
     * the backups live under the assets directory wherever saves are.
     * This runs on the task thread, so a blocking copy holds up nothing. */
    else if (filestream_copy(file->path, new_path) != 0)
-      RARCH_ERR(CSPFX "Could not back \"%s\" up to \"%s\".\n",
-            file->path, new_path);
-   /* The caller needs the local file gone; a backup of a file that is
-    * still there would only pile up. */
-   else if (filestream_delete(file->path) != 0)
    {
-      filestream_delete(new_path);
-      RARCH_ERR(CSPFX "Could not remove \"%s\" after backing it up.\n",
-            file->path);
+      /* The rename may have been done, and only its answer lost */
+      if (path_presence(new_path) > 0 && path_presence(file->path) == 0)
+      {
+         ok = true;
+         if (moved)
+            *moved = true;
+      }
+      else
+         RARCH_ERR(CSPFX "Could not back \"%s\" up to \"%s\".\n",
+               file->path, new_path);
    }
-   else
+   /* What is to take its place replaces it in one step */
+   else if (moved || filestream_delete(file->path) == 0)
       ok = true;
+   else
+   {
+      /* So may the delete have been, and then the backup is all there is.
+       * One of a file that is still there would only pile up. */
+      int there = path_presence(file->path);
+      if (there == 0)
+         ok = true;
+      else
+      {
+         if (there > 0)
+            filestream_delete(new_path);
+         RARCH_ERR(CSPFX "Could not remove \"%s\" after backing it up.\n",
+               file->path);
+      }
+   }
 
    if (ok && kept)
    {
@@ -2115,11 +2220,9 @@ static void task_cloud_sync_restore_file(const char *kept, const char *path)
       return;
    if (filestream_copy(kept, path) == 0)
       filestream_delete(kept);
-   else
-   {
-      filestream_delete(path);
+   /* It is back, when the rename was done and its answer lost */
+   else if (path_presence(kept) != 0)
       RARCH_ERR(CSPFX "Could not put \"%s\" back, it is in \"%s\".\n", path, kept);
-   }
 }
 
 /**
@@ -2239,6 +2342,8 @@ static bool task_cloud_sync_fetch_commit(
    const char *server_hash = CS_FILE_HASH(fetch_state->server_file);
    const char *tmp         = fetch_state->fetching;
    char       *kept        = NULL;
+   bool        moved       = false;
+   int         there;
 
    if (task_cloud_sync_is_live(fetch_state->local))
    {
@@ -2256,12 +2361,16 @@ static bool task_cloud_sync_fetch_commit(
       sync_state->conflicts = true;
       return false;
    }
-   if (!sync_state->destructive && path_is_valid(fetch_state->local))
+   /* One that there is no telling of is not replaced without a backup */
+   if (     !sync_state->destructive
+         && (there = path_presence(fetch_state->local)) != 0)
    {
       struct cloud_file local_file = {0};
       local_file.key  = (char*)key;
       local_file.path = fetch_state->local;
-      if (!task_cloud_sync_backup_file(&local_file, sync_state->dir_core_assets, &kept))
+      if (     there < 0
+            || !task_cloud_sync_backup_file(&local_file,
+               sync_state->dir_core_assets, &kept, &moved))
       {
          filestream_delete(tmp);
          task_cloud_sync_carry_manifests_forward(sync_state, key, server_hash);
@@ -2269,12 +2378,19 @@ static bool task_cloud_sync_fetch_commit(
          return false;
       }
    }
-   if (filestream_rename(tmp, fetch_state->local) != 0)
+   /* Nothing else takes the download from where it is: when it is gone, it
+    * was moved, and only the answer was lost */
+   if (     filestream_rename(tmp, fetch_state->local) != 0
+         && (  (there = path_presence(tmp)) != 0
+            || path_presence(fetch_state->local) <= 0))
    {
       RARCH_WARN(CSPFX "Could not move the download of \"%s\" into place.\n", key);
       filestream_delete(tmp);
-      if (kept)
+      if (kept && moved)
          task_cloud_sync_restore_file(kept, fetch_state->local);
+      /* The file that it is of was not touched */
+      else if (kept && there > 0)
+         filestream_delete(kept);
       free(kept);
       /* Where it is gone, it must not look deleted by the player */
       if (path_is_valid(fetch_state->local))
@@ -3214,7 +3330,7 @@ static bool task_cloud_sync_delete_current_file(task_cloud_sync_state_t *sync_st
 
    if (cloud_sync_destructive
          ? (filestream_delete(item->path) != 0)
-         : !task_cloud_sync_backup_file(item, sync_state->dir_core_assets, NULL))
+         : !task_cloud_sync_backup_file(item, sync_state->dir_core_assets, NULL, NULL))
    {
       RARCH_ERR(CSPFX "Keeping \"%s\", the local file could not be removed.\n",
             CS_FILE_KEY(item));
@@ -4563,6 +4679,8 @@ static void task_cloud_sync_cleanup(retro_task_t *task)
    cloud_manifest_free(sync_state->journal);
    if (sync_state->unread)
       cloud_manifest_free(sync_state->unread);
+   if (sync_state->emptied)
+      cloud_manifest_free(sync_state->emptied);
    if (sync_state->find)
       cloud_manifest_free(sync_state->find);
    free(sync_state->dirlist);

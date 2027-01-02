@@ -36,6 +36,7 @@ static bool fail_next_apply;
 static char last_preset_dir[DIR_MAX_LENGTH];
 static char last_preset_file[NAME_MAX_LENGTH];
 
+bool path_dir_is_away(const char *dir) { (void)dir; return false; }
 void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 void RARCH_WARN(const char *fmt, ...) { (void)fmt; }
 void RARCH_DBG(const char *fmt, ...) { (void)fmt; }
@@ -49,6 +50,14 @@ settings_t *config_get_ptr(void)
    static settings_t settings;
    return &settings;
 }
+
+/* No preset is on a share here */
+void config_missed_add(enum config_missed_kind kind, const char *path)
+{
+   (void)kind;
+   (void)path;
+}
+void config_missed_clear(enum config_missed_kind kind) { (void)kind; }
 
 static runloop_state_t runloop_st;
 runloop_state_t *runloop_state_get_ptr(void) { return &runloop_st; }

@@ -11,6 +11,10 @@ TARGET_VOLATILE := rh264_lossless_test_volatile
 TARGET_HW := rh264_hw_test
 # Savestates: a decoder saved mid-stream and loaded into a new one.
 TARGET_TEST2 := rh264_state_test
+# The vector kernels of deep video, against the plain C ones.
+TARGET_KERNELS := rh264_kernels_test
+# Interlaced video in macroblock pairs, against ffmpeg's output.
+TARGET_MBAFF := rh264_mbaff_test
 
 LIBRETRO_COMM_DIR := ../../..
 
@@ -27,6 +31,8 @@ HW_SOURCES := rh264_hw_test.c $(filter-out rh264_lossless_test.c,$(SOURCES))
 HW_OBJS    := $(call sample_objs,$(HW_SOURCES:.c=.o))
 STATE_SOURCES := rh264_state_test.c $(filter-out rh264_lossless_test.c,$(SOURCES))
 STATE_OBJS    := $(call sample_objs,$(STATE_SOURCES:.c=.o))
+MBAFF_SOURCES := rh264_mbaff_test.c $(filter-out rh264_lossless_test.c,$(SOURCES))
+MBAFF_OBJS    := $(call sample_objs,$(MBAFF_SOURCES:.c=.o))
 NOTHREADS_SOURCES := $(filter-out %/rthreads.c %/retro_eventcount.c %/tpool.c,$(SOURCES))
 NOTHREADS_OBJS    := $(call sample_objs,$(NOTHREADS_SOURCES:.c=.nt.o))
 VOLATILE_OBJS     := $(call sample_objs,$(SOURCES:.c=.vo.o))
@@ -45,7 +51,7 @@ endif
 
 LDLIBS += -lm -lpthread
 
-all: $(TARGET) $(TARGET_TEST) $(TARGET_VOLATILE) $(TARGET_HW) $(TARGET_TEST2)
+all: $(TARGET) $(TARGET_TEST) $(TARGET_VOLATILE) $(TARGET_HW) $(TARGET_TEST2) $(TARGET_KERNELS) $(TARGET_MBAFF)
 
 %.o: %.c
 	$(CC) -c -o $@ $< $(CFLAGS)
@@ -62,6 +68,16 @@ $(TARGET_HW): $(HW_OBJS)
 
 $(TARGET_TEST2): $(STATE_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+$(TARGET_MBAFF): $(MBAFF_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+# The decoder is part of the test, for its kernels; what a build leaves
+# of it is unused.
+$(TARGET_KERNELS): rh264_kernels_test.c $(wildcard $(LIBRETRO_COMM_DIR)/formats/h264/*) \
+	   $(LIBRETRO_COMM_DIR)/include/formats/rh264.h
+	$(CC) -o $@ $< $(filter-out -DHAVE_THREADS,$(CFLAGS)) -O2 \
+	   -Wno-unused-function $(LDFLAGS) $(filter-out -lpthread,$(LDLIBS))
 
 %.nt.o: %.c
 	$(CC) -c -o $@ $< $(filter-out -DHAVE_THREADS,$(CFLAGS))
@@ -89,6 +105,7 @@ clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(TARGET) $(OBJS) $(TARGET_TEST) $(NOTHREADS_OBJS) \
 	   $(TARGET_VOLATILE) $(VOLATILE_OBJS) $(TARGET_HW) $(HW_OBJS) \
-	   $(TARGET_TEST2) $(STATE_OBJS)
+	   $(TARGET_TEST2) $(STATE_OBJS) $(TARGET_KERNELS) \
+	   $(TARGET_MBAFF) $(MBAFF_OBJS)
 
 .PHONY: clean

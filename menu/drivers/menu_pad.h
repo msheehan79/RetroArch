@@ -556,6 +556,24 @@ static void menu_pad_ps_symbol(void *ctx, unsigned dims, menu_grid_rect_t rect,
    }
 }
 
+static int menu_pad_draw_test_footer(void *ctx, unsigned dims, int cx,
+      int bottom, int line, menu_grid_label_t label)
+{
+   int i;
+   bottom -= line / 2;
+   label(ctx, dims, cx, bottom - line / 2, line,
+         msg_hash_to_str(MSG_INPUT_TEST_EXIT_HINT), 0xffced5e0);
+   bottom -= line;
+   if (!pad_preview.sensors) return bottom;
+   for (i = 2; i >= 0; i--)
+   {
+      label(ctx, dims, cx, bottom - line / 2, line, pad_preview.sensor_text[i],
+            pad_preview.sensor_enabled[i] ? 0xff64edcd : 0xffced5e0);
+      bottom -= line;
+   }
+   return bottom;
+}
+
 void menu_pad_draw(gfx_display_t *disp, void *userdata, unsigned dims,
       font_data_t *font, int left, int right, int top, int bottom)
 {
@@ -593,6 +611,15 @@ void menu_pad_draw(gfx_display_t *disp, void *userdata, unsigned dims,
    unsigned i;
    if (scale < 0.35f || !disp->dispctx || !font || !pad_preview.visible)
       return;
+   if (pad_preview.testing)
+   {
+      struct grid_gpu_ctx gpu;
+      gpu.font = font;
+      bottom = menu_pad_draw_test_footer(&gpu, dims, cx, bottom,
+            MIN(width / 24, (bottom - top) / 18), grid_gpu_label);
+      cy = (top + bottom) / 2;
+      scale = MIN(width / 264.0f, (bottom - top) / 224.0f);
+   }
    line_height = font->metrics.height;
    centre = (font->metrics.ascender - font->metrics.descender) / 2;
    matrix = gfx_display_icon_mvp(disp, userdata);
@@ -847,6 +874,8 @@ void menu_pad_software(void *ctx, unsigned dims, int left, int right,
       top = 0;
       bottom = height;
       rect(ctx, dims, 0, 0, width, height, 0xff22262c);
+      bottom = menu_pad_draw_test_footer(ctx, dims, width / 2, bottom,
+            MAX(12, height / 18), label);
    }
    scale = MIN(width / 264.0f, (bottom - top) / 224.0f);
    if (scale < 0.20f)

@@ -55,7 +55,7 @@ static bool widget_palette_open(void)
 #define WIDGET_GRID_TARGET 0xf2
 #define WIDGET_IMAGE_TARGET 0xf3
 static unsigned image_values[10];
-static int grid_values, grid_slider;
+static int grid_values, grid_slider, grid_track;
 static retro_atomic_int_t grid_preview;
 static int home_scale;
 static unsigned home_shapes;
@@ -67,7 +67,7 @@ struct widget_revision
    unsigned panel, system;
 #ifdef HAVE_HOME_PLACEMENT
    unsigned image[10];
-   int layout, slider;
+   int layout, slider, track;
    int scale;
    char order[MENU_HOME_SHORTCUTS + 1];
    unsigned shapes;
@@ -88,7 +88,9 @@ static void widget_history_record(int draft)
       return;
    current.layout = grid_values;
    current.slider = grid_slider;
-   if (draft == WIDGET_GRID_TARGET && prev->layout == grid_values && prev->slider == grid_slider)
+   current.track = grid_track;
+   if (draft == WIDGET_GRID_TARGET && prev->layout == grid_values && prev->slider == grid_slider
+         && prev->track == grid_track)
       return;
    current.scale = home_scale;
    current.shapes = home_shapes;
@@ -122,6 +124,7 @@ static void widget_history_begin(int draft)
    memcpy(widget_history[0].image, image_values, sizeof(image_values));
    widget_history[0].layout = grid_values;
    widget_history[0].slider = grid_slider;
+   widget_history[0].track = grid_track;
    widget_history[0].scale = home_scale;
    widget_history[0].shapes = home_shapes;
    memcpy(widget_history[0].order, home_order, sizeof(home_order));
@@ -150,6 +153,7 @@ static void widget_history_step(int draft, bool redo)
    {
       grid_values = entry->layout;
       grid_slider = entry->slider;
+      grid_track = entry->track;
    }
    if (draft == WIDGET_IMAGE_TARGET)
       memcpy(image_values, entry->image, sizeof(image_values));
@@ -657,6 +661,7 @@ static bool widget_placement_draw(void *ctx, unsigned dims,
       bar = MAX(12, h / 16);
    else if (draft != WIDGET_HOME_TARGET)
 #endif
+   if (!(draft & MEDIA_PLACEMENT_BIT) || !(draft & MEDIA_LIVE_BIT))
       rect(ctx, dims, 0, bar, w, h-bar, 0xff10212b);
 #ifdef HAVE_HOME_PLACEMENT
    if (draft == WIDGET_IMAGE_TARGET)
@@ -687,7 +692,8 @@ static bool widget_placement_draw(void *ctx, unsigned dims,
    {
       int edit = retro_atomic_load_acquire_int(&media_edit_view);
       media_placement_draw(ctx, dims, rect, label, draft, blend);
-      name = (edit & MEDIA_EDIT_CLEAR) ? MSG_MEDIA_LAYOUT_SHOW :
+      name = (edit & MEDIA_EDIT_SLIDER) ? MSG_OVERLAY_EDIT_SHAPE :
+            (edit & MEDIA_EDIT_CLEAR) ? MSG_MEDIA_LAYOUT_SHOW :
             (edit & MEDIA_EDIT_ACTIVE) ? MSG_MEDIA_LAYOUT_DRAG : MSG_EDIT_MEDIA_CONTROLS;
    }
    else
@@ -770,7 +776,23 @@ static void widget_placement_input(struct menu_state *menu_st,
 #endif
    if (draft & MEDIA_PLACEMENT_BIT)
    {
-      media_placement_input(action, w, h, down, hw->pos, draft, now,
+      unsigned pos = hw->pos;
+#ifdef HAVE_PIX16
+      /* Pix16 composites live controls in the video viewport, but its
+       * pointer samples arrive in software framebuffer coordinates. */
+      if ((draft & MEDIA_LIVE_BIT) && menu_st->driver_ctx == &menu_ctx_pix16 && w && h)
+      {
+         unsigned ui = video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU);
+         int width = VIDEO_SCALE_W(ui), height = VIDEO_SCALE_H(ui);
+         if (width && height)
+         {
+            pos = VIDEO_POS_PACK(VIDEO_POS_X(pos) * width / w, VIDEO_POS_Y(pos) * height / h);
+            w = width;
+            h = height;
+         }
+      }
+#endif
+      media_placement_input(action, w, h, down, pos, draft, now,
             menu_st->input_state.pointer.type == MENU_POINTER_MOUSE,
             menu_st->input_state.pointer.type == MENU_POINTER_MOUSE &&
             (hw->flags & MENU_INP_PTR_FLG_PRESS_CANCEL) != 0,

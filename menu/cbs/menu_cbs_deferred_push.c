@@ -94,6 +94,7 @@ GENERIC_DEFERRED_PUSH(deferred_push_database_manager_list,          DISPLAYLIST_
 GENERIC_DEFERRED_PUSH(deferred_push_content_collection_list,        DISPLAYLIST_DATABASE_PLAYLISTS)
 GENERIC_DEFERRED_PUSH(deferred_push_configurations_list,            DISPLAYLIST_CONFIGURATIONS_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_load_content_special,           DISPLAYLIST_LOAD_CONTENT_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_manage_drives, DISPLAYLIST_MANAGE_DRIVES)
 GENERIC_DEFERRED_PUSH(deferred_push_load_content_list,              DISPLAYLIST_LOAD_CONTENT_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_manual_content_scan_dir_list,   DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_dump_disk_list,                 DISPLAYLIST_DUMP_DISC)
@@ -256,6 +257,7 @@ GENERIC_DEFERRED_PUSH(deferred_push_input_peripheral_settings_list,         DISP
 GENERIC_DEFERRED_PUSH(deferred_push_input_behavior_settings_list,         DISPLAYLIST_INPUT_BEHAVIOR_SETTINGS_LIST)
 #ifdef HAVE_NETWORKING
 GENERIC_DEFERRED_PUSH(deferred_push_netplay_request_devices_list,       DISPLAYLIST_NETPLAY_REQUEST_DEVICES_LIST)
+GENERIC_DEFERRED_PUSH(deferred_push_link_play, DISPLAYLIST_LINK_PLAY)
 GENERIC_DEFERRED_PUSH(deferred_push_remote_pad_menu, DISPLAYLIST_REMOTE_PAD_MENU)
 GENERIC_DEFERRED_PUSH(deferred_push_remote_pad_layout, DISPLAYLIST_REMOTE_PAD_LAYOUT)
 GENERIC_DEFERRED_PUSH(deferred_push_remote_pad_receive, DISPLAYLIST_REMOTE_PAD_RECEIVE)
@@ -282,6 +284,7 @@ GENERIC_DEFERRED_PUSH(deferred_push_playlist_view_folder, DISPLAYLIST_PLAYLIST_V
 GENERIC_DEFERRED_PUSH(deferred_push_playlist_view_options, DISPLAYLIST_PLAYLIST_VIEW_OPTIONS)
 GENERIC_DEFERRED_PUSH(deferred_push_playlist_view_sort, DISPLAYLIST_PLAYLIST_VIEW_SORT)
 GENERIC_DEFERRED_PUSH(deferred_push_playlist_view_group, DISPLAYLIST_PLAYLIST_VIEW_GROUP)
+GENERIC_DEFERRED_PUSH(deferred_push_playlist_view_edit, DISPLAYLIST_PLAYLIST_VIEW_EDIT)
 GENERIC_DEFERRED_PUSH(deferred_push_rpl_entry_actions,              DISPLAYLIST_HORIZONTAL_CONTENT_ACTIONS)
 GENERIC_DEFERRED_PUSH(deferred_push_core_list_deferred,             DISPLAYLIST_CORES_SUPPORTED)
 GENERIC_DEFERRED_PUSH(deferred_push_core_collection_list_deferred,  DISPLAYLIST_CORES_COLLECTION_SUPPORTED)
@@ -847,6 +850,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_INPUT_BEHAVIOR_SETTINGS_LIST, deferred_push_input_behavior_settings_list},
 #ifdef HAVE_NETWORKING
       {MENU_ENUM_LABEL_DEFERRED_NETPLAY_REQUEST_DEVICES_LIST, deferred_push_netplay_request_devices_list},
+      {MSG_LINK_PLAY, deferred_push_link_play},
       {MSG_REMOTE_PAD_MENU, deferred_push_remote_pad_menu},
       {MSG_REMOTE_PAD_LAYOUT, deferred_push_remote_pad_layout},
       {MSG_REMOTE_PAD_RECEIVE, deferred_push_remote_pad_receive},
@@ -863,6 +867,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS, deferred_push_playlist_view_options},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT, deferred_push_playlist_view_sort},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP, deferred_push_playlist_view_group},
+      {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_EDIT, deferred_push_playlist_view_edit},
       {MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS, deferred_push_rpl_entry_actions},
       {MENU_ENUM_LABEL_DEFERRED_NETPLAY, deferred_push_netplay_sublist},
       {MENU_ENUM_LABEL_DEFERRED_DRIVER_SETTINGS_LIST, deferred_push_driver_settings_list},
@@ -940,6 +945,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
       {MENU_ENUM_LABEL_CONFIGURATIONS_LIST, deferred_push_configurations_list},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_LIST, deferred_push_playlist_manager_list},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_SETTINGS, deferred_push_playlist_manager_settings},
+      {MSG_MANAGE_DRIVES, deferred_push_manage_drives},
       {MENU_ENUM_LABEL_LOAD_CONTENT_LIST, deferred_push_load_content_list},
       {MENU_ENUM_LABEL_DEFERRED_MANUAL_CONTENT_SCAN_DIR_LIST, deferred_push_manual_content_scan_dir_list},
       {MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST, deferred_push_playlist_settings_list},
@@ -1105,6 +1111,7 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS, deferred_push_playlist_view_options },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT, deferred_push_playlist_view_sort },
          { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP, deferred_push_playlist_view_group },
+         { MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_EDIT, deferred_push_playlist_view_edit },
          { MENU_ENUM_LABEL_PLAYLISTS_TAB, deferred_push_content_collection_list },
          { MENU_ENUM_LABEL_CONFIGURATIONS, deferred_push_configurations },
          { MENU_ENUM_LABEL_VIDEO_SHADER_PRESET, deferred_push_video_shader_preset },

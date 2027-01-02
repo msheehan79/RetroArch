@@ -1,0 +1,757 @@
+static unsigned quick_glyph(const struct quick_item *item)
+{
+   enum msg_hash_enums id = item->id;
+   if (item->file_type == FILE_TYPE_DIRECTORY || item->file_type == FILE_TYPE_PARENT_DIRECTORY)
+      return QUICK_ICON_FOLDER;
+   if (item->file_type == FILE_TYPE_SHADER_PRESET)
+      return item->favorite ? QUICK_ICON_HEART :
+            item->recent ? QUICK_ICON_CLOCK : QUICK_ICON_SHADER;
+   switch (id)
+   {
+      case MSG_QUICK_EDIT_SORT: return QUICK_ICON_SORT;
+      case MENU_ENUM_LABEL_CORE_INFORMATION: return QUICK_ICON_PAD;
+      case MENU_ENUM_LABEL_CONTENT_INFO_LABEL: return QUICK_ICON_INFO;
+      case MENU_ENUM_LABEL_CONTENT_INFO_PATH: return QUICK_ICON_FOLDER;
+      case MENU_ENUM_LABEL_CONTENT_INFO_DATABASE: return QUICK_ICON_DISC;
+      case MENU_ENUM_LABEL_CONTENT_INFO_RUNTIME: return QUICK_ICON_CLOCK;
+      case MENU_ENUM_LABEL_CONTENT_INFO_LAST_PLAYED: return QUICK_ICON_REWIND;
+      case MENU_ENUM_LABEL_CONTENT_INFO_PLAY_COUNT: return QUICK_ICON_PLAY;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_INFORMATION:
+      case MENU_ENUM_LABEL_INFORMATION: return QUICK_ICON_INFO;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_REWIND:
+      case MENU_ENUM_LABEL_REWIND_SETTINGS: return QUICK_ICON_REWIND;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_LATENCY: return QUICK_ICON_CLOCK;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_OVERLAYS: return QUICK_ICON_DISPLAY;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_REPLAY:
+      case MENU_ENUM_LABEL_PLAY_REPLAY: return QUICK_ICON_PLAY;
+      case MENU_ENUM_LABEL_RECORD_REPLAY: return QUICK_ICON_RECORD;
+      case MENU_ENUM_LABEL_QUICK_MENU_STOP_STREAMING:
+      case MENU_ENUM_LABEL_QUICK_MENU_STOP_RECORDING:
+      case MENU_ENUM_LABEL_HALT_REPLAY: return QUICK_ICON_STOP;
+      case MENU_ENUM_LABEL_SHADER_APPLY_CHANGES: return QUICK_ICON_CHECK;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_MANAGER: return QUICK_ICON_FOLDER;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET: return QUICK_ICON_LOAD;
+      case MSG_PROFILE_QR_SHARE: return QUICK_ICON_SIGNAL;
+      case MSG_PROFILE_QR_SCAN: return QUICK_ICON_CAMERA;
+      case MSG_PROFILE_QR_PASTE: return QUICK_ICON_LOAD;
+      case MSG_PROFILE_QR_UNDO: return QUICK_ICON_RESET;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_AS:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_CURRENT:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_GLOBAL:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_CORE:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_PARENT:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_GAME: return QUICK_ICON_SAVE;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PREPEND: return QUICK_ICON_PREPEND;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_APPEND: return QUICK_ICON_ADD;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_SCALE_PASS: return QUICK_ICON_SCALE;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_FILTER_PASS:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PARAMETERS: return QUICK_ICON_OPTIONS;
+      case MENU_ENUM_LABEL_VIDEO_SHADERS_ENABLE:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PASS:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_NUM_PASSES: return QUICK_ICON_SHADER;
+      case MENU_ENUM_LABEL_QUICK_MENU_VIEWS_SETTINGS: return QUICK_ICON_EDIT;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_RESUME_CONTENT:
+      case MENU_ENUM_LABEL_RESUME_CONTENT: return QUICK_ICON_PLAY;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CLOSE_CONTENT:
+      case MENU_ENUM_LABEL_CLOSE_CONTENT: return QUICK_ICON_STOP;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVESTATE_SUBMENU:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_LOAD_STATE:
+      case MENU_ENUM_LABEL_SAVESTATE_LIST:
+      case MENU_ENUM_LABEL_SAVE_STATE: return QUICK_ICON_SAVE;
+      case MENU_ENUM_LABEL_LOAD_STATE: return QUICK_ICON_LOAD;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_RESTART_CONTENT:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_UNDO_SAVE_LOAD_STATE:
+      case MENU_ENUM_LABEL_RESTART_CONTENT:
+      case MENU_ENUM_LABEL_UNDO_LOAD_STATE:
+      case MENU_ENUM_LABEL_UNDO_SAVE_STATE: return QUICK_ICON_RESET;
+      case MENU_ENUM_LABEL_REMAP_FILE_MANAGER_LIST: return QUICK_ICON_SAVE;
+      case MENU_ENUM_LABEL_INPUT_TURBO_FIRE_SETTINGS: return QUICK_ICON_CLOCK;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_OPTIONS:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_CORE_OVERRIDES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_CONTENT_DIR_OVERRIDES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_GAME_OVERRIDES:
+      case MENU_ENUM_LABEL_CORE_OPTIONS:
+      case MENU_ENUM_LABEL_QUICK_MENU_OVERRIDE_OPTIONS: return QUICK_ICON_OPTIONS;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_ADD_TO_FAVORITES:
+      case MENU_ENUM_LABEL_ADD_TO_FAVORITES: return QUICK_ICON_HEART;
+      case MENU_ENUM_LABEL_ACHIEVEMENT_LIST: return QUICK_ICON_CUP;
+      case MENU_ENUM_LABEL_DISK_OPTIONS: return QUICK_ICON_DISC;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CONTROLS:
+      case MENU_ENUM_LABEL_INPUT_LIBRETRO_DEVICE:
+      case MENU_ENUM_LABEL_INPUT_REMAP_PORT:
+      case MENU_ENUM_LABEL_INPUT_REMAP_FIND:
+      case MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS: return QUICK_ICON_PAD;
+      case MENU_ENUM_LABEL_INPUT_PLAYER_ANALOG_DPAD_MODE: return QUICK_ICON_OPTIONS;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT:
+      case MENU_ENUM_LABEL_TAKE_SCREENSHOT: return QUICK_ICON_CAMERA;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SHADERS:
+      case MENU_ENUM_LABEL_SHADER_OPTIONS: return QUICK_ICON_SHADER;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CHEATS:
+      case MENU_ENUM_LABEL_CORE_CHEAT_OPTIONS: return QUICK_ICON_CHEAT;
+      case MENU_ENUM_LABEL_LATENCY_SETTINGS: return QUICK_ICON_CLOCK;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_START_RECORDING:
+      case MENU_ENUM_LABEL_QUICK_MENU_START_RECORDING: return QUICK_ICON_RECORD;
+      case MENU_ENUM_LABEL_PYROWAVE_DEVICES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_START_STREAMING:
+      case MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING: return QUICK_ICON_SIGNAL;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
+      case MENU_ENUM_LABEL_STATE_SLOT:
+      case MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS:
+      case MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_LAYOUT_DISPLAY_SETTINGS: return QUICK_ICON_DISPLAY;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_ADD_TO_PLAYLIST:
+      case MENU_ENUM_LABEL_ADD_TO_PLAYLIST_QUICKMENU: return QUICK_ICON_ADD;
+      default: return QUICK_ICON_LIST;
+   }
+}
+
+static void quick_binding_pixels(void *ctx,
+      void (*rect)(void *, int, int, int, int, unsigned), enum menu_button_symbol button,
+      int x, int y, int size, unsigned ink)
+{
+   const uint8_t *rows = menu_button_pixels(button);
+   int i, j;
+   if (!rows)
+      return;
+   for (i = 0; i < 6; i++)
+      for (j = 0; j < 6; j++)
+         if (rows[i] & (32 >> j))
+            rect(ctx,x+j*size/6,y+i*size/6,(j+1)*size/6-j*size/6,
+                  (i+1)*size/6-i*size/6,ink);
+}
+
+static void quick_binding_rect(void *ctx, int x, int y, int w, int h, unsigned ink)
+{
+   menu_tile_rect((video_frame_info_t*)ctx,x,y,w,h,ink);
+}
+
+#ifdef HAVE_RGUI
+/* Unit-grid silhouettes are emitted as horizontal runs. No icon files,
+ * texture uploads or font-specific symbols are required. */
+static void quick_icon(void *ctx,
+      void (*rect)(void *, int, int, int, int, unsigned), unsigned shape,
+      int x, int y, int size, unsigned ink)
+{
+   static const unsigned short shapes[][9] = {
+      { 0, 0x1ff, 0, 0, 0x1ff, 0, 0, 0x1ff, 0 },
+      { 2, 14, 62, 254, 510, 254, 62, 14, 2 },
+      { 0, 254, 254, 254, 254, 254, 254, 254, 0 },
+      { 0x1fe, 0x10a, 0x10a, 0x10a, 0x1fe, 0x102, 0x17a, 0x17a, 0xfe },
+      { 16, 16, 16, 84, 56, 16, 0, 257, 511 },
+      { 0, 121, 133, 259, 15, 256, 129, 126, 0 },
+      { 0, 68, 511, 68, 0, 16, 511, 16, 0 },
+      { 0, 238, 511, 511, 511, 254, 124, 56, 16 },
+      { 56, 68, 254, 387, 325, 387, 254, 0, 0 },
+      { 124, 130, 273, 297, 341, 297, 273, 130, 124 },
+      { 0, 254, 257, 389, 335, 261, 387, 0, 0 },
+      { 0, 56, 511, 313, 325, 325, 313, 511, 0 },
+      { 16, 16, 511, 257, 511, 257, 511, 16, 16 },
+      { 0, 0, 0, 0, 170, 0, 0, 0, 0 },
+      { 124, 146, 273, 273, 305, 321, 257, 130, 124 },
+      { 56, 254, 254, 511, 511, 511, 254, 254, 56 },
+      { 0, 16, 124, 146, 341, 16, 16, 16, 16 },
+      { 511, 257, 257, 257, 257, 257, 511, 16, 124 },
+      { 0, 511, 0, 31, 128, 479, 128, 0, 0 },
+      { 63, 0, 15, 256, 135, 192, 96, 48, 24 },
+      { 124, 130, 273, 257, 273, 273, 273, 130, 124 },
+      { 0, 264, 396, 462, 495, 462, 396, 264, 0 },
+      { 0, 159, 128, 143, 128, 323, 128, 0, 0 },
+      { 0, 256, 384, 192, 97, 51, 30, 12, 0 },
+      { 0, 15, 511, 257, 257, 257, 257, 511, 0 },
+      { 480, 384, 320, 32, 16, 8, 5, 3, 15 },
+      { 0, 0, 128, 479, 128, 31, 0, 511, 0 }
+   };
+   int i, j;
+   if (shape >= ARRAY_SIZE(shapes))
+      shape = QUICK_ICON_LIST;
+   for (i = 0; i < 9; i++)
+   {
+      unsigned bits = shapes[shape][i];
+      for (j = 0; bits; )
+      {
+         int first;
+         while (!(bits & 1))
+         {
+            bits >>= 1;
+            j++;
+         }
+         first = j;
+         while (bits & 1)
+         {
+            bits >>= 1;
+            j++;
+         }
+         rect(ctx, x + first*size/9, y + i*size/9,
+               MAX(1,j*size/9-first*size/9), MAX(1,(i+1)*size/9-i*size/9), ink);
+      }
+   }
+}
+
+#endif
+
+/* Register only the visible rail, leaving the label available for
+ * opening the value picker. Native slider input validates the captured
+ * row and shader type again before changing a live parameter. */
+static void quick_shader_track(const struct quick_page *page,
+      const struct quick_item *item, size_t index,
+      int x, int y, int width, int radius, int marker, int thumb)
+{
+   struct menu_row_view entry;
+   MENU_ENTRY_INITIALIZE(entry);
+   /* Pix16 draws the overlay at UI resolution, but native slider
+    * input, like normal list input, is in framebuffer coordinates. */
+   if (page->pix16)
+   {
+      unsigned fb = disp_get_ptr()->framebuf_dims;
+      int w = VIDEO_SCALE_W(page->dims), h = VIDEO_SCALE_H(page->dims);
+      int fw = VIDEO_SCALE_W(fb), fh = VIDEO_SCALE_H(fb);
+      if (!fw || !fh || !w || !h)
+         return;
+      x = x*fw/w;
+      y = y*fh/h;
+      width = MAX(1,width*fw/w);
+      radius = MAX(1,radius*fh/h);
+      marker = (int)(item->fraction*width);
+      thumb = MAX(1,thumb*fw/w);
+   }
+   entry.type = item->slider_type;
+   entry.idx = index;
+   entry.enum_idx = item->id;
+   entry.shader_fraction = item->fraction;
+   menu_input_meter_track(&entry,x-thumb/2,y,width+thumb,radius,marker,thumb);
+}
+
+static const char *quick_column_draw(video_frame_info_t *info, const font_data_t *font,
+      const menu_tiles_theme_t *theme, const struct quick_column *col,
+      int origin, int span, bool active, bool labels)
+{
+   int u = quick_view.row, i, gap = MAX(1,u/16);
+   float scale = u * 0.39f / font->size;
+   const char *overflow = NULL;
+   for (i = 0; i < col->count; i++)
+   {
+      const struct quick_item *item = &col->items[i];
+      bool selected = i == col->focus;
+      float grow = selected && active ? quick_view.focus : 0.0f;
+      int inset = gap + (int)((1.0f-grow)*gap);
+      int y = (col->pinned && i == col->count-1 ? QUICK_ROWS : i+1)*u;
+      int icon = MAX(10,(int)(u*(0.56f+0.12f*grow)));
+      bool choice = active && (quick_view.shader_picker || quick_view.slot_picker);
+      unsigned glyph = choice ? QUICK_ICON_CHECK : quick_glyph(item);
+      bool metadata = !choice && item->id == MENU_ENUM_LABEL_CORE_INFO_ENTRY;
+      int padding = metadata ? u/3 : u;
+      bool pass = item->id == MENU_ENUM_LABEL_VIDEO_SHADER_PASS;
+      bool detail = item->id == MENU_ENUM_LABEL_VIDEO_SHADER_FILTER_PASS ||
+            item->id == MENU_ENUM_LABEL_VIDEO_SHADER_SCALE_PASS ||
+            item->id == MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_RES_PASS;
+      int left = origin, width = span;
+      int end = left + width - 4*gap - (item->running ? u*2/3 : 0);
+      unsigned ink = selected ? theme->selected_text : theme->text;
+      float caption_scale = scale;
+      char text[sizeof(item->title)];
+      if (detail && width >= 4*u)
+      {
+         left += u/3;
+         width -= u/3;
+      }
+      if (!labels)
+      {
+         unsigned tint = selected ? ink >> 8 : menu_tiles_mix_color(theme->accent,ink >> 8,30);
+         uintptr_t texture = item->button != MENU_SYMBOL_NONE
+               ? menu_button_texture(item->button, (float)MIN(icon,120))
+               : GFX_SURFACE_HANDLE(theme->quick[glyph]);
+         if (width <= u)
+            inset = gap;
+         menu_tile_quad(info,left+inset,y+inset,width-2*inset,u-2*inset,
+               selected ? theme->selection : theme->header,selected ? 0.92f : 0.24f,NULL);
+         if (item->running && width >= 2*u)
+         {
+            uintptr_t check = GFX_SURFACE_HANDLE(theme->quick[QUICK_ICON_CHECK]);
+            if (check)
+               menu_tile_quad(info,end+gap,y+u/5,u*3/5,u*3/5,tint,1.0f,&check);
+         }
+         if (pass && width >= 2*u)
+            menu_tile_rect(info,left+inset,y+inset,width-2*inset,MAX(1,gap/2),theme->accent);
+         if (item->slider_type && active && width >= 3*u)
+         {
+            int track = end-left-u;
+            int fill = (int)(item->fraction*track);
+            int bar = y+u-3*gap;
+            quick_shader_track(&quick_view,item,col->start+i,left+u,bar,track,
+                  MAX(2,u/7),fill,2*gap);
+            menu_tile_quad(info,left+u,bar,track,gap,ink>>8,0.28f,NULL);
+            if (fill)
+               menu_tile_rect(info,left+u,bar,fill,gap,theme->accent);
+            menu_tile_rect(info,left+u+fill-gap,bar-gap,2*gap,3*gap,ink>>8);
+         }
+         if (selected && active)
+            menu_tile_rect(info,left+inset,y+inset,gap,u-2*inset,theme->accent);
+         if (selected && col->moving)
+         {
+            menu_tile_rect(info,left+inset,y+inset,width-2*inset,gap,theme->accent);
+            menu_tile_rect(info,left+inset,y+u-inset-gap,width-2*inset,gap,theme->accent);
+            menu_tile_rect(info,left+width-inset-gap,y+inset,gap,u-2*inset,theme->accent);
+         }
+         if (texture && !metadata && (!choice || item->checked))
+            menu_tile_quad(info,left+(u-icon)/2,y+(u-icon)/2,icon,icon,
+                  tint,1.0f,&texture);
+         else if (item->button != MENU_SYMBOL_NONE)
+            quick_binding_pixels(info,quick_binding_rect,item->button,
+                  left+(u-icon)/2,y+(u-icon)/2,icon,tint);
+      }
+      if (width < 2*u)
+         continue;
+      if (active && ((selected && col->moving) || !strcmp(item->value,"...")))
+      {
+         unsigned shape = col->moving ? QUICK_ICON_MOVE : QUICK_ICON_NEXT;
+         uintptr_t arrow = GFX_SURFACE_HANDLE(theme->quick[shape]);
+         int side = u/3;
+         if (!labels && arrow)
+            menu_tile_quad(info,end-side/2,y+(u-side)/2,side,side,ink>>8,1.0f,&arrow);
+         end -= side/2;
+      }
+      else if (labels && *item->value && active && !choice)
+      {
+         strlcpy(text,item->value,sizeof(text));
+         menu_tile_clip(font,text,sizeof(text),pass ? width/2 : width/3,scale);
+         gfx_display_draw_text(font,text,end,y+u*5/8,info->dims,
+               ink,TEXT_ALIGN_RIGHT,scale,false,0.0f,false);
+         end -= font_driver_get_message_width((void*)font,text,strlen(text),scale)+3*gap;
+      }
+      if (!labels)
+         continue;
+      strlcpy(text,item->title,sizeof(text));
+      if (active && quick_view.slot_picker && quick_view.preview_width && width >= 5*u)
+      {
+         gfx_thumbnail_t *thumb = quick_image_ready((int)col->start + i - 1);
+         if (thumb)
+         {
+            int side = u - 2*inset;
+            gfx_thumbnail_draw_rounded(info->userdata, info->dims, thumb,
+                  end-u, y+inset, VIDEO_SCALE_PACK(u,side), MAX(1,u/12));
+            end -= u + gap;
+         }
+      }
+      if ((item->slider_type || quick_view.slot_picker) && active)
+      {
+         int room = end-left-padding;
+         int measured = font_driver_get_message_width((void*)font,text,strlen(text),scale);
+         if (measured > room && measured > 0)
+            caption_scale = MAX(u*0.34f/font->size,scale*(room-1)/measured);
+      }
+      menu_tile_clip(font,text,sizeof(text),end-left-padding,caption_scale);
+      if (selected && item->slider_type && strcmp(text,item->title))
+         overflow = item->title;
+      gfx_display_draw_text(font,text,left+padding,y+u*5/8,info->dims,
+            ink,TEXT_ALIGN_LEFT,caption_scale,false,0.0f,false);
+   }
+   if (!labels && active && col->total > (size_t)col->count)
+   {
+      int track = (col->count-col->pinned)*u;
+      int height = MAX(gap,(int)(track*col->count/col->total));
+      menu_tile_rect(info,origin+span-gap,u+(int)((track-height)*col->start/
+               (col->total-col->count)),gap,height,theme->scrollbar);
+   }
+   return overflow;
+}
+
+static bool quick_draw(video_frame_info_t *info, const font_data_t *font,
+      const menu_tiles_theme_t *theme)
+{
+   struct quick_page *q = &quick_view;
+   int u, x, end, gap, pass;
+   float scale;
+   const char *footer = NULL;
+   static char title[sizeof(q->title)];
+   static menu_tiles_theme_t palette;
+   if (retro_atomic_cas_int(&quick_lock, 0, 1))
+   {
+      *q = quick_pending;
+      retro_atomic_store_release_int(&quick_lock, 0);
+   }
+   if (q->dims != info->dims || !font || font->size <= 0 || !disp_get_ptr()->dispctx)
+      return false;
+   if (!theme || !theme->text)
+      theme = &menu_tiles_default_theme;
+   if (q->pix16)
+   {
+      palette = *theme;
+      palette.background = 0x191733;
+      palette.header = 0x2F2751;
+      palette.selection = 0x63449B;
+      palette.scrollbar = palette.accent = 0xFFCE69;
+      theme = &palette;
+   }
+   u = q->row;
+   gap = MAX(1,u/16);
+   x = q->left + q->slide;
+   end = x+q->width;
+   scale = u*0.49f/font->size;
+   menu_tiles_viewport(info,true);
+   if (q->split_x)
+   {
+      int w = VIDEO_SCALE_W(info->dims), h = VIDEO_SCALE_H(info->dims);
+      int line = MAX(1,u/28), center = q->split_x;
+      int pad = u/3, i, back = MIN(3*u,w/4);
+      uintptr_t grip = GFX_SURFACE_HANDLE(theme->quick[QUICK_ICON_COMPARE]);
+      const char *names[2];
+      names[0] = msg_hash_to_str(MSG_QUICK_SHADER_ORIGINAL);
+      names[1] = q->child.items[q->child.focus].title;
+      menu_tile_quad(info,0,0,w,u,theme->background,0.86f,NULL);
+      menu_tile_quad(info,center-line,u,3*line,h-u,0,0.55f,NULL);
+      menu_tile_rect(info,center,u,line,h-u,theme->accent);
+      menu_tile_quad(info,center-pad,h/2-pad,2*pad,2*pad,
+            theme->background,0.94f,NULL);
+      if (grip)
+         menu_tile_quad(info,center-pad,h/2-pad,2*pad,2*pad,
+               theme->text>>8,1.0f,&grip);
+      menu_tile_quad(info,(w-back)/2,gap,back,u-2*gap,
+            theme->selection,0.92f,NULL);
+      strlcpy(title,msg_hash_to_str(MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_BACK),
+            sizeof(title));
+      menu_tile_clip(font,title,sizeof(title),back-2*gap,scale);
+      gfx_display_draw_text(font,title,w/2,u*2/3,info->dims,
+            theme->selected_text,TEXT_ALIGN_CENTER,scale,false,0.0f,false);
+      for (i = 0; i < 2; i++)
+      {
+         strlcpy(title,names[i],sizeof(title));
+         menu_tile_clip(font,title,sizeof(title),(w-back)/2-2*pad,scale);
+         gfx_display_draw_text(font,title,i ? w-pad : pad,u*2/3,info->dims,
+               i ? theme->header_text : theme->text,
+               i ? TEXT_ALIGN_RIGHT : TEXT_ALIGN_LEFT,scale,false,0.0f,false);
+      }
+      menu_tiles_viewport(info,false);
+      return true;
+   }
+   menu_tile_quad(info,0,0,end,VIDEO_SCALE_H(info->dims),theme->background,0.78f,NULL);
+   /* Some font backends leave blending disabled. Submit the masks
+    * together before any text changes the graphics state. */
+   for (pass = 0; pass < 2; pass++)
+   {
+      if (q->level)
+         quick_column_draw(info,font,theme,&q->root,0,q->rail,false,pass != 0);
+      if (q->left > q->rail)
+         quick_column_draw(info,font,theme,&q->middle,q->rail,q->left-q->rail,false,pass != 0);
+      if (q->width >= u)
+         footer = quick_column_draw(info,font,theme,q->level ? &q->child : &q->root,
+               x,q->width,true,pass != 0);
+      if (!pass)
+         gfx_display_flush_batch(disp_get_ptr());
+   }
+   if (q->preview_width)
+   {
+      gfx_thumbnail_t *thumb = quick_image_ready(q->preview_slot);
+      if (thumb)
+         gfx_thumbnail_draw_rounded(info->userdata, info->dims, thumb,
+               q->preview_x, q->preview_y, VIDEO_SCALE_PACK(q->preview_width, q->preview_height),
+               MAX(1,u/8));
+   }
+   if (q->left > u)
+   {
+      int start = q->left > q->rail ? q->rail : 0;
+      strlcpy(title,start ? q->middle_title : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS),sizeof(title));
+      menu_tile_clip(font,title,sizeof(title),q->left-start-u,scale);
+      gfx_display_draw_text(font,title,start+u/2,u*2/3,info->dims,theme->header_text,
+            TEXT_ALIGN_LEFT,scale,false,0.0f,false);
+   }
+   if (q->width >= 2*u)
+   {
+      int room = q->width-u;
+      int baseline = u*2/3;
+      if (*q->preset && q->width >= 5*u)
+      {
+         float preset_scale = u*0.34f/font->size;
+         int preset_width = font_driver_get_message_width((void*)font,
+               q->preset,strlen(q->preset),preset_scale);
+         int heading = font_driver_get_message_width((void*)font,
+               q->title,strlen(q->title),scale);
+         bool stacked = heading + preset_width + u/3 > room;
+         strlcpy(title,q->preset,sizeof(title));
+         menu_tile_clip(font,title,sizeof(title),room,preset_scale);
+         gfx_display_draw_text(font,title,stacked ? x+u/2 : x+q->width-u/2,
+               stacked ? u*5/6 : baseline,info->dims,theme->hint,
+               stacked ? TEXT_ALIGN_LEFT : TEXT_ALIGN_RIGHT,preset_scale,false,0.0f,false);
+         if (stacked)
+         {
+            baseline = u*2/5;
+            scale = u*0.39f/font->size;
+         }
+         else
+            room -= preset_width+u/3;
+      }
+      strlcpy(title,q->title,sizeof(title));
+      menu_tile_clip(font,title,sizeof(title),room,scale);
+      gfx_display_draw_text(font,title,x+u/2,baseline,info->dims,theme->header_text,
+            TEXT_ALIGN_LEFT,scale,false,0.0f,false);
+   }
+   menu_tile_rect(info,gap,u-gap,end-2*gap,MAX(1,gap/2),theme->accent);
+   if (q->slot_actions || q->compare_action)
+   {
+      int i, y = (QUICK_ROWS+1)*u;
+      int first = q->compare_action && !q->favorite_action ? 1 : 0;
+      int width = end/(2-first);
+      int room = width-4*gap;
+      const char *labels[2];
+      scale = u*0.36f/font->size;
+      /* Keep both actions at the same size. Drop a shortcut only if
+       * keeping it would make the action too small to read. */
+      for (i = first; i < 2; i++)
+      {
+         float minimum = u*0.30f/font->size;
+         labels[i] = q->action_label[i];
+         if (font_driver_get_message_width((void*)font,
+                  labels[i],strlen(labels[i]),minimum) > room)
+            labels[i] = q->compare_action && i ? msg_hash_to_str(MSG_QUICK_COMPARE) :
+                  labels[i] + q->action_prefix[i];
+         {
+            int measured = font_driver_get_message_width((void*)font,
+                  labels[i],strlen(labels[i]),scale);
+            if (measured > room && measured > 0)
+               scale = MAX(minimum,scale*(room-1)/measured);
+         }
+      }
+      for (i = first; i < 2; i++)
+      {
+         int left = (i-first)*width;
+         bool hover = q->mouse_x >= left && q->mouse_x < left + width
+               && q->mouse_y >= y && q->mouse_y < y+u;
+         menu_tile_quad(info,left+gap,y+gap,width-2*gap,u-2*gap,
+               hover ? theme->selection : theme->header,0.92f,NULL);
+         strlcpy(title,labels[i],sizeof(title));
+         menu_tile_clip(font,title,sizeof(title),room,scale);
+         gfx_display_draw_text(font,title,left+width/2,y+u*5/8,info->dims,
+               hover ? theme->selected_text : theme->text,TEXT_ALIGN_CENTER,scale,false,0.0f,false);
+      }
+      footer = "";
+   }
+   if (!footer)
+      footer = q->hint;
+   if (*footer)
+   {
+      char *line, *tail = NULL;
+      int baseline = (QUICK_ROWS+1)*u;
+      int space = end-u;
+      scale = u*0.30f/font->size;
+      strlcpy(title,footer,sizeof(title));
+      if ((line = strchr(title,'\n')) != NULL)
+         *line = 0;
+      /* Wrap at a word boundary when possible. menu_tile_fit also
+       * provides a complete UTF-8 prefix for languages without spaces. */
+      if (space > u && font_driver_get_message_width((void*)font,title,
+               strlen(title),scale) > space)
+      {
+         size_t fit = menu_tile_fit(font,title,strlen(title),space,scale);
+         size_t split = fit;
+         static char second[sizeof(title)];
+         while (split && title[split] != ' ')
+            split--;
+         if (!split)
+            split = fit;
+         if (split && title[split])
+         {
+            tail = title+split;
+            while (*tail == ' ')
+               tail++;
+            strlcpy(second,tail,sizeof(second));
+            title[split] = 0;
+            menu_tile_clip(font,second,sizeof(second),space,scale);
+            gfx_display_draw_text(font,second,u/2,baseline+u*4/5,
+                  info->dims,theme->hint,TEXT_ALIGN_LEFT,scale,false,0.0f,false);
+         }
+      }
+      menu_tile_clip(font,title,sizeof(title),space,scale);
+      gfx_display_draw_text(font,title,u/2,baseline+(tail ? u*2/5 : u*5/8),
+            info->dims,theme->hint,TEXT_ALIGN_LEFT,scale,false,0.0f,false);
+   }
+   if (info->menu_mouse_enable && (info->fullscreen || info->input_driver_grab_mouse_state)
+         && (unsigned)q->mouse_x < VIDEO_SCALE_W(info->dims)
+         && (unsigned)q->mouse_y < VIDEO_SCALE_H(info->dims))
+   {
+      menu_tile_rect(info,q->mouse_x-gap*2,q->mouse_y,gap*5,gap,theme->accent);
+      menu_tile_rect(info,q->mouse_x,q->mouse_y-gap*2,gap,gap*5,theme->accent);
+   }
+   menu_tiles_viewport(info,false);
+   return true;
+}
+
+#ifdef HAVE_RGUI
+bool menu_quick_software_update(unsigned dims, bool blocked)
+{
+   return quick_update(menu_state_get_ptr(), dims, blocked, true);
+}
+
+/* Several shader controls can share a long prefix. Elide the middle
+ * instead of cutting off the word that identifies each control. */
+static const char *quick_bitmap_label(const char *title, int cells,
+      char *out, size_t capacity)
+{
+   size_t length, keep, head;
+   if (cells < 7)
+      return title;
+   length = utf8len(title);
+   if (length <= (size_t)cells)
+      return title;
+   keep = (size_t)cells - 3;
+   head = keep / 2;
+   utf8cpy(out,capacity,title,head);
+   strlcat(out,"...",capacity);
+   strlcat(out,utf8skip(title,length-(keep-head)),capacity);
+   return out;
+}
+
+void menu_quick_software_draw(const menu_quick_canvas_t *canvas)
+{
+   struct quick_page *q = &quick_main;
+   int u = q->row;
+   int slide = q->slide;
+   int n, i;
+   void *data = canvas->data;
+   const char *footer = q->hint;
+   if (q->split_x)
+   {
+      int w = VIDEO_SCALE_W(q->dims), h = VIDEO_SCALE_H(q->dims);
+      canvas->rect(data,0,0,w,u,QUICK_BACKGROUND);
+      canvas->text(data,u/2,0,w/3-u/2,msg_hash_to_str(MSG_QUICK_SHADER_ORIGINAL),QUICK_TEXT);
+      canvas->text(data,w/2-u,0,w/6+u,
+            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_BACK),QUICK_TEXT);
+      canvas->text(data,2*w/3,0,w/3,q->child.items[q->child.focus].title,QUICK_ACCENT);
+      canvas->rect(data,q->split_x-1,u,3,h-u,QUICK_BACKGROUND);
+      canvas->rect(data,q->split_x,u,1,h-u,QUICK_ACCENT);
+      return;
+   }
+   canvas->rect(data,0,0,q->left+q->width+slide,VIDEO_SCALE_H(q->dims),QUICK_BACKGROUND);
+   if (q->left > q->rail)
+      canvas->text(data,q->rail+u/2,0,q->left-q->rail-u,q->middle_title,QUICK_ACCENT);
+   else if (q->left > u)
+      canvas->text(data,u/2,0,q->left-u,msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS),QUICK_ACCENT);
+   if (q->width >= 2*u)
+   {
+      int start = q->left+slide+u/2;
+      int room = q->width-u;
+      if (*q->preset && room >= 5*u)
+      {
+         canvas->text(data,start+3*u,0,room-3*u,q->preset,QUICK_TEXT);
+         room = 3*u;
+      }
+      canvas->text(data,start,0,room,q->title,QUICK_ACCENT);
+   }
+
+   if (q->preview_width)
+      q->slot_actions = canvas->preview(data,q->preview_slot,q->preview_x,q->preview_y,
+            q->preview_width,q->preview_height) && !quick_overwrite_until;
+   for (n = 0; n < 3; n++)
+   {
+      bool active = n == 2;
+      const struct quick_column *col = active ? (q->level ? &q->child : &q->root)
+            : n ? &q->middle : &q->root;
+      int x = active ? q->left+slide : n ? q->rail : 0;
+      int width = active ? q->width : n ? q->left-q->rail : q->rail;
+      if (width < u)
+         continue;
+      for (i = 0; i < col->count; i++)
+      {
+         const struct quick_item *item = &col->items[i];
+         int y = (col->pinned && i == col->count-1 ? QUICK_ROWS : i+1)*u;
+         bool focus = i == col->focus;
+         int gap = focus && active && q->focus > 0.5f ? 1 : 2;
+         int icon = MAX(9,u/2-gap+1);
+         bool pass = item->id == MENU_ENUM_LABEL_VIDEO_SHADER_PASS;
+         char compact[sizeof(item->title)];
+         const char *caption = item->title;
+         bool choice = active && (q->shader_picker || q->slot_picker);
+         bool metadata = !choice && item->id == MENU_ENUM_LABEL_CORE_INFO_ENTRY;
+         bool meter = item->slider_type && active && width >= 3*u;
+         int padding = meter ? MAX(3,u/4) : metadata ? u/3 : u;
+         int value = active && !choice && *item->value && strcmp(item->value,"...") ? width/3 : 0;
+         unsigned color = focus ? QUICK_ACCENT : QUICK_TEXT;
+         canvas->rect(data,x+gap,y+gap,width-2*gap,u-2*gap,
+               focus ? QUICK_SELECTED : QUICK_TILE);
+         /* The bitmap font can fit the pass number or the filename
+          * prefix, but rarely both beside a repeated Shader label. */
+         if (pass && width >= 2*u)
+         {
+            const char *number = strrchr(caption,'#');
+            if (number)
+            {
+               caption = number;
+               if (value)
+                  value = MAX(value,width-3*u);
+            }
+            canvas->rect(data,x+gap,y+gap,width-2*gap,1,QUICK_ACCENT);
+         }
+         else if (item->id == MENU_ENUM_LABEL_VIDEO_SHADER_FILTER_PASS)
+            caption = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_FILTER);
+         else if (item->id == MENU_ENUM_LABEL_VIDEO_SHADER_SCALE_PASS)
+            caption = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SCALE);
+         if (meter)
+         {
+            int track = width-padding-4;
+            int fill = (int)(track*item->fraction);
+            if (canvas->cell_width > 0)
+            {
+               int cell = canvas->cell_width;
+               int available;
+               /* Keep both columns steady when the focus border grows. */
+               value = MIN(width/2,(int)strlen(item->value)*cell+4);
+               available = (width-padding-value-2)/cell;
+               caption = quick_bitmap_label(caption,available,compact,sizeof(compact));
+               if (focus && caption == compact)
+                  footer = item->title;
+            }
+            quick_shader_track(q,item,col->start+i,x+padding,y+u-4,track,
+                  MAX(1,u/7),fill,2);
+            canvas->rect(data,x+padding,y+u-4,track,1,QUICK_TEXT);
+            canvas->rect(data,x+padding+fill-1,y+u-5,2,3,QUICK_ACCENT);
+         }
+         if (item->running && width >= 2*u)
+         {
+            value = 0;
+            quick_icon(data,canvas->rect,QUICK_ICON_CHECK,
+                  x+width-u+(u-icon)/2,y+(u-icon)/2,icon,QUICK_ACCENT);
+         }
+         if (focus && col->moving)
+         {
+            canvas->rect(data,x+gap,y+gap,width-2*gap,1,QUICK_ACCENT);
+            canvas->rect(data,x+gap,y+u-gap-1,width-2*gap,1,QUICK_ACCENT);
+         }
+         if (item->button != MENU_SYMBOL_NONE)
+            quick_binding_pixels(data,canvas->rect,item->button,x+(u-icon)/2,y+(u-icon)/2,icon,color);
+         else if (!meter && !metadata && (!choice || item->checked))
+            quick_icon(data,canvas->rect,choice ? QUICK_ICON_CHECK : quick_glyph(item),
+                  x+(u-icon)/2,y+(u-icon)/2,icon,color);
+         if (width >= 2*u)
+            canvas->text(data,x+padding,y,width-padding-value-gap-(item->running ? u : 0),caption,color);
+         if (value && width >= 2*u)
+            canvas->text(data,x+width-value,y,value-gap,item->value,color);
+      }
+   }
+   if (q->slot_actions || q->compare_action)
+   {
+      int first = q->compare_action && !q->favorite_action ? 1 : 0;
+      int width = (q->left+slide+q->width)/(2-first);
+      int y = (QUICK_ROWS+1)*u;
+      for (i = first; i < 2; i++)
+      {
+         int left = (i-first)*width;
+         char compact[96];
+         const char *label = q->action_label[i];
+         if (canvas->cell_width > 0 && (int)utf8len(label) > (width-6)/canvas->cell_width)
+         {
+            label = q->compare_action && i ? msg_hash_to_str(MSG_QUICK_COMPARE) :
+                  label + q->action_prefix[i];
+            if (q->compare_action && !i && (int)utf8len(label) > (width-6)/canvas->cell_width)
+            {
+               snprintf(compact,sizeof(compact),"%c %s",
+                     q->child.items[q->child.focus].favorite ? '-' : '+',
+                     msg_hash_to_str(MENU_ENUM_LABEL_VALUE_FAVORITES_TAB));
+               label = compact;
+            }
+         }
+         canvas->rect(data,left+1,y+1,width-2,u-2,QUICK_TILE);
+         canvas->text(data,left+3,y,width-6,label,QUICK_TEXT);
+      }
+   }
+   else if (*footer)
+      canvas->text(data,u/2,(QUICK_ROWS+1)*u,q->left+q->width-u,footer,QUICK_HINT);
+}
+#endif

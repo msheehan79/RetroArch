@@ -31,11 +31,51 @@ void menu_icon_batch_submit(menu_icon_batch_t *batch, struct gfx_surface *surfac
 typedef void (*menu_icon_render_t)(struct texture_image *, unsigned, unsigned);
 bool menu_icon_batch_mask(menu_icon_batch_t *batch, struct gfx_surface *surface,
       menu_icon_render_t render, unsigned shape, unsigned limit, bool rgba);
+/* Before reserving a new canvas, post a full batch and rotate to an
+ * identical spare. End both batches before using their surfaces. */
+void menu_icon_batch_advance(menu_icon_batch_t **current, menu_icon_batch_t **spare);
+/* Finish pending uploads but retain the canvases for the next group. */
+void menu_icon_batch_flush(menu_icon_batch_t *batch);
 void menu_icon_batch_end(menu_icon_batch_t *batch);
 bool menu_icon_submit(struct gfx_surface *surface,
       struct texture_image *image, size_t count);
 
 void menu_tiles_media_icon(const char *path, struct texture_image *image);
+
+enum menu_quick_glyph
+{
+   QUICK_ICON_LIST,
+   QUICK_ICON_PLAY,
+   QUICK_ICON_STOP,
+   QUICK_ICON_SAVE,
+   QUICK_ICON_LOAD,
+   QUICK_ICON_RESET,
+   QUICK_ICON_OPTIONS,
+   QUICK_ICON_HEART,
+   QUICK_ICON_CUP,
+   QUICK_ICON_DISC,
+   QUICK_ICON_PAD,
+   QUICK_ICON_CAMERA,
+   QUICK_ICON_SHADER,
+   QUICK_ICON_CHEAT,
+   QUICK_ICON_CLOCK,
+   QUICK_ICON_RECORD,
+   QUICK_ICON_SIGNAL,
+   QUICK_ICON_DISPLAY,
+   QUICK_ICON_ADD,
+   QUICK_ICON_EDIT,
+   QUICK_ICON_INFO,
+   QUICK_ICON_REWIND,
+   QUICK_ICON_SORT,
+   QUICK_ICON_CHECK,
+   QUICK_ICON_FOLDER,
+   QUICK_ICON_SCALE,
+   QUICK_ICON_PREPEND,
+   QUICK_ICON_MOVE,
+   QUICK_ICON_NEXT,
+   QUICK_ICON_COMPARE,
+   QUICK_ICON_COUNT
+};
 
 typedef struct menu_tiles_theme
 {
@@ -63,7 +103,11 @@ typedef struct menu_tiles_theme
          int x, int y, unsigned size, bool on, float *progress);
    void (*draw_scrollbar)(void *userdata, video_frame_info_t *info,
          int right, int y, unsigned width, unsigned height, bool dragging, bool moving);
+   struct gfx_surface *quick[QUICK_ICON_COUNT];
 } menu_tiles_theme_t;
+
+void menu_quick_icons_init(menu_tiles_theme_t *theme);
+void menu_quick_icons_free(menu_tiles_theme_t *theme);
 
 int menu_browser_scrollbar_height(int track, int width, float fraction);
 int menu_browser_scrollbar_offset(int64_t position, int64_t range, int travel);
@@ -115,6 +159,17 @@ bool menu_tiles_draw_frame(video_frame_info_t *info, const font_data_t *font,
 void menu_tiles_button(video_frame_info_t *info);
 void menu_tiles_draw_transition(video_frame_info_t *info, unsigned background);
 bool menu_tiles_action(enum menu_action action);
+bool menu_quick_active(void);
+bool menu_quick_playlist_running(const menu_handle_t *menu);
+size_t menu_quick_stack_root(const menu_rows_t *stack, const menu_handle_t *menu);
+bool menu_quick_shader_preview_changed(char **last, const char *extension);
+void menu_quick_shader_preview_set_active(bool active);
+bool menu_quick_shader_preview_matches(const char *path);
+bool menu_quick_shader_preview_take(char **path);
+int menu_quick_shader_split(unsigned dims, bool available);
+void menu_quick_preset_order(menu_rows_t *list, const char *directory);
+bool menu_quick_edit_action(enum menu_action *input);
+void menu_quick_hide(void);
 bool menu_tiles_sort_action(enum menu_action action);
 bool menu_tiles_activation_visible(size_t index, bool list_visible);
 bool menu_tiles_take_preview(gfx_thumbnail_t *dest, const char *path);
@@ -131,11 +186,32 @@ bool menu_tiles_right_click(unsigned pos, unsigned dims);
 bool menu_tiles_pointer(int x, int y, unsigned dims, bool down,
       enum menu_input_pointer_gesture gesture, int *result);
 void menu_tiles_reset(void);
+
+#ifdef HAVE_RGUI
+enum menu_quick_color
+{
+   QUICK_BACKGROUND, QUICK_TILE, QUICK_SELECTED, QUICK_TEXT, QUICK_ACCENT, QUICK_HINT
+};
+typedef struct menu_quick_canvas
+{
+   void *data;
+   int cell_width;
+   void (*rect)(void *, int, int, int, int, unsigned);
+   void (*text)(void *, int, int, int, const char *, unsigned);
+   bool (*preview)(void *, int, int, int, int, int);
+} menu_quick_canvas_t;
+bool menu_quick_software_update(unsigned dims, bool blocked);
+void menu_quick_software_draw(const menu_quick_canvas_t *canvas);
+#endif
 bool menu_media_music_supported(const char *path);
 bool menu_media_open_dvd_file(gfx_thumbnail_t *primary,
       gfx_thumbnail_t *secondary, const char *path);
 typedef struct menu_media_queue menu_media_queue_t;
 menu_media_queue_t *menu_media_queue_new(struct menu_state *menu_st);
+#ifdef HAVE_AUDIOMIXER
+struct gfx_music_player;
+void menu_media_queue_prepare(menu_media_queue_t *queue, struct gfx_music_player *player);
+#endif
 void menu_media_queue_free(menu_media_queue_t *queue);
 void menu_media_queue_position(const menu_media_queue_t *queue, unsigned *position, unsigned *count);
 unsigned menu_media_queue_directions(const menu_media_queue_t *queue);

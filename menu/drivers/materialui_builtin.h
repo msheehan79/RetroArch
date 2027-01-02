@@ -5,6 +5,24 @@
 #include "menu_icon_size.h"
 #include "menu_pointer.h"
 
+#define MUI_ICON_CLEAR 0x00ffffffu
+
+/* Keep this fill outside the size pragmas below so speed builds can
+ * vectorize the stores without reading back partially filled masks. */
+static void mui_icon_clear(uint32_t *out, unsigned count)
+{
+   unsigned i;
+#ifdef __OPTIMIZE_SIZE__
+   for (i = 0; i < 64; i++)
+      out[i] = MUI_ICON_CLEAR;
+   for (i = 64; i < count; i *= 2)
+      memmove(out + i, out, MIN(i, count - i) * sizeof(*out));
+#else
+   for (i = 0; i < count; i++)
+      out[i] = MUI_ICON_CLEAR;
+#endif
+}
+
 /* Fixed MaterialUI textures. Most are 192px white alpha masks tinted
  * by the menu. Optimize these setup functions for size where supported.
  * Old preprocessors must skip the attribute probes entirely. */
@@ -55,19 +73,7 @@ static MUI_ICON_ATTR void mui_icon_list(uint32_t *out, int x, int y, int size, i
       MUI_ICON_BOX(x + size + 8, y, length, size);
    }
 }
-#define MUI_ICON_CLEAR 0x00ffffffu
 #define MUI_ICON_SOLID 0xffffffffu
-
-/* Seed the first 64 transparent white pixels, then double the
- * initialized area with non-overlapping copies. */
-static MUI_ICON_ATTR void mui_icon_clear(uint32_t *out, unsigned count)
-{
-   unsigned i;
-   for (i = 0; i < 64; i++)
-      out[i] = MUI_ICON_CLEAR;
-   for (i = 64; i < count; i *= 2)
-      memmove(out + i, out, MIN(i, count - i) * sizeof(*out));
-}
 
 static MUI_ICON_ATTR void mui_icon_band(uint32_t *out, int y, int x, int end, unsigned color)
 {
@@ -3568,23 +3574,30 @@ static struct mui_icon_block *mui_icon_block_new(materialui_handle_t *mui,
    return block;
 }
 
-static MUI_ICON_ATTR void materialui_builtin_icons(materialui_handle_t *mui,
-                                     enum texture_filter_type filter, bool rgba,
-                                     bool threaded, uint32_t *scratch)
+static MUI_ICON_ATTR void materialui_builtin_icons(struct materialui_reset_work *work,
+      enum texture_filter_type filter, bool rgba)
 {
+   materialui_handle_t *mui = work->mui;
+   menu_icon_batch_t *batch = work->icon_batch;
+   bool threaded = work->is_threaded;
    struct mui_icon_block *block = NULL;
-   unsigned i;
+   unsigned i, batch_size = 0;
    for (i = 0; i < MUI_TEXTURE_QR_FIRST; i++)
    {
       struct texture_image img = {0};
       gfx_surface_t **slot = &mui->textures.list[i];
       uint32_t *pixels;
       unsigned size;
+      bool mask;
 
       /* A custom image may still be on its way to the video thread. */
       if (*slot && ((*slot)->handle || (*slot)->inflight))
          continue;
       size = mui_icon_size(i);
+      /* The D-pad has transparent black edges. Preserve their RGB. */
+      mask = i != MUI_TEXTURE_KEY && i != MUI_TEXTURE_KEY_HOVER
+          && i != MUI_TEXTURE_POINTER && i != MUI_TEXTURE_DPAD
+          && i != MUI_TEXTURE_SWITCH_ON && i != MUI_TEXTURE_SWITCH_OFF;
       /* Render into the unused tail. In-place reduction leaves the
        * rest of that space available to the following icons. */
       if (threaded)
@@ -3597,12 +3610,21 @@ static MUI_ICON_ATTR void materialui_builtin_icons(materialui_handle_t *mui,
          pixels = block ? (uint32_t*)(block + 1) + block->used
                         : (uint32_t*)malloc(size * size * sizeof(*pixels));
       }
+      else if (batch)
+      {
+         if (mask && size != batch_size)
+         {
+            menu_icon_batch_flush(batch);
+            batch_size = size;
+         }
+         pixels = menu_icon_batch_pixels(batch, NULL);
+      }
       else
       {
-         if (!scratch)
-            scratch = (uint32_t *)malloc(MUI_BUILTIN_ICON_SIZE
-                  * MUI_BUILTIN_ICON_SIZE * sizeof(*scratch));
-         pixels = scratch;
+         if (!work->icon_scratch)
+            work->icon_scratch = (uint32_t*)malloc(MUI_BUILTIN_ICON_SIZE
+                  * MUI_BUILTIN_ICON_SIZE * sizeof(*pixels));
+         pixels = work->icon_scratch;
       }
       if (!pixels)
          break;
@@ -3617,24 +3639,28 @@ static MUI_ICON_ATTR void materialui_builtin_icons(materialui_handle_t *mui,
       img.supports_rgba = rgba;
       if (threaded)
       {
+         gfx_surface_t *surface = gfx_surface_still(slot, filter);
+         if (surface && mask)
+            surface->menu_mask = 1;
          menu_icon_reduce(&img, menu_icon_limit(0));
          if (block)
          {
             block->refs++;
-            if (gfx_surface_submit_image_borrowed(gfx_surface_still(slot, filter),
+            if (gfx_surface_submit_image_borrowed(surface,
                      &img, block, mui_icon_block_release))
                block->used += img.width * img.height;
             else
                mui_icon_block_release(block);
          }
-         else if (!gfx_surface_take_image(gfx_surface_still(slot, filter), &img))
+         else if (!gfx_surface_take_image(surface, &img))
             image_texture_free(&img);
       }
+      else if (batch && mask)
+         menu_icon_batch_submit(batch, gfx_surface_still(slot, filter), &img, menu_icon_limit(0));
       else
          menu_icon_submit(gfx_surface_still(slot, filter), &img, 0);
    }
    mui_icon_block_release(block);
-   free(scratch);
 }
 
 #ifdef MUI_ICON_CLANG_PUSHED

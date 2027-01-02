@@ -21,6 +21,8 @@
 #include "../../../menu/menu_driver.h"
 
 static struct menu_state test_menu;
+static const char *test_menu_driver = "ozone";
+const char *menu_driver_ident(void) { return test_menu_driver; }
 struct menu_state *menu_state_get_ptr(void) { return &test_menu; }
 
 static settings_t test_settings;
@@ -185,6 +187,24 @@ bool gfx_thumbnail_seek(gfx_thumbnail_t *t, int64_t p, retro_time_t n)
 bool gfx_dvd_player_candidate(const char *path) { (void)path; return false; }
 bool gfx_dvd_player_open(gfx_thumbnail_t *t, const char *path)
 { (void)t; (void)path; abort(); return false; }
+#include <media/dvd_media.h>
+static unsigned selected_chapter, choice_revision;
+unsigned dvd_media_choice_revision(void) { return choice_revision; }
+unsigned dvd_media_choices(enum dvd_media_choice kind, unsigned *selected)
+{
+   if (selected) *selected = 2;
+   return kind == DVD_MEDIA_CHAPTER ? 12 : 3;
+}
+bool dvd_media_select(enum dvd_media_choice kind, unsigned index)
+{
+   if (kind == DVD_MEDIA_CHAPTER) selected_chapter = index + 1;
+   return true;
+}
+bool dvd_media_choice_label(enum dvd_media_choice kind, unsigned index, char *out, size_t size)
+{
+   snprintf(out, size, "%u", index + 1);
+   return true;
+}
 void gfx_dvd_player_target(gfx_thumbnail_t *t, struct gfx_media_target *target)
 { (void)t; (void)target; abort(); }
 #endif
@@ -299,12 +319,28 @@ enum image_type_enum image_texture_get_type(const char *path)
 #ifdef HAVE_AUDIOMIXER
 struct defaults g_defaults;
 bool path_is_valid(const char *path) { (void)path; abort(); return false; }
-const char *gfx_music_player_path(const gfx_music_player_t *p) { (void)p; abort(); return NULL; }
+size_t fill_pathname_join(char *s, const char *dir, const char *name, size_t size)
+{ return snprintf(s, size, "%s/%s", dir, name); }
+struct gfx_music_player { const char *path; };
+static gfx_music_player_t song = { "/album/track1.mp3" }, staged = { "/album/track2.wav" };
+static unsigned preparations, discards, offers;
+static gfx_music_player_t *linked;
+void gfx_music_player_close(gfx_music_player_t *p)
+{ CHECK(p == &staged); discards++; }
+void gfx_music_player_link(gfx_music_player_t *p, gfx_music_player_t *next)
+{ CHECK(p == &song); linked = next; }
+void gfx_music_player_offer(gfx_music_player_t **p)
+{ CHECK(*p == &staged); offers++; *p = NULL; }
+bool gfx_music_player_near_end(gfx_music_player_t *p) { return true; }
+gfx_music_player_t *gfx_music_player_prepare_next(const char *path)
+{ CHECK(!strcmp(path, staged.path)); preparations++; return &staged; }
+const char *gfx_music_player_path(const gfx_music_player_t *p) { return p->path; }
 playlist_t *playlist_get_cached(void) { return NULL; }
 char *playlist_get_conf_path(playlist_t *playlist) { (void)playlist; abort(); return NULL; }
 void playlist_get_index(playlist_t *playlist, size_t index, const struct playlist_entry **entry)
 { (void)playlist; (void)index; (void)entry; abort(); }
-const char *path_basename(const char *path) { (void)path; abort(); return NULL; }
+const char *path_basename(const char *path)
+{ const char *slash = strrchr(path, '/'); return slash ? slash + 1 : path; }
 size_t fill_pathname_basedir(char *out, const char *path, size_t size)
 { (void)out; (void)path; (void)size; abort(); return 0; }
 const char *path_get_archive_delim(const char *path) { (void)path; abort(); return NULL; }
@@ -404,14 +440,31 @@ static void music_folder_queue(void)
    CHECK(queue && menu_media_queue_directions(queue) == 3);
    if (queue)
    {
+      CHECK(menu_media_queue_step(queue, &test_menu, 1) && test_menu.selection_ptr == 3);
       CHECK(menu_media_queue_step(queue, &test_menu, 1) && test_menu.selection_ptr == 0);
       CHECK(menu_media_queue_directions(queue) == 1);
       CHECK(!menu_media_queue_step(queue, &test_menu, 1));
+      CHECK(menu_media_queue_step(queue, &test_menu, -1) && test_menu.selection_ptr == 3);
       CHECK(menu_media_queue_step(queue, &test_menu, -1) && test_menu.selection_ptr == 1);
       CHECK(menu_media_queue_step(queue, &test_menu, -1) && test_menu.selection_ptr == 2);
       CHECK(menu_media_queue_directions(queue) == 2);
       CHECK(!menu_media_queue_step(queue, &test_menu, -1));
+      test_settings.bools.media_player_continuous = true;
+      menu_media_queue_prepare(queue, &song);
+      menu_media_queue_prepare(queue, &song);
+      CHECK(preparations == 1 && linked == &staged);
+      test_settings.bools.media_player_continuous = false;
+      menu_media_queue_prepare(queue, &song);
+      CHECK(!linked && discards == 1 && !offers);
+      test_settings.bools.media_player_continuous = true;
+      menu_media_queue_prepare(queue, &song);
+      CHECK(menu_media_queue_step(queue, &test_menu, 1));
+      CHECK(offers == 1 && preparations == 2);
+      menu_media_queue_prepare(queue, &staged);
+      CHECK(preparations == 2); /* Next is a movie. */
+      test_settings.bools.media_player_continuous = false;
       menu_media_queue_free(queue);
+      CHECK(discards == 1);
    }
    test_settings.bools.multimedia_builtin_mediaplayer_enable = false;
    CHECK(!menu_media_queue_new(&test_menu));
@@ -646,6 +699,26 @@ static void dvd_transport(void)
    CHECK(f.state.paused);
    CHECK(gfx_media_controls_action(&m->controls, GFX_MEDIA_NEXT, 1004));
    CHECK(m->controls.focus == 3); /* DVD menu remains available without seeking. */
+#ifdef HAVE_MENU_DVD
+   CHECK(gfx_media_controls_action(&m->controls, GFX_MEDIA_ACTIVATE, 1004));
+   CHECK(m->picker == GFX_PICK_DVD);
+   CHECK(menu_media_controls_action(m, MENU_ACTION_DOWN, 1004));
+   CHECK(menu_media_controls_action(m, MENU_ACTION_OK, 1004));
+   CHECK(m->picker == GFX_PICK_CHAPTER && m->pick_focus == 2);
+   CHECK(menu_media_controls_action(m, MENU_ACTION_RIGHT, 1004));
+   menu_media_controls_update(m, &target, 640, 480, NULL, 1004);
+   CHECK(m->pick_first == 7 && m->pick_panel.w > 0);
+   menu_media_controls_press(m, 320, 240, 1004);
+   CHECK(menu_media_controls_release(m, 320, 240, 1004));
+   CHECK(selected_chapter == 10 && !m->picker);
+   CHECK(gfx_media_controls_action(&m->controls, GFX_MEDIA_ACTIVATE, 1004));
+   CHECK(menu_media_controls_action(m, MENU_ACTION_DOWN, 1004));
+   CHECK(menu_media_controls_action(m, MENU_ACTION_OK, 1004));
+   CHECK(m->picker == GFX_PICK_CHAPTER);
+   choice_revision++;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 1004);
+   CHECK(!m->picker && selected_chapter == 10);
+#endif
    CHECK(menu_media_controls_action(m, MENU_ACTION_START, 1005) && !m->controls.row_focus);
    CHECK(gfx_media_controls_action(&m->controls, GFX_MEDIA_STOP, 1006));
    CHECK(f.dvd_buttons == (1u << RETRO_DEVICE_ID_JOYPAD_Y));
@@ -672,6 +745,10 @@ static void dvd_transport(void)
 }
 
 static unsigned icon_attempts;
+static bool queued_icons;
+#ifdef HAVE_THREADS
+bool video_driver_thread_wrapper_active(void) { return queued_icons; }
+#endif
 
 static void menu_transport(void)
 {
@@ -684,7 +761,7 @@ static void menu_transport(void)
    int x, y;
    CHECK(m != NULL); if (!m) return;
    menu_media_icons_init(m);
-   CHECK(icon_attempts == MEDIA_ICON_COUNT);
+   CHECK(icon_attempts == 0);
    memset(&f, 0, sizeof(f)); memset(&target, 0, sizeof(target));
    memset(&pointer, 0, sizeof(pointer)); memset(&font, 0, sizeof(font));
    font.size = 20.0f;
@@ -695,6 +772,7 @@ static void menu_transport(void)
    target.state = fake_state; target.pause = fake_pause; target.seek = fake_seek;
    pointer.type = MENU_POINTER_DISABLED;
    menu_media_controls_update(m, &target, 640, 480, &pointer, 1000);
+   CHECK(icon_attempts == MEDIA_ICON_BASE_COUNT);
    CHECK(menu_media_controls_action(m, MENU_ACTION_OK, 1001));
    CHECK(f.state.paused);
    CHECK(menu_media_controls_action(m, MENU_ACTION_DOWN, 1002));
@@ -748,7 +826,33 @@ static void menu_transport(void)
    CHECK(menu_media_controls_release(m, (unsigned)x, (unsigned)y, 1015));
    CHECK(f.seeks == before); /* reset/entry held release is consumed */
    CHECK(!menu_media_controls_action(m, MENU_ACTION_CANCEL, 1016));
+   CHECK(icon_attempts == MEDIA_ICON_BASE_COUNT);
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_PLAY] = 0x4000;
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_BACK] = 0x8000;
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_FORWARD] = 0xc000;
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 1017);
+   CHECK(icon_attempts == MEDIA_ICON_COUNT);
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_PLAY] = 0;
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_BACK] = 0;
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_FORWARD] = 0;
    menu_media_icons_free(m);
+#ifdef HAVE_THREADS
+   queued_icons = true;
+   icon_attempts = 0;
+   menu_media_icons_init(m);
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 1018);
+   CHECK(icon_attempts == MEDIA_ICON_BASE_COUNT);
+   CHECK(retro_atomic_load_acquire_int(&m->uploading_icon_styles) == 1);
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 1019);
+   CHECK(retro_atomic_load_acquire_int(&m->uploading_icon_styles) == 1);
+   for (before = 0; before < MEDIA_ICON_BASE_COUNT; before++)
+      m->icons[before]->inflight = 0;
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 1020);
+   CHECK(!retro_atomic_load_acquire_int(&m->uploading_icon_styles));
+   CHECK(icon_attempts == MEDIA_ICON_BASE_COUNT);
+   menu_media_icons_free(m);
+   queued_icons = false;
+#endif
    free(m);
 }
 
@@ -762,6 +866,8 @@ gfx_surface_t *gfx_surface_still(gfx_surface_t **slot,
       enum texture_filter_type filter)
 {
    CHECK(slot && !*slot && filter == TEXTURE_FILTER_LINEAR);
+   if (queued_icons)
+      return *slot = (gfx_surface_t*)calloc(1, sizeof(**slot));
    return NULL;
 }
 
@@ -788,9 +894,24 @@ bool gfx_surface_submit_image_now_borrowed(gfx_surface_t *surface,
    return false;
 }
 
+bool gfx_surface_take_image(gfx_surface_t *surface, struct texture_image *image)
+{
+   CHECK(queued_icons && surface && image->pixels && !surface->inflight);
+   surface->inflight = 1;
+   surface->img = *image;
+   image->pixels = NULL;
+   icon_attempts++;
+   return true;
+}
+
 void gfx_surface_free(gfx_surface_t *surface)
 {
-   CHECK(!surface);
+   if (surface)
+   {
+      CHECK(queued_icons && !surface->inflight);
+      free(surface->img.pixels);
+      free(surface);
+   }
 }
 
 static void pointer_focus_handoff(void)
@@ -2094,6 +2215,16 @@ static void audio_context_resume(void)
    target.audio_track_index = 6;
    target.request_audio = fake_audio_request;
    target.select_audio = fake_audio_select;
+   test_settings.bools.menu_thumbnail_preview_audio = true;
+   audio_refused = false;
+   menu_media_controls_update(media, &target, 640, 480, NULL, 1);
+   media->controls.row_focus = true;
+   media->controls.focus = 7;
+   CHECK(gfx_media_controls_action(&media->controls, GFX_MEDIA_ACTIVATE, 1));
+   CHECK(media->picker == GFX_PICK_AUDIO && media->pick_focus == 1);
+   CHECK(menu_media_controls_action(media, MENU_ACTION_UP, 1));
+   CHECK(menu_media_controls_action(media, MENU_ACTION_OK, 1));
+   CHECK(!media->picker && audio_selected == 1);
    CHECK(gfx_media_controls_update(&media->controls, &target, 640, 480, 1));
    menu_media_controls_context_reset(media, true);
    CHECK(media->resume_path && media->resume_audio_track == 7);
@@ -3357,6 +3488,13 @@ static void playback_pencil_rect(void *ctx, unsigned dims, int x, int y,
    CHECK(color == 0xff00ffff);
 }
 
+static void playback_editor_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t color)
+{
+   if (w == VIDEO_SCALE_W(dims) && h > VIDEO_SCALE_H(dims)/2)
+      *(bool*)ctx = true;
+}
+
 static void playback_editor_shortcuts(void)
 {
    static menu_media_controls_t media;
@@ -3402,7 +3540,18 @@ static void playback_editor_shortcuts(void)
    CHECK(!menu_media_placement_active());
    CHECK(menu_media_controls_action(&media, MENU_ACTION_INFO, 1040));
    CHECK(menu_media_placement_active() && !player.pauses && !player.seeks);
-   widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+   {
+      bool covered = false;
+      unsigned dims = VIDEO_SCALE_PACK(640, 480);
+      widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+      CHECK(widget_placement_draw(&covered, dims, playback_editor_rect, edit_label, NULL));
+      CHECK(!covered);
+      widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+      CHECK(menu_media_placement_open(NULL, NULL, 0, 0, 0) == 0);
+      CHECK(widget_placement_draw(&covered, dims, playback_editor_rect, edit_label, NULL));
+      CHECK(covered);
+      widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+   }
    menu_media_controls_cancel(&media);
    menu_media_controls_free_extras(&media);
 }
@@ -3752,6 +3901,73 @@ static void widget_edits(void)
    CHECK(widget_last == widget_cursor);
    widget_action(MENU_ACTION_CANCEL, 0, 0, false);
    test_menu.input_state.pointer.type = MENU_POINTER_DISABLED;
+}
+
+static void edit_timeline(void)
+{
+   gfx_media_rect_t bar, box, thumb, painted;
+   int state, draft;
+   unsigned style;
+   int64_t now = 100000;
+   unsigned dims = VIDEO_SCALE_PACK(640, 480);
+   menu_media_placement_open(NULL, NULL, 0, 0, 0);
+   edit_pointer(0, 0, false);
+   bar = media_demo.layout.timeline;
+   draft = retro_atomic_load_acquire_int(&widget_anchor);
+   media_placement_input(MENU_ACTION_CANCEL, 640, 480, false,
+         VIDEO_POS_PACK(bar.x + bar.w/2, bar.y + bar.h/2), draft, now, true, true, false);
+   state = retro_atomic_load_acquire_int(&media_edit_view);
+   CHECK((state & MEDIA_EDIT_POPUP) && MEDIA_EDIT_SLOT(state) == MEDIA_SLOT_TIMELINE);
+   box = media_popup_box(640, 480, 32, MEDIA_SLOT_TIMELINE);
+   edit_pointer(0, 0, false);
+   edit_pointer(box.x + 5, box.y + 48, true);
+   edit_pointer(0, 0, false);
+   CHECK(retro_atomic_load_acquire_int(&media_edit_view) & MEDIA_EDIT_SLIDER);
+   box = media_slider_box(640, 480, 32);
+   edit_pointer(box.x + 5, box.y + 144, true);
+   edit_pointer(0, 0, false);
+   CHECK(MEDIA_SHAPE(media_slider_style(0)) == MEDIA_SHAPE_CIRCLE);
+   CHECK(test_settings.uints.media_control_appearance[MEDIA_SLOT_TIMELINE] == 0);
+   widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+   widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+   widget_action(MENU_ACTION_DOWN, 0, 0, false);
+   widget_action(MENU_ACTION_DOWN, 0, 0, false);
+   state = retro_atomic_load_acquire_int(&media_edit_view);
+   CHECK(MEDIA_ICON_STYLE(media_slider_style(state)) == MEDIA_TRACK_ROUNDED);
+   CHECK(!MEDIA_ICON_STYLE(media_slider_style(0)));
+   media_placement_draw(NULL, dims, edit_rect, edit_label, draft, NULL);
+   widget_action(MENU_ACTION_OK, 0, 0, false);
+   edit_pointer(0, 0, false);
+   style = media_slider_style(0);
+   CHECK(MEDIA_ICON_STYLE(style) == MEDIA_TRACK_ROUNDED && MEDIA_SHAPE(style) == MEDIA_SHAPE_CIRCLE);
+   CHECK(media_demo.layout.timeline_style == style);
+   CHECK(!memcmp(&bar, &media_demo.layout.timeline, sizeof(bar)));
+   widget_action(MENU_ACTION_SCROLL_UP, 0, 0, false);
+   CHECK(!MEDIA_ICON_STYLE(media_slider_style(0)));
+   widget_action(MENU_ACTION_SCROLL_DOWN, 0, 0, false);
+   CHECK(media_slider_style(0) == style);
+   draft = retro_atomic_load_acquire_int(&widget_anchor);
+   edit_pointer(bar.x + bar.w/2, bar.y + bar.h/2, true);
+   media_placement_input(MENU_ACTION_NOOP, 640, 480, true,
+         VIDEO_POS_PACK(bar.x + bar.w/2, bar.y + bar.h/2), draft,
+         now + MENU_INPUT_PRESS_TIME_LONG, false, false, false);
+   CHECK(retro_atomic_load_acquire_int(&media_edit_view) & MEDIA_EDIT_SLIDER);
+   edit_pointer(0, 0, false);
+   widget_action(MENU_ACTION_UP, 0, 0, false);
+   widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+   CHECK(media_slider_style(0) == style);
+   CHECK(media_edit_apply(&test_settings));
+   CHECK(test_settings.uints.media_control_appearance[MEDIA_SLOT_TIMELINE] == style);
+   painted = bar;
+   CHECK(menu_media_track_rect(&painted, style) == bar.h/2);
+   CHECK(menu_media_track_rect(&painted, MEDIA_TRACK_THIN << 14) == 0 && painted.h < bar.h);
+   thumb.h = bar.h + 2;
+   CHECK(menu_media_thumb_rect(&thumb, &bar, bar.w, style) == (bar.h+2)/2);
+   CHECK(thumb.w == thumb.h && thumb.x + thumb.w == bar.x + bar.w);
+   CHECK(menu_media_thumb_rect(&thumb, &bar, 0, style) > 0 && thumb.x == bar.x);
+   test_settings.uints.media_control_appearance[MEDIA_SLOT_TIMELINE] = 0;
+   widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+   color_grid.closing = settings_redraw = false;
 }
 
 static void edit_context(void)
@@ -4141,6 +4357,7 @@ int main(void)
    playback_editor_shortcuts();
 #endif
    edit_software_opacity();
+   edit_timeline();
    edit_context();
    edit_extra_controls();
    edit_dynamic_shortcuts();
@@ -4223,30 +4440,86 @@ int main(void)
    widget_action(MENU_ACTION_CANCEL, 0, 0, false);
    {
       int x = 266, y = 62, length = 108;
-      unsigned saved;
+      unsigned saved, track;
       menu_grid_placement_open(MENU_LAYOUT_GAMES, 0);
       widget_action(MENU_ACTION_NOOP, 0, 0, false);
-      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length);
+      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track);
       widget_action(MENU_ACTION_NOOP, 550, 45, true);
       widget_action(MENU_ACTION_NOOP, 0, 0, false);
       CHECK(grid_slider_mode);
+      /* Right click is normally Cancel. Over the slider it opens a
+       * shape picker, and cancelling it leaves the draft unchanged. */
+      grid_placement_input(MENU_ACTION_CANCEL, 640, 480, false,
+            VIDEO_POS_PACK(320,62), 10000, true);
+      CHECK(grid_shape_choice == MENU_HOME_CIRCLE);
+      widget_action(MENU_ACTION_DOWN, 0, 0, false);
+      CHECK(menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track) == MENU_HOME_ROUNDED);
+      widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+      CHECK(grid_shape_choice < 0 && !grid_slider && menu_grid_placement_active());
+      widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+      widget_action(MENU_ACTION_UP, 0, 0, false);
+      widget_action(MENU_ACTION_OK, 0, 0, false);
+      CHECK(menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track) == MENU_HOME_SQUARE);
+      CHECK(!test_settings.uints.ozone_grid_slider);
+      widget_action(MENU_ACTION_SCROLL_UP, 0, 0, false);
+      CHECK(!grid_slider);
+      test_menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+      grid_placement_input(MENU_ACTION_NOOP, 640, 480, true, VIDEO_POS_PACK(320,62), 10000, false);
+      grid_placement_input(MENU_ACTION_NOOP, 640, 480, true, VIDEO_POS_PACK(320,62),
+            10001 + MENU_INPUT_PRESS_TIME_LONG, false);
+      CHECK(grid_shape_choice == MENU_HOME_CIRCLE && !grid_slider_drag);
+      widget_action(MENU_ACTION_NOOP, 0, 0, false);
+      widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+      /* A tap on Shape opens the picker. Its release cannot select a
+       * row, and releasing the next touch with cleared coordinates works. */
+      widget_action(MENU_ACTION_NOOP, 374, 465, true);
+      widget_action(MENU_ACTION_NOOP, 0, 0, false);
+      CHECK(grid_shape_choice == MENU_HOME_CIRCLE);
+      widget_action(MENU_ACTION_NOOP, 240, 184, true);
+      widget_action(MENU_ACTION_NOOP, 0, 0, false);
+      CHECK(grid_shape_choice < 0 && grid_slider_shape(grid_slider) == MENU_HOME_ROUNDED);
+      widget_action(MENU_ACTION_SCROLL_UP, 0, 0, false);
+      CHECK(!grid_slider);
+      widget_action(MENU_ACTION_NOOP, 374, 465, true);
+      widget_action(MENU_ACTION_NOOP, 0, 0, false);
+      widget_action(MENU_ACTION_NOOP, 400, 232, true);
+      widget_action(MENU_ACTION_NOOP, 0, 0, false);
+      CHECK(!grid_slider && grid_track == MENU_HOME_SQUARE);
+      widget_action(MENU_ACTION_SCROLL_UP, 0, 0, false);
+      CHECK(!grid_track);
+      test_menu.input_state.pointer.type = MENU_POINTER_MOUSE;
       widget_action(MENU_ACTION_NOOP, 320, 62, true);
       widget_action(MENU_ACTION_NOOP, 400, 180, true);
       widget_action(MENU_ACTION_NOOP, 0, 0, false);
-      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length);
+      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track);
       CHECK(x == 346 && y == 180 && length == 108 && widget_cursor == 1);
       test_menu.input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
       widget_action(MENU_ACTION_NOOP, 486, 180, true);
       widget_action(MENU_ACTION_NOOP, 540, 180, true);
       widget_action(MENU_ACTION_NOOP, 0, 0, false);
-      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length);
+      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track);
       CHECK(x == 346 && y == 180 && length == 162);
       CHECK(menu_grid_placement_key(true, RETROK_DELETE));
-      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length);
+      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track);
       CHECK(!length);
       widget_action(MENU_ACTION_SCROLL_UP, 0, 0, false);
-      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length);
+      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track);
       CHECK(length == 162);
+      widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+      widget_action(MENU_ACTION_UP, 0, 0, false);
+      widget_action(MENU_ACTION_OK, 0, 0, false);
+      widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+      widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+      widget_action(MENU_ACTION_DOWN, 0, 0, false);
+      CHECK(menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track) == MENU_HOME_SQUARE);
+      CHECK(track == MENU_HOME_ROUNDED && !grid_track && length == 162);
+      widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+      CHECK(!grid_track);
+      widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+      widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+      widget_action(MENU_ACTION_DOWN, 0, 0, false);
+      widget_action(MENU_ACTION_OK, 0, 0, false);
+      CHECK(grid_track == MENU_HOME_ROUNDED && !test_settings.uints.ozone_grid_slider_track);
       widget_action(MENU_ACTION_NOOP, 560, 15, true);
       CHECK(menu_grid_placement_active() && !test_settings.uints.ozone_grid_slider);
       widget_action(MENU_ACTION_NOOP, 560, 15, true);
@@ -4254,13 +4527,15 @@ int main(void)
       widget_action(MENU_ACTION_NOOP, 0, 0, false);
       CHECK(!menu_grid_placement_active());
       saved = test_settings.uints.ozone_grid_slider;
-      CHECK(saved != 0);
+      CHECK(grid_slider_shape(saved) == MENU_HOME_SQUARE);
+      CHECK(test_settings.uints.ozone_grid_slider_track == MENU_HOME_ROUNDED);
       menu_grid_placement_open(MENU_LAYOUT_GAMES, 0);
       widget_action(MENU_ACTION_SCROLL_END, 0, 0, false);
       widget_action(MENU_ACTION_LEFT, 0, 0, false);
       widget_action(MENU_ACTION_SEARCH, 0, 0, false);
-      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length);
-      CHECK(x < 346 && length > 162);
+      menu_grid_slider_layout(640, 44, 440, 18, &x, &y, &length, &track);
+      CHECK(track == MENU_HOME_ROUNDED);
+      CHECK(x < 346 && length > 162 && grid_slider_shape(grid_slider) == MENU_HOME_SQUARE);
       widget_action(MENU_ACTION_NOOP, 445, 465, true);
       widget_action(MENU_ACTION_NOOP, 0, 0, false);
       CHECK(grid_slider & GRID_SLIDER_HIDDEN);
@@ -4307,6 +4582,53 @@ int main(void)
    widget_action(MENU_ACTION_OK, 0, 0, false);
    CHECK(test_settings.floats.ozone_grid_layout[MENU_LAYOUT_LOAD][2] == 2.25f);
    CHECK(test_settings.floats.ozone_grid_layout[MENU_LAYOUT_DOWNLOADER][2] == 0.0f);
+   test_settings.uints.ozone_core_slider_thumb = MENU_HOME_SQUARE;
+   test_settings.uints.ozone_core_slider_track = MENU_HOME_CIRCLE;
+   test_menu_driver = "xmb";
+   test_settings.floats.xmb_core_layout[1][0] = 2.0f;
+   test_settings.floats.xmb_core_layout[1][1] = 100.0f;
+   test_settings.floats.xmb_core_layout[1][2] = 2.0f;
+   menu_grid_placement_open(MENU_LAYOUT_LOAD, 0);
+   widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_LOAD, 0) == 2.25f);
+   widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_LOAD, 0) == 2.0f);
+   menu_grid_placement_open(MENU_LAYOUT_LOAD, 2);
+   widget_action(MENU_ACTION_LEFT, 0, 0, false);
+   widget_action(MENU_ACTION_DOWN, 0, 0, false);
+   widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+   widget_action(MENU_ACTION_OK, 0, 0, false);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_LOAD, 2) == 1.75f);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_LOAD, 1) > 100.0f);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_LOAD, 0) == 2.0f);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_DOWNLOADER, 2) == 0.0f);
+   test_settings.uints.xmb_core_slider_thumb = MENU_HOME_SQUARE;
+   menu_grid_placement_open(MENU_LAYOUT_LOAD, 0);
+   widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+   CHECK(grid_shape_choice == MENU_HOME_SQUARE && !grid_slider_mode);
+   widget_action(MENU_ACTION_UP, 0, 0, false);
+   grid_placement_draw(NULL, VIDEO_SCALE_PACK(640, 480), edit_rect, edit_label);
+   widget_action(MENU_ACTION_OK, 0, 0, false);
+   CHECK(grid_slider_shape(grid_slider) == MENU_HOME_ROUNDED);
+   CHECK(grid_core_shape(false) == MENU_HOME_SQUARE);
+   widget_action(MENU_ACTION_SCROLL_HOME, 0, 0, false);
+   widget_action(MENU_ACTION_RIGHT, 0, 0, false);
+   widget_action(MENU_ACTION_DOWN, 0, 0, false);
+   widget_action(MENU_ACTION_OK, 0, 0, false);
+   CHECK(grid_track == MENU_HOME_ROUNDED);
+   widget_action(MENU_ACTION_SCROLL_UP, 0, 0, false);
+   CHECK(grid_track == MENU_HOME_CIRCLE);
+   widget_action(MENU_ACTION_SCROLL_DOWN, 0, 0, false);
+   widget_action(MENU_ACTION_OK, 0, 0, false);
+   CHECK(grid_core_shape(true) == MENU_HOME_ROUNDED && grid_core_shape(false) == MENU_HOME_ROUNDED);
+   menu_grid_placement_open(MENU_LAYOUT_DOWNLOADER, 0);
+   widget_action(MENU_ACTION_START, 0, 0, false);
+   CHECK(grid_slider_shape(grid_slider) == MENU_HOME_SQUARE && !grid_track);
+   widget_action(MENU_ACTION_CANCEL, 0, 0, false);
+   CHECK(grid_core_shape(true) == MENU_HOME_ROUNDED && grid_core_shape(false) == MENU_HOME_ROUNDED);
+   test_menu_driver = "ozone";
+   CHECK(grid_core_shape(true) == MENU_HOME_CIRCLE && grid_core_shape(false) == MENU_HOME_SQUARE);
+   CHECK(menu_grid_placement_value(MENU_LAYOUT_LOAD, 2) == 2.25f);
    color_grid.closing = settings_redraw = false;
    widget_edits();
    edit_layout();

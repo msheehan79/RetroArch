@@ -152,6 +152,10 @@ enum runloop_consoles_wrapped
 void runloop_is_inited_set(void);
 
 void runloop_core_options_save(void);
+
+/* Says on the screen that the core at @path was not opened, and whether
+ * it is that there is none, as with its drive */
+void runloop_core_open_failed_tell(const char *path);
 #ifdef HAVE_CONFIGFILE
 /* The running core's screen choices, and its game's own layouts, each to
  * its file where changed; one that cannot be written stays changed. */
@@ -1324,6 +1328,12 @@ dylib_t runloop_core_dylib_load(const char *path, bool quiet);
 /* As above, unchecked, on any thread.
  * @quiet: a worker's open, whose refusal the main thread's open logs */
 dylib_t runloop_core_dylib_open(const char *path, bool quiet);
+/* dylib_close() for a core, on any thread */
+#ifdef __SWITCH2__
+void runloop_core_dylib_close(dylib_t lib);
+#else
+#define runloop_core_dylib_close(lib) dylib_close(lib)
+#endif
 
 /* Frees the records libretro_get_system_info() keeps of the cores it
  * has asked; the next question reads them back from disk. */

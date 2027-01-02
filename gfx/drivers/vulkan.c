@@ -47,6 +47,7 @@
 
 #ifdef HAVE_MENU
 #include "../../menu/menu_driver.h"
+#include "../../menu/menu_media_browser.h"
 #endif
 #ifdef HAVE_GFX_WIDGETS
 #include "../gfx_widgets.h"
@@ -262,7 +263,7 @@ struct vk_texture
 {
    VkDeviceSize memory_size;     /* uint64_t alignment */
    uint64_t planar_draw_serial;
-   retro_time_t planar_since;    /* vulkan_media_planes_come() */
+   cpu_features_bound_t planar_bound; /* vulkan_media_planes_come() */
    unsigned *mask_refs;
 
    struct vk_texture *media_owner;
@@ -302,6 +303,7 @@ struct vk_texture
    uint8_t flags;
    bool immutable;
    bool planar_source;
+   bool planar_waits;            /* planar_bound is begun */
 #ifdef HAVE_VAAPI
    vaapi_hevc_vulkan_cache_t *vaapi_cache;
    struct vk_texture *vaapi_next;
@@ -561,6 +563,10 @@ typedef struct vk
 #endif
    vulkan_filter_chain_t *filter_chain;
    vulkan_filter_chain_t *filter_chain_default;
+#if defined(HAVE_MENU)
+   char *preview_path;
+   vulkan_filter_chain_t *preview_chain;
+#endif
    /* Views: one chain per view for the preset, one for the stock
     * shader, and the preset they were made from. canvas holds both
     * eyes for a blend, ui the UI drawn once for both eyes. count is
@@ -851,6 +857,13 @@ typedef struct vk
    unsigned num_swapchain_images;
    unsigned num_frame_resources;
    unsigned last_valid_index;
+   /* A frame texture beside the slots', taken by a slot whose own a
+    * redraw still reads (vulkan_frame_texture_settle). And the slot lent
+    * it in place of its own by vulkan_get_current_sw_framebuffer(), until
+    * its frame comes, with that redraw's slot; each plus one. */
+   struct vk_texture frame_spare;
+   uint8_t frame_spare_lent;
+   uint8_t frame_spare_reader;
    /* The software frame the texture at last_valid_index holds: a
     * redraw of it is drawn from there, not uploaded again. */
    struct
@@ -2734,6 +2747,7 @@ static void vulkan_wait_own_submissions(vk_t *vk)
  * textures alive until the batch finishes or aborts. */
 struct vk_mask_batch
 {
+   struct vk_buffer_range *upload;
    VkDeviceMemory memory;
    VkDeviceSize stride;
    unsigned *refs;
@@ -3232,7 +3246,12 @@ static struct vk_texture vulkan_create_texture_ex(vk_t *vk,
 
                /* Small packed images share coherent transfer storage until
                 * this batch retires. Larger uploads keep their own buffer. */
-               if (     vk->upload_batch
+               if (batch && batch->upload)
+               {
+                  staging = vk->upload_batch->cmd;
+                  range   = *batch->upload;
+               }
+               else if (vk->upload_batch
                      && (format == VK_FORMAT_B8G8R8A8_UNORM
                         || (format == VK_FORMAT_R8_UNORM && !(width & 3)))
                      && width <= 256 && height <= 256
@@ -4740,6 +4759,11 @@ static INLINE void vulkan_font_update_dirty(vulkan_raster_t *font)
    size_t esz  = (font->atlas->format == FONT_ATLAS_FORMAT_A16)
          ? sizeof(uint16_t) : sizeof(uint8_t);
 
+   /* The first upload takes the whole atlas after layout, including
+    * any glyphs requested while measuring text. */
+   if (font->texture_optimal.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+      return;
+
    for (i = 0; i < n; i++)
    {
       unsigned xy0, xy1, x0, y0, x1, y1;
@@ -4782,7 +4806,7 @@ static void vulkan_font_follow_atlas(vulkan_raster_t *font)
          ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
    staging = vulkan_create_texture(font->vk, NULL,
          font->atlas->width, font->atlas->height, tex_fmt,
-         font->atlas->buffer, NULL, VULKAN_TEXTURE_STAGING);
+         NULL, NULL, VULKAN_TEXTURE_STAGING);
    if (staging.memory == VK_NULL_HANDLE)
       return;
    if (vkMapMemory(font->vk->context->device, staging.memory,
@@ -4874,9 +4898,9 @@ static void *vulkan_font_init(void *data,
                   == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
          fmt = FONT_ATLAS_FORMAT_A16;
 #endif
-      if (!font_renderer_create_default(
+      if (!font_renderer_create_with_preload(
                &font->font_driver,
-               &font->font_data, font_path, font_size, fmt))
+               &font->font_data, font_path, font_size, fmt, false))
       {
          free(font);
          return NULL;
@@ -4890,7 +4914,7 @@ static void *vulkan_font_init(void *data,
       VkFormat tex_fmt = (font->atlas->format == FONT_ATLAS_FORMAT_A16)
             ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
       font->texture = vulkan_create_texture(font->vk, NULL,
-            font->atlas->width, font->atlas->height, tex_fmt, font->atlas->buffer,
+            font->atlas->width, font->atlas->height, tex_fmt, NULL,
             NULL, VULKAN_TEXTURE_STAGING);
 
       /* vulkan_create_texture() fails soft (it returns a zeroed
@@ -5019,6 +5043,15 @@ static void vulkan_font_upload_atlas(vk_t *vk, vulkan_raster_t *font)
                   & VK_TEX_FLAG_NEED_MANUAL_CACHE_MANAGEMENT)
                && staging_tex->memory != VK_NULL_HANDLE;
          bool full_copy;
+
+         /* New images start undefined. Fill their persistent staging
+          * mapping just once, using the CPU pitch even if atlas growth
+          * outpaced a failed texture replacement. */
+         if (dynamic_tex->layout == VK_IMAGE_LAYOUT_UNDEFINED)
+            for (i = 0; i < sh; i++)
+               memcpy((uint8_t*)staging_tex->mapped + i * staging_tex->stride,
+                     font->atlas->buffer + (size_t)i * font->atlas->width * bpp,
+                     (size_t)sw * bpp);
 
          for (i = 0; i < font->dirty_rects && i < FONT_ATLAS_DIRTY_MAX; i++)
          {
@@ -7502,6 +7535,10 @@ static void vulkan_deinit_textures(vk_t *vk)
       vk->swapchain[i].hw_level_view = VK_NULL_HANDLE;
    }
 
+   if (vk->frame_spare.memory != VK_NULL_HANDLE)
+      vulkan_destroy_texture(vk->context->device, &vk->frame_spare);
+   vk->frame_spare_lent = 0;
+
    if (vk->default_texture.memory != VK_NULL_HANDLE)
       vulkan_destroy_texture(vk->context->device, &vk->default_texture);
 }
@@ -9234,6 +9271,46 @@ static void vulkan_chain_target(vk_t *vk, vulkan_filter_chain_t *chain,
 #endif
 }
 
+#ifdef HAVE_MENU
+/* Called after the frame slot is available. Retire a replaced preview
+ * with this frame so earlier submissions can finish sampling it. */
+static void vulkan_quick_preview(vk_t *vk, bool enabled)
+{
+   struct vulkan_filter_chain_create_info info = {0};
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+      enabled = false;
+#endif
+   if (!menu_quick_shader_preview_changed(&vk->preview_path,
+            enabled ? "slangp" : NULL))
+      return;
+   vulkan_chain_let_go(vk, vk->preview_chain);
+   vk->preview_chain = NULL;
+   if (!vk->preview_path || video_shader_preview_start(vk->preview_path))
+      return;
+
+   vulkan_filter_chain_info_init(vk, &info);
+   vk->preview_chain = vulkan_filter_chain_create_from_preset(&info,
+         vk->preview_path, vk->video.smooth ? GLSLANG_FILTER_CHAIN_LINEAR :
+         GLSLANG_FILTER_CHAIN_NEAREST);
+   if (vk->preview_chain && !vulkan_shader_hdr_compatible(vk, vk->preview_chain))
+   {
+      vulkan_filter_chain_free(vk->preview_chain);
+      vk->preview_chain = NULL;
+   }
+   menu_quick_shader_preview_set_active(vk->preview_chain != NULL);
+}
+
+/* Swapchain rebuild and teardown have already waited for submissions. */
+static void vulkan_preview_reset(vk_t *vk)
+{
+   vulkan_filter_chain_free(vk->preview_chain);
+   vk->preview_chain = NULL;
+   free(vk->preview_path);
+   vk->preview_path = NULL;
+}
+#endif
+
 static bool vulkan_init_filter_chain_preset(vk_t *vk, const char *shader_path)
 {
    struct vulkan_filter_chain_swapchain_info target;
@@ -9983,6 +10060,9 @@ static void vulkan_free(void *data)
    {
       vulkan_import_movie_frame(vk, NULL);
       vulkan_wait_own_submissions(vk);
+#ifdef HAVE_MENU
+      vulkan_preview_reset(vk);
+#endif
 #ifdef HAVE_TEMPORAL_UPSCALER
       if (vk->ngx)
       {
@@ -11063,6 +11143,9 @@ static void vulkan_check_swapchain(vk_t *vk)
    }
 
    vulkan_wait_own_submissions(vk);
+#ifdef HAVE_MENU
+   vulkan_preview_reset(vk);
+#endif
    /* With what the last frames copied for a recording there, and to be
     * read yet */
    for (v = 0; v < RECORD_RING_SLOTS; v++)
@@ -12193,8 +12276,8 @@ static bool vulkan_shader_load_step(void *data,
       goto cleanup;
    }
 
-   if (     vulkan_deferred_want_media(vk, deferred, ds)
-         || vulkan_deferred_want_views(vk, deferred, ds)
+   if (     (!deferred->preview && (vulkan_deferred_want_media(vk, deferred, ds)
+               || vulkan_deferred_want_views(vk, deferred, ds)))
          || vulkan_deferred_warm(vk, deferred, ds))
       return true;
    /* those that failed are made again below, and say why */
@@ -12206,6 +12289,20 @@ static bool vulkan_shader_load_step(void *data,
 
    if (vulkan_filter_chain_finalize(ds->new_chain))
    {
+#ifdef HAVE_MENU
+      if (deferred->preview)
+      {
+         if (string_is_equal(vk->preview_path, deferred->preset_path))
+         {
+            vk->preview_chain = ds->new_chain;
+            menu_quick_shader_preview_set_active(true);
+         }
+         else
+            vulkan_filter_chain_free(ds->new_chain);
+         deferred->state = SHADER_LOAD_DONE;
+         goto cleanup;
+      }
+#endif
       vulkan_chain_let_go(vk, ds->old_chain);
 
       vk->filter_chain = ds->new_chain;
@@ -12308,6 +12405,14 @@ static bool vulkan_set_shader(void *data,
 
    if (!path || !*path)
       vulkan_init_default_filter_chain(vk);
+#ifdef HAVE_MENU
+   else if (vk->preview_chain && menu_quick_shader_preview_take(&vk->preview_path))
+   {
+      vk->filter_chain = vk->preview_chain;
+      vk->preview_chain = NULL;
+      vulkan_views_set_preset(vk, path, NULL);
+   }
+#endif
    else if (!vulkan_init_filter_chain_preset(vk, path))
    {
       RARCH_ERR("[Vulkan] Failed to create filter chain: \"%s\". Falling back to stock.\n", path);
@@ -12738,14 +12843,57 @@ static void vulkan_retain_backbuffer(vk_t *vk, struct vk_image *backbuffer)
          VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }
 
-/* One swap of the retained image: copy it into the swapchain image
- * acquired by the previous swap_buffers() and present. Same submit shape
- * as vulkan_inject_black_frame(), with the copy where the clear is. */
-/* Before slot @slot's frame texture is written from the CPU: waits out
- * the redraw that sampled it from another slot, when that submission
- * is still the other slot's last. The frame's own slot was waited by
- * the acquire that handed it over; a redraw of it sits on a later one. */
-static void vulkan_frame_texture_settle(vk_t *vk, unsigned slot)
+static void vulkan_frame_spare_swap(vk_t *vk, unsigned slot)
+{
+   struct vk_texture tex       = vk->swapchain[slot].texture;
+   vk->swapchain[slot].texture = vk->frame_spare;
+   vk->frame_spare             = tex;
+}
+
+/* The spare made ready to take @tex's place: of its kind, and mapped.
+ * The redraw that still read it when it was swapped out is long done: a
+ * slot's texture is only read by others after its own frame, so the next
+ * slot to need the spare comes after that redraw's slot has been waited
+ * for again. Made once per size. */
+static bool vulkan_frame_spare_ready(vk_t *vk, const struct vk_texture *tex)
+{
+   struct vk_texture *spare = &vk->frame_spare;
+   if (tex->type != VULKAN_TEXTURE_STREAMED || !tex->mapped)
+      return false;
+   if (     spare->memory == VK_NULL_HANDLE
+         || spare->dims   != tex->dims
+         || spare->format != tex->format)
+   {
+      bool lend    = !(tex->flags & VK_TEX_FLAG_BAR_MAPPED);
+      GFX_INSTR_INC(GFX_INSTR_FRAME_TEX_CREATE);
+      if (lend)
+         vk->flags |= VK_FLAG_TEXTURE_FOR_LEND;
+      *spare       = vulkan_create_texture(vk,
+            spare->memory != VK_NULL_HANDLE ? spare : NULL,
+            VIDEO_SCALE_W(tex->dims), VIDEO_SCALE_H(tex->dims),
+            tex->format, NULL, &vk->tex_swizzle, VULKAN_TEXTURE_STREAMED);
+      if (lend)
+         vk->flags &= ~VK_FLAG_TEXTURE_FOR_LEND;
+      if (spare->memory != VK_NULL_HANDLE)
+      {
+         VULKAN_MAP_TEXTURE(vk->context->device, spare, spare->mapped);
+      }
+   }
+   return   spare->mapped
+         && spare->type        == tex->type
+         && spare->stride      == tex->stride
+         && spare->flags       == tex->flags
+         && spare->memory_type == tex->memory_type;
+}
+
+/* Before slot @slot's frame texture is written from the CPU: a redraw
+ * that sampled it from another slot may still be the GPU's, when that
+ * submission is the other slot's last. The slot takes the spare then,
+ * and the texture that is read becomes it; where there is none to take
+ * the redraw is waited for. The frame's own slot was waited by the
+ * acquire that handed it over; a redraw of it sits on a later one. With
+ * @lend the core may yet send no frame: see vulkan_frame_spare_settle(). */
+static void vulkan_frame_texture_settle(vk_t *vk, unsigned slot, bool lend)
 {
    struct vk_per_frame *pf = &vk->swapchain[slot];
    unsigned reader         = pf->texture_reader;
@@ -12755,9 +12903,45 @@ static void vulkan_frame_texture_settle(vk_t *vk, unsigned slot)
    reader--;
    if (     vk->swapchain[reader].texture_read == slot + 1
          && vk->context->swapchain_fences_signalled[reader]
-         && vk->context->swapchain_fences[reader] != VK_NULL_HANDLE)
-      vkWaitForFences(vk->context->device, 1,
-            &vk->context->swapchain_fences[reader], VK_TRUE, UINT64_MAX);
+         && vk->context->swapchain_fences[reader] != VK_NULL_HANDLE
+         && vkGetFenceStatus(vk->context->device,
+               vk->context->swapchain_fences[reader]) != VK_SUCCESS)
+   {
+      if (vulkan_frame_spare_ready(vk, &pf->texture))
+      {
+         vulkan_frame_spare_swap(vk, slot);
+         if (lend)
+         {
+            vk->frame_spare_lent   = (uint8_t)(slot + 1);
+            vk->frame_spare_reader = (uint8_t)(reader + 1);
+         }
+      }
+      else
+         vkWaitForFences(vk->context->device, 1,
+               &vk->context->swapchain_fences[reader], VK_TRUE, UINT64_MAX);
+   }
+}
+
+/* The frame after a loan of the spare is here. Drawn in it, the slot
+ * keeps it. Else the core drew elsewhere or sends a repeat, which shows
+ * what the slot's own texture holds: it goes back, still read. */
+static void vulkan_frame_spare_settle(vk_t *vk, const void *frame)
+{
+   unsigned slot = vk->frame_spare_lent;
+   if (!slot)
+      return;
+   vk->frame_spare_lent = 0;
+   slot--;
+   {
+      uintptr_t base    = (uintptr_t)vk->swapchain[slot].texture.mapped;
+      uintptr_t p       = (uintptr_t)frame;
+      if (!frame || p < base
+            || p - base >= vk->swapchain[slot].texture.size)
+      {
+         vulkan_frame_spare_swap(vk, slot);
+         vk->swapchain[slot].texture_reader = vk->frame_spare_reader;
+      }
+   }
 }
 
 /* A frame whose GPU work is still pending is not presented while the
@@ -12794,6 +12978,9 @@ static void vulkan_await_frame_before_present(vk_t *vk, unsigned frame_index)
             &vk->context->swapchain_fences[frame_index], true, UINT64_MAX);
 }
 
+/* One swap of the retained image: copy it into the swapchain image
+ * acquired by the previous swap_buffers() and present. Same submit shape
+ * as vulkan_inject_black_frame(), with the copy where the clear is. */
 static bool vulkan_present_retained_once(vk_t *vk)
 {
    VkSemaphore wait_sems[VULKAN_MAX_SWAPCHAIN_IMAGES + 1];
@@ -19378,7 +19565,7 @@ static VkResult vulkan_record_submit(vk_t *vk, const VkSubmitInfo *submit,
 static void vulkan_draw_menu(vk_t *vk, video_frame_info_t *video_info,
       bool menu_is_alive, unsigned dims)
 {
-   bool stats = menu_driver_frame_before_texture(menu_is_alive, video_info);
+   bool post_menu = menu_driver_frame_before_texture(menu_is_alive, video_info);
 
    if (vk->menu.textures[vk->menu.last_index].image  != VK_NULL_HANDLE ||
        vk->menu.textures[vk->menu.last_index].buffer != VK_NULL_HANDLE
@@ -19414,8 +19601,8 @@ static void vulkan_draw_menu(vk_t *vk, video_frame_info_t *video_info,
       quad.color      = rgba16_white(vk->menu.alpha);
       vulkan_draw_quad(vk, &quad);
    }
-   if (stats)
-      menu_driver_frame_stats(video_info);
+   if (post_menu)
+      menu_driver_frame_after_texture(video_info);
 }
 #endif
 
@@ -19630,6 +19817,9 @@ static bool vulkan_frame(void *data, const void *frame,
    bool views_written                            = false;
    /* The frame's texture, when stock views draw straight from it. */
    struct vk_texture *views_direct_tex           = NULL;
+#ifdef HAVE_MENU
+   int compare_split                             = 0;
+#endif
    const video_views_map_t *views_map            = &video_info->views;
    /* Views drawn straight from it; the main window's views; views
     * through their chains */
@@ -19838,6 +20028,7 @@ static bool vulkan_frame(void *data, const void *frame,
    /* Bookkeeping on start of frame. */
    chain                                         = &vk->swapchain[frame_index];
    chain->texture_read                           = 0;
+   vulkan_frame_spare_settle(vk, frame);
    /* Its presents are filed under it for the display's reports; a
     * repeat or a dark frame is the same frame presented again */
    if (!(vk->context->flags & VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK))
@@ -19869,6 +20060,19 @@ static bool vulkan_frame(void *data, const void *frame,
          vulkan_destroy_hdr_buffer(vk->context->device,
                &chain->view_retired[j]);
    vulkan_views_free_retired(chain->chain_retired);
+#ifdef HAVE_MENU
+   if (!video_driver_thread_wrapper_active())
+   {
+      vulkan_quick_preview(vk, menu_is_alive && video_info->shader_active &&
+            !video_info->views.num_views && !(vk->flags & VK_FLAG_HW_ENABLE));
+      if (vk->preview_chain)
+      {
+         filter_chain = vk->preview_chain;
+         compare_split = menu_quick_shader_split(video_info->dims,
+               vk->pipelines.stock_rect != VK_NULL_HANDLE);
+      }
+   }
+#endif
    memset(chain->own_retired_gen, 0, sizeof(chain->own_retired_gen));
    if (chain->hw_level_view != VK_NULL_HANDLE)
    {
@@ -19991,6 +20195,16 @@ static bool vulkan_frame(void *data, const void *frame,
       bool window           = vulkan_frame_window(&chain->texture,
             frame, dims, pitch, &win_x, &win_y);
 
+      /* All of a loan the GPU samples where it is: nothing to cut */
+      if (     window && frame == chain->texture.mapped
+            && chain->texture.type   == VULKAN_TEXTURE_STREAMED
+            && chain->texture.dims   == dims
+            && chain->texture.format == vk->tex_fmt)
+      {
+         GFX_INSTR_INC(GFX_INSTR_FRAME_LENT_WINDOW);
+         window             = false;
+      }
+
       if (!window && (     chain->texture.dims   != dims
                         || chain->texture.format != vk->tex_fmt))
       {
@@ -20016,6 +20230,7 @@ static bool vulkan_frame(void *data, const void *frame,
             struct vk_texture *texture = &chain->texture;
             VULKAN_MAP_TEXTURE(vk->context->device, texture, texture->mapped);
          }
+         chain->texture_reader = 0; /* of the old one */
 
          if (chain->texture.type == VULKAN_TEXTURE_STAGING)
          {
@@ -20049,7 +20264,7 @@ static bool vulkan_frame(void *data, const void *frame,
          if (frame != chain->texture.mapped)
          {
             GFX_INSTR_INC(GFX_INSTR_FRAME_COPY_HOST);
-            vulkan_frame_texture_settle(vk, frame_index);
+            vulkan_frame_texture_settle(vk, frame_index, false);
             dst = (uint8_t*)chain->texture.mapped;
             if (chain->texture.stride == pitch)
                /* Stride matches pitch â€” single contiguous copy regardless
@@ -20840,14 +21055,18 @@ pick_views:
       if (xr_frame_shrink)
          vulkan_filter_chain_set_input_texture(xr_frame_shrink, &input);
 #endif
-      if (views_direct)
+      if (views_direct
+#ifdef HAVE_MENU
+            || compare_split
+#endif
+         )
       {
          views_direct_tex = &vk->views.direct_src[nested];
          memset(views_direct_tex, 0, sizeof(*views_direct_tex));
          views_direct_tex->view   = input.view;
          views_direct_tex->layout = input.layout;
          views_direct_tex->dims   = input.dims;
-         if (!vk->views.direct_seen)
+         if (views_direct && !vk->views.direct_seen)
          {
             vk->views.direct_seen = true;
             RARCH_LOG("[Vulkan] Views drawn straight from the frame.\n");
@@ -21106,6 +21325,21 @@ pick_views:
          vulkan_filter_chain_build_viewport_pass(
                (vulkan_filter_chain_t*)filter_chain, vk->cmd,
                &vk->video_vp, vk->mvp.data);
+#ifdef HAVE_MENU
+      if (compare_split && views_direct_tex && vk->pipelines.stock_rect)
+      {
+         struct retro_video_view whole = {0};
+         VkRect2D cut = {{0, 0}, {0, 0}};
+         whole.width = VIDEO_SCALE_W(views_direct_tex->dims);
+         whole.height = VIDEO_SCALE_H(views_direct_tex->dims);
+         cut.extent.width = compare_split;
+         cut.extent.height = VIDEO_SCALE_H(vk->context->swapchain_dims);
+         vk->tracker.pipeline = VK_NULL_HANDLE;
+         vulkan_views_draw_stock(vk, views_direct_tex, &whole,
+               &vk->video_vp, &cut, &vk->mvp, vk->video.smooth
+               ? vk->samplers.linear : vk->samplers.nearest, NULL);
+      }
+#endif
 #ifdef VULKAN_HDR_SWAPCHAIN
       vk->views.hdr_stock = 0;
       vk->views.encoded   = 0;
@@ -22262,6 +22496,7 @@ static bool vulkan_get_current_sw_framebuffer(void *data,
          struct vk_texture *texture = &chain->texture;
          VULKAN_MAP_TEXTURE(vk->context->device, texture, texture->mapped);
       }
+      chain->texture_reader = 0; /* of the old one */
 
       if (chain->texture.type == VULKAN_TEXTURE_STAGING)
       {
@@ -22299,7 +22534,7 @@ static bool vulkan_get_current_sw_framebuffer(void *data,
    }
 
    /* The core draws in it from here on */
-   vulkan_frame_texture_settle(vk, vk->context->current_frame_index);
+   vulkan_frame_texture_settle(vk, vk->context->current_frame_index, true);
    framebuffer->data         = chain->texture.mapped;
    framebuffer->pitch        = chain->texture.stride;
    framebuffer->format       = vk->video.source_fp16
@@ -25084,6 +25319,7 @@ static bool vulkan_load_menu_masks(void *data, const struct texture_image *image
    };
    vk_t *vk = (vk_t*)data;
    struct vk_mask_batch batch = {0};
+   struct vk_buffer_range range;
    uint8_t *coverage;
    unsigned i, size;
    bool mip = filter == TEXTURE_FILTER_MIPMAP_LINEAR
@@ -25096,9 +25332,21 @@ static bool vulkan_load_menu_masks(void *data, const struct texture_image *image
       vk->mask_supported = vulkan_mask_supported(vk->mask_gpu);
    }
    if (!vk->mask_supported || (images[0].width & 3)
-         || !(coverage = gfx_menu_mask_pack(images, count)))
+         || !(size = gfx_menu_mask_size(images, count)))
       return false;
-   size = images[0].width;
+
+   /* Pack directly into coherent storage owned by the open batch.
+    * Four-pixel widths keep each R8 slice aligned for buffer copies. */
+   if (vk->upload_batch && vulkan_buffer_chain_alloc(vk->context,
+            &vk->upload_batch->uploads, count * size * size, &range))
+   {
+      coverage = (uint8_t*)range.data;
+      if (!gfx_menu_mask_write(images, count, size, coverage, size))
+         return false;
+      batch.upload = &range;
+   }
+   else if (!(coverage = gfx_menu_mask_pack(images, count)))
+      return false;
    batch.count = count;
    for (i = 0; i < count; i++)
    {
@@ -25112,11 +25360,14 @@ static bool vulkan_load_menu_masks(void *data, const struct texture_image *image
          free(texture);
          break;
       }
+      if (batch.upload)
+         range.offset += size * size;
       vulkan_set_texture_filter(texture, filter);
       ids[i] = (uintptr_t)texture;
       vulkan_media_texture_changed(vk, ids[i], true);
    }
-   free(coverage);
+   if (!batch.upload)
+      free(coverage);
    if (i == count)
       return true;
    /* Earlier copies are already recorded. Retire them with the same
@@ -26569,16 +26820,18 @@ static void vulkan_media_history_release(void *owner)
 static bool vulkan_media_planes_come(vk_t *vk, struct vk_texture *texture,
       bool sdr)
 {
-   retro_time_t now;
    if (     vk->media_shader_tried[sdr ? 1 : 0]
          || vk->context->current_frame_index >= 64
          || (     texture->planar_atlas && texture->planar_atlas->tried
                && !texture->planar_atlas->ready))
       return false;
-   now = cpu_features_get_time_usec();
-   if (!texture->planar_since)
-      texture->planar_since = now;
-   return now - texture->planar_since < VK_MEDIA_PLANES_WAIT_USEC;
+   if (!texture->planar_waits)
+   {
+      texture->planar_waits = true;
+      cpu_features_bound_begin(&texture->planar_bound,
+            VK_MEDIA_PLANES_WAIT_USEC);
+   }
+   return cpu_features_bound_left(&texture->planar_bound) > 0;
 }
 
 static bool gfx_display_vk_media_shader_draw(void *data, uintptr_t image,
@@ -26638,7 +26891,7 @@ static bool gfx_display_vk_media_shader_draw(void *data, uintptr_t image,
    if (planar)
    {
       texture->planar_draw_serial = vk->media_submit_serial + 1;
-      texture->planar_since       = 0;
+      texture->planar_waits       = false;
    }
    if (!chain || !(sdr ? vk->bloom.keep_sdr_pass : vk->keep_render_pass))
       return false;

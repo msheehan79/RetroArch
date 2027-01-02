@@ -8,6 +8,10 @@
 #include "gfx_media_layout.h"
 
 struct gfx_anim_preview;
+enum gfx_media_picker
+{
+   GFX_PICK_NONE, GFX_PICK_AUDIO, GFX_PICK_SUBTITLE, GFX_PICK_CHAPTER, GFX_PICK_DVD
+};
 struct gfx_anim_preview_audio_track;
 
 typedef struct gfx_media_rect { int x, y, w, h; } gfx_media_rect_t;
@@ -31,6 +35,7 @@ typedef struct gfx_media_layout
    gfx_media_rect_t clock, track, edit;
    unsigned style;
    unsigned short button_style[MEDIA_BUTTON_CAPACITY];
+   unsigned short timeline_style;
    unsigned char image_hidden_bars, image_selected, image_hidden_buttons;
    bool custom;
    int unit;
@@ -82,6 +87,7 @@ typedef struct gfx_media_target
    const char *source_path; /* main thread, immutable session path */
    const struct gfx_anim_preview_audio_track *audio_tracks;
    bool (*select_audio)(void *user, int index, int64_t now);
+   bool (*open_picker)(void *settings_user, enum gfx_media_picker kind);
    bool (*request_audio)(void *user, int index);
    unsigned audio_track_count;
    int audio_track_index;
@@ -186,6 +192,13 @@ void gfx_media_controls_cancel(gfx_media_controls_t *c);
 /* Discard a pending release without changing gamepad focus. */
 void gfx_media_controls_cancel_pointer(gfx_media_controls_t *c);
 /* Supply a zero-initialized or previously used layout. */
+/* Timeline appearance uses the same two independent two-bit fields
+ * as button shape and icon style. Zero preserves the native renderer. */
+enum gfx_media_track_shape
+{
+   MEDIA_TRACK_DEFAULT, MEDIA_TRACK_THIN, MEDIA_TRACK_ROUNDED, MEDIA_TRACK_SQUARE
+};
+
 /* Local appearance bits 12-13 select the footprint. The shared style
  * uses those bits for panel opacity, so only decode them from local data. */
 enum gfx_media_shape

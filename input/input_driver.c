@@ -1072,6 +1072,8 @@ uint8_t input_remote_pad_bar(void)
 #endif
 static struct remote_pad_hold remote_pad_exit;
 static const char *remote_pad_auto_path = OVERLAY_V2_BUILTIN_PATH;
+/* Only a validated built-in ID may be advertised, never a user's path. */
+static const struct overlay_builtin_pad *remote_pad_assignment;
 #endif
 static struct remote_pad_link remote_pad_search = { -1 };
 static struct sockaddr_in remote_pad_resume;
@@ -4182,6 +4184,10 @@ void input_keyboard_line_clear(input_driver_state_t *input_st)
  * Vita look every poll - and are to be told from here as well. */
 static void input_text_entry_changed(bool active)
 {
+#ifdef HAVE_OVERLAY
+   if (input_driver_st.overlay_ptr)
+      input_driver_st.overlay_ptr->edit_repeat_key = 0;
+#endif
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
    win32_text_entry(active);
 #else
@@ -4579,6 +4585,8 @@ static const char *input_remote_system_pad(void)
    const char *content = path_get(RARCH_PATH_CONTENT);
    if (content && *content)
    {
+      if (remote_pad_assignment)
+         return remote_pad_assignment->path;
       core_info_get_current_core(&core);
       return overlay_builtin_preferred(OVERLAY_V2_BUILTIN_PATH, NULL,
             core ? core->databases : NULL, path_get_extension(content));
@@ -6818,7 +6826,7 @@ static void input_overlay_update_desc_geom(input_overlay_t *ol,
    struct overlay_v2_motion *m = ol->active->motions
       ? &ol->active->motions[desc - ol->active->descs] : NULL;
    float scale = (m && m->duration_ms) ? m->visual_scale : 1.0f;
-   if (!(desc->flags & OVERLAY_DESC_HAS_IMAGE)
+   if ((m && m->keycap) || !(desc->flags & OVERLAY_DESC_HAS_IMAGE)
          || (!(desc->flags & OVERLAY_DESC_MOVABLE) && !(m && m->duration_ms)))
       return;
    if (desc->stick.reactive && ol->iface->set_tint)
@@ -7334,6 +7342,20 @@ static void input_overlay_set_vertex_geom(input_overlay_t *ol)
          ? input_overlay_switch_offset(m, desc, ol->active->mod_w) : 0.0f;
       if (desc->flags & OVERLAY_DESC_HAS_IMAGE)
       {
+         if (m && m->keycap)
+         {
+            m->pressed = false;
+            input_overlay_key_legend(ol, desc, m,
+                  input_overlay_shift_active(ol, INPUT_OVERLAY_ST(ol)), true);
+            if (m->preview_index)
+            {
+               m->preview_visible = false;
+               ol->iface->vertex_geom(ol->iface_data, m->preview_index, 0, 0, 0, 0);
+            }
+            desc->sent_level = 0;
+            if (ol->iface->set_tint)
+               ol->iface->set_tint(ol->iface_data, desc->image_index, 0xffffffu);
+         }
          if (desc->stick.reactive && ol->iface->set_tint)
          {
             desc->sent_level = 0;
@@ -7377,10 +7399,12 @@ void input_overlay_set_scale_factor(
 {
    size_t i;
    float display_aspect_ratio = 0.0f;
+   const struct overlay_builtin_keyboard *keyboard;
 
    if (!ol || !layout_desc)
       return;
 
+   keyboard = overlay_builtin_keyboard_find(ol->path);
    if (VIDEO_SCALE_H(output_dims) > 0)
       display_aspect_ratio = (float)VIDEO_SCALE_W(output_dims) /
          (float)VIDEO_SCALE_H(output_dims);
@@ -7392,6 +7416,13 @@ void input_overlay_set_scale_factor(
 
       input_overlay_parse_layout(current_overlay,
             layout_desc, display_aspect_ratio, &overlay_layout);
+      if (keyboard && display_aspect_ratio > 0.0f)
+      {
+         /* Apply one transform to artwork and pointer coordinates. */
+         overlay_builtin_keyboard_size(keyboard, display_aspect_ratio,
+               &overlay_layout.x_scale, &overlay_layout.y_scale);
+         overlay_layout.y_offset = (1.0f - overlay_layout.y_scale) * 0.5f - 0.015f;
+      }
       input_overlay_scale(current_overlay, &overlay_layout);
    }
 
@@ -7449,7 +7480,11 @@ void input_overlay_next_move_touch_masks(input_overlay_t *ol)
    size_t i, j;
 
    if (active != next)
+   {
       input_overlay_reset_travel(ol->active);
+      ol->edit_repeat_key = 0;
+      memset(&ol->chord, 0, sizeof(ol->chord));
+   }
    for (i = 0; i < active->size; i++)
    {
       struct overlay_desc *desc = active->descs + i;
@@ -8085,6 +8120,10 @@ static void input_overlay_update_pointer_coords(
          BIT256_SET((state)->buttons, down); \
    } while (0)
 
+static void input_overlay_repeat_edit(input_driver_state_t *input_st,
+      input_overlay_t *ol, const input_overlay_state_t *now,
+      const input_overlay_state_t *prev);
+
 /*
  * input_poll_overlay:
  *
@@ -8104,6 +8143,7 @@ INPUT_NOINLINE static void input_poll_overlay(
    input_overlay_t *ol                      = (input_overlay_t*)ol_data;
    int blocked_touch_idx                    = -1;
    bool travel_click                        = false;
+   bool key_click                           = false;
    const input_bits_t *slide_released       = NULL;
    input_bits_t combined_releases;
    uint32_t pedal_released                  = 0;
@@ -8409,6 +8449,8 @@ INPUT_NOINLINE static void input_poll_overlay(
    {
       uint16_t key_mod = 0;
       uint32_t changed = 0;
+      if (ol->one_handed)
+         input_overlay_one_handed(&ol->chord, ol_state, old_ol_state);
       i = (int)ARRAY_SIZE(ol_state->keys);
       while (i && !changed)
       {
@@ -8419,6 +8461,11 @@ INPUT_NOINLINE static void input_poll_overlay(
       if (changed)
       {
          osk_state_changed = true;
+         if (ol->builtin_keyboard)
+         {
+            input_overlay_update_locks(ol, ol_state, old_ol_state);
+            key_mod = ol->keyboard_locks;
+         }
          if (     OVERLAY_GET_KEY(ol_state, RETROK_LSHIFT)
                || OVERLAY_GET_KEY(ol_state, RETROK_RSHIFT))
             key_mod |= RETROKMOD_SHIFT;
@@ -8473,6 +8520,9 @@ INPUT_NOINLINE static void input_poll_overlay(
                ol_state->analog[j] -= 0x7fff;
          }
    }
+
+   if (ol->builtin_keyboard && (ol_state->touch_count || ol->edit_repeat_key))
+      input_overlay_repeat_edit(input_st, ol, ol_state, old_ol_state);
 
    /* Check for analog_dpad_mode.
     * Map analogs to d-pad buttons when configured: the sticks the mode
@@ -8588,11 +8638,21 @@ INPUT_NOINLINE static void input_poll_overlay(
    {
       size_t d;
       retro_time_t now = cpu_features_get_time_usec();
+      bool shift = ol->builtin_keyboard && input_overlay_shift_active(ol, ol_state);
       for (d = 0; d < ol->active->size; d++)
       {
          struct overlay_v2_motion *m = &ol->active->motions[d];
          struct overlay_desc *desc = &ol->active->descs[d];
          enum overlay_type type = desc->type;
+         if (m->keycap)
+         {
+            if (desc->type == OVERLAY_TYPE_KEYBOARD && input_overlay_key_click(ol, desc))
+               key_click = true;
+            input_overlay_key_legend(ol, desc, m, shift, false);
+            input_overlay_key_feedback(ol, desc, m, now,
+                  input_overlay_show_inputs != OVERLAY_SHOW_INPUT_NONE);
+            continue;
+         }
          if (desc->stick.spring)
          {
             float bx = desc->floating_ring ? desc[-1].delta_x : 0;
@@ -8614,12 +8674,18 @@ INPUT_NOINLINE static void input_poll_overlay(
    else
       input_overlay_poll_clear(ol, opacity);
 
+   /* The page and hide keys are commands. Showing physical controls
+    * can clear their visual touch masks, so use the actual button bits. */
+   if (ol->builtin_keyboard && !key_click)
+      key_click = input_overlay_keyboard_command_click(ol_state, old_ol_state);
+
    /* A deliberate threshold crossing still counts when a different
     * finger lifts in the same poll. Coalesce both stages into one tick. */
    if (     input->keypress_vibrate
          && settings->bools.vibrate_on_keypress
          && ol_state->touch_count
-         && (travel_click || (ol_state->touch_count >= old_ol_state->touch_count
+         && (ol->builtin_keyboard ? key_click
+            : travel_click || (ol_state->touch_count >= old_ol_state->touch_count
                && (osk_state_changed || input_overlay_feedback_changed(
                      ol_state, old_ol_state, pedal_released, slide_released)))))
       input->keypress_vibrate();
@@ -14918,6 +14984,10 @@ static void input_overlay_enable_(bool enable)
 
       input_overlay_reset_travel(ol->active);
       memset(ol->overlay_states, 0, sizeof(ol->overlay_states));
+      if (ol->builtin_keyboard)
+         ol->keyboard_locks = RETROKMOD_NUMLOCK;
+      ol->edit_repeat_key = 0;
+      memset(&ol->chord, 0, sizeof(ol->chord));
       memset(&ol->pointer_state, 0, sizeof(input_overlay_pointer_state_t));
    }
 }
@@ -15313,6 +15383,14 @@ static void input_overlay_loaded(retro_task_t *task,
    ol->size        = data->size;
    ol->active      = data->active;
    ol->path        = data->overlay_path;
+   ol->builtin_keyboard = overlay_builtin_keyboard_find(ol->path) != NULL;
+   if (ol->builtin_keyboard)
+   {
+      ol->keyboard_theme = (data->flags & OVERLAY_LOADER_THEME_MASK)
+            >> OVERLAY_LOADER_THEME_SHIFT;
+      ol->one_handed = string_is_equal(ol->path, OVERLAY_V2_OSK_ONE_HANDED);
+      ol->keyboard_locks = RETROKMOD_NUMLOCK;
+   }
    ol->editable_conf = data->editable_conf;
    ol->num_images  = data->image_count;
    ol->next_index  = (unsigned)((ol->index + 1) % ol->size);
@@ -15407,7 +15485,148 @@ static void input_overlay_loaded(retro_task_t *task,
 
 #define SYSTEM_OVERLAY_DIR "gamepads/Named_Overlays"
 
-static const char *input_overlay_path(bool want_osk)
+#include "overlay_assignment.h"
+
+struct overlay_assignment_context
+{
+   const char *id[OVERLAY_ASSIGN_COUNT];
+   char system[NAME_MAX_LENGTH];
+   const char *core_label;
+};
+
+static bool input_overlay_context(struct overlay_assignment_context *ctx)
+{
+   core_info_t *core = NULL;
+   const struct playlist_entry *entry = NULL;
+   const char *game = path_get(RARCH_PATH_CONTENT);
+   const char *path = path_get(RARCH_PATH_CORE);
+   playlist_t *playlist = playlist_get_cached();
+   memset(ctx, 0, sizeof(*ctx));
+   if (string_is_empty(path))
+      return false;
+   core_info_get_current_core(&core);
+   ctx->id[OVERLAY_ASSIGN_CORE] = core && !string_is_empty(core->core_file_id.str)
+         ? core->core_file_id.str : path_basename(path);
+   ctx->core_label = core && !string_is_empty(core->display_name)
+         ? core->display_name : ctx->id[OVERLAY_ASSIGN_CORE];
+   if (!string_is_empty(game))
+   {
+      ctx->id[OVERLAY_ASSIGN_GAME] = game;
+      if (playlist)
+         playlist_get_index_by_path(playlist, game, &entry);
+   }
+   if (entry && !string_is_empty(entry->db_name))
+   {
+      if (strlcpy(ctx->system, path_basename(entry->db_name), sizeof(ctx->system))
+            >= sizeof(ctx->system))
+         ctx->system[0] = 0;
+      else if (string_is_equal_noncase(path_get_extension(ctx->system), "lpl"))
+         path_remove_extension(ctx->system);
+   }
+   else if (core)
+   {
+      size_t len;
+      const char *name = core_info_first_database(core, true, &len);
+      if (name && len < sizeof(ctx->system))
+         core_info_copy_token(ctx->system, sizeof(ctx->system), name, len);
+   }
+   if (*ctx->system)
+      ctx->id[OVERLAY_ASSIGN_SYSTEM] = ctx->system;
+   return true;
+}
+
+/* Called on overlay initialization or when opening the assignment menu,
+ * never from the input polling or network discovery loop. */
+static const char *input_overlay_rules(struct overlay_assignment_info *info, const char *preset)
+{
+   static char active[PATH_MAX_LENGTH];
+   struct overlay_assignment_context ctx;
+   config_file_t *conf = NULL;
+   char file[PATH_MAX_LENGTH];
+   unsigned i;
+   *active = 0;
+#ifdef HAVE_REMOTE_RETROPAD
+   remote_pad_assignment = NULL;
+#endif
+   if (info)
+      memset(info, 0, sizeof(*info));
+   if (path_is_empty(RARCH_PATH_CORE))
+      return NULL;
+   if (overlay_assignment_file(file) && path_is_valid(file))
+      conf = config_file_new(file);
+   if ((!conf && !info) || !input_overlay_context(&ctx))
+   {
+      if (conf)
+         config_file_free(conf);
+      return NULL;
+   }
+   for (i = 0; i < OVERLAY_ASSIGN_COUNT; i++)
+   {
+      const char *id = ctx.id[i];
+      char *key;
+      struct config_entry_list *entry;
+      if (!id)
+         continue;
+      if (info)
+         strlcpy(info->target[i], i == OVERLAY_ASSIGN_GAME ? path_basename(id) :
+               i == OVERLAY_ASSIGN_CORE ? ctx.core_label : id,
+               sizeof(info->target[i]));
+      if (conf && (key = overlay_assignment_key(i, id)))
+      {
+         entry = config_get_entry(conf, key);
+         free(key);
+         if (entry && !string_is_empty(entry->value))
+         {
+            const char *value = entry->value;
+            const struct overlay_builtin_pad *pad = overlay_builtin_find(value);
+            if (info)
+            {
+               strlcpy(info->layout[i], pad ? pad->name : path_basename(value),
+                     sizeof(info->layout[i]));
+               if (preset && overlay_editor_path_equal(value, preset))
+                  info->matching_scopes |= 1u << i;
+            }
+            if (!*active && strlen(value) < sizeof(active) && (pad || path_is_valid(value)))
+            {
+               strlcpy(active, value, sizeof(active));
+#ifdef HAVE_REMOTE_RETROPAD
+               remote_pad_assignment = pad;
+#endif
+               if (!info)
+                  break;
+            }
+         }
+      }
+   }
+   if (conf)
+      config_file_free(conf);
+   return *active ? active : NULL;
+}
+
+const char *input_overlay_assigned(void)
+{
+   return input_overlay_rules(NULL, NULL);
+}
+
+bool input_overlay_assignments(struct overlay_assignment_info *info, const char *preset)
+{
+   input_overlay_rules(info, preset);
+   return *info->target[OVERLAY_ASSIGN_CORE] != 0;
+}
+
+bool input_overlay_assign(unsigned scope, const char *preset)
+{
+   struct overlay_assignment_context ctx;
+   if (scope >= OVERLAY_ASSIGN_COUNT || !input_overlay_context(&ctx)
+         || (preset && !overlay_builtin_find(preset) && !path_is_valid(preset))
+         || !overlay_assignment_set(scope, ctx.id[scope], preset))
+      return false;
+   input_overlay_assigned();
+   input_overlay_reload_preset();
+   return true;
+}
+
+const char *input_overlay_gameplay_path(void)
 {
    const struct playlist_entry *entry = NULL;
    const char *preferred;
@@ -15420,13 +15639,10 @@ static const char *input_overlay_path(bool want_osk)
    core_info_t  *core_info                            = NULL;
    const char   *content_path                         = path_get(RARCH_PATH_CONTENT);
 
-#ifdef HAVE_REMOTE_RETROPAD
-   if (input_remote_pad_active())
-      return *settings->paths.remote_pad_overlay
-         ? settings->paths.remote_pad_overlay : remote_pad_auto_path;
-#endif
-   if (want_osk)
-      return overlay_builtin_resolve(settings->paths.path_osk_overlay, true);
+   /* Explicit assignments outrank the global preset and heuristic matching. */
+   preset = input_overlay_assigned();
+   if (preset)
+      return preset;
    preset = overlay_builtin_resolve(settings->paths.path_overlay, false);
    /* If the option is set to turn this off, just return default */
    if (!settings->bools.input_overlay_enable_autopreferred)
@@ -15506,6 +15722,19 @@ static const char *input_overlay_path(bool want_osk)
    return preset;
 }
 
+static const char *input_overlay_path(bool want_osk)
+{
+   settings_t *settings = config_get_ptr();
+#ifdef HAVE_REMOTE_RETROPAD
+   if (input_remote_pad_active())
+      return *settings->paths.remote_pad_overlay
+         ? settings->paths.remote_pad_overlay : remote_pad_auto_path;
+#endif
+   if (want_osk)
+      return overlay_builtin_resolve(settings->paths.path_osk_overlay, true);
+   return input_overlay_gameplay_path();
+}
+
 void input_overlay_init(void)
 {
    settings_t *settings           = config_get_ptr();
@@ -15517,6 +15746,10 @@ void input_overlay_init(void)
          && *settings->paths.path_osk_overlay;
    const char *path_overlay       = input_overlay_path(want_osk);
    bool want_hidden               = input_overlay_want_hidden();
+   bool builtin_keyboard          = overlay_builtin_keyboard_find(path_overlay) != NULL;
+   unsigned theme                 = builtin_keyboard
+         && settings->uints.input_osk_overlay_theme < OVERLAY_KEYBOARD_THEME_COUNT
+         ? settings->uints.input_osk_overlay_theme : OVERLAY_KEYBOARD_CLASSIC;
    /* A pack loaded under the other animation setting is reloaded */
    uint16_t no_anim               =
          settings->bools.input_overlay_allow_animated_images
@@ -15524,6 +15757,7 @@ void input_overlay_init(void)
    bool overlay_shown             = ol
          && (ol->flags & INPUT_OVERLAY_ENABLE)
          && (ol->flags & INPUT_OVERLAY_NO_ANIM) == no_anim
+         && ol->keyboard_theme == theme
          && string_is_equal(path_overlay, ol->path);
    /* A cached pack is reusable only while it still has something to
     * upload from: the pixels are released once they are on the GPU,
@@ -15532,6 +15766,7 @@ void input_overlay_init(void)
    bool overlay_cached            = ol_cache
          && (ol_cache->flags & INPUT_OVERLAY_ALIVE)
          && (ol_cache->flags & INPUT_OVERLAY_NO_ANIM) == no_anim
+         && ol_cache->keyboard_theme == theme
          && string_is_equal(path_overlay, ol_cache->path)
          && input_overlay_has_source(ol_cache);
    bool overlay_hidden            = !ol && overlay_cached;
@@ -15569,10 +15804,19 @@ void input_overlay_init(void)
    else
       input_overlay_deinit();
 
-   task_push_overlay_load_default(input_overlay_loaded, path_overlay,
+   {
+      const video_overlay_interface_t *iface = NULL;
+      void *iface_data = NULL;
+      bool legends = builtin_keyboard
+            && video_driver_get_overlay_interface(&iface, &iface_data)
+            && iface && iface->tex_geom;
+      task_push_overlay_load_default(input_overlay_loaded, path_overlay,
             (want_osk ? OVERLAY_LOADER_IS_OSK : 0)
+          | (theme << OVERLAY_LOADER_THEME_SHIFT)
+          | (legends ? OVERLAY_LOADER_KEY_LEGENDS : 0)
           | (no_anim  ? OVERLAY_LOADER_NO_ANIM : 0),
             (void*)input_overlay_load_generation);
+   }
 }
 
 void input_overlay_reload_preset(void)
@@ -23211,7 +23455,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                {
                   bool playlist = false;
 
-                  /* Replace right analog stick navigation in playlists to thumbnail cycling. */
+                  /* Keep the right stick separate for thumbnail cycling and grid zoom. */
                   if (s == RETRO_DEVICE_INDEX_ANALOG_RIGHT)
                   {
                      /* the list's first entry says what list it is */
@@ -23227,6 +23471,12 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                         case FILE_TYPE_RDB:
                            playlist = true;
                            break;
+#if defined(HAVE_RGUI) || defined(HAVE_PIX16) || defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI)
+                        case FILE_TYPE_CORE_CATEGORY:
+                        case FILE_TYPE_CORE_BACK:
+                           playlist = menu_core_grid_selection_visible();
+                           break;
+#endif
                         default:
                            break;
                      }
@@ -23715,6 +23965,39 @@ void input_keyboard_event(bool down, unsigned code,
 
 static void input_keyboard_event_now_act(bool down, unsigned code,
       uint32_t character, uint16_t mod, unsigned device);
+
+#ifdef HAVE_OVERLAY
+/* Handle repeats synchronously while the frontend owns the line. A
+ * queued key could otherwise reach the core after the dialog closes. */
+static void input_overlay_repeat_edit(input_driver_state_t *input_st,
+      input_overlay_t *ol, const input_overlay_state_t *now,
+      const input_overlay_state_t *prev)
+{
+   unsigned key;
+#ifdef HAVE_THREADS
+   if (!task_is_on_main_thread())
+   {
+      ol->edit_repeat_key = 0;
+      return;
+   }
+#endif
+   if (   !input_st->keyboard_line.enabled
+       || input_st->keyboard_line.fixed
+       || input_st->keyboard_press_cb
+       || (input_st->flags & INP_FLAG_DEFERRED_WAIT_KEYS)
+       || input_osk_native_active())
+   {
+      ol->edit_repeat_key = 0;
+      return;
+   }
+   key = input_overlay_edit_repeat(ol, now, prev,
+         input_st->osk_textbox_focus, cpu_features_get_time_usec());
+   if (key)
+      input_keyboard_event_now_act(true, key,
+            key == RETROK_BACKSPACE ? '\b' : 0,
+            ol->keyboard_locks, RETRO_DEVICE_POINTER);
+}
+#endif
 
 static void input_keyboard_text_take(uint32_t mark);
 

@@ -247,6 +247,7 @@ enum video_driver_scanline
    SCANLINE_OFFSET,
    SCANLINE_TOTAL,
    SCANLINE_HOLD,
+   SCANLINE_TIME,
    SCANLINE_LAST
 };
 
@@ -573,6 +574,7 @@ typedef struct video_frame_menu_settings
    bool     backdrop_blur;
    bool     disable_search_button;
    bool     xmb_hide_submenu_background_icons;
+   bool     xmb_hide_selection_glow;
    /* Derived: whether path_menu_xmb_font is the FILE_PATH_UNKNOWN
     * placeholder, i.e. no custom menu font is configured. The path
     * itself stays out of the per-frame snapshot; the one frame-path
@@ -1803,6 +1805,8 @@ typedef struct shader_load_deferred
    /* Set by the driver's steps: the finalizing one hands work to the
     * thread that posts it (video_thread_call_on_waiter), which waits. */
    bool                   finish_waits;
+   bool                   preview; /* build for Quick Menu, never replace the preset */
+   bool                   confirm_preview; /* scoped to a matching Load Preset action */
    bool                   ahead; /* a screen's: its passes were started compiling */
    /* The main load, but of no new preset: the filter chains of the one on
     * screen that views were counted without (grow_view_count). The
@@ -2695,6 +2699,10 @@ typedef struct
    uint8_t dupe_skip_hold;
 
    bool threaded;
+
+   /* Main thread. SET_HW_RENDER can precede a failed content load.
+    * Only a context handed to the core has a teardown to run. */
+   bool hw_context_live;
 
    /* Deferred shader loading state */
    shader_load_deferred_t shader_deferred;

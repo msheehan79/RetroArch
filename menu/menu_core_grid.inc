@@ -133,6 +133,12 @@ static const char *core_grid_category(void)
 }
 
 #ifdef HAVE_HOME_PLACEMENT
+static bool core_grid_has_layout(void)
+{
+   const char *driver = menu_driver_ident();
+   return string_is_equal(driver, "ozone") || string_is_equal(driver, "xmb");
+}
+
 static unsigned core_grid_screen(void)
 {
    return core_grid_is_load() ? MENU_LAYOUT_LOAD : MENU_LAYOUT_DOWNLOADER;
@@ -149,16 +155,24 @@ static void core_grid_set_zoom(bool list, float target)
 {
    core_grid.zoom_target = target;
 #ifdef HAVE_HOME_PLACEMENT
-   if (string_is_equal(menu_driver_ident(), "ozone"))
+   if (core_grid_has_layout())
    {
       settings_t *settings = config_get_ptr();
       unsigned screen = core_grid_screen();
-      configuration_set_float(settings, settings->floats.ozone_grid_layout[screen][list ? 2 : 0],
+      configuration_set_float(settings, grid_layout_fields(settings, screen)[list ? 2 : 0],
             2.0f - target);
    }
 #else
    (void)list;
 #endif
+}
+
+static void core_grid_slide(bool list, int width, int x)
+{
+   int start = width * 2 / 5;
+   int travel = MAX(1, width * 3 / 5 - start);
+   int dx = x - core_grid.thumb_offset - start;
+   core_grid_set_zoom(list, 2.0f - 3.0f * MAX(0, MIN(dx, travel)) / travel);
 }
 
 static int core_grid_thumb(int width)
@@ -489,7 +503,7 @@ static enum menu_action core_grid_input(struct menu_state *st,
          action = MENU_ACTION_NOOP;
       index = core_visible_index(group, MIN(st->selection_ptr, rows->size - 1));
 #ifdef HAVE_HOME_PLACEMENT
-      if (string_is_equal(menu_driver_ident(), "ozone"))
+      if (core_grid_has_layout())
          core_grid.zoom_target = core_grid_level(list);
 #endif
       core_grid_update_zoom();
@@ -517,6 +531,11 @@ static enum menu_action core_grid_input(struct menu_state *st,
                && (on_thumb || (x >= g.width * 2 / 5 && x <= g.width * 3 / 5))
                && rows->list[0].type != FILE_TYPE_CORE_EMPTY;
          core_grid.thumb_offset = on_thumb ? offset : 0;
+#ifdef HAVE_HOME_PLACEMENT
+         core_grid.slider_contact = core_grid.sliding && core_grid_has_layout()
+               && core_grid.press_device == MENU_POINTER_TOUCHSCREEN
+               && !config_get_ptr()->bools.kiosk_mode_enable ? menu_driver_get_current_time() : 0;
+#endif
       }
       /* The grid bypasses menu_input_post_iterate(). Discard interrupted
        * contacts through lift and release the generic inhibit here. */
@@ -529,6 +548,42 @@ static enum menu_action core_grid_input(struct menu_state *st,
          if (!(hw->flags & MENU_INP_PTR_FLG_PRESS_SELECT))
             st->input_state.select_inhibit = false;
       }
+#ifdef HAVE_HOME_PLACEMENT
+      if (rows->list[0].type != FILE_TYPE_CORE_EMPTY && core_grid_has_layout()
+            && !config_get_ptr()->bools.kiosk_mode_enable)
+      {
+         bool right = enabled && (hw->flags & MENU_INP_PTR_FLG_PRESS_CANCEL)
+               && !menu_pointer_cancel_held && !st->input_state.cancel_inhibit
+               && y >= g.bar && y < 2 * g.bar && x >= g.width * 2 / 5 && x <= g.width * 3 / 5;
+         bool hold = false;
+         if (core_grid.sliding && core_grid.slider_contact)
+         {
+            if (abs(x - core_grid.press_x) > MAX(3, g.bar / 8) ||
+                abs(y - core_grid.press_y) > MAX(3, g.bar / 8))
+               core_grid.slider_contact = 0;
+            else if (pressed)
+            {
+               if (menu_driver_get_current_time() - core_grid.slider_contact < MENU_INPUT_PRESS_TIME_LONG)
+               {
+                  core_grid.pressed = true;
+                  return MENU_ACTION_NOOP;
+               }
+               hold = true;
+            }
+            else
+               core_grid_slide(list, g.width, x);
+         }
+         if (right || hold || action == MENU_ACTION_SCROLL_HOME)
+         {
+            core_grid.pressed = core_grid.sliding = core_grid.scrolling = false;
+            menu_pointer_cancel_held = right;
+            menu_grid_placement_open(core_grid_screen(), list ? 2 : 0);
+            grid_right_held = right;
+            grid_slider_open_shape(pressed);
+            return MENU_ACTION_NOOP;
+         }
+      }
+#endif
       /* A sidebar drag owns the contact through release. */
       if (g.split && !core_grid.sliding && !core_grid.scrolling)
       {
@@ -629,12 +684,7 @@ static enum menu_action core_grid_input(struct menu_state *st,
       {
          core_grid.scroll_offset = 0;
          if (pressed)
-         {
-            int start = g.width * 2 / 5;
-            int travel = MAX(1, g.width * 3 / 5 - start);
-            int dx = x - core_grid.thumb_offset - start;
-            core_grid_set_zoom(list, 2.0f - 3.0f * MAX(0, MIN(dx, travel)) / travel);
-         }
+            core_grid_slide(list, g.width, x);
          core_grid.dragged = true;
          core_grid.sliding = pressed;
          action = MENU_ACTION_NOOP;
@@ -705,8 +755,9 @@ static enum menu_action core_grid_input(struct menu_state *st,
                toggle = true;
          }
 #ifdef HAVE_HOME_PLACEMENT
-         else if (tap && y >= g.bar && y < 2 * g.bar && x >= g.width - 2 * g.bar
-               && string_is_equal(menu_driver_ident(), "ozone")
+         else if (tap && y >= g.bar && y < 2 * g.bar && x >= g.width -
+                  (string_is_equal(menu_driver_ident(), "xmb") ? MIN(4 * g.bar, g.width / 4) : 2 * g.bar)
+               && core_grid_has_layout()
                && !config_get_ptr()->bools.kiosk_mode_enable)
             action = MENU_ACTION_INFO;
 #endif
@@ -746,7 +797,7 @@ static enum menu_action core_grid_input(struct menu_state *st,
             && action != MENU_ACTION_CANCEL && action != MENU_ACTION_SEARCH)
          return MENU_ACTION_NOOP;
 #ifdef HAVE_HOME_PLACEMENT
-      if (action == MENU_ACTION_INFO && string_is_equal(menu_driver_ident(), "ozone")
+      if (action == MENU_ACTION_INFO && core_grid_has_layout()
             && !config_get_ptr()->bools.kiosk_mode_enable)
       {
          menu_grid_placement_open(core_grid_screen(), list ? 2 : 0);
@@ -776,6 +827,14 @@ static enum menu_action core_grid_input(struct menu_state *st,
             break;
          case MENU_ACTION_DOWN:
             index = MIN(index + cols, count - 1);
+            break;
+         /* Right stick left/down shrinks the tiles, right/up enlarges them.
+          * Consume both actions here so they never cycle playlist artwork. */
+         case MENU_ACTION_CYCLE_THUMBNAIL_PRIMARY:
+            core_grid_set_zoom(list, MIN(2.0f, core_grid.zoom_target + 0.15f));
+            break;
+         case MENU_ACTION_CYCLE_THUMBNAIL_SECONDARY:
+            core_grid_set_zoom(list, MAX(-1.0f, core_grid.zoom_target - 0.15f));
             break;
          case MENU_ACTION_START:
             core_grid_set_zoom(list, core_grid.zoom_target <= -1.0f
@@ -1179,6 +1238,20 @@ static void core_grid_material_header(void *ctx, unsigned dims,
    }
 }
 
+#ifdef HAVE_HOME_PLACEMENT
+/* The XMB font has room for larger labels in the two toolbar rows.
+ * Fit translated captions inside their hit areas, including Reset. */
+static void core_grid_xmb_edit_label(void *ctx, unsigned dims, int x, int y,
+      int height, const char *text, uint32_t color)
+{
+   int w = VIDEO_SCALE_W(dims);
+   int bar = MAX(12, VIDEO_SCALE_H(dims) / 16);
+   int width = y < bar ? w * 7 / 32 : y < 2 * bar && x >= w * 3 / 4 ? w / 9 : w / 3;
+   core_grid_fit_label(ctx, dims, NULL, x, y, MAX(1, width), MAX(height, bar * 4 / 5),
+         text, color, false, CORE_GRID_CENTER);
+}
+#endif
+
 static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
       menu_grid_rect_t rect, menu_grid_label_t label, const menu_grid_palette_t *palette)
 {
@@ -1197,6 +1270,9 @@ static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
    bool list = rows && rows->list[0].type == FILE_TYPE_CORE_BACK;
    bool material = style == MENU_GRID_MATERIAL;
    bool software = style >= MENU_GRID_PIX16;
+#ifdef HAVE_HOME_PLACEMENT
+   float icon_scale = 100.0f;
+#endif
    if (!rows || VIDEO_SCALE_W(dims) < 160 || VIDEO_SCALE_H(dims) < 100)
       return false;
    background = palette->background | 0xff000000u;
@@ -1217,6 +1293,10 @@ static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
       surface |= ((15 * bg + accent) / 16) << shift;
    }
 
+#ifdef HAVE_HOME_PLACEMENT
+   if (style == MENU_GRID_OZONE || style == MENU_GRID_XMB)
+      icon_scale = menu_grid_placement_value(core_grid_screen(), 1);
+#endif
    group = core_active_group(list, rows->size);
    count = group ? group->count + 1 : rows->size;
    selection = core_visible_index(group, MIN(menu_driver_state.selection_ptr, rows->size - 1));
@@ -1315,12 +1395,30 @@ static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
          else
             label(ctx, dims, x, y, bar, i ? "+" : "-", color);
       }
-      rect(ctx, dims, g.width * 2 / 5, bar + bar / 2, g.width / 5,
-            g.split ? MAX(2, bar / 14) : 1, text_color);
-      rect(ctx, dims, core_grid_thumb(g.width) - bar / 8,
-            bar + bar / 2 - bar / 8, bar / 4, bar / 4, ink);
+#ifdef HAVE_HOME_PLACEMENT
+      if (style == MENU_GRID_XMB || style == MENU_GRID_OZONE)
+         grid_core_slider(ctx, dims, rect, g.width * 2 / 5, bar + bar / 2,
+               g.width / 5, core_grid_thumb(g.width), MAX(6, bar / 4),
+               g.split ? MAX(2, bar / 14) : 1, text_color, ink, false);
+      else
+#endif
+      {
+         rect(ctx, dims, g.width * 2 / 5, bar + bar / 2, g.width / 5,
+               g.split ? MAX(2, bar / 14) : 1, text_color);
+         rect(ctx, dims, core_grid_thumb(g.width) - bar / 8,
+               bar + bar / 2 - bar / 8, bar / 4, bar / 4, ink);
+      }
    }
 
+#ifdef HAVE_HOME_PLACEMENT
+   if (style == MENU_GRID_XMB && rows->list[0].type != FILE_TYPE_CORE_EMPTY
+         && !config_get_ptr()->bools.kiosk_mode_enable && !menu_grid_placement_active())
+   {
+      int width = MIN(4 * bar, g.width / 4);
+      core_grid_fit_label(ctx, dims, label, g.width - width / 2, bar + bar / 2,
+            width, bar, msg_hash_to_str(MSG_MEDIA_LAYOUT_EDIT), ink, false, CORE_GRID_CENTER);
+   }
+#endif
    if (g.split && (!g.portrait || core_sidebar.focused))
    {
       int pad = MAX(2, g.step / 6);
@@ -1404,7 +1502,7 @@ static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
             : (category ? menu_system_platform(name) : core_grid_category_icon(name));
       int x = g.left + (i % g.columns) * g.pitch + gap;
       int y = g.top + (int)(i / g.columns) * g.pitch + gap;
-      int h = MAX(12, side / (material ? 5 : 10));
+      int h = MAX(12, side / (material ? 5 : style == MENU_GRID_XMB ? 6 : 10));
       int icon = material && !list ? side / 2 : side * 3 / 5;
       bool wrap = software && !list && utf8len(short_name) > (size_t)(side - 4) / 8;
       int width = list ? g.width - 2 * x : side;
@@ -1415,12 +1513,8 @@ static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
          width -= inset + 3 * g.rail;
       }
 #ifdef HAVE_HOME_PLACEMENT
-      if (style == MENU_GRID_OZONE)
-      {
-         float scale = menu_grid_placement_value(core_grid_screen(), 1);
-         if (scale >= 60.0f && scale <= 120.0f)
-            icon = MAX(1, MIN(side * 7 / 10, (int)(icon * scale / 100.0f)));
-      }
+      if (icon_scale != 100.0f && icon_scale >= 60.0f && icon_scale <= 120.0f)
+         icon = MAX(1, MIN(side * 7 / 10, (int)(icon * icon_scale / 100.0f)));
 #endif
       if (material)
       {
@@ -1458,7 +1552,7 @@ static bool core_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
       if (!id)
          id = MENU_PLATFORM_F_PAD;
       core_grid_icon_draw(ctx, dims, rect, &core_grid.icons[index % ARRAY_SIZE(core_grid.icons)],
-            id, x + (side - icon) / 2, y + (style == MENU_GRID_OZONE
+            id, x + (side - icon) / 2, y + (style == MENU_GRID_OZONE || style == MENU_GRID_XMB
                   ? MAX(0, side / 12 + (side * 3 / 5 - icon) / 2)
                   : side / (material ? 7 : 12)), icon, ink, software, &generated);
       if (wrap)

@@ -539,6 +539,109 @@ static const struct pad_control pad_racing_digital[] = {
    { "y", "label_BOOST/332749ff/d1afffff/4", 122, -370, 106, 60 }
 };
 
+static const struct pad_control pad_cdi_center[] = {
+   { "hold_fast_forward", "label_FF", -94, 0, 68, 46 },
+   { "menu_toggle", "menu_hamburger", 94, 0, 46, 46 }
+};
+
+static const struct pad_control pad_cdi[] = {
+   { "x", "button_x/34314fff/d9ceffff/4", 386, 0, 76, 76 },
+   { "retrok_tab", "label_TAB/20394aff/9de8ffff/4", 244, -148, 80, 60 },
+   { "a", "button_a/123d40ff/86fff0ff/4", 244, 148, 76, 76 },
+   { "b", "button_b/492826ff/ffad95ff/4", 102, 0, 76, 76 }
+};
+
+/* The phone has a bank of discrete keys, including a clickable L2
+ * between Left and Right. Keep every row on the same grid. */
+static const struct pad_control pad_phone_center[] = {
+   { "select", "label_SELECT/253749ff/abdfffff/4", -284, -280, 132, 62 },
+   { "menu_toggle", "label_MENU/253749ff/abdfffff/4", 0, -280, 132, 62 },
+   { "start", "label_START/253749ff/abdfffff/4", 284, -280, 132, 62 }
+};
+
+static const struct pad_control pad_phone[] = {
+   { "x", "label_X/34314fff/d9ceffff/4", -284, -140, 132, 62 },
+   { "up", "label_UP/123d40ff/86fff0ff/4", 0, -140, 132, 62 },
+   { "a", "label_A/34314fff/d9ceffff/4", 284, -140, 132, 62 },
+   { "left", "label_LEFT/123d40ff/86fff0ff/4", -284, 0, 132, 62 },
+   { "l2", "label_L2/253749ff/abdfffff/4", 0, 0, 132, 62 },
+   { "right", "label_RIGHT/123d40ff/86fff0ff/4", 284, 0, 132, 62 },
+   { "y", "label_Y/34314fff/d9ceffff/4", -284, 140, 132, 62 },
+   { "down", "label_DOWN/123d40ff/86fff0ff/4", 0, 140, 132, 62 },
+   { "b", "label_B/34314fff/d9ceffff/4", 284, 140, 132, 62 },
+   { "l", "label_L/253749ff/abdfffff/4", -284, 280, 132, 62 },
+   { "r2", "label_R2/253749ff/abdfffff/4", 0, 280, 132, 62 },
+   { "r", "label_R/253749ff/abdfffff/4", 284, 280, 132, 62 }
+};
+
+/* Palm leaves the upper screen free for the stylus. Its central R
+ * button is independent of the four directions around it. */
+static const struct pad_control pad_palm[] = {
+   { "overlay_next", "hotkey_hide", -270, 376, 57, 57 },
+   { "menu_toggle", "menu_hamburger", -420, 376, 57, 57 },
+   { "start", "label_START/253749ff/abdfffff/4", 344, 376, 105, 57 },
+   { "up", "dpad_up", 0, 376, 59, 68 },
+   { "left", "dpad_left", -144, 232, 68, 59 },
+   { "r", "button_c/123d40ff/86fff0ff/4", 0, 232, 65, 65 },
+   { "right", "dpad_right", 144, 232, 68, 59 },
+   { "down", "dpad_down", 0, 88, 59, 68 },
+   { "y", "button_y", -420, 88, 70, 70 },
+   { "x", "button_x", -270, 88, 70, 70 },
+   { "b", "button_b", 270, 88, 70, 70 },
+   { "a", "button_a", 420, 88, 70, 70 }
+};
+
+static const struct pad_control pad_scummvm[] = {
+   { "overlay_next", "hotkey_show", 78, 78, 57, 57 },
+   { "menu_toggle", "menu_hamburger", 218, 78, 57, 57 },
+   { "start", "label_START/253749ff/abdfffff/4", 414, 78, 110, 57 },
+   { "select", "label_SELECT/253749ff/abdfffff/4", 660, 78, 110, 57 }
+};
+
+static const struct pad_control pad_reveal[] = {
+   { "overlay_next", "hotkey_show", 0, 0, 57, 57 }
+};
+
+/* One-handed controls use offsets from the middle of the bank and
+ * distances from the bottom. Keep save/load apart from the play area. */
+static const struct pad_control pad_hand_bar[] = {
+   { "save_state", "label_SAVE/20394aff/abdfffff/4", -340, 905, 62, 49 },
+   { "l2", "button_l2", -204, 905, 62, 49 },
+   { "l", "button_l1", -68, 905, 62, 49 },
+   { "r", "button_r1", 68, 905, 62, 49 },
+   { "r2", "button_r2", 204, 905, 62, 49 },
+   { "load_state", "label_LOAD/492826ff/ffad95ff/4", 340, 905, 62, 49 },
+   { "select", "label_SELECT", -340, 75, 62, 49 },
+   { "toggle_fast_forward", "hotkey_fast_forward", -204, 75, 54, 54 },
+   { "overlay_next", "label_NEXT/123d40ff/86fff0ff/4", -68, 75, 62, 49 },
+   { "menu_toggle", "menu_hamburger", 68, 75, 54, 54 },
+   { "toggle_slowmotion", "label_SLOW", 204, 75, 62, 49 },
+   { "start", "label_START", 340, 75, 62, 49 }
+};
+
+static const struct pad_control pad_hand[] = {
+   { "a", "button_a/123d40ff/86fff0ff/4", 247, 575, 85, 85 },
+   { "b", "button_b/492826ff/ffad95ff/4", 0, 380, 63, 63 },
+   { "x", "button_x/34314fff/d9ceffff/4", 0, 770, 63, 63 },
+   { "y", "button_y/20394aff/abdfffff/4", -247, 575, 85, 85 }
+};
+
+static const struct pad_control pad_hand_double[] = {
+   { "a|left", "label_LEFT_A/123d40ff/86fff0ff/4", -210, 649, 62, 62 },
+   { "b|left", "label_LEFT_B/492826ff/ffad95ff/4", -350, 649, 62, 62 },
+   { "x|left", "label_LEFT_X/34314fff/d9ceffff/4", -350, 501, 62, 62 },
+   { "y|left", "label_LEFT_Y/20394aff/abdfffff/4", -210, 501, 62, 62 },
+   { "a|right", "label_RIGHT_A/123d40ff/86fff0ff/4", 210, 649, 62, 62 },
+   { "b|right", "label_RIGHT_B/492826ff/ffad95ff/4", 350, 649, 62, 62 },
+   { "x|right", "label_RIGHT_X/34314fff/d9ceffff/4", 350, 501, 62, 62 },
+   { "y|right", "label_RIGHT_Y/20394aff/abdfffff/4", 210, 501, 62, 62 }
+};
+
+static const char *const pad_hand_pages[] = {
+   "landscape-dpad", "portrait-dpad", "landscape-analog", "portrait-analog",
+   "landscape-double", "portrait-double", "landscape-analog-double", "portrait-analog-double"
+};
+
 #define BUILTIN_PAD_N(id, name, file, center, face, count, sticks) \
    { "builtin:" id, name, file "-custom.cfg", center, sizeof(center) / sizeof(*center), \
      face, count, sticks }
@@ -612,7 +715,16 @@ const struct overlay_builtin_pad overlay_builtin_pads[] = {
    BUILTIN_PAD("game-master", "Hartung Game Master", "Game-Master", pad_center, pad_hartung, 0),
    BUILTIN_PAD("sg1000", "SG-1000", "SG-1000", pad_menu, pad_sms, 1),
    BUILTIN_PAD("vircon32", "Vircon32", "Vircon32", pad_start, pad_snes, 0),
-   BUILTIN_PAD("wii", "Wii", "Wii", pad_center, pad_wii, 2)
+   BUILTIN_PAD("wii", "Wii", "Wii", pad_center, pad_wii, 2),
+   BUILTIN_PAD("cdi", "Philips CD-i", "Philips-CD-i", pad_cdi_center, pad_cdi, 0),
+   BUILTIN_PAD("flip-phone", "Flip Phone", "Flip-Phone", pad_phone_center, pad_phone, 0),
+   BUILTIN_PAD("palm", "Palm", "Palm", pad_reveal, pad_palm, 0),
+   BUILTIN_PAD("scummvm-mouse", "ScummVM - Mouse Mode", "ScummVM-Mouse",
+         pad_reveal, pad_scummvm, 0),
+   BUILTIN_PAD("one-handed-right", "One-Handed - Right", "One-Handed-Right",
+         pad_hand_bar, pad_hand, 2),
+   BUILTIN_PAD("one-handed-left", "One-Handed - Left", "One-Handed-Left",
+         pad_hand_bar, pad_hand, 2)
 };
 #undef BUILTIN_PAD
 #undef BUILTIN_PAD_N
@@ -700,6 +812,7 @@ static const struct pad_system pad_systems[] = {
    { "Hartung - Game Master", "builtin:game-master", "" },
    { "Sega - SG-1000", "builtin:sg1000", "sg" },
    { "Vircon32", "builtin:vircon32", "v32" },
+   { "Philips - CD-i", "builtin:cdi", "" },
    { "Nintendo - Wii", "builtin:wii", "wbfs" },
    { "Nintendo - Wii (Digital)", "builtin:wii", "wbfs" },
    { "Sony - PlayStation 2", "builtin:playstation", "" },
@@ -767,166 +880,247 @@ const char *overlay_builtin_preferred(const char *preset, const char *playlist_d
    return common && !ambiguous ? common : preset;
 }
 
+const char *overlay_builtin_stand_in(const char *path, bool osk)
+{
+   static const struct {
+      const char *suffix;
+      const char *preset;
+   } legacy[] = {
+      { "keyboards/US-101/US-101.cfg", OVERLAY_V2_OSK_PATH },
+      { "gamepads/neo-retropad/neo-retropad.cfg", OVERLAY_V2_BUILTIN_PATH },
+      { "gamepads/cdi_anim_portrait/cdi.cfg", "builtin:cdi" },
+      { "gamepads/flip_phone/flip_phone.cfg", "builtin:flip-phone" },
+      { "gamepads/flat/palm.cfg", "builtin:palm" },
+      { "gamepads/scummvm/scummvm_mousemode.cfg", "builtin:scummvm-mouse" },
+      { "gamepads/flat/one-handed-v2.cfg", "builtin:one-handed-right" },
+      { "gamepads/flat/one-handed-v2-left.cfg", "builtin:one-handed-left" }
+   };
+   size_t len = strlen(path), j;
+   size_t end = osk ? 1 : sizeof(legacy) / sizeof(*legacy);
+   for (j = osk ? 0 : 1; j < end; j++)
+   {
+      size_t i, n = strlen(legacy[j].suffix);
+      if (len < n || (len > n && !strchr("/\\#", path[len - n - 1])))
+         continue;
+      for (i = 0; i < n; i++)
+      {
+         char c = path[len - n + i];
+         if ((c == '\\' ? '/' : c) != legacy[j].suffix[i])
+            break;
+      }
+      if (i == n)
+         return legacy[j].preset;
+   }
+   return NULL;
+}
+
 const char *overlay_builtin_resolve(const char *path, bool osk)
 {
-   const char *legacy = osk ? "keyboards/US-101/US-101.cfg"
-         : "gamepads/neo-retropad/neo-retropad.cfg";
-   size_t len = strlen(path), n = strlen(legacy);
    char expanded[PATH_MAX_LENGTH];
    const char *member;
-   size_t i;
-   if (len < n || (len > n && !strchr("/\\#", path[len - n - 1])))
+   const char *stand_in = overlay_builtin_stand_in(path, osk);
+   if (!stand_in)
       return path;
-   for (i = 0; i < n; i++)
-   {
-      char c = path[len - n + i];
-      if ((c == '\\' ? '/' : c) != legacy[i])
-         return path;
-   }
 
    /* For an archive member, test the container, not the virtual path. */
    fill_pathname_expand_special(expanded, path, sizeof(expanded));
    if ((member = path_get_archive_delim(expanded)))
       expanded[member - expanded] = '\0';
-   if (path_is_valid(expanded))
+   /* A share may take its time to say: its loader finds out */
+   if (path_is_share(expanded) || path_is_valid(expanded))
       return path;
-   return osk ? OVERLAY_V2_OSK_PATH : OVERLAY_V2_BUILTIN_PATH;
+   return stand_in;
 }
 
-/* The keyboard is separate from the gamepad picker. Both pages use
- * twelve equal columns with a wide space bar and a fixed hide key. */
-static config_file_t *overlay_builtin_keyboard(void)
+const struct overlay_builtin_keyboard overlay_builtin_keyboards[] = {
+   { OVERLAY_V2_OSK_PATH, "QWERTY", 1.0f, 0 },
+   { "builtin:keyboard-compact", "QWERTY Compact", 0.8f, 0 },
+   { "builtin:keyboard-split", "QWERTY Split", 1.0f, 2 },
+   { OVERLAY_V2_OSK_ONE_HANDED, "QWERTY One-Handed", 1.0f, 0 }
+};
+
+const struct overlay_builtin_keyboard *overlay_builtin_keyboard_find(const char *path)
+{
+   unsigned i;
+   if (path)
+      for (i = 0; i < sizeof(overlay_builtin_keyboards) / sizeof(*overlay_builtin_keyboards); i++)
+         if (!strcmp(path, overlay_builtin_keyboards[i].path))
+            return &overlay_builtin_keyboards[i];
+   return NULL;
+}
+
+/* Six rows. Keep keys tall on narrow phones and cap their width on
+ * wide displays. The split layout adds two empty columns at centre. */
+void overlay_builtin_keyboard_size(const struct overlay_builtin_keyboard *keyboard,
+      float aspect, float *width, float *height)
+{
+   float columns = 10.0f + keyboard->gap;
+   /* On portrait phones preserve at least 44 pixels of row height at
+    * 360 pixels across. On tablets ease towards square caps. */
+   float ratio = aspect < 0.55f ? 1.25f : aspect < 1.0f
+         ? 1.25f - (aspect - 0.55f) * 0.5f : 1.025f;
+   float h = 0.99f * aspect * 6.0f * ratio / columns;
+   float w;
+   if (aspect <= 0.0f)
+   {
+      *width = *height = 1.0f;
+      return;
+   }
+   if (h > 0.70f)
+      h = 0.70f;
+   w = h * 1.16f * columns / (6.0f * aspect);
+   *width  = (w < 0.99f ? w : 0.99f) * keyboard->scale;
+   *height = h * keyboard->scale;
+}
+
+static config_file_t *overlay_builtin_keyboard_config(
+      const struct overlay_builtin_keyboard *keyboard)
 {
    static const struct
    {
       const char *bind;
       const char *legend;
       unsigned span;
-   } rows[10][12] = {
+   } rows[12][10] = {
       {
-         {"retrok_escape", "ESC", 1},
-         {"retrok_num1", "1", 1},
-         {"retrok_num2", "2", 1},
-         {"retrok_num3", "3", 1},
-         {"retrok_num4", "4", 1},
-         {"retrok_num5", "5", 1},
-         {"retrok_num6", "6", 1},
-         {"retrok_num7", "7", 1},
-         {"retrok_num8", "8", 1},
-         {"retrok_num9", "9", 1},
-         {"retrok_num0", "0", 1},
-         {"retrok_backspace", "BS", 1}
-      }, {
-         {"retrok_tab", "TAB", 1},
-         {"retrok_q", "Q", 1},
-         {"retrok_w", "W", 1},
-         {"retrok_e", "E", 1},
-         {"retrok_r", "R", 1},
-         {"retrok_t", "T", 1},
-         {"retrok_y", "Y", 1},
-         {"retrok_u", "U", 1},
-         {"retrok_i", "I", 1},
-         {"retrok_o", "O", 1},
-         {"retrok_p", "P", 1},
-         {"retrok_del", "DEL", 1}
-      }, {
-         {"retrok_capslock", "CAP", 1},
-         {"retrok_a", "A", 1},
-         {"retrok_s", "S", 1},
-         {"retrok_d", "D", 1},
-         {"retrok_f", "F", 1},
-         {"retrok_g", "G", 1},
-         {"retrok_h", "H", 1},
-         {"retrok_j", "J", 1},
-         {"retrok_k", "K", 1},
-         {"retrok_l", "L", 1},
-         {"retrok_quote", "QUO", 1},
-         {"retrok_enter", "RET", 1}
-      }, {
-         {"retrok_shift", "SH", 1},
-         {"retrok_z", "Z", 1},
-         {"retrok_x", "X", 1},
-         {"retrok_c", "C", 1},
-         {"retrok_v", "V", 1},
-         {"retrok_b", "B", 1},
-         {"retrok_n", "N", 1},
-         {"retrok_m", "M", 1},
-         {"retrok_comma", "COM", 1},
-         {"retrok_period", "DOT", 1},
-         {"retrok_up", "UP", 1},
-         {"retrok_slash", "SL", 1}
-      }, {
-         {"overlay_next", "FN", 1},
-         {"retrok_ctrl", "CTRL", 1},
-         {"retrok_alt", "ALT", 1},
-         {"retrok_space", "SPACE", 4},
-         {"retrok_left", "LEFT", 1},
-         {"retrok_down", "DOWN", 1},
-         {"retrok_right", "RIGHT", 1},
-         {"osk_toggle", "HIDE", 2}
-      }, {
-         {"retrok_f1", "F1", 1},
-         {"retrok_f2", "F2", 1},
-         {"retrok_f3", "F3", 1},
-         {"retrok_f4", "F4", 1},
-         {"retrok_f5", "F5", 1},
-         {"retrok_f6", "F6", 1},
-         {"retrok_f7", "F7", 1},
-         {"retrok_f8", "F8", 1},
-         {"retrok_f9", "F9", 1},
-         {"retrok_f10", "F10", 1},
-         {"retrok_f11", "F11", 1},
-         {"retrok_f12", "F12", 1}
-      }, {
-         {"retrok_backquote", "TIL", 1},
-         {"retrok_minus", "SUB", 1},
-         {"retrok_equals", "EQ", 1},
-         {"retrok_leftbracket", "LB", 1},
-         {"retrok_rightbracket", "RB", 1},
-         {"retrok_backslash", "BSL", 1},
-         {"retrok_semicolon", "SEM", 1},
-         {"retrok_insert", "INS", 1},
-         {"retrok_home", "HOME", 1},
-         {"retrok_pageup", "PGU", 1},
-         {"retrok_end", "END", 1},
-         {"retrok_pagedown", "PGD", 1}
-      }, {
-         {"retrok_print_screen", "PRT", 1},
-         {"retrok_scroll_lock", "SCR", 1},
-         {"retrok_pause", "PAUSE", 1},
-         {"retrok_numlock", "NUM", 1},
-         {"retrok_divide", "DIV", 1},
-         {"retrok_multiply", "MUL", 1},
-         {"retrok_subtract", "SUB", 1},
-         {"retrok_keypad7", "7", 1},
-         {"retrok_keypad8", "8", 1},
-         {"retrok_keypad9", "9", 1},
-         {"retrok_add", "ADD", 1},
-         {"retrok_kp_enter", "RET", 1}
-      }, {
-         {"retrok_rshift", "RSH", 1},
-         {"retrok_rctrl", "RCT", 1},
-         {"retrok_ralt", "ALT", 1},
-         {"retrok_keypad0", "0", 1},
-         {"retrok_keypad1", "1", 1},
-         {"retrok_keypad2", "2", 1},
-         {"retrok_keypad3", "3", 1},
-         {"retrok_keypad4", "4", 1},
-         {"retrok_keypad5", "5", 1},
-         {"retrok_keypad6", "6", 1},
-         {"retrok_kp_period", "DOT", 1},
-         {"retrok_backspace", "BS", 1}
-      }, {
-         {"overlay_next", "ABC", 1},
-         {"retrok_ctrl", "CTRL", 1},
-         {"retrok_alt", "ALT", 1},
-         {"retrok_space", "SPACE", 4},
-         {"retrok_left", "LEFT", 1},
-         {"retrok_down", "DOWN", 1},
-         {"retrok_right", "RIGHT", 1},
-         {"osk_toggle", "HIDE", 2}
+         { "retrok_num1", "shift/1", 1 },
+         { "retrok_num2", "shift/2", 1 },
+         { "retrok_num3", "shift/3", 1 },
+         { "retrok_num4", "shift/4", 1 },
+         { "retrok_num5", "shift/5", 1 },
+         { "retrok_num6", "shift/6", 1 },
+         { "retrok_num7", "shift/7", 1 },
+         { "retrok_num8", "shift/8", 1 },
+         { "retrok_num9", "shift/9", 1 },
+         { "retrok_num0", "shift/0", 1 }
+      },
+      {
+         { "retrok_q", "Q", 1 },
+         { "retrok_w", "W", 1 },
+         { "retrok_e", "E", 1 },
+         { "retrok_r", "R", 1 },
+         { "retrok_t", "T", 1 },
+         { "retrok_y", "Y", 1 },
+         { "retrok_u", "U", 1 },
+         { "retrok_i", "I", 1 },
+         { "retrok_o", "O", 1 },
+         { "retrok_p", "P", 1 }
+      },
+      {
+         { "retrok_a", "A", 1 },
+         { "retrok_s", "S", 1 },
+         { "retrok_d", "D", 1 },
+         { "retrok_f", "F", 1 },
+         { "retrok_g", "G", 1 },
+         { "retrok_h", "H", 1 },
+         { "retrok_j", "J", 1 },
+         { "retrok_k", "K", 1 },
+         { "retrok_l", "L", 1 },
+         { "retrok_backspace", "BS", 1 }
+      },
+      {
+         { "retrok_shift", "SH", 1 },
+         { "retrok_z", "Z", 1 },
+         { "retrok_x", "X", 1 },
+         { "retrok_c", "C", 1 },
+         { "retrok_v", "V", 1 },
+         { "retrok_b", "B", 1 },
+         { "retrok_n", "N", 1 },
+         { "retrok_m", "M", 1 },
+         { "retrok_comma", "COM", 1 },
+         { "retrok_period", "DOT", 1 }
+      },
+      {
+         { "retrok_escape", "ESC", 1 },
+         { "retrok_tab", "TAB", 1 },
+         { "retrok_capslock", "CAP", 1 },
+         { "retrok_quote", "QUO", 1 },
+         { "retrok_slash", "SL", 1 },
+         { "retrok_del", "DEL", 1 },
+         { "retrok_up", "UP", 1 },
+         { "retrok_enter", "RET", 2 },
+         { "retrok_alt", "ALT", 1 }
+      },
+      {
+         { "overlay_next", "FN", 1 },
+         { "retrok_ctrl", "CTRL", 1 },
+         { "retrok_space", "SPACE", 3 },
+         { "retrok_left", "LEFT", 1 },
+         { "retrok_down", "DOWN", 1 },
+         { "retrok_right", "RIGHT", 1 },
+         { "osk_toggle", "HIDE", 2 }
+      },
+      {
+         { "retrok_f1", "F1", 1 },
+         { "retrok_f2", "F2", 1 },
+         { "retrok_f3", "F3", 1 },
+         { "retrok_f4", "F4", 1 },
+         { "retrok_f5", "F5", 1 },
+         { "retrok_f6", "F6", 1 },
+         { "retrok_f7", "F7", 1 },
+         { "retrok_f8", "F8", 1 },
+         { "retrok_f9", "F9", 1 },
+         { "retrok_f10", "F10", 1 }
+      },
+      {
+         { "retrok_f11", "F11", 1 },
+         { "retrok_f12", "F12", 1 },
+         { "retrok_backquote", "TIL", 1 },
+         { "retrok_minus", "SUB", 1 },
+         { "retrok_equals", "EQ", 1 },
+         { "retrok_leftbracket", "LB", 1 },
+         { "retrok_rightbracket", "RB", 1 },
+         { "retrok_backslash", "BSL", 1 },
+         { "retrok_semicolon", "SEM", 1 },
+         { "retrok_backspace", "BS", 1 }
+      },
+      {
+         { "retrok_insert", "INS", 1 },
+         { "retrok_home", "HOME", 1 },
+         { "retrok_pageup", "PGUP", 1 },
+         { "retrok_alt", "ALT", 1 },
+         { "retrok_numlock", "NUM", 1 },
+         { "retrok_keypad7", "7", 1 },
+         { "retrok_keypad8", "8", 1 },
+         { "retrok_keypad9", "9", 1 },
+         { "retrok_divide", "KDIV", 1 },
+         { "retrok_multiply", "KMUL", 1 }
+      },
+      {
+         { "retrok_print_screen", "PRT", 1 },
+         { "retrok_end", "END", 1 },
+         { "retrok_pagedown", "PGDN", 1 },
+         { "retrok_scroll_lock", "SCR", 1 },
+         { "retrok_pause", "PAUSE", 1 },
+         { "retrok_keypad4", "4", 1 },
+         { "retrok_keypad5", "pad/5", 1 },
+         { "retrok_keypad6", "6", 1 },
+         { "retrok_subtract", "KSUB", 1 },
+         { "retrok_add", "KADD", 1 }
+      },
+      {
+         { "retrok_rshift", "RSHFT", 1 },
+         { "retrok_rctrl", "RCTL", 1 },
+         { "retrok_up", "UP", 1 },
+         { "retrok_ralt", "RALT", 1 },
+         { "retrok_enter", "RET", 1 },
+         { "retrok_keypad1", "1", 1 },
+         { "retrok_keypad2", "2", 1 },
+         { "retrok_keypad3", "3", 1 },
+         { "retrok_kp_enter", "RET", 2 }
+      },
+      {
+         { "overlay_next", "ABC", 1 },
+         { "retrok_left", "LEFT", 1 },
+         { "retrok_down", "DOWN", 1 },
+         { "retrok_right", "RIGHT", 1 },
+         { "retrok_space", "SPACE", 1 },
+         { "retrok_keypad0", "0", 2 },
+         { "retrok_kp_period", "DOT", 1 },
+         { "osk_toggle", "HIDE", 2 }
       }
    };
+   unsigned columns = 10 + keyboard->gap;
    unsigned page;
    config_file_t *conf = config_file_new_alloc();
    if (!conf)
@@ -939,19 +1133,31 @@ static config_file_t *overlay_builtin_keyboard(void)
       char key[64], value[128];
       config_set_string(conf, page ? "overlay1_normalized" : "overlay0_normalized", "true");
       config_set_string(conf, page ? "overlay1_full_screen" : "overlay0_full_screen", "true");
-      for (row = 0; row < 5; row++)
+      config_set_float(conf, page ? "overlay1_alpha_mod" : "overlay0_alpha_mod", 1.5f);
+      for (row = 0; row < 6; row++)
       {
-         unsigned i, col = 0, r = page * 5 + row;
-         for (i = 0; i < 12 && rows[r][i].bind; i++, count++)
+         unsigned i, col = 0, r = page * 6 + row;
+         for (i = 0; i < 10 && rows[r][i].bind; i++, count++)
          {
             unsigned span = rows[r][i].span;
+            const char *bind = rows[r][i].bind;
+            if (col == 5)
+               col += keyboard->gap;
+            /* The rounded caps have their own inset. Hit regions tile the
+             * row to within rounding error without sharing a boundary. */
             snprintf(key, sizeof(key), "overlay%u_desc%u", page, count);
-            snprintf(value, sizeof(value), "%s,%.8f,%.8f,rect,%.8f,0.049",
-                  rows[r][i].bind, (col + span * 0.5) / 12, 0.55 + row * 0.1,
-                  (span - 0.02) / 24);
+            snprintf(value, sizeof(value), "%s,%.8f,%.8f,rect,%.8f,0.08333332",
+                  bind, (col + span * 0.5) / columns, (row + 0.5) / 6,
+                  (span - 0.000001) / (2 * columns));
             config_set_string(conf, key, value);
+            /* Keep the original key through small slips across a seam.
+             * Limit wide keys to the same horizontal tolerance per side. */
+            snprintf(key, sizeof(key), "overlay%u_desc%u_range_mod", page, count);
+            config_set_float(conf, key, 1.0f + 0.24f / span);
+            snprintf(key, sizeof(key), "overlay%u_desc%u_range_mod_exclusive", page, count);
+            config_set_string(conf, key, "true");
             snprintf(key, sizeof(key), "overlay%u_desc%u_overlay", page, count);
-            snprintf(value, sizeof(value), "@shape/label_%s", rows[r][i].legend);
+            snprintf(value, sizeof(value), "@shape/keyboard/%u/%s", span, rows[r][i].legend);
             config_set_string(conf, key, value);
             col += span;
          }
@@ -961,68 +1167,175 @@ static config_file_t *overlay_builtin_keyboard(void)
    return conf;
 }
 
+static void overlay_builtin_page(config_file_t *conf, unsigned page,
+      const char *const *names, float width, float height, unsigned count)
+{
+   char key[64];
+   snprintf(key, sizeof(key), "overlay%u_name", page);
+   config_set_string(conf, key, names[page]);
+   snprintf(key, sizeof(key), "overlay%u_rotation_target", page);
+   config_set_string(conf, key, names[page ^ 1]);
+   snprintf(key, sizeof(key), "overlay%u_aspect_ratio", page);
+   config_set_float(conf, key, width / height);
+   snprintf(key, sizeof(key), "overlay%u_normalized", page);
+   config_set_string(conf, key, "true");
+   snprintf(key, sizeof(key), "overlay%u_full_screen", page);
+   config_set_string(conf, key, "true");
+   snprintf(key, sizeof(key), "overlay%u_descs", page);
+   config_set_uint(conf, key, count);
+}
+
+/* Bit zero selects orientation and bit one toggles the controls.
+ * Rotation never reveals a hidden toolbar or hides a visible one. */
+static config_file_t *overlay_builtin_pointer_config(const struct overlay_builtin_pad *pad)
+{
+   static const char *const names[] = {
+      "landscape-main", "portrait-main", "landscape-alt", "portrait-alt"
+   };
+   bool palm = pad->face == pad_palm;
+   unsigned page;
+   config_file_t *conf = config_file_new_alloc();
+   if (!conf)
+      return NULL;
+   config_set_uint(conf, "overlay_format_version", 2);
+   config_set_uint(conf, "overlays", 4);
+   for (page = 0; page < 4; page++)
+   {
+      bool portrait = (page & 1) != 0;
+      bool shown = (page < 2) == palm;
+      unsigned i, count = shown ? pad->face_count : pad->center_count;
+      float width = portrait ? 1000 : 1778;
+      float height = portrait ? 1778 : 1000;
+      char key[64], value[128];
+      overlay_builtin_page(conf, page, names, width, height, count);
+      for (i = 0; i < count; i++)
+      {
+         const struct pad_control *c = (shown ? pad->face : pad->center) + i;
+         /* The top toolbar retracts upwards, the Palm controls downwards. */
+         const char *shape = !shown && !palm ? "hotkey_hide" : c->shape;
+         float x = palm ? width * 0.5f + c->x : width - (shown ? c->x : pad->face[0].x);
+         float y = palm ? height - (shown ? c->y : 88) : (shown ? c->y : pad->face[0].y);
+         snprintf(key, sizeof(key), "overlay%u_desc%u", page, i);
+         snprintf(value, sizeof(value), "%s,%.6f,%.6f,%s,%.6f,%.6f",
+               c->bind, x / width, y / height,
+               !strncmp(c->shape, "label_", 6) ? "rect" : "radial",
+               c->w / width, c->h / height);
+         config_set_string(conf, key, value);
+         snprintf(key, sizeof(key), "overlay%u_desc%u_overlay", page, i);
+         snprintf(value, sizeof(value), "@shape/%s", shape);
+         config_set_string(conf, key, value);
+         if (!strcmp(c->bind, "overlay_next"))
+         {
+            snprintf(key, sizeof(key), "overlay%u_desc%u_next_target", page, i);
+            config_set_string(conf, key, names[page ^ 2]);
+         }
+      }
+   }
+   return conf;
+}
+
 config_file_t *overlay_builtin_load(const char *path)
 {
+   const struct overlay_builtin_keyboard *keyboard = overlay_builtin_keyboard_find(path);
    const struct overlay_builtin_pad *pad = overlay_builtin_find(path);
    bool bike = pad && !strcmp(pad->path, "builtin:arcade-racing-bike");
    bool leverless = pad && (pad->face == pad_leverless || pad->face == pad_leverless_compact);
+   bool hand_left = pad && !strcmp(pad->path, "builtin:one-handed-left");
+   bool hand = pad && pad->face == pad_hand;
+   unsigned pages = hand ? sizeof(pad_hand_pages) / sizeof(*pad_hand_pages) : 2;
+   bool phone = pad && pad->face == pad_phone;
    bool panel = pad && pad->face == pad_panel;
    bool paddles = leverless && !strcmp(pad->path, "builtin:leverless-pro");
    bool colored = leverless && !strcmp(pad->path, "builtin:leverless-arcade-color");
    bool split = leverless && !strcmp(pad->path, "builtin:leverless-split");
    bool left_handed = pad && (!strcmp(pad->path, "builtin:gba-left") ||
          !strcmp(pad->path, "builtin:snes-left"));
-   const unsigned directions = (leverless || panel) ? 0 : sizeof(pad_dpad) / sizeof(*pad_dpad);
+   const unsigned directions = (leverless || panel || phone) ? 0 : sizeof(pad_dpad) / sizeof(*pad_dpad);
    const struct pad_control *primary;
    unsigned common, stick_start;
    unsigned page, count;
    config_file_t *conf;
-   if (path && !strcmp(path, OVERLAY_V2_OSK_PATH))
-      return overlay_builtin_keyboard();
+   if (keyboard)
+      return overlay_builtin_keyboard_config(keyboard);
    if (!pad)
       return NULL;
    if (pad == overlay_builtin_pads)
       return overlay_v2_builtin_config();
+   if (pad->center == pad_reveal)
+      return overlay_builtin_pointer_config(pad);
    primary = pad->face == pad_ws ? pad_ws_x : pad_dpad;
    common = directions + pad->center_count;
-   stick_start = common + pad->face_count;
-   count = stick_start + 2 * pad->sticks;
    if (!(conf = config_file_new_alloc()))
       return NULL;
    config_set_uint(conf, "overlay_format_version", 2);
-   config_set_uint(conf, "overlays", 2);
-   for (page = 0; page < 2; page++)
+   config_set_uint(conf, "overlays", pages);
+   for (page = 0; page < pages; page++)
    {
+      static const char *const standard[] = { "landscape-gamepad", "portrait-gamepad" };
+      const char *const *names = hand ? pad_hand_pages : standard;
+      bool portrait = (page & 1) != 0;
+      bool analog = (page & 2) != 0;
+      bool doubled = (page & 4) != 0;
       unsigned i;
       char key[64], value[128];
-      float width = page ? 1000 : 1778;
-      float height = page ? 1778 : 1000;
-      float bank_scale = !page ? 1.3f : split ? 0.95f : 1.0f;
-      config_set_string(conf, page ? "overlay1_name" : "overlay0_name",
-            page ? "portrait-gamepad" : "landscape-gamepad");
-      config_set_string(conf, page ? "overlay1_rotation_target" : "overlay0_rotation_target",
-            page ? "landscape-gamepad" : "portrait-gamepad");
-      config_set_float(conf, page ? "overlay1_aspect_ratio" : "overlay0_aspect_ratio", width / height);
-      config_set_string(conf, page ? "overlay1_normalized" : "overlay0_normalized", "true");
-      config_set_string(conf, page ? "overlay1_full_screen" : "overlay0_full_screen", "true");
-      config_set_uint(conf, page ? "overlay1_descs" : "overlay0_descs", count);
+      float width = portrait ? 1000 : 1778;
+      float height = portrait ? 1778 : 1000;
+      float bank_scale = !portrait ? 1.3f : split ? 0.95f : 1.0f;
+      stick_start = common + (doubled ? sizeof(pad_hand_double) / sizeof(*pad_hand_double) : pad->face_count);
+      count = stick_start + 2 * pad->sticks;
+      overlay_builtin_page(conf, page, names, width, height, count);
       for (i = 0; i < count; i++)
       {
          const struct pad_control *c = i < directions ? primary + i :
                i < common ? pad->center + (i - directions) :
-               i < stick_start ? pad->face + (i - common) :
+               i < stick_start ? (doubled ? pad_hand_double : pad->face) + (i - common) :
                pad_sticks + (i - stick_start);
+         const char *bind = c->bind;
+         const char *art = c->shape;
          bool secondary = (pad->face == pad_ws || pad->face == pad_vb)
                && i >= common && i < common + directions;
-         float size = (leverless || panel) && i >= common ? bank_scale : 1.0f;
+         float size = phone || ((leverless || panel) && i >= common) ? bank_scale : 1.0f;
          float x = c->x * size, y = height - (pad->sticks ? 510 : 370) + c->y * size;
          float half_w = c->w;
          if (paddles && i >= common + 12)
             half_w = 84;
          if (pad->face == pad_racing && i < directions)
             y -= 395;
-         /* Negative face-cluster offsets anchor controls to the left edge. */
-         if (leverless || panel)
+         if (hand)
+         {
+            float anchor = hand_left ? 435 : width - 435;
+            if (i < directions)
+            {
+               size = analog ? 0.60f : 0.74f;
+               x = (c->x - pad_dpad[0].x) * size - (analog ? 175 : 0);
+               y = height - (analog ? 250 : 575) + c->y * size;
+            }
+            else if (i >= stick_start)
+            {
+               bool main_stick = analog && i < stick_start + 2;
+               size = main_stick ? 1.02f : 0.84f;
+               x = main_stick ? 0 : i < stick_start + 2 ? -175 : 175;
+               y = height - (main_stick ? 575 : 250);
+            }
+            else
+            {
+               y = height - c->y;
+               if (analog && doubled && i >= common)
+               {
+                  /* Same positions as the direction chords, plain actions. */
+                  const struct pad_control *button = pad_hand + (i - common) % 4;
+                  bind = button->bind;
+                  art = button->shape;
+               }
+            }
+            x += anchor;
+         }
+         else if (phone)
+         {
+            x += width / 2;
+            y = height - (page ? 400 : 500) + c->y * size;
+         }
+         else if (leverless || panel)
          {
             x += width / 2;
             y = height - (page ? 400 : 500) + (i < common ? (page ? -295 : -385) : c->y * size);
@@ -1033,6 +1346,7 @@ config_file_t *overlay_builtin_load(const char *path)
                y += page ? 55 : 20;
             }
          }
+         /* Negative face-cluster offsets anchor controls to the left edge. */
          else if (i >= common)
             x = x < 0 ? -x : width - x;
          else if (i >= directions)
@@ -1051,15 +1365,20 @@ config_file_t *overlay_builtin_load(const char *path)
          }
          snprintf(key, sizeof(key), "overlay%u_desc%u", page, i);
          snprintf(value, sizeof(value), "%s,%.6f,%.6f,%s,%.6f,%.6f",
-               c->bind, x / width, y / height,
+               bind, x / width, y / height,
                i < directions || secondary || (panel && i >= common + 4 && i < common + 8) ||
-               (pad->face == pad_racing && i >= common + 2) || c->w >= 2 * c->h || (c->shape && !strncmp(c->shape, "label_", 6))
+               (pad->face == pad_racing && i >= common + 2) || c->w >= 2 * c->h || (art && !strncmp(art, "label_", 6))
                   ? "rect" : "radial",
                half_w * size / width, c->h * size / height);
          config_set_string(conf, key, value);
-         if (c->shape)
+         if (hand && !strcmp(bind, "overlay_next"))
          {
-            const char *shape = c->shape;
+            snprintf(key, sizeof(key), "overlay%u_desc%u_next_target", page, i);
+            config_set_string(conf, key, names[(page + 2) % pages]);
+         }
+         if (art)
+         {
+            const char *shape = art;
             if (colored && i >= common)
             {
                static const char *const caps[] = {

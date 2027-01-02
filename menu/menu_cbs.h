@@ -91,6 +91,7 @@ enum
    ACTION_OK_DL_PLAYLIST_VIEW_OPTIONS,
    ACTION_OK_DL_PLAYLIST_VIEW_SORT,
    ACTION_OK_DL_PLAYLIST_VIEW_GROUP,
+   ACTION_OK_DL_PLAYLIST_VIEW_EDIT,
 
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_METHOD,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_USE_DB,
@@ -153,8 +154,10 @@ enum
    ACTION_OK_DL_INPUT_PORT_SETUP_SETTINGS_LIST,
    ACTION_OK_DL_INPUT_MAPPING_SETTINGS_LIST,
    ACTION_OK_DL_INPUT_PERIPHERAL_SETTINGS_LIST,
+   ACTION_OK_DL_MANAGE_DRIVES,
    ACTION_OK_DL_INPUT_BEHAVIOR_SETTINGS_LIST,
    ACTION_OK_DL_NETPLAY_REQUEST_DEVICES_LIST,
+   ACTION_OK_DL_LINK_PLAY,
    ACTION_OK_DL_REMOTE_PAD_MENU,
    ACTION_OK_DL_REMOTE_PAD_LAYOUT,
    ACTION_OK_DL_REMOTE_PAD_RECEIVE,
@@ -344,6 +347,15 @@ int action_cancel_pop_default(const char *path,
 
 int action_cancel_pop_with_new_pos(const char *path,
       const char *label, unsigned type, size_t idx, size_t new_idx);
+
+#ifdef HAVE_OVERLAY
+#define OZ_OVERLAY_HOME_PATH "builtin:overlay-home"
+#define OZ_OVERLAY_TEMPLATE_PATH "builtin:overlay-template"
+bool menu_overlay_is_chooser(const char *path);
+const char *menu_overlay_picker_path(unsigned scope);
+unsigned menu_overlay_picker_scope(const char *path);
+bool menu_overlay_apply_assignment(unsigned scope, const char *path);
+#endif
 
 int generic_action_ok_displaylist_push(const char *path, const char *new_path,
       const char *label, unsigned type, size_t idx, size_t entry_idx,

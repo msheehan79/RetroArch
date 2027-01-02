@@ -1195,7 +1195,11 @@ bool video_shader_cache_write_in(enum video_shader_cache_kind kind,
    if (!video_shader_cache_path(kind, root, key, dir, sizeof(dir),
             path, sizeof(path)))
       return false;
-   if (!path_is_directory(dir) && !path_mkdir(dir))
+   /* Nor where a drive that has the cache directory was mounted */
+   if (     !path_is_directory(dir)
+         && (  path_dir_is_away(root || !config_get_ptr()
+                  ? root : config_get_ptr()->paths.directory_cache)
+            || !path_mkdir(dir)))
       return false;
    return filestream_write_file_atomic(path, data, (int64_t)len);
 }
@@ -4308,6 +4312,8 @@ static bool video_shader_load_shader_preset_internal(
 
       if (path_is_valid(s))
          return true;
+      if (path_is_unanswered(s))
+         config_missed_add(CONFIG_MISSED_PRESETS, s);
    }
 
    return false;
@@ -4362,6 +4368,7 @@ static size_t video_shader_load_auto_shader_preset(
    config_file_directory  = buf + DIR_MAX_LENGTH;
    old_presets_directory   = buf + 2 * DIR_MAX_LENGTH;
 
+   config_missed_clear(CONFIG_MISSED_PRESETS);
    content_dir_name[0]                = '\0';
    config_file_directory[0]           = '\0';
    old_presets_directory[0]           = '\0';
@@ -4725,6 +4732,12 @@ void video_shader_deferred_begin(shader_load_deferred_t *d)
       return;
    }
    d->fill = NULL;
+   /* A failed preview must never fall back to applying the preset. */
+   if (d->preview)
+   {
+      d->preview = false;
+      return;
+   }
    /* No view lacks one */
    if (d->views)
    {
@@ -4785,8 +4798,26 @@ static void video_shader_load_init(shader_load_deferred_t *d,
    d->preset          = NULL;
    d->finish_waits    = false;
    d->views           = false;
+   d->preview         = false;
    d->message         = message;
    strlcpy(d->preset_path, path, sizeof(d->preset_path));
+}
+
+bool video_shader_preview_start(const char *path)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   shader_load_deferred_t *d = &video_st->shader_deferred;
+   if (     d->state != SHADER_LOAD_IDLE || d->next
+         || !config_get_ptr()->bools.video_shader_deferred_loading
+         || !video_st->current_video->shader_load_begin
+         || !video_st->current_video->shader_load_step
+         || !(d->read = video_driver_shader_read_start(path)))
+      return false;
+   video_shader_load_init(d, video_shader_parse_type(path), path, false);
+   d->fill    = NULL;
+   d->preview = true;
+   d->state   = SHADER_LOAD_COMPILING;
+   return true;
 }
 
 void video_shader_load_views(shader_load_deferred_t *d)
@@ -4849,6 +4880,22 @@ bool video_shader_apply_shader(
    if (preset_path && *preset_path)
       preset_file = video_shader_get_display_name(preset_path,
             settings->paths.directory_video_shader);
+
+   if (d->confirm_preview)
+   {
+      /* A preview still being built can finish through the normal
+       * preset path. The driver has no temporary chain to retire yet. */
+      if (d->preview)
+      {
+         d->preview = false;
+         d->message = message;
+         video_shader_load_announce(preset_path, preset_file, message);
+         return true;
+      }
+      /* set_shader adopts the ready chain, and apply_now updates the
+       * menu, runtime path and notifications just like a regular load. */
+      return video_shader_apply_now(type, preset_path, preset_file, message);
+   }
 
    /* Whatever is asked for now comes after what was still loading, no
     * shader at all too, or has ended since the last tick */

@@ -630,7 +630,7 @@ static int64_t nfs_prefetch_fetch(void *user, uint64_t off, uint8_t *buf, size_t
 #endif
 
 static void nfs_prefetch_start(libretro_vfs_implementation_file *stream,
-      const struct nfs_stream *ns, const char *rel)
+      const struct nfs_stream *ns)
 {
 #ifdef HAVE_THREADS
    struct nfs_numbers num;
@@ -651,7 +651,8 @@ static void nfs_prefetch_start(libretro_vfs_implementation_file *stream,
    /* windows are fetched whole and pipelined; the client's own window
     * would only copy them once more */
    rnfs_set_readahead(np->c, 0);
-   if (!(np->f = rnfs_open(np->c, rel, RNFS_O_RDONLY)))
+   /* the stream's file, not whatever has its name by now */
+   if (!(np->f = rnfs_dup(ns->f)))
    {
       rnfs_set_readahead(np->c, (uint32_t)window);
       nfs_give(np->c, np->slot);
@@ -668,7 +669,7 @@ static void nfs_prefetch_start(libretro_vfs_implementation_file *stream,
    }
    stream->nfs_prefetch = (intptr_t)(uintptr_t)np;
 #else
-   (void)stream; (void)ns; (void)rel;
+   (void)stream; (void)ns;
 #endif
 }
 
@@ -707,28 +708,28 @@ bool retro_vfs_file_open_nfs(libretro_vfs_implementation_file *stream,
    struct nfs_slot *slot;
    struct rnfs_ctx *c;
    struct rnfs_file *f;
-   struct rnfs_stat st;
    struct nfs_stream *ns;
    vfs_cfg_hdr_t *h;
    int flags = 0;
    (void)hints;
 
-   switch (mode & 0xf)
+   switch (mode & RETRO_VFS_FILE_ACCESS_READ_WRITE)
    {
       case RETRO_VFS_FILE_ACCESS_READ:
          flags = RNFS_O_RDONLY;
          break;
       case RETRO_VFS_FILE_ACCESS_WRITE:
-         flags = RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC;
+         flags = RNFS_O_WRONLY;
          break;
       case RETRO_VFS_FILE_ACCESS_READ_WRITE:
-         flags = RNFS_O_RDWR | RNFS_O_CREAT;
-         if (!(mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING))
-            flags |= RNFS_O_TRUNC;
+         flags = RNFS_O_RDWR;
          break;
       default:
          return false;
    }
+   /* An update opens what is there, and creates nothing */
+   if (flags != RNFS_O_RDONLY && !(mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING))
+      flags |= RNFS_O_CREAT | RNFS_O_TRUNC;
    if (!nfs_resolve(path, server, sizeof(server), &export_path, rel, sizeof(rel), &want, &h))
       return false;
    if (!(c = nfs_take_resolved(server, export_path, rel, &want, &slot,
@@ -743,10 +744,13 @@ bool retro_vfs_file_open_nfs(libretro_vfs_implementation_file *stream,
       nfs_cfg_leave(h);
       return false;
    }
-   /* Not in a folder that has been moved: the rename of a temporary
-    * would look for it in the one there is now */
+   /* Not in a folder that has been moved: what is read there would be
+    * saved over the file in the one there is now, and the rename of a
+    * temporary would look for it in that one */
    if (flags & RNFS_O_CREAT)
       rnfs_set_change(c, 1);
+   else
+      rnfs_forget_dirs(c);
    f = rnfs_open(c, rel, flags);
    /* Made or not, it is to be there, and empty, all the same */
    if (!f && (flags & RNFS_O_CREAT) && nfs_was_cut(c))
@@ -760,7 +764,9 @@ bool retro_vfs_file_open_nfs(libretro_vfs_implementation_file *stream,
       free(ns);
       return false;
    }
-   stream->size = rnfs_stat(c, rel, &st) == 0 ? (int64_t)st.size : 0;
+   /* The open was answered with it */
+   stream->size = rnfs_seek(NULL, f, 0, 2);
+   rnfs_seek(NULL, f, 0, 0);
    ns->f      = f;
    ns->params = want;
    strlcpy(ns->server, server, sizeof(ns->server));
@@ -772,7 +778,7 @@ bool retro_vfs_file_open_nfs(libretro_vfs_implementation_file *stream,
    stream->nfs_ctx = 0;
    stream->nfs_prefetch = 0;
    if (flags == RNFS_O_RDONLY)
-      nfs_prefetch_start(stream, ns, rel);
+      nfs_prefetch_start(stream, ns);
    return true;
 }
 
@@ -933,13 +939,9 @@ static int nfs_stat_path(const char *path, int64_t *size, int64_t *mtime,
       return 0;
    if ((c = nfs_take_resolved(server, export_path, rel, &want, &slot, !anew)))
    {
-      int ok;
       if (anew)
-         rnfs_set_change(c, 1);
-      ok = rnfs_stat(c, rel, &st) == 0;
-      if (anew)
-         rnfs_set_change(c, 0);
-      if (ok)
+         rnfs_forget_dirs(c);
+      if (rnfs_stat(c, rel, &st) == 0)
       {
          if (size)
             *size = (int64_t)st.size;
@@ -1131,6 +1133,9 @@ nfs_dir_handle *retro_vfs_opendir_nfs(const char *path, bool include_hidden)
       nfs_cfg_leave(h);
       return NULL;
    }
+   /* A file is deleted in the folder of that name there is now, so what is
+    * picked for it is not to come from one that has been moved */
+   rnfs_forget_dirs(c);
    if (!(d = rnfs_opendir(c, rel)))
    {
       nfs_note_error(rnfs_get_error(c));
@@ -1172,6 +1177,7 @@ struct nfs_dirent *retro_vfs_readdir_nfs(nfs_dir_handle *dh)
       dh->error = true;
       return NULL;
    }
+   dh->ent.name = NULL;
    e = rnfs_readdir(c, ds->d);
    nfs_give(c, slot);
    if (!e)
@@ -1180,10 +1186,41 @@ struct nfs_dirent *retro_vfs_readdir_nfs(nfs_dir_handle *dh)
          dh->error = true;
       return NULL;
    }
-   strlcpy(dh->ent.name, e->name, sizeof(dh->ent.name));
-   dh->ent.type = e->st.is_dir ? RETRO_NFS_DIRENT_DIR : RETRO_NFS_DIRENT_FILE;
-   dh->ent.size = (int64_t)e->st.size;
+   dh->ent.name  = e->name;
+   dh->ent.type  = e->st.is_dir ? RETRO_NFS_DIRENT_DIR : RETRO_NFS_DIRENT_FILE;
+   dh->ent.size  = (int64_t)e->st.size;
+   dh->ent.mtime = e->st.mtime <= (uint64_t)INT64_MAX ? (int64_t)e->st.mtime : 0;
    return &dh->ent;
+}
+
+int retro_vfs_dirent_stat_nfs(nfs_dir_handle *dh, const char *dir,
+      int64_t *size, int64_t *mtime)
+{
+   if (!dh || !dh->ent.name)
+      return 0;
+   if (!dh->ent.mtime)
+   {
+      size_t dir_len  = strlen(dir);
+      size_t name_len = strlen(dh->ent.name);
+      char *path      = (char*)malloc(dir_len + name_len + 2);
+      int ret         = 0;
+      if (path)
+      {
+         memcpy(path, dir, dir_len);
+         if (dir_len && dir[dir_len - 1] != '/')
+            path[dir_len++] = '/';
+         memcpy(path + dir_len, dh->ent.name, name_len + 1);
+         ret = retro_vfs_stat_nfs(path, size, mtime);
+         free(path);
+      }
+      return ret;
+   }
+   if (size)
+      *size  = dh->ent.size;
+   if (mtime)
+      *mtime = dh->ent.mtime;
+   return RETRO_VFS_STAT_IS_VALID
+         | (dh->ent.type == RETRO_NFS_DIRENT_DIR ? RETRO_VFS_STAT_IS_DIRECTORY : 0);
 }
 
 int retro_vfs_closedir_nfs(nfs_dir_handle *dh)

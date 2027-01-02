@@ -3,7 +3,8 @@
 #include "menu_media_controls.h"
 
 #define MEDIA_PLACEMENT_BIT (1 << 30)
-#define MEDIA_DRAFT(s,k,t,f,a) (((a)<<27) | MEDIA_PLACEMENT_BIT | (s) | ((k)<<8) | ((t)<<18) | ((f)<<24))
+#define MEDIA_LIVE_BIT (1 << 28)
+#define MEDIA_DRAFT(s,k,t,f,a,live) ((live) | ((a)<<27) | MEDIA_PLACEMENT_BIT | (s) | ((k)<<8) | ((t)<<18) | ((f)<<24))
 #define MEDIA_SCALE(d) ((d) & 255)
 #define MEDIA_SEEK(d) (((d)>>8) & 1023)
 #define MEDIA_TIMEOUT(d) (((d)>>18) & 63)
@@ -309,8 +310,7 @@ bool menu_media_placement_active(void)
    return (retro_atomic_load_acquire_int(&widget_anchor) & MEDIA_PLACEMENT_BIT) != 0;
 }
 
-int menu_media_placement_open(const char *path, const char *label,
-      unsigned type, size_t idx, size_t entry_idx)
+int menu_media_placement_start(bool playback)
 {
    settings_t *s = config_get_ptr();
    unsigned scale = s->uints.media_player_controls_scale;
@@ -332,9 +332,16 @@ int menu_media_placement_open(const char *path, const char *label,
    retro_atomic_store_release_int(&media_history_actions, 0);
    retro_atomic_store_release_int(&widget_anchor, MEDIA_DRAFT(
          scale >= 75 && scale <= 200 ? scale : 100,
-         seek >= 1 && seek <= 600 ? seek : 5, timeout <= 60 ? timeout : 3, 0, s->bools.media_player_controls_top));
+         seek >= 1 && seek <= 600 ? seek : 5, timeout <= 60 ? timeout : 3, 0, s->bools.media_player_controls_top,
+         playback ? MEDIA_LIVE_BIT : 0));
    media_capture(&media_history[0], retro_atomic_load_acquire_int(&widget_anchor));
    return 0;
+}
+
+int menu_media_placement_open(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   return menu_media_placement_start(false);
 }
 
 static void media_placement_input(enum menu_action action, int w, int h,
@@ -375,13 +382,13 @@ static void media_placement_input(enum menu_action action, int w, int h,
    media_delete_pending = false;
    changed = (down && !widget_latched) || del || action != MENU_ACTION_NOOP ||
          (state & MEDIA_EDIT_DRAG);
-   if (media_edit_input(&action, w, h, down, pos, first, row, &focus, ready, mouse, right, del))
+   if (media_edit_input(&action, w, h, down, pos, first, row, &focus, ready, mouse, right, del, now))
    {
       media_demo.visible = true;
       media_demo_publish();
       if (changed && !(retro_atomic_load_acquire_int(&media_edit_view) & MEDIA_EDIT_DRAG))
-         media_record(MEDIA_DRAFT(scale, seek, timeout, focus, top));
-      retro_atomic_store_release_int(&widget_anchor, MEDIA_DRAFT(scale, seek, timeout, focus, top));
+         media_record(MEDIA_DRAFT(scale, seek, timeout, focus, top, draft & MEDIA_LIVE_BIT));
+      retro_atomic_store_release_int(&widget_anchor, MEDIA_DRAFT(scale, seek, timeout, focus, top, draft & MEDIA_LIVE_BIT));
       return;
    }
    if (ready && (retro_atomic_load_acquire_int(&media_edit_view) & MEDIA_EDIT_CLEAR))
@@ -522,11 +529,11 @@ static void media_placement_input(enum menu_action action, int w, int h,
    }
    media_demo.row_focus = focus == 5;
    media_demo_publish();
-   if (draft != MEDIA_DRAFT(scale, seek, timeout, focus, top) ||
+   if (draft != MEDIA_DRAFT(scale, seek, timeout, focus, top, draft & MEDIA_LIVE_BIT) ||
          action == MENU_ACTION_START || action == MENU_ACTION_OK)
    {
-      media_record(MEDIA_DRAFT(scale, seek, timeout, focus, top));
-      retro_atomic_store_release_int(&widget_anchor, MEDIA_DRAFT(scale, seek, timeout, focus, top));
+      media_record(MEDIA_DRAFT(scale, seek, timeout, focus, top, draft & MEDIA_LIVE_BIT));
+      retro_atomic_store_release_int(&widget_anchor, MEDIA_DRAFT(scale, seek, timeout, focus, top, draft & MEDIA_LIVE_BIT));
    }
 }
 
@@ -549,7 +556,10 @@ static void media_placement_draw(void *ctx, unsigned dims,
       media_edit_draw(ctx, dims, rect, label, draft, view, &layout, edit, blend);
    if (ready && (edit & MEDIA_EDIT_POPUP))
    {
-      media_popup_draw(ctx, dims, rect, label, edit, row, blend);
+      if (edit & MEDIA_EDIT_SLIDER)
+         media_slider_draw(ctx, dims, rect, label, edit, row, blend);
+      else
+         media_popup_draw(ctx, dims, rect, label, edit, row, blend);
       return;
    }
    if (ready && (edit & (MEDIA_EDIT_DRAG | MEDIA_EDIT_CLEAR)))

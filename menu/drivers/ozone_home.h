@@ -1,3 +1,7 @@
+#ifdef HAVE_OVERLAY
+#include "../ozone_net_layout.h"
+#endif
+
 /* Included by ozone.c. The launcher owns no playlist or navigation stack. */
 static const struct
 {
@@ -14,7 +18,11 @@ static const struct
    { OZONE_TAB_TEXTURE_FAVORITES, MENU_ENUM_LABEL_VALUE_FAVORITES_TAB, 0xE2A220 },
    { OZONE_TAB_TEXTURE_HISTORY, MENU_ENUM_LABEL_VALUE_HISTORY_TAB, 0x348FAC },
 #ifdef HAVE_NETWORKING
+#if defined(HAVE_PYROWAVE) || defined(HAVE_FFMPEG) || defined(HAVE_RECORD_MEDIACODEC)
+   { OZONE_TAB_TEXTURE_NETWORK, MSG_OZONE_NETPLAY_STREAMING, 0x9766E4 },
+#else
    { OZONE_TAB_TEXTURE_NETWORK, MENU_ENUM_LABEL_VALUE_NETPLAY_TAB, 0x9766E4 },
+#endif
 #else
    { 0, MSG_UNKNOWN, 0 },
 #endif
@@ -30,7 +38,8 @@ static const struct
    { OZONE_SHAPE_GRID_FILTER, MENU_ENUM_LABEL_VALUE_FILTER, 0 },
    { OZONE_SHAPE_GRID_SORT, MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SORT, 0 },
    { OZONE_SHAPE_RENAME, MENU_ENUM_LABEL_VALUE_OZONE_EDIT_HOME, 0x53B7B0 },
-   { OZONE_SHAPE_HOME_ROUNDED, MSG_UNKNOWN, 0 }
+   { OZONE_SHAPE_HOME_ROUNDED, MSG_UNKNOWN, 0 },
+   { OZONE_SHAPE_OVERLAY, MSG_OZONE_OVERLAY_HOME, 0x28B8A4 }
 };
 
 /* The owning slot alone uploads and frees the mask. */
@@ -48,15 +57,17 @@ static unsigned ozone_home_icon_slot(unsigned id)
 static void ozone_home_scenes(ozone_home_t *h, bool rgba, uint32_t *scratch,
       menu_icon_batch_t *batch)
 {
-   struct texture_image image = {0};
    unsigned scene;
    if (!batch && !scratch)
       return;
    for (scene = 0; scene < ARRAY_SIZE(h->scenes); scene++)
    {
       int x, y;
-      uint32_t *pixels = menu_icon_batch_pixels(batch, scratch);
+      struct texture_image image = {0};
+      gfx_surface_t *surface = gfx_surface_still(&h->scenes[scene], TEXTURE_FILTER_NEAREST);
       unsigned seed = 43 + 37 * scene;
+      uint32_t *owned = ozone_queued_pixels(surface, 128);
+      uint32_t *pixels = owned ? owned : menu_icon_batch_pixels(batch, scratch);
       for (y = 0; y < 128; y++)
          for (x = 0; x < 128; x++)
          {
@@ -87,9 +98,13 @@ static void ozone_home_scenes(ozone_home_t *h, bool rgba, uint32_t *scratch,
       image.width = image.height = 128;
       image.pixels = pixels;
       image.supports_rgba = rgba;
-      menu_icon_batch_submit(batch,
-            gfx_surface_still(&h->scenes[scene], TEXTURE_FILTER_NEAREST),
-            &image, menu_icon_limit(0));
+      if (owned)
+      {
+         surface->menu_mask = 1;
+         ozone_submit_owned(surface, &image, 0);
+      }
+      else
+         menu_icon_batch_submit(batch, surface, &image, menu_icon_limit(0));
    }
 }
 
@@ -103,18 +118,6 @@ static int ozone_home_tab(const ozone_handle_t *ozone, unsigned tab)
    return -1;
 }
 
-static int ozone_home_row(const menu_rows_t *rows, enum msg_hash_enums id)
-{
-   size_t i;
-   for (i = 0; rows && i < rows->size; i++)
-   {
-      const menu_file_list_cbs_t *cbs =
-            (const menu_file_list_cbs_t*)rows->list[i].actiondata;
-      if (cbs && cbs->enum_idx == id)
-         return (int)i;
-   }
-   return -1;
-}
 
 static void ozone_home_add(ozone_home_t *h, bool lower, enum ozone_home_id id,
       int index, const char *label)
@@ -235,7 +238,7 @@ static void ozone_home_clear(ozone_home_t *h)
  * switch, but retain the selection and filters until Quick Menu closes. */
 static void ozone_home_suspend(ozone_home_t *h)
 {
-   if (h->return_depth && h->grid && !h->return_count)
+   if (h->return_depth && !h->return_count)
       ozone_home_clear_covers(h);
    else
       ozone_home_clear(h);
@@ -358,7 +361,7 @@ static playlist_t *ozone_home_catalog_step(ozone_handle_t *ozone,
    } while (ozone_catalog_budget(&deadline));
    return c->view;
 finish:
-   h->browser.dirty = ozone_grid_effective_sort(&h->browser) != 0;
+   h->browser.dirty = *h->browser.query || ozone_grid_effective_sort(&h->browser) != 0;
    ozone_home_catalog_stop(c);
    return c->view;
 }
@@ -403,7 +406,8 @@ static void ozone_home_return(ozone_handle_t *ozone)
  * upper/lower case letters explicitly show/hide a shortcut. */
 static const enum ozone_home_id ozone_home_shortcut_ids[OZONE_HOME_SHORTCUTS] = {
    OZ_HOME_LOAD, OZ_HOME_LIBRARY, OZ_HOME_HISTORY, OZ_HOME_FAVORITES,
-   OZ_HOME_NETPLAY, OZ_HOME_UPDATE, OZ_HOME_SETTINGS, OZ_HOME_MENU, OZ_HOME_QUIT
+   OZ_HOME_NETPLAY, OZ_HOME_UPDATE, OZ_HOME_SETTINGS, OZ_HOME_MENU, OZ_HOME_QUIT,
+   OZ_HOME_OVERLAYS
 };
 
 static void ozone_home_apply_dock(ozone_home_t *h, bool kiosk)
@@ -437,6 +441,8 @@ static void ozone_home_build_dock(ozone_handle_t *ozone, const menu_rows_t *rows
    unsigned used = 0, next = 0, count = 0;
    /* -1 means the native action is available without a classic row.
     * -2 excludes unavailable or restricted items from the editor. */
+   if (!*order)
+      order = MENU_HOME_DEFAULT_ORDER;
    /* Ignore unknown and duplicate keys, then append missing defaults. */
    while (count < OZONE_HOME_SHORTCUTS)
    {
@@ -454,7 +460,7 @@ static void ozone_home_build_dock(ozone_handle_t *ozone, const menu_rows_t *rows
       switch (s->id)
       {
          case OZ_HOME_LOAD:
-            s->index = ozone_home_row(rows, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+            s->index = menu_main_row(rows, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
             s->visible = games && s->index >= 0;
             break;
          case OZ_HOME_LIBRARY:
@@ -477,7 +483,21 @@ static void ozone_home_build_dock(ozone_handle_t *ozone, const menu_rows_t *rows
             break;
          case OZ_HOME_UPDATE:
 #if defined(HAVE_NETWORKING) && defined(HAVE_ONLINE_UPDATER)
-            s->index = ozone_home_row(rows, MENU_ENUM_LABEL_ONLINE_UPDATER);
+            s->index = menu_main_row(rows, MENU_ENUM_LABEL_ONLINE_UPDATER);
+#else
+            s->index = -2;
+#endif
+            break;
+         case OZ_HOME_OVERLAYS:
+#ifdef HAVE_OVERLAY
+            if (kiosk || (ozone_home_tab(ozone, OZONE_SYSTEM_TAB_SETTINGS) < 0
+                     && !string_is_empty(settings->paths.menu_content_show_settings_password)))
+               s->index = -2;
+            /* A saved nine-button dock predates Overlays. Keep it
+             * unchanged until this shortcut is explicitly enabled. */
+            if (*settings->arrays.ozone_home_shortcuts && key == '9'
+                  && !strchr(settings->arrays.ozone_home_shortcuts, key))
+               s->key = key = 'j';
 #else
             s->index = -2;
 #endif
@@ -488,7 +508,7 @@ static void ozone_home_build_dock(ozone_handle_t *ozone, const menu_rows_t *rows
                s->index = -2;
             break;
          case OZ_HOME_QUIT:
-            s->index = ozone_home_row(rows, MENU_ENUM_LABEL_QUIT_RETROARCH);
+            s->index = menu_main_row(rows, MENU_ENUM_LABEL_QUIT_RETROARCH);
             break;
          default:
             break;
@@ -506,8 +526,8 @@ static void ozone_home_build(ozone_handle_t *ozone, const menu_rows_t *rows,
       const settings_t *settings)
 {
    ozone_home_t *h = &ozone->home;
-   int load = ozone_home_row(rows, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
-   int library = ozone_home_row(rows, MENU_ENUM_LABEL_PLAYLISTS_TAB);
+   int load = menu_main_row(rows, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+   int library = menu_main_row(rows, MENU_ENUM_LABEL_PLAYLISTS_TAB);
    int history = ozone_home_tab(ozone, OZONE_SYSTEM_TAB_HISTORY);
    playlist_t *pl = history >= 0 && settings->bools.history_list_enable
          ? g_defaults.content_history : NULL;
@@ -519,7 +539,7 @@ static void ozone_home_build(ozone_handle_t *ozone, const menu_rows_t *rows,
    h->pointer_pos = ozone->pointer.pos;
    if (!string_is_empty(active) && settings->bools.quick_menu_show_resume_content)
       ozone_home_add(h, false, OZ_HOME_RESUME,
-            ozone_home_row(rows, MENU_ENUM_LABEL_CONTENT_SETTINGS), path_basename(active));
+            menu_main_row(rows, MENU_ENUM_LABEL_CONTENT_SETTINGS), path_basename(active));
    for (i = 0; i < n; i++)
    {
       const struct playlist_entry *e = NULL;
@@ -535,7 +555,7 @@ static void ozone_home_build(ozone_handle_t *ozone, const menu_rows_t *rows,
    if (!h->count)
    {
       ozone_home_add(h, false, OZ_HOME_LOAD, load, NULL);
-      ozone_home_add(h, false, OZ_HOME_CORE, ozone_home_row(rows, MENU_ENUM_LABEL_CORE_LIST), NULL);
+      ozone_home_add(h, false, OZ_HOME_CORE, menu_main_row(rows, MENU_ENUM_LABEL_CORE_LIST), NULL);
       ozone_home_add(h, false, OZ_HOME_IMPORT, ozone_home_tab(ozone, OZONE_SYSTEM_TAB_ADD), NULL);
    }
    if (n || ozone->horizontal_list.size)
@@ -626,12 +646,14 @@ static void ozone_home_grid_layout(ozone_handle_t *ozone, unsigned dims)
    b->zoom_w = MAX(1, MIN(w / 5, b->zoom_pad * 6));
    b->zoom_x = (w - b->zoom_w) / 2;
    b->zoom_y = (h->top + b->tab_y) / 2;
+   b->zoom_shape = MENU_HOME_CIRCLE;
+   b->zoom_track = 0;
    b->zoom_margin = b->zoom_x - 2 * b->zoom_pad;
 #ifdef HAVE_HOME_PLACEMENT
    if (!b->lists)
    {
-      menu_grid_slider_layout(w, b->tab_y, b->bottom, b->zoom_pad,
-            &b->zoom_x, &b->zoom_y, &b->zoom_w);
+      b->zoom_shape = menu_grid_slider_layout(w, b->tab_y, b->bottom, b->zoom_pad,
+            &b->zoom_x, &b->zoom_y, &b->zoom_w, &b->zoom_track);
       if (!b->zoom_w && b->focus == OZ_GRID_ZOOM)
          b->focus = OZ_GRID_FILTER;
    }
@@ -654,7 +676,7 @@ static void ozone_home_grid_page(ozone_handle_t *ozone, playlist_t *pl,
    ozone_grid_t *b = &h->browser;
    unsigned games = b->order ? b->matches : (unsigned)playlist_size(pl);
    unsigned i, absolute = h->page_start + h->tile;
-   int library = ozone_home_row(rows, MENU_ENUM_LABEL_PLAYLISTS_TAB);
+   int library = menu_main_row(rows, MENU_ENUM_LABEL_PLAYLISTS_TAB);
 #ifdef HAVE_NETWORKING
    /* Instant page changes (including reduced motion) have no glide. */
    h->grid_settled = menu_driver_get_current_time() + 250000;
@@ -991,7 +1013,7 @@ static bool ozone_home_art_path(playlist_t *pl, size_t index, char *out)
          && fill_pathname_join(out, root, name, PATH_MAX_LENGTH);
 }
 
-/* PS3 puts artwork beside USRDIR, PS4 in sce_sys beside the executable.
+/* PS3 artwork sits beside PARAM.SFO and USRDIR, PS4 in sce_sys.
  * PS3_DISC.SFB points to the disc root, one level above PS3_GAME. */
 static bool ozone_home_playstation_art(playlist_t *pl, size_t index,
       bool icon, char *out)
@@ -999,19 +1021,22 @@ static bool ozone_home_playstation_art(playlist_t *pl, size_t index,
    const char *name = icon ? "sce_sys/icon0.png" : "sce_sys/pic1.png";
    const struct playlist_entry *entry = NULL;
    const char *base;
-   bool disc;
+   bool disc, sfo;
    size_t prefix;
    playlist_get_index(pl, index, &entry);
    if (!entry || string_is_empty(entry->path))
       return false;
    base = path_basename(entry->path);
    disc = string_is_equal_case_insensitive(base, "PS3_DISC.SFB");
-   if ((!disc && !string_is_equal_case_insensitive(base, "EBOOT.BIN"))
+   sfo = string_is_equal_case_insensitive(base, "PARAM.SFO");
+   if ((!disc && !sfo && !string_is_equal_case_insensitive(base, "EBOOT.BIN"))
          || strstr(entry->path, "://") || path_contains_compressed_file(entry->path))
       return false;
    prefix = base - entry->path;
    if (disc)
       name = icon ? "PS3_GAME/ICON0.PNG" : "PS3_GAME/PIC1.PNG";
+   else if (sfo)
+      name = icon ? "ICON0.PNG" : "PIC1.PNG";
    else if (prefix >= STRLEN_CONST("USRDIR/"))
    {
       size_t parent = prefix - STRLEN_CONST("USRDIR/");
@@ -1370,7 +1395,9 @@ static void ozone_home_update(ozone_handle_t *ozone, const menu_rows_t *rows,
          pl = ozone_home_catalog_step(ozone, settings, pl);
          if (h->catalog && h->catalog->view && !b->lists && before != playlist_size(pl))
          {
-            if (h->count < h->page_size + 2 * h->columns)
+            if (*b->query)
+               b->dirty = true;
+            else if (h->count < h->page_size + 2 * h->columns)
                initial = true;
             else
                h->total = (unsigned)playlist_size(pl);
@@ -1523,7 +1550,8 @@ static void ozone_home_update(ozone_handle_t *ozone, const menu_rows_t *rows,
          unsigned slot = ozone_cover_slot(h, i);
          unsigned char *attempt = &h->attempts[slot];
          gfx_thumbnail_t *cover = &h->covers[slot];
-         enum { HOME_OVERRIDE, HOME_ICON, HOME_PICTURE, HOME_PLAYLIST };
+         enum { HOME_OVERRIDE, HOME_ICON, HOME_PICTURE, HOME_PLAYLIST,
+                HOME_EMBEDDED = HOME_PLAYLIST + ARRAY_SIZE(types) };
          /* Advance only on a miss, including asynchronous decode failures.
           * Keep the final miss cached until this slot is recycled. */
          while (cover->status == GFX_THUMBNAIL_STATUS_UNKNOWN
@@ -1563,8 +1591,23 @@ static void ozone_home_update(ozone_handle_t *ozone, const menu_rows_t *rows,
                break;
          }
          ozone->cover_path->playlist_right_mode = types[
-               *attempt >= HOME_PLAYLIST ? *attempt - HOME_PLAYLIST : 0];
+               *attempt >= HOME_PLAYLIST && *attempt < HOME_EMBEDDED
+                  ? *attempt - HOME_PLAYLIST : 0];
          gfx_thumbnail_process_cover(&batch, item->index, cover, true);
+         /* Prefer full-size playlist artwork. Probe the Xbox 360 title
+          * icon asynchronously only once after the last local miss. */
+         if (*attempt + 1u == HOME_EMBEDDED
+               && cover->status == GFX_THUMBNAIL_STATUS_MISSING)
+         {
+            const struct playlist_entry *entry = NULL;
+            playlist_get_index(pl, item->index, &entry);
+            *attempt = HOME_EMBEDDED;
+            if (entry && !string_is_empty(entry->path)
+                  && string_is_equal_noncase(path_get_extension(entry->path), "xex")
+                  && !strstr(entry->path, "://")
+                  && !path_contains_compressed_file(entry->path))
+               gfx_thumbnail_request_file(entry->path, cover, batch.upscale_threshold);
+         }
 #ifdef HAVE_NETWORKING
          /* Give the focused game first choice. Let the rest of the page
           * dwell longer so a brief pause skips background requests. */
@@ -1572,7 +1615,7 @@ static void ozone_home_update(ozone_handle_t *ozone, const menu_rows_t *rows,
                && ((i == h->tile && !h->browser.focus)
                   || (candidate == OZONE_HOME_PAGE && batch.frame_time - h->grid_settled >= 500000))
                && cover->status == GFX_THUMBNAIL_STATUS_MISSING
-               && *attempt + 1u == HOME_PLAYLIST + ARRAY_SIZE(types)
+               && *attempt == HOME_EMBEDDED
                && h->top + (int)(i / h->columns) * h->pitch - h->browser.offset < h->browser.bottom)
             candidate = i;
 #endif
@@ -1665,7 +1708,16 @@ static void ozone_home_restore_game(ozone_handle_t *ozone)
    h->grid_game_running = false;
    h->context.pointer = h->pointer_pos = ozone->pointer.pos;
    h->context.press = h->press = -1;
-   h->active = true;
+   /* A launch promotes the game to the first (Resume) tile. Rebuild
+    * the carousel against the new history order on return. */
+   if (!h->grid && !h->context.count)
+   {
+      h->tile = 0;
+      h->lower = false;
+      h->active = false;
+   }
+   else
+      h->active = true;
 }
 
 /* Only invoke actions offered by the real submenu for this entry. */
@@ -1677,7 +1729,7 @@ static int ozone_home_native_action(ozone_handle_t *ozone, enum msg_hash_enums a
    if (action == MSG_UNKNOWN || menu->userdata != ozone
          || !menu->entries.list || ozone->depth != 2)
       return 0;
-   target = ozone_home_row(MENU_LIST_GET_SELECTION(menu->entries.list, 0), action);
+   target = menu_main_row(MENU_LIST_GET_SELECTION(menu->entries.list, 0), action);
    if (target < 0)
       return 0;
    menu->selection_ptr = (size_t)target;
@@ -1937,9 +1989,10 @@ static int ozone_home_activate_now(ozone_handle_t *ozone, enum msg_hash_enums ac
       return 0;
    }
    h->active = false;
-   if (id == OZ_HOME_RECENT && h->grid && action == MENU_ENUM_LABEL_RUN)
+   if (id == OZ_HOME_RECENT && action == MENU_ENUM_LABEL_RUN)
    {
-      /* Back from Quick Menu returns directly to the launching grid. */
+      /* The playlist tab is only a launch detail. Back returns to
+       * the Home carousel or grid that supplied the game. */
       h->return_depth = 2;
       h->context.count = 0;
    }
@@ -1981,6 +2034,12 @@ static int ozone_home_activate_now(ozone_handle_t *ozone, enum msg_hash_enums ac
          else if (action == MENU_ENUM_LABEL_ADD_TO_PLAYLIST)
             action = MENU_ENUM_LABEL_ADD_TO_PLAYLIST_QUICKMENU;
          break;
+#ifdef HAVE_OVERLAY
+      case OZ_HOME_OVERLAYS:
+         return generic_action_ok_displaylist_push(OZ_OVERLAY_HOME_PATH, NULL,
+               MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS_STR, MENU_SETTING_ACTION,
+               menu_state_get_ptr()->selection_ptr, 0, ACTION_OK_DL_ONSCREEN_OVERLAY_SETTINGS_LIST);
+#endif
       case OZ_HOME_SETTINGS:
          return ozone_home_open_settings(ozone);
       case OZ_HOME_HISTORY:
@@ -2513,11 +2572,13 @@ static void ozone_grid_draw_slider(ozone_handle_t *ozone, gfx_display_t *disp,
       int knob = x + (int)roundf(len * (h->press == OZ_GRID_ZOOM
                ? ozone_grid_target(b) : b->zoom) / 3.0f);
       float *color = b->focus == OZ_GRID_ZOOM ? accent : ink;
+      /* Keep the same travel and hit area for all three tracks. */
+      int thickness = b->zoom_track ? MAX(2, r * 2 / 3) : mark;
       if (y + b->zoom_pad > h->top)
          gfx_display_draw_quad(disp, userdata, dims, x - 2 * b->zoom_pad, y - b->zoom_pad,
                VIDEO_SCALE_PACK(len + 4 * b->zoom_pad, 2 * b->zoom_pad), dims, surface, NULL);
-      gfx_display_draw_quad(disp, userdata, dims, x, y - mark / 2,
-            VIDEO_SCALE_PACK(len, mark), dims, color, NULL);
+      gfx_display_draw_quad(disp, userdata, dims, x, y - thickness / 2,
+            VIDEO_SCALE_PACK(len, thickness), dims, color, NULL);
       for (i = 0; i < 2; i++)
       {
          int cx = i ? x + len + b->zoom_pad : x - b->zoom_pad;
@@ -2528,9 +2589,16 @@ static void ozone_grid_draw_slider(ozone_handle_t *ozone, gfx_display_t *disp,
                   VIDEO_SCALE_PACK(mark, r + 1), dims, color, NULL);
       }
       gfx_display_blend_begin(disp->dispctx, userdata);
-      ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+      if (b->zoom_track == MENU_HOME_ROUNDED)
+      {
+         ozone_home_button_face(ozone, disp, userdata, dims, matrix, MENU_HOME_CIRCLE,
+               x, y, thickness, color);
+         ozone_home_button_face(ozone, disp, userdata, dims, matrix, MENU_HOME_CIRCLE,
+               x + len, y, thickness, color);
+      }
+      ozone_home_button_face(ozone, disp, userdata, dims, matrix, b->zoom_shape,
             knob, y, 2 * r, color);
-      ozone_home_glyph(ozone, disp, userdata, dims, matrix, OZ_HOME_CIRCLE,
+      ozone_home_button_face(ozone, disp, userdata, dims, matrix, b->zoom_shape,
             knob, y, 2 * r - 2 * mark, ozone->theme->selection);
       gfx_display_blend_end(disp->dispctx, userdata);
    }
@@ -2547,7 +2615,7 @@ static void ozone_grid_bar(ozone_handle_t *ozone, gfx_display_t *disp,
    uint32_t normal = ozone->theme->text_rgba;
    uint32_t selected = ozone->theme->text_selected_rgba;
    unsigned i;
-   char buf[NAME_MAX_LENGTH];
+   char buf[NAME_MAX_LENGTH + 16];
    float ring[16], panel[16], rule[16];
    bool clip_sources = b->source_w && b->source_offset && disp->dispctx &&
          disp->dispctx->scissor_begin && disp->dispctx->scissor_end;
@@ -2722,6 +2790,11 @@ static void ozone_grid_bar(ozone_handle_t *ozone, gfx_display_t *disp,
          if (!string_is_empty(name))
             filter = name;
       }
+      if (*b->query)
+      {
+         snprintf(buf, sizeof(buf), "%s (%u)", b->query, b->matches);
+         filter = buf;
+      }
       gfx_display_blend_begin(disp->dispctx, userdata);
       for (i = 0; i < 2; i++)
       {
@@ -2730,7 +2803,7 @@ static void ozone_grid_bar(ozone_handle_t *ozone, gfx_display_t *disp,
                      ? MENU_ENUM_LABEL_VALUE_PLAYLIST_MANAGER_SORT_MODE_DEFAULT
                      : ozone_grid_sorts[b->sort]);
          bool focused = b->focus == OZ_GRID_FILTER + i || b->popup == OZ_GRID_FILTER + i;
-         bool active = i ? b->sort != 0 : b->filter != 0;
+         bool active = i ? b->sort != 0 : b->filter != 0 || *b->query;
          int icon = MAX(1, MIN((h->top - b->tab_y) / 2, span / 4));
          int measured = font_driver_get_message_width(ozone->fonts.footer.font,
                value, strlen(value), 1.0f);
@@ -2757,6 +2830,9 @@ static void ozone_grid_bar(ozone_handle_t *ozone, gfx_display_t *disp,
       int height = (int)MIN(6u, n) * b->line + 2 * inset;
       int cx = b->menu_x + b->menu_w - b->line * 3 / 4;
       int radius = MAX(3, b->line / 5);
+      /* Stationary sidebar rows have no scissor pass to flush their
+       * labels. Submit them before the popup covers the sidebar. */
+      font_flush(dims, &ozone->fonts.footer);
       gfx_display_blend_begin(disp->dispctx, userdata);
       ozone_grid_panel(ozone, disp, userdata, dims, matrix, b->menu_x - 1,
             b->menu_y - 1, b->menu_w + 2, height + 2, rule);

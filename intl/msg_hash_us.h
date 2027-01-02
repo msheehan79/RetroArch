@@ -13429,7 +13429,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_DEVICE_RESERVED_DEVICE_NAME,
-   "This controller will be allocated for this player, according to reservation mode."
+   "Choose which controller to reserve for this player."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DEVICE_RESERVATION_NONE,
@@ -13505,7 +13505,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_DEVICE_RESERVATION_TYPE,
-   "Preferred: if specified device is present, it will be allocated for this player. Reserved: no other controller will be allocated for this player."
+   "Preferred uses the chosen controller when available. Reserved allows only that controller."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_INPUT_REMAP_PORT,
@@ -13581,7 +13581,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_TOUCHPAD,
-   "What the touchpad on this port's controller is to the core, on a DualShock 4 or DualSense. 'Touchscreen': a finger on the pad touches that spot on the screen, two fingers two spots. 'Mouse': moving a finger moves the mouse, and pressing the pad in clicks, with two fingers on it a right click. 'Halves as Buttons': pressing the pad in on its left or right half presses the button set for that half, both with a finger on each; needs 'Remap Controls'."
+   "On DualShock 4 or DualSense, Touchscreen maps one or two touches to the screen. In Mouse mode, slide to move and press with one or two fingers to left- or right-click. Halves as Buttons uses Remap Controls to bind each half."
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_TOUCHPAD_LEFT,
@@ -13593,7 +13593,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_AIM_STICK,
-   "Lets an analog stick aim this port's lightgun or pointer: where the stick is held is where it points on the screen, with the centre of the stick at the centre. Several players can then each aim without a mouse each. The gun's buttons are bound below as usual."
+   "Aim the lightgun or pointer with an analog stick. Release the stick to aim at the center of the screen."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_INPUT_KEYBOARD_INDEX,
@@ -14659,6 +14659,9 @@ MSG_HASH(
    MENU_ENUM_LABEL_VALUE_MEDIA_TIP_STOP,
    "Stop"
    )
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_AUDIO_TRACKS, "Audio tracks")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_CHAPTERS, "Chapters")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_DISC_MENU, "Disc menu")
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_MEDIA_TIP_DVD,
    "DVD controls"
@@ -16872,6 +16875,30 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_OSK_OVERLAY_AUTO_SCALE,
    "Adjust keyboard overlay to its original aspect ratio. Disable to stretch to screen."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OSK_OVERLAY_THEME,
+   "Keyboard Theme"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_OSK_OVERLAY_THEME,
+   "Choose the appearance of built-in keyboard overlays. Custom presets use their own artwork."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OSK_THEME_CLASSIC,
+   "Classic"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OSK_THEME_DARK,
+   "Dark"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OSK_THEME_LIGHT,
+   "Light"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OSK_THEME_TRANSLUCENT,
+   "Translucent"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OSK_OVERLAY_OPACITY,
@@ -30172,6 +30199,18 @@ MSG_HASH(
    "Preview"
    )
 MSG_HASH(
+   MSG_QUICK_SHADER_ORIGINAL,
+   "Original"
+   )
+MSG_HASH(
+   MSG_QUICK_COMPARE,
+   "Compare"
+   )
+MSG_HASH(
+   MSG_QUICK_SHADER_COMPARE,
+   "Left / Right - Compare"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_PICKER_COPIED,
    "Color copied"
    )
@@ -32469,6 +32508,26 @@ MSG_HASH(
    "Spacing"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_SLIDER_THUMB,
+   "Thumb"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_SLIDER_TRACK,
+   "Track"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_GRID_SLIDER_THIN,
+   "Thin"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_GRID_TRACK_ROUNDED,
+   "Rounded Ends"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_GRID_TRACK_SQUARE,
+   "Square Ends"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_GRID_SLIDER,
    "Slider"
    )
@@ -33932,6 +33991,14 @@ MSG_HASH( /* An entry of Information > Input Information: the number of a connec
    "Keyboard %d: %s"
    )
 MSG_HASH(
+   MSG_MANAGE_DRIVES,
+   "Manage Drives"
+   )
+MSG_HASH(
+   MSG_MANAGE_DRIVE_HINT,
+   "OK shows or hides the drive. Start renames it. Clear the name to restore the original."
+   )
+MSG_HASH(
    MSG_REMOTE_PAD_MENU,
    "Remote RetroPad"
    )
@@ -33942,6 +34009,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_INPUT_PORT_TEST,
    "Test Controller"
+   )
+MSG_HASH(
+   MSG_INPUT_TEST_EXIT_HINT,
+   "Hold Back 1s or tap to exit"
    )
 MSG_HASH(
    MSG_REMOTE_PAD_TEST,
@@ -33970,6 +34041,38 @@ MSG_HASH(
 MSG_HASH(
    MSG_REMOTE_PAD_EDIT,
    "Edit"
+   )
+MSG_HASH(
+   MSG_QUICK_EDIT_ITEMS,
+   "Menu Items"
+   )
+MSG_HASH(
+   MSG_QUICK_EDIT_SORT,
+   "Sort"
+   )
+MSG_HASH(
+   MSG_QUICK_EDIT_RESET,
+   "Reset to Default"
+   )
+MSG_HASH(
+   MSG_QUICK_SAVE_OVERWRITE,
+   "Overwrite save?"
+   )
+MSG_HASH(
+   MSG_QUICK_SAVE_AGAIN,
+   "Select again to overwrite. Back cancels."
+   )
+MSG_HASH(
+   MSG_QUICK_EDIT_CONFIRM,
+   "Reset Quick Menu order and visibility?"
+   )
+MSG_HASH(
+   MSG_QUICK_EDIT_PICK,
+   "Select an item to move it."
+   )
+MSG_HASH(
+   MSG_QUICK_EDIT_MOVE,
+   "Move up or down. Select to place, or go back to cancel."
    )
 MSG_HASH(
    MSG_REMOTE_PAD_EXIT,
@@ -35027,8 +35130,60 @@ MSG_HASH(
    "%s has changed since. The progress that couldn't be saved is still in %s."
    )
 MSG_HASH(
+   MSG_STATE_KEPT_DRIVE_AWAY,
+   "The save states' folder is gone. State kept on this device for now."
+   )
+MSG_HASH(
+   MSG_AUTOSAVE_NOT_WRITTEN,
+   "Autosave couldn't write %s. It will keep trying."
+   )
+MSG_HASH(
    MSG_STATE_KEPT,
    "The share doesn't answer. State kept on this device for now."
+   )
+MSG_HASH(
+   MSG_SAVEFILE_DIRECTORY_AWAY,
+   "The save files' folder is not there. Another one is used until it is back:"
+   )
+MSG_HASH(
+   MSG_SAVESTATE_DIRECTORY_AWAY,
+   "The save states' folder is not there. Another one is used until it is back:"
+   )
+MSG_HASH(
+   MSG_SAVEFILE_NEWER_ELSEWHERE,
+   "There is a newer save file in the default folder. It is not used:"
+   )
+MSG_HASH(
+   MSG_SAVESTATE_NEWER_ELSEWHERE,
+   "There is a newer save state in the default folder. It is not used:"
+   )
+MSG_HASH(
+   MSG_CONFIG_DIRECTORY_AWAY,
+   "This folder is not there. The core options, overrides and remaps in it are not used or changed until it is back:"
+   )
+MSG_HASH(
+   MSG_NOT_FOUND_OR_DRIVE_AWAY,
+   "Not found, or its drive is not connected:"
+   )
+MSG_HASH(
+   MSG_OVERRIDES_UNREAD,
+   "The overrides could not be read: their share does not answer. Running without them."
+   )
+MSG_HASH(
+   MSG_REMAPS_UNREAD,
+   "The remap file could not be read: its share does not answer."
+   )
+MSG_HASH(
+   MSG_CORE_OPTIONS_UNREAD,
+   "The core options could not be read: their share does not answer. Changes to them are not saved."
+   )
+MSG_HASH(
+   MSG_FILE_UNREAD_NOT_SAVED,
+   "Not saved: there may be a file that could not be read. Close the content and start it again first."
+   )
+MSG_HASH(
+   MSG_PLAYLIST_ENTRIES_UNCHECKED,
+   "Some entries could not be checked and are kept: their drive or share is not available."
    )
 MSG_HASH(
    MSG_SAVE_NAME_NOT_FOR_SMB,
@@ -43391,7 +43546,7 @@ MSG_HASH(
 
 MSG_HASH(
    MSG_OVERLAY_EDIT_SAVE_COPY,
-   "Save Overlay Copy"
+   "Save Layout As..."
    )
 
 MSG_HASH(
@@ -43581,6 +43736,526 @@ MSG_HASH(
 MSG_HASH(
    MSG_PROFILE_QR_SCAN,
    "Scan QR with Camera"
+   )
+MSG_HASH(
+   MSG_OZONE_NETPLAY_STREAMING,
+   "Netplay & Streaming"
+   )
+MSG_HASH(
+   MSG_LINK_PLAY,
+   "Link Play"
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_LOCAL,
+   "Local Link Play (2–4 Consoles)"
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_LOAD,
+   "Load Game for Link Play"
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_HELP,
+   "For online play, enable Link Cable on each device before loading a game."
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_RELOAD,
+   "No link interface. Reload with Link Cable on or try a compatible core."
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_BUSY,
+   "End the current Netplay session before starting Link Play."
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_READY,
+   "Link interface ready. Host a game or join a room."
+   )
+MSG_HASH(
+   MSG_LINK_PLAY_LOCAL_ACTIVE,
+   "Local session running. Use the in-game link feature to connect."
+   )
+MSG_HASH(
+   MSG_OZONE_JOIN_ADDRESS,
+   "Enter Address"
+   )
+MSG_HASH(
+   MSG_OZONE_JOIN_SAVED,
+   "Join Saved Host"
+   )
+MSG_HASH(
+   MSG_OZONE_JOIN_ADDRESS_HELP,
+   "Enter a host address for this session without changing the saved server."
+   )
+MSG_HASH(
+   MSG_OZONE_JOIN_INVITE_HELP,
+   "Find online rooms first. The invitation selects a matching room for you to review."
+   )
+MSG_HASH(
+   MSG_OZONE_DIRECT_CONNECT,
+   "Direct Connect"
+   )
+MSG_HASH(
+   MSG_OZONE_PAIR_PAD,
+   "Connect Controller"
+   )
+MSG_HASH(
+   MSG_OZONE_NET_ROOMS,
+   "Find games on the internet or your local network."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_LINK,
+   "Connect separate consoles locally or over Netplay."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_HOST,
+   "Set up a room and invite other players."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_CONNECT,
+   "Enter a host address to join directly."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_SEND,
+   "Use this device as a controller for another system."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_RECEIVE,
+   "Allow another device to control a player on this system."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_CONFIG,
+   "Change connection and server settings."
+   )
+MSG_HASH(
+   MSG_OZONE_NET_STREAM,
+   "Discover nearby devices and manage PyroWave streaming."
+   )
+MSG_HASH(
+   MSG_OZONE_LINK_LOAD,
+   "Load Game"
+   )
+MSG_HASH(
+   MSG_OZONE_LINK_LOCAL,
+   "Local Link Play"
+   )
+MSG_HASH(
+   MSG_OZONE_LINK_LOCAL_HELP,
+   "Choose a core and two to four games on this device."
+   )
+MSG_HASH(
+   MSG_OZONE_LINK_TOGGLE,
+   "Turn Link Cable on or off for games loaded on this device."
+   )
+MSG_HASH(
+   MSG_OZONE_LINK_ENABLED,
+   "Load a compatible game on each device, then return here to host or join."
+   )
+MSG_HASH(
+   MSG_OZONE_PAD_PLAYER,
+   "Player %u"
+   )
+MSG_HASH(
+   MSG_OZONE_PAD_TEST,
+   "Test Controller"
+   )
+MSG_HASH(
+   MSG_OZONE_PAD_FIND,
+   "Find Receivers"
+   )
+MSG_HASH(
+   MSG_OZONE_PAD_ADDRESS,
+   "Enter Address"
+   )
+MSG_HASH(
+   MSG_OZONE_PAD_SCAN,
+   "Scan QR Code"
+   )
+MSG_HASH(
+   MSG_OZONE_PAD_NAME,
+   "Receiver Name"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_DISCOVERY,
+   "LAN Discovery"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_OUTPUT_HELP,
+   "Include menus, notifications and mixed audio in the next stream. Turn off to share only the game."
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_NAME,
+   "Device Name"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_OFF,
+   "Turn on LAN Discovery to find receivers and allow incoming requests."
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_WAIT,
+   "Looking for nearby receivers. Enable LAN Discovery on the other device."
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_READY,
+   "Choose a receiver to request a stream."
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_REQUEST,
+   "Incoming stream request"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_ACTIVE,
+   "Streaming"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_ACCEPT,
+   "Accept Stream"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_DECLINE,
+   "Decline Stream"
+   )
+MSG_HASH(
+   MSG_OZONE_PYRO_STOP,
+   "Stop Streaming"
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_SETTINGS,
+   "Host Settings"
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_PUBLIC,
+   "Public Lobby"
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_RELAY,
+   "Use Relay"
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_PLAY,
+   "Player Password"
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_WATCH,
+   "Spectator Password"
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_READY,
+   "Choose who can join, then start hosting."
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_ACTIVE,
+   "Hosting is enabled."
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_CLIENT,
+   "Disconnect from the current session before hosting."
+   )
+MSG_HASH(
+   MSG_OZONE_HOST_LISTED,
+   "List this room in the public lobby so other players can find it."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_CLEAR,
+   "Clear Filters"
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_CONNECT,
+   "Connectable Only"
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_CORES,
+   "Installed Cores Only"
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_LOCKED,
+   "Include Locked Rooms"
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_CONNECT_HELP,
+   "Hide rooms that report they cannot accept connections."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_CORES_HELP,
+   "Show only rooms that use a core installed on this device."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_LOCKED_HELP,
+   "Include rooms that require a password to play or spectate."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_CLEAR_HELP,
+   "Show all compatible rooms without changing your layout."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_MATCH,
+   "Matching rooms  %u / %u"
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_SEARCH,
+   "Search for online or LAN rooms in Browse Rooms."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_HIDDEN,
+   "Your filters hide all compatible rooms."
+   )
+MSG_HASH(
+   MSG_OZONE_FILTER_ACTIVE,
+   "Filters (%u)"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_DIGITAL,
+   "Digital Controllers"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_ANALOG,
+   "Analog Controllers"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_ARCADE,
+   "Arcade and Leverless"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_RACING,
+   "Racing"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_LEFT,
+   "Left-Handed"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_ONE,
+   "One-Handed"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_SPECIAL,
+   "Specialty Controls"
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_MINE,
+   "My Layouts"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CREATE,
+   "Create Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_BLANK,
+   "Blank Canvas"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_TEMPLATE,
+   "Choose a Template"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CHOOSE,
+   "Select a layout to copy"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CURRENT,
+   "Copy Current Gameplay Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_USE,
+   "Use Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_COPY,
+   "Duplicate Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_RENAME,
+   "Rename Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_DELETE,
+   "Delete Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CONFIRM,
+   "Delete this layout file?"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CANCEL,
+   "Cancel"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_DEFAULT,
+   "Set as Gameplay Default"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_MANAGE,
+   "Layout Details"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CUSTOMIZE,
+   "Customize Actions"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_TRY,
+   "Try Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_ERROR,
+   "Unable to change layout. Check the name and file permissions."
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_FILE,
+   "Start from Overlay File"
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_HOME,
+   "Overlays"
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_LIBRARY,
+   "Layout Library"
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_EDIT,
+   "Edit Current Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_APPEARANCE,
+   "Appearance & Settings"
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_LIBRARY_HELP,
+   "Choose a built-in controller or manage your saved layouts."
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_CREATE_HELP,
+   "Start with a blank canvas, a template or an overlay file."
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_APPEARANCE_HELP,
+   "Adjust opacity, scale, placement and touch behavior."
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_DISPLAY_HELP,
+   "Show or hide the overlay during gameplay."
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_NEED_CORE,
+   "Load a core or game to assign a layout."
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_SHARE_HELP,
+   "Show a QR code for the current overlay page."
+   )
+MSG_HASH(
+   MSG_OZONE_OVERLAY_IMPORT_HELP,
+   "Scan or paste a QR code to create a layout."
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_ASSIGN,
+   "Layout Assignments"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_ASSIGN_HELP,
+   "Layouts apply in order of priority from game to core to system."
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_ASSIGN_REMOTE,
+   "Assign on this host. Auto RetroPads can use built-in layouts."
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_GAME,
+   "Game"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CORE,
+   "Core"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_SYSTEM,
+   "System"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CLEAR,
+   "Clear Assignment"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_PICK,
+   "Choose a layout for %s"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_ASSIGNED,
+   "Layout assigned"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_CLEARED,
+   "Assignment cleared"
+   )
+MSG_HASH(
+   MSG_OZONE_LAYOUT_ASSIGN_ERROR,
+   "Could not save layout assignment."
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_AUTO,
+   "Choose a controller layout automatically."
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_CURRENT,
+   "Use the current gameplay overlay for Remote RetroPad."
+   )
+MSG_HASH(
+   MSG_OZONE_PICK_ACTIVE,
+   "Selected layout"
+   )
+MSG_HASH(
+   MSG_OZONE_EDIT_LAYOUT,
+   "Edit Layout"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_FIND,
+   "Find Online Rooms"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_LAN,
+   "Find LAN Rooms"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_FILTER,
+   "Filters"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_PASTE,
+   "Paste Invite"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_SCAN,
+   "Scan Invite"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_EMPTY,
+   "No rooms to show"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_HELP,
+   "Search for rooms or change your filters."
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_CORE,
+   "Core installed"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_MISSING,
+   "Core not found"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_LOCK,
+   "Password required"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_WATCH,
+   "Spectator password"
+   )
+MSG_HASH(
+   MSG_OZONE_ROOM_UNREACHABLE,
+   "Not connectable"
+   )
+MSG_HASH(
+   MSG_OZONE_BROWSE_ROOMS,
+   "Browse Rooms"
    )
 MSG_HASH(
    MSG_PROFILE_QR_INVITE,
@@ -43808,6 +44483,14 @@ MSG_HASH(
    MSG_OVERLAY_EDIT_SAVING,
    "Saving overlay preset…"
    )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_SAVED,
+   "Saved layout: %s"
+   )
+MSG_HASH(
+   MSG_OVERLAY_EDIT_UNLISTED,
+   "Saved %s, but could not add it to the Layout Library."
+   )
 
 MSG_HASH(
    MSG_OVERLAY_EDIT_SOURCE,
@@ -43818,6 +44501,38 @@ MSG_HASH(
    "Loading overlay preset..."
    )
 
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_RUN_CONTENT,
+   "Run Content"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PLAYLIST_SHOW_OPTIONS,
+   "Show Options"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_EDIT_MAIN,
+   "Edit Main Menu"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_DEFAULT,
+   "Use Playlist Settings"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_INLINE,
+   "Title and Core Inline"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_TWO_LINES,
+   "Core Below Each Title"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_DETAILS,
+   "Details Below Selection"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_TITLE,
+   "Title Only"
+   )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_SORT,
    "Sort By"

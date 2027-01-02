@@ -308,18 +308,17 @@ typedef struct
 } d3d12_sprite_t;
 
 
-/* What a planar texture's conversion reads: the texture the planes are
- * copied into and its footprint in the upload buffer, the views of it
- * and of the texture written, and the constants that say where the
- * chroma is */
+/* What a planar texture's conversion reads: the planes where they were
+ * written, in either of the texture's upload buffers, a view of each
+ * (@src is the buffer a view is of) and of the texture written, and the
+ * constants that say where in it the planes are */
 typedef struct d3d12_planar
 {
-   D3D12Resource               planes;
-   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+   D3D12Resource               src[2]; /* not held: the texture's */
    D3D12_CPU_DESCRIPTOR_HANDLE cpu_uav;
-   D3D12_CPU_DESCRIPTOR_HANDLE cpu_src;
+   D3D12_CPU_DESCRIPTOR_HANDLE cpu_src[2];
    D3D12_GPU_DESCRIPTOR_HANDLE gpu_uav;
-   D3D12_GPU_DESCRIPTOR_HANDLE gpu_src;
+   UINT                        pitch;
    UINT32                      constants[16];
 } d3d12_planar_t;
 
@@ -354,8 +353,8 @@ static const char d3d12_nv12_cs_src[] =
 ;
 #endif
 
-/* 8-bit 4:2:0 in, RGBA out: luma above the chroma in one R8 texture,
- * each pixel taking the chroma its 2x2 block shares, at a step and an
+/* 8-bit 4:2:0 in, RGBA out: luma above the chroma in one buffer, each
+ * pixel taking the chroma its 2x2 block shares, at a step and an
  * offset per channel that serve either layout and order */
 static const char d3d12_planar_cs_src[] =
 "planar12"
@@ -868,6 +867,9 @@ typedef struct
       D3D12GraphicsCommandList cmd;
       D3D12Fence               fence;
       HANDLE                   fenceEvent;
+      /* A fence wait gave up with the device not lost
+       * (d3d12_fence_event_wait): the next gives up after one span */
+      bool                     fenceStalled;
       UINT64                   fenceValue;
       /* fenceValue signalled once the frame's command list has
        * executed, before its Present: the latest list's */
@@ -1321,6 +1323,9 @@ typedef struct
       DXGI_FORMAT  format_asked;
       DXGI_FORMAT  format_given;
    } upload;
+   /* Video-thread menu masks use either sampled R8 or mipmapped BGRA
+    * with typed UAV stores. Keep their negotiated formats separate. */
+   DXGI_FORMAT         mask_format[2];
    /* The filter chain's passes reading sensors, counted */
    unsigned            sensor_readers;
 } d3d12_video_t;
@@ -1712,16 +1717,31 @@ static void d3d12_descriptor_heap_range_free(d3d12_descriptor_heap_t *heap,
       heap->start = (int)i;
 }
 
-/* Waits on the queue fence, bounded.
+/* Waits on a fence, in spans of this long.
  *
  * The GPU signals the fence when the work submitted before the signal
- * has retired. A GPU that has been reset or removed never signals, and
- * waiting without a bound here freezes the frontend thread rather than
- * the renderer - so the wait gives up, says so once, and returns. The
- * caller then proceeds on the assumption the work is done, which is
- * wrong, but a device in that state is not going to read the resources
- * either. */
+ * has retired. A device that has been reset or removed never signals,
+ * and waiting without a bound for that one freezes the frontend thread
+ * rather than the renderer - so after each span the device is asked
+ * whether it is lost (d3d12_fence_event_wait), and for a lost one the
+ * wait gives up: it is not going to read the resources either.
+ *
+ * A device that is not lost is waited for through D3D12_FENCE_WAIT_SPANS
+ * of them. The GPU can stand still for several seconds with this device
+ * intact - held up by another process's work, a hardware core's own
+ * device among them, until Windows resets that one, which it takes its
+ * time to notice and to do - and then goes on to run what was queued
+ * here. Giving up at the first span and freeing what those lists use
+ * handed the GPU freed memory when it resumed: a corrupt picture, or a
+ * break in the debug layer at the final release.
+ *
+ * After all the spans the wait gives up as it did, on the old
+ * assumption; a queue that is held for good (behind a core's fence
+ * that never comes, say) must not freeze the frontend for good. Once
+ * one wait has given up so, those after it give up after one span,
+ * until a fence is reached in time again. */
 #define D3D12_FENCE_WAIT_MS 2000
+#define D3D12_FENCE_WAIT_SPANS 5
 
 /* Waits, bounded, for the queue fence to reach @value: one of this
  * driver's own signals, so work queued behind it - a hardware core's
@@ -1758,6 +1778,46 @@ static VIDEO_NOINLINE void d3d12_device_removed(d3d12_video_t *d3d12,
    }
 }
 
+/* Waits on @event, which @fence sets when it reaches @value, until it
+ * does, the device is lost, or the spans are over: see
+ * D3D12_FENCE_WAIT_MS. */
+static VIDEO_NOINLINE void d3d12_fence_event_wait(d3d12_video_t *d3d12,
+      D3D12Fence fence, UINT64 value, HANDLE event)
+{
+   unsigned span;
+   unsigned spans = d3d12->queue.fenceStalled ? 1 : D3D12_FENCE_WAIT_SPANS;
+   for (span = 0; span < spans; span++)
+   {
+      if (WaitForSingleObject(event, D3D12_FENCE_WAIT_MS) != WAIT_TIMEOUT)
+      {
+         d3d12->queue.fenceStalled = false;
+         return;
+      }
+      if (fence->lpVtbl->GetCompletedValue(fence) >= value)
+      {
+         d3d12->queue.fenceStalled = false;
+         return;
+      }
+      if (FAILED(d3d12->device->lpVtbl->GetDeviceRemovedReason(
+                  d3d12->device)))
+      {
+         d3d12_device_removed(d3d12, DXGI_ERROR_DEVICE_REMOVED);
+         return;
+      }
+      if (span == 0 && !d3d12->queue.fenceStalled)
+         RARCH_WARN("[D3D12] The GPU has not finished its work after"
+               " %u ms and the device is not lost: waiting on, as what"
+               " it works with cannot be freed under it.\n",
+               (unsigned)D3D12_FENCE_WAIT_MS);
+   }
+   if (!d3d12->queue.fenceStalled)
+      RARCH_ERR("[D3D12] The GPU did not signal its fence within %u ms"
+            " and the device does not say it is lost; going on without"
+            " it.\n",
+            (unsigned)(D3D12_FENCE_WAIT_MS * D3D12_FENCE_WAIT_SPANS));
+   d3d12->queue.fenceStalled = true;
+}
+
 static void d3d12_fence_wait(d3d12_video_t *d3d12, UINT64 value)
 {
    UINT64     done;
@@ -1776,11 +1836,7 @@ static void d3d12_fence_wait(d3d12_video_t *d3d12, UINT64 value)
    fence->lpVtbl->SetEventOnCompletion(fence, value,
          d3d12->queue.fenceEvent);
 
-   if (WaitForSingleObject(d3d12->queue.fenceEvent, D3D12_FENCE_WAIT_MS)
-         != WAIT_OBJECT_0)
-      RARCH_ERR("[D3D12] The GPU did not signal its fence within %u ms;"
-            " the device is most likely lost.\n",
-            (unsigned)D3D12_FENCE_WAIT_MS);
+   d3d12_fence_event_wait(d3d12, fence, value, d3d12->queue.fenceEvent);
 }
 
 static void d3d12_frame_mem_free(void *data, uintptr_t id);
@@ -1985,11 +2041,12 @@ static void d3d12_release_texture(d3d12_video_t *d3d12,
    if (texture->planar)
    {
       d3d12_descriptor_heap_t *heap = texture->srv_heap;
-      D3D12_CPU_DESCRIPTOR_HANDLE h[2];
+      D3D12_CPU_DESCRIPTOR_HANDLE h[3];
       int i;
       h[0] = texture->planar->cpu_uav;
-      h[1] = texture->planar->cpu_src;
-      for (i = 0; i < 2; i++)
+      h[1] = texture->planar->cpu_src[0];
+      h[2] = texture->planar->cpu_src[1];
+      for (i = 0; i < 3; i++)
          if (heap && h[i].ptr)
          {
             unsigned _i = (unsigned)((h[i].ptr - heap->cpu.ptr) / heap->stride);
@@ -1997,7 +2054,6 @@ static void d3d12_release_texture(d3d12_video_t *d3d12,
             if (heap->start > (int)_i)
                heap->start = _i;
          }
-      Release(texture->planar->planes);
       free(texture->planar);
       texture->planar = NULL;
    }
@@ -2278,6 +2334,7 @@ static DXGI_FORMAT d3d12_frame_format(d3d12_video_t *d3d12,
 typedef struct d3d12_mask_batch
 {
    D3D12Heap heap;
+   DXGI_FORMAT format;
    UINT64 stride;
    unsigned count;
    unsigned index;
@@ -2374,7 +2431,14 @@ static bool d3d12_init_texture_resource(D3D12Device device,
       texture->desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
       texture->desc.DepthOrArraySize = 1;
       texture->desc.SampleDesc.Count = 1;
-      texture->desc.Format           = d3d12_get_closest_match(device, &format_support);
+      if (batch && batch->format != DXGI_FORMAT_UNKNOWN)
+         texture->desc.Format = batch->format;
+      else
+      {
+         texture->desc.Format = d3d12_get_closest_match(device, &format_support);
+         if (batch)
+            batch->format = texture->desc.Format;
+      }
 
       res_desc                       = texture->desc;
       if (d3d12_srgb_mips(texture))
@@ -3800,7 +3864,7 @@ static void d3d12_font_unmap(d3d12_font_t *font)
  * time by d3d12_font_upload_region(); the generic
  * d3d12_update_texture() / d3d12_upload_texture() pair re-transfers the
  * whole surface. */
-static void d3d12_font_update_atlas_region(d3d12_font_t *font,
+static bool d3d12_font_update_atlas_region(d3d12_font_t *font,
       unsigned xy0, unsigned xy1)
 {
    unsigned y;
@@ -3820,9 +3884,9 @@ static void d3d12_font_update_atlas_region(d3d12_font_t *font,
    if (     x1 <= x0 || y1 <= y0
          || x1 > (unsigned)font->atlas->width
          || y1 > (unsigned)font->atlas->height)
-      return;
+      return true;
    if (!(dst = d3d12_font_map(font)))
-      return;
+      return false;
 
    {
       size_t esz = (font->atlas->format == FONT_ATLAS_FORMAT_A16)
@@ -3836,11 +3900,12 @@ static void d3d12_font_update_atlas_region(d3d12_font_t *font,
 
    font_dirty_rects_add(font->region_rect, &font->region_rects,
          xy0, VIDEO_SCALE_PACK(x1, y1));
+   return true;
 }
 
 
-/* Makes the font texture at the atlas's size and stages all of it for
- * the copy at first draw: at init, and when the atlas has grown. */
+/* Allocate at the atlas's size. Layout may still add glyphs before
+ * the first draw stages the full texture. */
 static void d3d12_font_make_texture(d3d12_video_t *d3d12,
       d3d12_font_t *font)
 {
@@ -3862,21 +3927,14 @@ static void d3d12_font_make_texture(d3d12_video_t *d3d12,
       font->texture.desc.Format = DXGI_FORMAT_A8_UNORM;
    font->texture.srv_heap    = &d3d12->desc.srv_heap;
    d3d12_init_texture(d3d12->device, &font->texture);
-   if (font->texture.upload_buffer)
+   if (font->texture.handle && font->texture.upload_buffer)
    {
-      if (font->atlas->format == FONT_ATLAS_FORMAT_A16)
-         /* stage the whole atlas; the boxed copy at first draw
-          * transfers it (the generic path's conversion table does
-          * not cover R16) */
-         d3d12_font_update_atlas_region(font, 0,
-               VIDEO_SCALE_PACK(font->atlas->width, font->atlas->height));
-      else
-         d3d12_update_texture(
-               font->atlas->width, font->atlas->height,
-               font->atlas->width, DXGI_FORMAT_A8_UNORM,
-               font->atlas->buffer, &font->texture);
+      font->atlas->dirty       = true;
+      font->atlas->dirty_rects = 0;
+      font->atlas->dirty_xy0   = 0;
+      font->atlas->dirty_xy1   = VIDEO_SCALE_PACK(
+            font->atlas->width, font->atlas->height);
    }
-   font->atlas->dirty = false;
 }
 
 /* Releases the textures the fence has passed */
@@ -3895,7 +3953,8 @@ static void d3d12_font_reap(d3d12_video_t *d3d12, d3d12_font_t *font)
    font->retired_count = kept;
 }
 
-/* The atlas grew: a texture at its new size, the old one retired until
+/* On first draw or growth, make a texture at the current size.
+ * Retire any previous texture until
  * the frames still drawing from it are done - this frame's command
  * list, which signals the next fence value at its end, names only the
  * new one. With both retirement slots taken, or when the new texture
@@ -3905,7 +3964,8 @@ static void d3d12_font_follow_atlas(d3d12_video_t *d3d12,
       d3d12_font_t *font)
 {
    d3d12_texture_t old;
-   d3d12_font_reap(d3d12, font);
+   if (font->retired_count)
+      d3d12_font_reap(d3d12, font);
    if (     font->texture.desc.Width  == font->atlas->width
          && font->texture.desc.Height == font->atlas->height)
       return;
@@ -3923,6 +3983,8 @@ static void d3d12_font_follow_atlas(d3d12_video_t *d3d12,
       font->texture = old;
       return;
    }
+   if (!old.handle)
+      return;
    font->retired[font->retired_count].texture = old;
    font->retired[font->retired_count].fence   =
       d3d12->queue.fenceValue + 1;
@@ -3947,10 +4009,10 @@ static void * d3d12_font_init(void* data, const char* font_path,
       || (d3d12->chain.current_rt_format == DXGI_FORMAT_R16G16B16A16_FLOAT);
 #endif
 
-   if (!font_renderer_create_default(
+   if (!font_renderer_create_with_preload(
             &font->font_driver,
             &font->font_data, font_path, font_size,
-            want_a16 ? FONT_ATLAS_FORMAT_A16 : FONT_ATLAS_FORMAT_A8))
+            want_a16 ? FONT_ATLAS_FORMAT_A16 : FONT_ATLAS_FORMAT_A8, false))
    {
       free(font);
       return NULL;
@@ -3962,9 +4024,7 @@ static void * d3d12_font_init(void* data, const char* font_path,
    font->atlas->max_dims = VIDEO_SCALE_PACK(
          D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
          D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
-   d3d12_release_texture(d3d12, &font->texture);
-   d3d12_font_make_texture(d3d12, font);
-
+   /* Measuring text needs only the CPU atlas. */
    return font;
 }
 
@@ -3975,26 +4035,17 @@ static void d3d12_font_free(void* data, bool is_threaded)
    if (!font)
       return;
 
-   /* Wait for the GPU to finish any in-flight commands that
-    * might still reference the font texture.  Without this,
-    * releasing the texture while the GPU is drawing with it
-    * causes a crash (e.g. when changing Font Scale in XMB). */
-   if (font->d3d12)
-   {
-      d3d12_video_t *d3d12 = font->d3d12;
-      d3d12_queue_drain(d3d12);
-   }
-
    if (font->font_driver && font->font_data)
       font->font_driver->free(font->font_data);
 
-   /* Drained above */
+   /* The menu makes its fonts again when its layout changes: what the
+    * GPU still draws from goes once it is done, no frame waits for it */
    d3d12_font_unmap(font);
-   d3d12_release_texture(NULL, &font->texture);
+   d3d12_release_texture(font->d3d12, &font->texture);
    {
       unsigned i;
       for (i = 0; i < font->retired_count; i++)
-         d3d12_release_texture(NULL, &font->retired[i].texture);
+         d3d12_release_texture(font->d3d12, &font->retired[i].texture);
    }
 
    free(font->acc);
@@ -4045,7 +4096,7 @@ static void d3d12_font_upload_region(D3D12GraphicsCommandList cmd,
             box.left, box.top, 0, &src, &box);
    }
    /* The copies read the buffer until the frame being recorded is
-    * done: the next region staged waits for it */
+    * done: only then may a later frame reuse it */
    if (font->d3d12)
       font->texture.upload_fence = font->d3d12->queue.fenceValue + 1;
 
@@ -4070,7 +4121,7 @@ static bool d3d12_texture_upload_turn(d3d12_video_t *d3d12,
  * submitted, and no cell drawn in a frame is staged again in it, so
  * staging over that copy's source waits for nothing - its fence is not
  * signalled before this frame is. */
-static void d3d12_font_stage_dirty(d3d12_video_t *d3d12, d3d12_font_t *font)
+static bool d3d12_font_stage_dirty(d3d12_video_t *d3d12, d3d12_font_t *font)
 {
    unsigned i;
    bool whole           = false;
@@ -4078,25 +4129,40 @@ static void d3d12_font_stage_dirty(d3d12_video_t *d3d12, d3d12_font_t *font)
    if (font->texture.upload_fence != d3d12->queue.fenceValue + 1)
    {
       if (!d3d12_texture_upload_turn(d3d12, &font->texture, false))
-         d3d12_fence_wait(d3d12, font->texture.upload_fence);
-      else if (font->texture.upload_buffer != staged)
+         return false;
+      if (font->texture.upload_buffer != staged)
          whole = true;
    }
-   if (whole)
+   /* A fallback for A8 may have wider texels. Keep the format
+    * conversion on that path, bounded by the current texture. */
+   if (     font->atlas->format == FONT_ATLAS_FORMAT_A8
+         && font->texture.desc.Format != DXGI_FORMAT_A8_UNORM)
+   {
+      d3d12_update_texture(
+            (unsigned)font->texture.desc.Width, font->texture.desc.Height,
+            font->atlas->width, DXGI_FORMAT_A8_UNORM,
+            font->atlas->buffer, &font->texture);
+      if (!font->texture.dirty)
+         return false;
+   }
+   else if (whole)
    {
       /* What went into the other buffer is not in this one */
       font->region_rects = 0;
-      d3d12_font_update_atlas_region(font, 0,
-            VIDEO_SCALE_PACK(font->atlas->width, font->atlas->height));
+      if (!d3d12_font_update_atlas_region(font, 0,
+               VIDEO_SCALE_PACK(font->atlas->width, font->atlas->height)))
+         return false;
    }
    else
       for (i = 0; i < font_atlas_dirty_rects(font->atlas); i++)
       {
          unsigned xy0, xy1;
          font_atlas_dirty_rect(font->atlas, i, &xy0, &xy1);
-         d3d12_font_update_atlas_region(font, xy0, xy1);
+         if (!d3d12_font_update_atlas_region(font, xy0, xy1))
+            return false;
       }
    font->atlas->dirty = false;
+   return true;
 }
 
 static void d3d12_font_render_msg(
@@ -4143,6 +4209,8 @@ static void d3d12_font_render_msg(
       font->atlas = font->font_driver->get_atlas(font->font_data);
       d3d12_font_follow_atlas(d3d12, font);
    }
+   if (!font->texture.handle)
+      return;
 
    width  = VIDEO_SCALE_W(d3d12->vp.full_dims);
    height = VIDEO_SCALE_H(d3d12->vp.full_dims);
@@ -4197,9 +4265,6 @@ static void d3d12_font_render_msg(
       shadow_dx        = 0.0f;
       shadow_dy        = 0.0f;
    }
-
-   if (font->atlas->dirty)
-      d3d12_font_stage_dirty(d3d12, font);
 
    total_len = msg_len;
    if (has_shadow)
@@ -4375,6 +4440,11 @@ static void d3d12_font_draw_sprites(d3d12_video_t *d3d12,
 {
    D3D12GraphicsCommandList cmd = d3d12->queue.cmd;
 
+   /* Stage once per draw, including any glyphs cached during layout.
+    * If the GPU still reads the available buffers, leave the atlas
+    * dirty for the next draw instead of waiting or showing stale ink. */
+   if (font->atlas->dirty && !d3d12_font_stage_dirty(d3d12, font))
+      return;
    if (font->texture.dirty)
       d3d12_upload_texture(cmd, &font->texture, d3d12);
    if (font->region_rects)
@@ -8492,6 +8562,30 @@ static void d3d12_hw_direct_slot_free(d3d12_video_t *d3d12,
    memset(entry, 0, sizeof(*entry));
 }
 
+/* The same of an entry a frame up to @read may have been recorded with:
+ * its descriptor and its hold on the texture go once that is done */
+static void d3d12_hw_direct_slot_retire(d3d12_video_t *d3d12,
+      d3d12_frame_srv_t *entry, UINT64 read)
+{
+   d3d12_texture_t *old = NULL;
+   if (     d3d12->queue.fence
+         && d3d12->queue.fence->lpVtbl->GetCompletedValue(
+               d3d12->queue.fence) < read
+         && (old = (d3d12_texture_t*)calloc(1, sizeof(*old))))
+   {
+      AddRef(entry->resource);
+      old->handle            = entry->resource;
+      old->srv_heap          = &d3d12->desc.srv_heap;
+      old->desc.MipLevels    = 1;
+      old->cpu_descriptor[0] = entry->cpu;
+      entry->cpu.ptr         = 0; /* the retired one's to give back */
+      d3d12_retire(d3d12, old, NULL, read);
+   }
+   else if (d3d12->queue.fence)
+      d3d12_fence_wait(d3d12, read);
+   d3d12_hw_direct_slot_free(d3d12, entry);
+}
+
 /* ID3D12Resource::GetDesc is struct-by-value in the C vtable and
  * mingw cannot call it as declared; called as what it is. */
 static void d3d12_resource_get_desc(D3D12Resource resource,
@@ -8622,13 +8716,10 @@ static bool d3d12_hw_direct_lookup(d3d12_video_t *d3d12,
    if (d3d12->hw_direct.cache[i].resource)
    {
       /* All taken: a core's textures changed, which is a change of
-       * resolution. The descriptor unread longest is written over, which
-       * a frame still on the queue may have been recorded with. */
-      if (     d3d12->queue.fence
-            && d3d12->queue.fence->lpVtbl->GetCompletedValue(
-                  d3d12->queue.fence) < d3d12->hw_direct.cache_read[i])
-         d3d12_queue_drain(d3d12);
-      d3d12_hw_direct_slot_free(d3d12, &d3d12->hw_direct.cache[i]);
+       * resolution. The one unread longest makes room; a frame still on
+       * the queue may have been recorded with it, and is not waited for. */
+      d3d12_hw_direct_slot_retire(d3d12, &d3d12->hw_direct.cache[i],
+            d3d12->hw_direct.cache_read[i]);
    }
 
    if (!d3d12_frame_srv_make(d3d12, resource, format,
@@ -8882,11 +8973,7 @@ static void d3d12_hw_v2_wait_sync_index(void *data)
       return;
    fence->lpVtbl->SetEventOnCompletion(fence, value,
          d3d12->hw_v2.done_event);
-   if (WaitForSingleObject(d3d12->hw_v2.done_event, D3D12_FENCE_WAIT_MS)
-         != WAIT_OBJECT_0)
-      RARCH_ERR("[D3D12] The frame that read the core's texture did not"
-            " finish within %u ms; the device is most likely lost.\n",
-            (unsigned)D3D12_FENCE_WAIT_MS);
+   d3d12_fence_event_wait(d3d12, fence, value, d3d12->hw_v2.done_event);
 }
 
 /* The wait for the core's work goes onto the queue here, ahead of the
@@ -15095,10 +15182,10 @@ recording_resize_deferred:;
 #ifdef HAVE_MENU
    if (d3d12->flags & D3D12_ST_FLAG_MENU_ENABLE)
    {
-      bool stats = menu_driver_frame_before_texture(menu_is_alive, video_info);
+      bool post_menu = menu_driver_frame_before_texture(menu_is_alive, video_info);
       d3d12_menu_texture_draw(d3d12);
-      if (stats)
-         menu_driver_frame_stats(video_info);
+      if (post_menu)
+         menu_driver_frame_after_texture(video_info);
    }
    else
 #endif
@@ -16233,12 +16320,12 @@ typedef struct
 } d3d12_texture_cmd_t;
 #endif
 
-/* The planes of @image into @texture's upload buffer, laid out as the
- * planes texture's footprint: luma rows, then under them the chroma -
- * Cb and Cr side by side, or the interleaved plane as it is - and the
- * constants that say where the conversion finds them. The draw that
- * next samples the texture records the copy and the conversion
- * (d3d12_planar_record). False when they cannot be written. */
+/* The planes of @image into @texture's upload buffer: luma rows, then
+ * under them the chroma - Cb and Cr a half of the row each, or the
+ * interleaved plane as it is - and the constants that say where the
+ * conversion finds them. The draw that next samples the texture records
+ * the conversion (d3d12_planar_record). False when they cannot be
+ * written. */
 static bool d3d12_planar_write(d3d12_texture_t *texture,
       const struct texture_image *image)
 {
@@ -16248,7 +16335,7 @@ static bool d3d12_planar_write(d3d12_texture_t *texture,
    unsigned h     = image->height;
    unsigned cw    = (w + 1) / 2;
    unsigned ch    = (h + 1) / 2;
-   UINT     pitch = p->footprint.Footprint.RowPitch;
+   UINT     pitch = p->pitch;
    const uint8_t *c;
    unsigned c_stride, y;
    uint8_t *dst;
@@ -16281,7 +16368,7 @@ static bool d3d12_planar_write(d3d12_texture_t *texture,
       c        = NULL;
       c_stride = 0;
       cb_x     = 0;
-      cr_x     = cw;
+      cr_x     = pitch / 2;
       step     = 1;
    }
    else
@@ -16293,7 +16380,6 @@ static bool d3d12_planar_write(d3d12_texture_t *texture,
                0, &read_range, (void**)&dst))
          || !dst)
       return false;
-   dst += p->footprint.Offset;
    for (y = 0; y < h; y++)
       memcpy(dst + (size_t)y * pitch,
             tp->planes[0] + (size_t)y * tp->strides[0], w);
@@ -16304,8 +16390,8 @@ static bool d3d12_planar_write(d3d12_texture_t *texture,
          memcpy(row, c + (size_t)y * c_stride, (size_t)cw * 2);
       else
       {
-         memcpy(row,      tp->planes[1] + (size_t)y * tp->strides[1], cw);
-         memcpy(row + cw, tp->planes[2] + (size_t)y * tp->strides[2], cw);
+         memcpy(row, tp->planes[1] + (size_t)y * tp->strides[1], cw);
+         memcpy(row + cr_x, tp->planes[2] + (size_t)y * tp->strides[2], cw);
       }
    }
    texture->upload_buffer->lpVtbl->Unmap(texture->upload_buffer, 0, NULL);
@@ -16314,7 +16400,7 @@ static bool d3d12_planar_write(d3d12_texture_t *texture,
    p->constants[0] = w;
    p->constants[1] = h;
    p->constants[2] = step;
-   p->constants[3] = 0;
+   p->constants[3] = pitch;
    p->constants[4] = cb_x;
    p->constants[5] = cr_x;
    p->constants[6] = 0;
@@ -16327,41 +16413,52 @@ static bool d3d12_planar_write(d3d12_texture_t *texture,
 }
 
 /* In the frame's command list, where the texture is about to be drawn:
- * the planes into their texture, and converted from it into this one */
+ * the planes converted into it from the upload buffer they are in,
+ * which its heap keeps readable by a shader */
 static void d3d12_planar_record(D3D12GraphicsCommandList cmd,
       d3d12_texture_t *texture, d3d12_video_t *d3d12)
 {
-   D3D12_TEXTURE_COPY_LOCATION src, dst;
+   D3D12_GPU_DESCRIPTOR_HANDLE gpu_src;
+   d3d12_descriptor_heap_t *heap = texture->srv_heap;
    d3d12_planar_t *p = texture->planar;
+   /* The buffers trade places (d3d12_texture_upload_turn), and the
+    * second is made when it is first needed: each keeps the view it was
+    * first given, which a frame in flight may be reading */
+   unsigned k        = (!p->src[0] || p->src[0] == texture->upload_buffer)
+         ? 0 : 1;
+
+   if (p->src[k] != texture->upload_buffer)
+   {
+      D3D12_SHADER_RESOURCE_VIEW_DESC srv;
+      srv.Format                     = DXGI_FORMAT_R32_TYPELESS;
+      srv.ViewDimension              = D3D12_SRV_DIMENSION_BUFFER;
+      srv.Shader4ComponentMapping    = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      srv.Buffer.FirstElement        = 0;
+      srv.Buffer.NumElements         = (UINT)(texture->total_bytes / 4);
+      srv.Buffer.StructureByteStride = 0;
+      srv.Buffer.Flags               = D3D12_BUFFER_SRV_FLAG_RAW;
+      d3d12->device->lpVtbl->CreateShaderResourceView(d3d12->device,
+            texture->upload_buffer, &srv, p->cpu_src[k]);
+      p->src[k] = texture->upload_buffer;
+   }
+   gpu_src.ptr = p->cpu_src[k].ptr - heap->cpu.ptr + heap->gpu.ptr;
 
    texture->upload_fence = d3d12->queue.fenceValue + 1;
-   src.pResource         = texture->upload_buffer;
-   src.Type              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-   src.PlacedFootprint   = p->footprint;
-   dst.pResource         = p->planes;
-   dst.Type              = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-   dst.SubresourceIndex  = 0;
-   D3D12_RESOURCE_TRANSITION(cmd, p->planes,
-         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-         D3D12_RESOURCE_STATE_COPY_DEST);
-   cmd->lpVtbl->CopyTextureRegion(cmd, &dst, 0, 0, 0, &src, NULL);
-   D3D12_RESOURCE_TRANSITION(cmd, p->planes,
-         D3D12_RESOURCE_STATE_COPY_DEST,
-         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
    D3D12_RESOURCE_TRANSITION(cmd, texture->handle,
          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
    cmd->lpVtbl->SetComputeRootSignature(cmd, d3d12->desc.cs_rootSignature);
    cmd->lpVtbl->SetPipelineState(cmd, d3d12->planar_pipe);
    cmd->lpVtbl->SetComputeRootDescriptorTable(cmd, CS_ROOT_ID_TEXTURE_T,
-         p->gpu_src);
+         gpu_src);
    cmd->lpVtbl->SetComputeRootDescriptorTable(cmd, CS_ROOT_ID_UAV_T,
          texture->media_version
             ? texture->media_version->texture.gpu_descriptor[1] : p->gpu_uav);
    cmd->lpVtbl->SetComputeRoot32BitConstants(cmd, CS_ROOT_ID_CONSTANTS,
          16, p->constants, 0);
-   cmd->lpVtbl->Dispatch(cmd, (UINT)((texture->desc.Width + 7) / 8),
-         (texture->desc.Height + 7) / 8, 1);
+   /* A thread makes four pixels of two rows, a group 32x16 */
+   cmd->lpVtbl->Dispatch(cmd, (UINT)((texture->desc.Width + 31) / 32),
+         (texture->desc.Height + 15) / 16, 1);
    D3D12_RESOURCE_TRANSITION(cmd, texture->handle,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -16369,10 +16466,9 @@ static void d3d12_planar_record(D3D12GraphicsCommandList cmd,
    texture->dirty         = false;
 }
 
-/* A texture for planar frames: RGBA8 a compute shader writes; an R8
- * texture beside it the planes are copied into, luma above chroma;
- * the upload buffer laid out as that one; and the first frame written
- * there */
+/* A texture for planar frames: RGBA8 a compute shader writes, out of an
+ * upload buffer laid out for the planes, luma above chroma; and the
+ * first frame written there */
 static uintptr_t d3d12_planar_load(d3d12_video_t *d3d12,
       const struct texture_image *image, enum texture_filter_type filter)
 {
@@ -16410,42 +16506,21 @@ static uintptr_t d3d12_planar_load(d3d12_video_t *d3d12,
    {
       D3D12_HEAP_PROPERTIES heap_props;
       D3D12_RESOURCE_DESC   desc;
-      UINT64 total = 0;
-      heap_props.Type                 = D3D12_HEAP_TYPE_DEFAULT;
+      heap_props.Type                 = D3D12_HEAP_TYPE_UPLOAD;
       heap_props.CreationNodeMask     = 1;
       heap_props.VisibleNodeMask      = 1;
       heap_props.CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
       heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-      desc.Dimension          = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-      desc.Width              = MAX(image->width, cw * 2);
-      desc.Height             = image->height + ch;
-      desc.DepthOrArraySize   = 1;
-      desc.MipLevels          = 1;
-      desc.Format             = DXGI_FORMAT_R8_UNORM;
-      desc.SampleDesc.Count   = 1;
-      desc.Alignment          = 0;
-      desc.SampleDesc.Quality = 0;
-      desc.Layout             = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-      desc.Flags              = D3D12_RESOURCE_FLAG_NONE;
-      if (FAILED(device->lpVtbl->CreateCommittedResource(device,
-               &heap_props, D3D12_HEAP_FLAG_NONE, &desc,
-               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, NULL,
-               uuidof(ID3D12Resource), (void**)&p->planes)))
-      {
-         p->planes = NULL;
-         goto error;
-      }
-      device->lpVtbl->GetCopyableFootprints(device, &desc, 0, 1, 0,
-            &p->footprint, NULL, NULL, &total);
+      /* words apart, either half of a chroma row too */
+      p->pitch = (MAX(image->width, cw * 2) + 255) & ~255u;
 
       /* The upload buffer the texture was made with is laid out for
        * RGBA: one for the planes instead, and a second to match */
-      texture->total_bytes   = total;
+      texture->total_bytes   = (UINT64)p->pitch * (image->height + ch);
       Release(texture->upload_buffer);
       texture->upload_buffer = NULL;
-      heap_props.Type        = D3D12_HEAP_TYPE_UPLOAD;
       desc.Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER;
-      desc.Width              = total;
+      desc.Width              = texture->total_bytes;
       desc.Height             = 1;
       desc.DepthOrArraySize   = 1;
       desc.MipLevels          = 1;
@@ -16468,8 +16543,9 @@ static uintptr_t d3d12_planar_load(d3d12_video_t *d3d12,
    {
       D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
       p->cpu_uav = d3d12_descriptor_heap_slot_alloc(heap);
-      p->cpu_src = d3d12_descriptor_heap_slot_alloc(heap);
-      if (!p->cpu_uav.ptr || !p->cpu_src.ptr)
+      p->cpu_src[0] = d3d12_descriptor_heap_slot_alloc(heap);
+      p->cpu_src[1] = d3d12_descriptor_heap_slot_alloc(heap);
+      if (!p->cpu_uav.ptr || !p->cpu_src[0].ptr || !p->cpu_src[1].ptr)
          goto error;
       uav.Format               = DXGI_FORMAT_R8G8B8A8_UNORM;
       uav.ViewDimension        = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -16477,10 +16553,7 @@ static uintptr_t d3d12_planar_load(d3d12_video_t *d3d12,
       uav.Texture2D.PlaneSlice = 0;
       device->lpVtbl->CreateUnorderedAccessView(device, texture->handle,
             NULL, &uav, p->cpu_uav);
-      device->lpVtbl->CreateShaderResourceView(device, p->planes, NULL,
-            p->cpu_src);
       p->gpu_uav.ptr = p->cpu_uav.ptr - heap->cpu.ptr + heap->gpu.ptr;
-      p->gpu_src.ptr = p->cpu_src.ptr - heap->cpu.ptr + heap->gpu.ptr;
    }
    if (d3d12_planar_write(texture, image))
    {
@@ -17537,11 +17610,8 @@ static bool d3d12_hw_ring_capture(void *data, unsigned slot,
       d3d12->hw_ring.capture_fence->lpVtbl->SetEventOnCompletion(
             d3d12->hw_ring.capture_fence, d3d12->hw_ring.capture_value,
             d3d12->hw_ring.capture_event);
-      if (WaitForSingleObject(d3d12->hw_ring.capture_event,
-               D3D12_FENCE_WAIT_MS) != WAIT_OBJECT_0)
-         RARCH_ERR("[D3D12] The capture fence did not signal within"
-               " %u ms; the device is most likely lost.\n",
-               (unsigned)D3D12_FENCE_WAIT_MS);
+      d3d12_fence_event_wait(d3d12, d3d12->hw_ring.capture_fence,
+            d3d12->hw_ring.capture_value, d3d12->hw_ring.capture_event);
    }
 
    cmd = d3d12->hw_ring.cmd;
@@ -17614,11 +17684,8 @@ static void d3d12_hw_ring_free(d3d12_video_t *d3d12)
       d3d12->hw_ring.capture_fence->lpVtbl->SetEventOnCompletion(
             d3d12->hw_ring.capture_fence, d3d12->hw_ring.capture_value,
             d3d12->hw_ring.capture_event);
-      if (WaitForSingleObject(d3d12->hw_ring.capture_event,
-               D3D12_FENCE_WAIT_MS) != WAIT_OBJECT_0)
-         RARCH_ERR("[D3D12] The capture fence did not signal within"
-               " %u ms; the device is most likely lost.\n",
-               (unsigned)D3D12_FENCE_WAIT_MS);
+      d3d12_fence_event_wait(d3d12, d3d12->hw_ring.capture_fence,
+            d3d12->hw_ring.capture_value, d3d12->hw_ring.capture_event);
    }
    for (i = 0; i < 3; i++)
    {
@@ -18386,7 +18453,6 @@ static bool d3d12_load_menu_masks(void *data, const struct texture_image *images
    d3d12_texture_t *first;
    d3d12_mask_batch_t batch = {0};
    D3D12_RANGE read_range = {0, 0};
-   uint8_t *coverage = NULL;
    uint8_t *dst = NULL;
    unsigned i, size, pitch;
    bool linear = filter == TEXTURE_FILTER_LINEAR || filter == TEXTURE_FILTER_MIPMAP_LINEAR;
@@ -18394,14 +18460,9 @@ static bool d3d12_load_menu_masks(void *data, const struct texture_image *images
    if (!video || !video->device || (!linear && !mip && filter != TEXTURE_FILTER_NEAREST)
          || !images || !count || (images[0].width & 1))
       return false;
-   if (mip)
-   {
-      if (!gfx_menu_mask_size(images, count))
-         return false;
-   }
-   else if (!(coverage = gfx_menu_mask_pack(images, count)))
+   if (!(size = gfx_menu_mask_size(images, count)))
       return false;
-   size = images[0].width;
+   batch.format = video->mask_format[mip ? 1 : 0];
    batch.count = count;
 
    memset(ids, 0, count * sizeof(*ids));
@@ -18436,6 +18497,11 @@ static bool d3d12_load_menu_masks(void *data, const struct texture_image *images
    /* Even height and the 256-byte pitch give each copy a 512-byte
     * aligned offset. */
    pitch = first->layout.Footprint.RowPitch;
+   if (!mip && !gfx_menu_mask_write(images, count, size, dst, pitch))
+   {
+      first->upload_buffer->lpVtbl->Unmap(first->upload_buffer, 0, NULL);
+      goto fail;
+   }
    for (i = 0; i < count; i++)
    {
       d3d12_texture_t *t = (d3d12_texture_t*)ids[i];
@@ -18450,20 +18516,14 @@ static bool d3d12_load_menu_masks(void *data, const struct texture_image *images
          t->row_size_in_bytes = first->row_size_in_bytes;
          t->total_bytes = first->total_bytes;
       }
-      if (coverage)
-      {
-         unsigned y;
-         for (y = 0; y < size; y++)
-            memcpy(base + y * pitch, coverage + (i * size + y) * size, size);
-      }
-      else
+      if (mip)
          dxgi_copy(size, size, DXGI_FORMAT_B8G8R8A8_UNORM, size * 4,
                images[i].pixels, t->desc.Format, pitch, base);
       t->dirty = true;
    }
    first->upload_buffer->lpVtbl->Unmap(first->upload_buffer, 0, NULL);
+   video->mask_format[mip ? 1 : 0] = batch.format;
    Release(batch.heap);
-   free(coverage);
    return true;
 
 fail:
@@ -18475,7 +18535,6 @@ fail:
          d3d12_release_texture(NULL, (d3d12_texture_t*)ids[i]);
          free((void*)ids[i]);
       }
-   free(coverage);
    return false;
 }
 

@@ -678,7 +678,8 @@ static void gfx_surface_done(void *user, uintptr_t handle)
          s->dropped = 1;
       }
    }
-   else if (s->node.kind == VIDEO_THREAD_ASYNC_LOAD)
+   else if (s->node.kind == VIDEO_THREAD_ASYNC_LOAD
+         || s->node.kind == VIDEO_THREAD_ASYNC_MASK)
    {
       /* A compressed payload was only lent to the upload */
       s->img.compressed = NULL;
@@ -849,8 +850,8 @@ static enum gfx_surface_submit_result gfx_surface_submit_img(
          return GFX_SURFACE_SUBMIT_FAILED;
       if (need_load)
          gfx_surface_pack(s);
-      s->node.kind    = need_load
-            ? VIDEO_THREAD_ASYNC_LOAD : VIDEO_THREAD_ASYNC_UPDATE;
+      s->node.kind    = !need_load ? VIDEO_THREAD_ASYNC_UPDATE
+            : s->menu_mask ? VIDEO_THREAD_ASYNC_MASK : VIDEO_THREAD_ASYNC_LOAD;
       /* An update of a streaming texture asks for its upload memory:
        * the same-numbered driver slot for a surface of two, both for a
        * surface of one, until they are lent */
@@ -2235,14 +2236,13 @@ static int gfx_surface_player_start(void *user, unsigned width,
          gsp->rgba     = have_req && req.rgba;
          gsp->threaded = num_slots > 1;
          gsp->downscale_src_dims = VIDEO_SCALE_PACK(width, height);
-         /* Decoded in line, the decoder's own planes are read where
-          * they lie, in present, before the next decode: not packed
-          * into yuv[] first.  The made frame is the slot's, so nothing
-          * of the decoder's is held past present. */
+         /* The decoder's own planes are read where they lie, in
+          * present: not packed into yuv[] first, which only a decoder
+          * that cannot keep them for the worker still does.  The made
+          * frame is the slot's, so nothing of the decoder's is read
+          * past present. */
          return (gsp->rgba ? VIDEO_PLAYER_RGBA : 0) | VIDEO_PLAYER_I420
-              | (num_slots == 1
-                    ? VIDEO_PLAYER_BORROW_PLANES | VIDEO_PLAYER_BORROW_STRIDED
-                    : 0);
+              | VIDEO_PLAYER_BORROW_PLANES | VIDEO_PLAYER_BORROW_STRIDED;
       }
       for (i = 0; i < 2; i++)
       {

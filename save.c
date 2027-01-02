@@ -44,18 +44,14 @@
 #include "core.h"
 #include "core_info.h"
 #include "core_instance.h"
+#include "defaults.h"
 #include "file_path_special.h"
 #include "msg_hash.h"
 #include "paths.h"
 #include "runloop.h"
 #include "runtime_file.h"
+#include "share_cancel.h"
 #include "verbosity.h"
-#ifdef HAVE_SMBCLIENT
-#include "libretro-common/vfs/vfs_implementation_smb.h"
-#endif
-#ifdef HAVE_NFSCLIENT
-#include "libretro-common/vfs/vfs_implementation_nfs.h"
-#endif
 #ifdef HAVE_CHEATS
 #include "cheat_manager.h"
 #endif
@@ -110,6 +106,8 @@ struct autosave
     * and waits until autosave_check() has made it and cleared this. */
    retro_atomic_int_t snapshot_requested;
    retro_atomic_int_t quit;
+   /* Set as the first of a run of writes fails, until the player is told */
+   retro_atomic_int_t failed;
    bool compress;
    bool write_due;      /* the file may not hold buffer; under io_lock */
    bool superseded;     /* the file is newer than snapshot; under io_lock,
@@ -338,6 +336,7 @@ static void autosave_thread(void *data)
    autosave_t *save = (autosave_t*)data;
    /* Until its own is there, the save may be another's */
    bool own_save    = false;
+   bool failing     = false;
 
    while (!autosave_quitting(save))
    {
@@ -415,6 +414,9 @@ static void autosave_thread(void *data)
             save->snapshot  = previous;
             save->write_due = false;
          }
+         if (holds <= 0 && !failing)
+            retro_atomic_store_release_int(&save->failed, 1);
+         failing            = holds <= 0;
       }
       slock_unlock(save->io_lock);
 
@@ -482,6 +484,7 @@ static autosave_t *autosave_new(const char *path,
    filestream_atomic_temp_name(handle->temp_path, temp_bytes, path);
    memcpy(handle->buffer, data, len);
    retro_atomic_int_init(&handle->quit, 0);
+   retro_atomic_int_init(&handle->failed, 0);
    retro_atomic_int_init(&handle->snapshot_requested, 0);
 
    if (!(handle->io_lock = slock_new()))
@@ -701,6 +704,20 @@ static void autosave_capture(unsigned console, autosave_t **slot)
    retro_eventcount_notify(&handle->ec);
 }
 
+static void autosave_failed(autosave_t *handle)
+{
+   char msg[NAME_MAX_LENGTH + 128];
+   size_t _len = snprintf(msg, sizeof(msg),
+         msg_hash_to_str(MSG_AUTOSAVE_NOT_WRITTEN),
+         path_basename_nocompression(handle->path));
+   if (_len >= sizeof(msg))
+      _len = sizeof(msg) - 1;
+   retro_atomic_store_release_int(&handle->failed, 0);
+   RARCH_ERR("[SRAM] Autosave could not write \"%s\".\n", handle->path);
+   runloop_msg_queue_push(msg, _len, 2, 360, false, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+}
+
 static void autosave_check_console(unsigned console, struct autosave_st *st)
 {
    unsigned i;
@@ -714,6 +731,8 @@ static void autosave_check_console(unsigned console, struct autosave_st *st)
       autosave_t *handle = st->list[i];
       if (!handle)
          continue;
+      if (retro_atomic_load_acquire_int(&handle->failed))
+         autosave_failed(handle);
       /* The load that found the save unread came after the worker, which
        * has no copy to put in its place until the close has dealt with it */
       if (     files && i < files->count
@@ -1011,10 +1030,13 @@ static bool savefile_is_expected(const struct savefile_slot *slot,
  * content_load_ram_file:
  * @console          : session console, 0 without a session
  * @slot             : index into its save list
+ * @asked            : whether the share was asked for one before, which
+ *                     each start of a game does once, silent or not
  *
  * Load a RAM state from disk to memory.
  */
-static bool content_load_ram_file(unsigned console, unsigned slot)
+static bool content_load_ram_file(unsigned console, unsigned slot,
+      bool *asked)
 {
    int64_t rc;
    int there;
@@ -1036,7 +1058,9 @@ static bool content_load_ram_file(unsigned console, unsigned slot)
       return false;
    s        = savefile_slot_get(console, slot);
    s->noted = false;
-   if ((there = path_presence(ram.path)) <= 0)
+   there    = *asked ? path_presence_soon(ram.path) : path_presence(ram.path);
+   *asked   = true;
+   if (there <= 0)
    {
       if (there < 0)
          savefile_unread(console, slot, ram.path, there);
@@ -1366,13 +1390,14 @@ bool event_load_save_files_console(unsigned console,
 {
    unsigned i;
    bool ret                   = false;
+   bool asked                 = false;
    struct savefile_list **files = save_console_files(console);
 
    if (!files || !*files || is_sram_load_disabled)
       return false;
 
    for (i = 0; i < (*files)->count; i++)
-      ret |= content_load_ram_file(console, i);
+      ret |= content_load_ram_file(console, i, &asked);
 
    return ret;
 }
@@ -1392,6 +1417,133 @@ bool event_load_save_files(bool is_sram_load_disabled)
       ret |= event_load_save_files_console(console, false);
 
    return ret;
+}
+
+/* Whether @name is a state of @base: its slots, and the automatic one */
+static bool savestate_name_is_of(const char *name, const char *base, size_t len)
+{
+   if (strncmp(name, base, len))
+      return false;
+   name += len;
+   if (string_is_equal(name, ".auto"))
+      return true;
+   while (*name >= '0' && *name <= '9')
+      name++;
+   return !*name;
+}
+
+/* Puts the newest state of the one at @path, in the same folder, there
+ * instead. False when there is none. */
+static bool savestate_newest(char *path, size_t len, int64_t *date)
+{
+   char base[NAME_MAX_LENGTH];
+   char best[NAME_MAX_LENGTH];
+   char slash;
+   struct RDIR *dir;
+   char *name      = (char*)path_basename_nocompression(path);
+   size_t base_len = strlcpy(base, name, sizeof(base));
+
+   *date   = 0;
+   *best   = '\0';
+   if (base_len >= sizeof(base) || name == path)
+      return false;
+   slash    = name[-1];
+   name[-1] = '\0';
+   dir      = retro_opendir_include_hidden(path, true);
+   name[-1] = slash;
+   if (!dir)
+      return false;
+   while (retro_readdir(dir))
+   {
+      int64_t     when;
+      const char *entry = retro_dirent_get_name(dir);
+      if (     savestate_name_is_of(entry, base, base_len)
+            && strlcpy(name, entry, len - (name - path)) < len - (name - path)
+            && path_get_mtime(path, &when) && when > *date)
+      {
+         *date = when;
+         strlcpy(best, entry, sizeof(best));
+      }
+   }
+   retro_closedir(dir);
+   strlcpy(name, best, len - (name - path));
+   return *best != '\0';
+}
+
+void content_saves_elsewhere_check(void)
+{
+   unsigned i;
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   size_t size                 = PATH_MAX_LENGTH;
+   char *paths                 = (char*)malloc(3 * PATH_MAX_LENGTH);
+   if (!paths)
+      return;
+
+   for (i = 0; i < 2; i++)
+   {
+      int64_t date, used_date;
+      size_t _len;
+      int there;
+      char *other           = paths;
+      char *used            = paths + size;
+      char *msg             = paths + 2 * size;
+      const char *path      = i ? runloop_st->name.savestate
+                                : runloop_st->name.savefile;
+      const char *dir       = dir_get_ptr(i ? RARCH_DIR_SAVESTATE
+                                            : RARCH_DIR_SAVEFILE);
+      const char *def       = g_defaults.dirs[i ? DEFAULT_DIR_SAVESTATE
+                                                : DEFAULT_DIR_SRAM];
+      size_t dir_len        = dir ? strlen(dir) : 0;
+
+      while (dir_len && PATH_CHAR_IS_SLASH(dir[dir_len - 1]))
+         dir_len--;
+      if (     !dir_len || strncmp(path, dir, dir_len)
+            || !PATH_CHAR_IS_SLASH(path[dir_len]))
+         continue;
+
+      /* Without a default they are with the content */
+      if (def && *def)
+         strlcpy(other, def, size);
+      else
+         fill_pathname_basedir(other,
+               runloop_st->runtime_content_path_basename, size);
+      if (!*other || path_is_share(other))
+         continue;
+      _len = strlen(other);
+      while (_len && PATH_CHAR_IS_SLASH(other[_len - 1]))
+         _len--;
+      if (_len == dir_len && !strncmp(other, dir, _len))
+         continue;
+      if (_len + strlen(path + dir_len) >= size)
+         continue;
+      strlcpy(other + _len, path + dir_len, size - _len);
+
+      if (i ? !savestate_newest(other, size, &date)
+            : !path_get_mtime(other, &date))
+         continue;
+
+      /* The one of that name in the folder in use */
+      fill_pathname_basedir(used, path, size);
+      _len  = strlen(used);
+      strlcpy(used + _len, path_basename_nocompression(other), size - _len);
+      there = path_presence_soon(used);
+      if (     there < 0
+            || (there && (!path_get_mtime(used, &used_date)
+                  || date <= used_date)))
+         continue;
+
+      RARCH_WARN("[Content] \"%s\" is newer than \"%s\", which is used.\n",
+            other, used);
+      strlcpy(msg, msg_hash_to_str(i ? MSG_SAVESTATE_NEWER_ELSEWHERE
+               : MSG_SAVEFILE_NEWER_ELSEWHERE), size);
+      strlcat(msg, " \"", size);
+      strlcat(msg, other, size);
+      strlcat(msg, "\"", size);
+      _len = strlen(msg);
+      runloop_msg_queue_push(msg, _len, 2, 360, false, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
+   }
+   free(paths);
 }
 
 /**
@@ -1666,17 +1818,9 @@ static void kept_sender_thread(void *data)
    struct kept_sender *st = (struct kept_sender*)data;
    unsigned secs          = 30;
    /* A game that starts does not wait for a share that is silent */
-#if defined(HAVE_NFSCLIENT) || (defined(HAVE_SMBCLIENT) && defined(HAVE_RETROSMB))
    vfs_cancel_t scope;
-   scope.cancelled        = kept_sender_quitting;
-   scope.userdata         = st;
-#endif
-#if defined(HAVE_SMBCLIENT) && defined(HAVE_RETROSMB)
-   smb_cancel_scope(&scope);
-#endif
-#ifdef HAVE_NFSCLIENT
-   nfs_cancel_scope(&scope);
-#endif
+
+   share_cancel_begin(&scope, kept_sender_quitting, st);
 
    while (!kept_sender_quitting(st) && !kept_sender_round(st))
    {
@@ -1695,12 +1839,7 @@ static void kept_sender_thread(void *data)
       if (secs < 480)
          secs *= 2;
    }
-#ifdef HAVE_NFSCLIENT
-   nfs_cancel_scope(NULL);
-#endif
-#if defined(HAVE_SMBCLIENT) && defined(HAVE_RETROSMB)
-   smb_cancel_scope(NULL);
-#endif
+   share_cancel_end();
 }
 
 void kept_sender_start(void)

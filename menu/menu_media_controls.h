@@ -31,9 +31,27 @@ struct menu_media_label_cache
    char caption[128], seek_back[16], seek_forward[16], audio[16];
 };
 
+#define MEDIA_PICK_ROWS 7
+typedef struct menu_media_pick_view
+{
+   gfx_media_rect_t panel;
+   unsigned rows, focus;
+   char label[MEDIA_PICK_ROWS + 1][128];
+} menu_media_pick_view_t;
+
 struct texture_image;
 typedef struct menu_media_controls
 {
+   /* Only the visible page crosses to the rendering thread. */
+   menu_media_pick_view_t pick_views[3];
+   gfx_media_slots_t pick_slots;
+   enum gfx_media_picker picker;
+   const void *pick_identity;
+   unsigned pick_focus, pick_count, pick_selected, pick_first;
+   unsigned pick_pos, pick_revision;
+   int pick_pressed;
+   bool pick_wait, pick_dirty;
+   gfx_media_rect_t pick_panel;
    gfx_media_playback_state_t resume;
    char *resume_path;
    /* The file a driver's own browser shows, where it keeps one apart
@@ -61,6 +79,8 @@ typedef struct menu_media_controls
    int64_t button_time;
    unsigned button_count;
    float highlight[MEDIA_BUTTON_CAPACITY], press[MEDIA_BUTTON_CAPACITY];
+   unsigned pending_icon_styles; /* Main thread, one bit per style. */
+   retro_atomic_int_t uploading_icon_styles;
    struct gfx_surface *icons[MEDIA_ICON_COUNT];
    gfx_media_subtitle_mailbox_t subtitle_mailbox;
    int64_t statusbars_activity; /* main-thread inactivity clock */
@@ -103,6 +123,10 @@ enum menu_media_icon menu_media_icon_for(const gfx_media_view_t *view, unsigned 
 uint32_t menu_media_fill(unsigned style, bool panel);
 int menu_media_radius(unsigned style, const gfx_media_rect_t *r);
 int menu_media_inset(int radius, int y);
+/* Only the painted geometry changes. Keep seeking in the original rectangle. */
+int menu_media_track_rect(gfx_media_rect_t *bar, unsigned style);
+int menu_media_thumb_rect(gfx_media_rect_t *thumb, const gfx_media_rect_t *track,
+      int progress, unsigned style);
 double menu_media_icon_distance(unsigned icon, double x, double y);
 double menu_media_wedge(double x, double y, double width, double radius, double slope);
 #if defined(HAVE_RGUI) || (defined(HAVE_GFX_WIDGETS) && defined(HAVE_OVERLAY))

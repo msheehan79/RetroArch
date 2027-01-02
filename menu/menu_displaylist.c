@@ -115,6 +115,7 @@
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 #include "menu_shader.h"
 #endif
+#include "menu_media_browser.h"
 #if defined(HAVE_MATERIALUI) || defined(HAVE_XMB) || defined(HAVE_OZONE)
 #include "menu_screensaver.h"
 #endif
@@ -124,6 +125,7 @@
 
 #ifdef HAVE_OVERLAY
 #include "../input/overlay_editor.h"
+#include <lists/string_list.h>
 #include "../input/overlay_v2_builtin.h"
 #endif
 #include "../configuration.h"
@@ -431,6 +433,8 @@ static VIDEO_NOINLINE bool menu_displaylist_append_message(menu_rows_t *list,
  * to the editor so every input path applies the same edit. */
 static unsigned overlay_editor_selection;
 
+#include "menu_overlay_save.h"
+
 enum overlay_editor_row
 {
    EDIT_PAGE, EDIT_CONTROL, EDIT_X, EDIT_Y, EDIT_WIDTH, EDIT_HEIGHT,
@@ -475,10 +479,10 @@ static int overlay_editor_apply_row(unsigned row, int delta)
                : (overlay_editor_selection + n - 1) % n;
          break;
       case EDIT_SAVE_COPY:
-         ok = overlay_editor_save_copy();
+         ok = menu_overlay_save_as();
          break;
       case EDIT_SAVE:
-         ok = overlay_editor_save();
+         ok = overlay_editor_draft() ? menu_overlay_save_as() : overlay_editor_save();
          break;
       case EDIT_RESET:
          ok = overlay_editor_reset();
@@ -625,7 +629,8 @@ static unsigned overlay_editor_list(menu_rows_t *list, bool show_advanced)
       count += menu_displaylist_append_message(list, status, "", MSG_UNKNOWN,
             MENU_SETTING_NO_ITEM);
       count += overlay_editor_source_row(list);
-      if (status != MSG_OVERLAY_EDIT_EMPTY)
+      if (status != MSG_OVERLAY_EDIT_EMPTY ||
+            menu_st->overlay_canvas_action == MSG_OZONE_LAYOUT_TRY)
          return count;
    }
    if (opened)
@@ -636,9 +641,15 @@ static unsigned overlay_editor_list(menu_rows_t *list, bool show_advanced)
    /* Only the direct visual entry skips the list on Back. */
    if (menu_st->overlay_canvas_pending)
    {
+      bool trial = menu_st->overlay_canvas_action == MSG_OZONE_LAYOUT_TRY;
       menu_st->overlay_canvas_pending = false;
       menu_st->overlay_canvas_direct = opened
             && menu_overlay_canvas_open(&overlay_editor_selection);
+      /* A failed trial must not expose the preset editor underneath. */
+      if (trial)
+         return menu_displaylist_append_message(list, menu_st->overlay_canvas_direct
+               ? MSG_OZONE_LAYOUT_TRY : MSG_OVERLAY_EDIT_ERROR, "", MSG_UNKNOWN,
+               MENU_SETTING_NO_ITEM);
    }
    for (seq = 0; seq < ARRAY_SIZE(display_order); seq++)
    {
@@ -5724,6 +5735,8 @@ static unsigned menu_profile_qr_rows(menu_rows_t *list, unsigned profile)
    static const enum msg_hash_enums labels[] = {
       MSG_PROFILE_QR_SHARE, MSG_PROFILE_QR_PASTE, MSG_PROFILE_QR_SCAN };
    unsigned i, count = 0;
+   if (!config_get_ptr()->bools.qr_code_enable)
+      return 0;
    for (i = 0; i < ARRAY_SIZE(labels); i++)
       if (menu_entries_append(list, msg_hash_to_str(labels[i]), "", labels[i],
                MENU_SETTING_QR_SHARE + i, 0, profile, NULL))
@@ -6914,7 +6927,11 @@ static int menu_displaylist_parse_playlist(
    }
 
    /* Check whether core name should be added to playlist entries */
-   if (    strcmp(menu_driver, "ozone")
+   if (string_is_equal(menu_driver, "xmb")
+         && settings->uints.xmb_playlist_layout > XMB_PLAYLIST_DEFAULT
+         && settings->uints.xmb_playlist_layout < XMB_PLAYLIST_LAYOUT_LAST)
+      show_inline_core_name = settings->uints.xmb_playlist_layout == XMB_PLAYLIST_INLINE;
+   else if (strcmp(menu_driver, "ozone")
        && !pl_show_sublabels
        && ((pl_show_inline_core_name == PLAYLIST_INLINE_CORE_DISPLAY_ALWAYS)
        ||  (!is_collection
@@ -7929,6 +7946,32 @@ static int menu_displaylist_parse_horizontal_list(
    return 0;
 }
 
+/* Move complete rows so each action keeps its callbacks. Unavailable
+ * actions stay in the saved order and new actions follow known ones. */
+static void quick_apply_order(menu_rows_t *list, const char *order)
+{
+   size_t dst = 0;
+   while (*order && dst < list->size)
+   {
+      size_t i, len = strcspn(order, ",");
+      for (i = dst; len && i < list->size; i++)
+      {
+         const char *label = list->list[i].label;
+         if (label && strlen(label) == len && !memcmp(label, order, len))
+         {
+            struct menu_row row = list->list[i];
+            if (i > dst)
+               memmove(list->list+dst+1, list->list+dst, (i-dst)*sizeof(row));
+            list->list[dst++] = row;
+            break;
+         }
+      }
+      order += len;
+      if (*order)
+         order++;
+   }
+}
+
 static int menu_displaylist_parse_load_content_settings(
       menu_rows_t *list, settings_t *settings,
       bool horizontal)
@@ -8321,21 +8364,37 @@ static int menu_displaylist_parse_load_content_settings(
    return count;
 }
 
-static int menu_displaylist_parse_horizontal_content_actions(
-      menu_handle_t *menu, settings_t *settings, menu_rows_t *list)
+/* Sort may follow visibility changes made without closing Edit.
+ * Build from the same feature and core checks as the live menu. */
+void menu_displaylist_quick_sort_rows(menu_rows_t *list, settings_t *settings)
 {
-   bool content_loaded                 = false;
+   list->quick_sort_scan = true;
+   menu_displaylist_parse_load_content_settings(list, settings, false);
+   list->quick_sort_scan = false;
+   quick_apply_order(list, settings->arrays.menu_quick_order);
+}
+
+static unsigned quick_finish_rows(menu_rows_t *list, const settings_t *settings)
+{
+   if (settings->bools.menu_quick_classic || settings->bools.kiosk_mode_enable)
+      return 0;
+   quick_apply_order(list, settings->arrays.menu_quick_order);
+   return menu_entries_append_action(list, MSG_REMOTE_PAD_EDIT,
+         MENU_ENUM_LABEL_QUICK_MENU_VIEWS_SETTINGS_STR,
+         MENU_ENUM_LABEL_QUICK_MENU_VIEWS_SETTINGS);
+}
+
+static int menu_displaylist_parse_horizontal_content_actions(
+      menu_handle_t *menu, settings_t *settings, menu_rows_t *list,
+      bool content_loaded)
+{
    playlist_t *playlist                = playlist_get_cached();
-   const char *fullpath                = path_get(RARCH_PATH_CONTENT);
    struct menu_state *menu_st          = menu_state_get_ptr();
    unsigned idx                        = menu->rpl_entry_selection_ptr;
    const struct playlist_entry *entry  = NULL;
 
    if (playlist)
       playlist_get_index(playlist, idx, &entry);
-
-   content_loaded = !retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL)
-         && string_is_equal(menu->deferred_path, fullpath);
 
    if (content_loaded)
    {
@@ -8998,6 +9057,18 @@ static const char *menu_core_system_label(const char *name)
    return sep + 2;
 }
 
+/* Some .info files (e.g. 3DEngine) explicitly set database = "null". */
+static bool menu_core_metadata_missing(const char *value)
+{
+   return string_is_empty(value) || string_is_equal_noncase(value, "null")
+         || string_is_equal_noncase(value, "N/A");
+}
+
+static const char *menu_core_systems(const char *databases, const char *system)
+{
+   return menu_core_metadata_missing(databases) ? system : databases;
+}
+
 /* With no selection, append unique tiles. Otherwise match the stored
  * category against the current installed or downloadable core. */
 static bool menu_core_categories(menu_rows_t *rows,
@@ -9007,8 +9078,7 @@ static bool menu_core_categories(menu_rows_t *rows,
    const char *p;
    size_t len;
    char name[256];
-   if (string_is_empty(cursor) || !cursor[strspn(cursor, "|")]
-         || string_is_equal_noncase(cursor, "N/A"))
+   if (menu_core_metadata_missing(cursor) || !cursor[strspn(cursor, "|")])
       cursor = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_DOWNLOAD_OTHER);
 
    while ((p = core_info_next_token(&cursor, &len)))
@@ -9019,6 +9089,9 @@ static bool menu_core_categories(menu_rows_t *rows,
                sizeof(name));
       else
          core_info_copy_token(name, sizeof(name), p, len);
+
+      if (menu_core_metadata_missing(name))
+         continue;
 
       if (systems)
       {
@@ -9072,7 +9145,7 @@ static bool menu_core_categories(menu_rows_t *rows,
 static void menu_core_sidebar_index(size_t index, const char *categories, const char *systems)
 {
    menu_core_categories(NULL, categories, false, NULL, NULL, index);
-   if (!string_is_empty(systems) && !string_is_equal_noncase(systems, "N/A"))
+   if (!menu_core_metadata_missing(systems))
       menu_core_categories(NULL, systems, true, NULL, NULL, index);
 }
 #endif
@@ -9095,7 +9168,7 @@ static void menu_core_sidebar_build(menu_rows_t *rows)
          if (core_info_find(path, &core) && core)
          {
             categories = core->categories;
-            systems = string_is_empty(core->databases) ? core->systemname : core->databases;
+            systems = menu_core_systems(core->databases, core->systemname);
          }
       }
       else
@@ -9351,7 +9424,7 @@ static unsigned menu_displaylist_parse_cores(menu_handle_t *menu,
                   core ? core->categories : NULL, false, category, search, 0))
             continue;
          if (systems && core && !menu_core_categories(info->list,
-                  string_is_empty(core->databases) ? core->systemname : core->databases,
+                  menu_core_systems(core->databases, core->systemname),
                   true, system_name, search, 0))
             continue;
       }
@@ -11596,7 +11669,397 @@ static unsigned menu_displaylist_parse_session_core_list(menu_rows_t *list)
    return count;
 }
 
+#if defined(HAVE_OZONE) && (defined(HAVE_NETWORKING) || defined(HAVE_OVERLAY))
+#include "ozone_net_layout.h"
+#ifdef HAVE_OVERLAY
+static unsigned ozone_overlay_home_rows(menu_rows_t *list)
+{
+   unsigned char order[OZ_NET_KEYS];
+   unsigned hidden, i;
+   menu_state_get_ptr()->overlay_picker_depth = 0;
+   menu_state_get_ptr()->overlay_picker_assignment = 0;
+   ozone_net_order(OZ_OVERLAY_HOME, order, &hidden);
+   for (i = 0; i < OZ_NET_KEYS; i++)
+   {
+      unsigned key = order[i];
+      enum msg_hash_enums id;
+      if ((hidden & (1u << key)) || !ozone_overlay_available(key))
+         continue;
+      id = ozone_overlay_actions[key];
+      if (id == MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_ENABLE)
+         menu_displaylist_parse_settings_enum(list, PARSE_ONLY_BOOL, false,
+               menu_setting_find_enum(MENU_ENUM_LABEL_INPUT_OVERLAY_ENABLE),
+               MENU_ENUM_LABEL_INPUT_OVERLAY_ENABLE, true, true);
+      else
+         menu_entries_append(list, msg_hash_to_str(id), "", id, MENU_SETTING_ACTION, 0, 0, NULL);
+   }
+   if (!list->size)
+      menu_entries_append(list, msg_hash_to_str(MSG_OZONE_OVERLAY_LIBRARY), "",
+            MSG_OZONE_OVERLAY_LIBRARY, MENU_SETTING_ACTION, 0, 0, NULL);
+   return (unsigned)list->size;
+}
+
+/* Preserve the native preset ID across sorting and hidden groups.
+ * The selected preset stays reachable even when its group is hidden. */
+static unsigned ozone_pad_indices(unsigned *indices, unsigned page, const char *selected,
+      unsigned *mine, bool *hide_mine)
+{
+   unsigned char order[OZ_NET_KEYS], groups[ARRAY_SIZE(overlay_builtin_pads)];
+   unsigned hidden, group, i, count = 0;
+   ozone_net_order(page, order, &hidden);
+   for (i = 0; i < ARRAY_SIZE(overlay_builtin_pads); i++)
+      groups[i] = ozone_pad_group(&overlay_builtin_pads[i]);
+   for (group = 0; group < OZ_NET_KEYS; group++)
+   {
+      unsigned key = order[group];
+      if (key == OZ_PAD_MINE)
+      {
+         *mine = count;
+         *hide_mine = (hidden & (1u << key)) != 0;
+      }
+      if (key >= OZ_PAD_GROUPS)
+         continue;
+      for (i = 0; i < ARRAY_SIZE(overlay_builtin_pads); i++)
+         if (groups[i] == key && (!(hidden & (1u << key))
+                  || string_is_equal(selected, overlay_builtin_pads[i].path)))
+            indices[count++] = i;
+   }
+   return count;
+}
+
+static unsigned ozone_saved_layouts(menu_rows_t *list, const char *selected,
+      bool hidden, bool remote, bool choosing)
+{
+   struct string_list *layouts = overlay_editor_layouts();
+   size_t i, start = list->size;
+   menu_state_get_ptr()->overlay_picker_depth = 0;
+   menu_state_get_ptr()->overlay_picker_assignment = 0;
+   if (!hidden && !choosing)
+   {
+      menu_entries_append(list, msg_hash_to_str(MSG_OZONE_LAYOUT_CREATE), "",
+            MSG_OZONE_LAYOUT_CREATE, MENU_SETTING_ACTION, 0, 0, NULL);
+      if (!path_is_empty(RARCH_PATH_CORE))
+         menu_entries_append(list, msg_hash_to_str(MSG_OZONE_LAYOUT_ASSIGN), "",
+               MSG_OZONE_LAYOUT_ASSIGN, MENU_SETTING_ACTION, 0, 0, NULL);
+   }
+   if (!layouts)
+      return (unsigned)(list->size - start);
+   for (i = 0; i < layouts->size; i++)
+   {
+      const char *path = layouts->elems[i].data;
+      bool active = overlay_editor_path_equal(path, selected);
+      if ((!hidden || active) && menu_entries_append(list, path, "",
+               remote ? MSG_REMOTE_PAD_CURRENT : MSG_UNKNOWN,
+               remote ? (unsigned)MENU_SETTING_ACTION
+                      : (unsigned)FILE_TYPE_OVERLAY_BUILTIN,
+               0, ARRAY_SIZE(overlay_builtin_pads) + (remote ? 2 : 0), NULL))
+      {
+         menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+               list->list[list->size - 1].actiondata;
+         if (cbs)
+         {
+            cbs->action_ok_full_path = true;
+            cbs->checked = active;
+         }
+         if (active)
+            menu_state_get_ptr()->selection_ptr = list->size - 1;
+      }
+   }
+   string_list_free(layouts);
+   return (unsigned)(list->size - start);
+}
+#endif
+#endif
+
 #ifdef HAVE_NETWORKING
+#ifdef HAVE_PYROWAVE
+static unsigned menu_displaylist_pyrowave_actions(menu_rows_t *list)
+{
+   unsigned count = 0;
+   size_t peer_index;
+   if (record_pyrowave_receiver_incoming())
+   {
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_PYROWAVE_ACCEPT,
+            MENU_ENUM_LABEL_PYROWAVE_ACCEPT_STR,
+            MENU_ENUM_LABEL_PYROWAVE_ACCEPT);
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_PYROWAVE_DECLINE,
+            MENU_ENUM_LABEL_PYROWAVE_DECLINE_STR,
+            MENU_ENUM_LABEL_PYROWAVE_DECLINE);
+   }
+   if (record_pyrowave_receiver_active() || record_pyrowave_lan_sending())
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_PYROWAVE_STOP,
+            MENU_ENUM_LABEL_PYROWAVE_STOP_STR,
+            MENU_ENUM_LABEL_PYROWAVE_STOP);
+   for (peer_index = 0; peer_index < record_pyrowave_lan_count(); peer_index++)
+   {
+      const record_pyrowave_lan_peer_t *peer = record_pyrowave_lan_peer(peer_index);
+      char text[160];
+      if (!peer) continue;
+      snprintf(text, sizeof(text), "%s %s", msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PYROWAVE_SEND), peer->name);
+      if (menu_entries_append(list, text, peer->key, MENU_ENUM_LABEL_PYROWAVE_SEND,
+               MENU_SETTING_ACTION, 0, 0, NULL)) count++;
+   }
+   return count;
+}
+#endif
+
+static unsigned menu_displaylist_netplay_controls(menu_rows_t *list)
+{
+   unsigned count = 0;
+   count += menu_entries_append_action(list,
+         MENU_ENUM_LABEL_VALUE_NETWORK_HOSTING_SETTINGS,
+         MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS_STR,
+         MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS);
+
+   if (      netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL)
+         && !netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_SERVER, NULL)
+         &&  netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_CONNECTED, NULL))
+   {
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_NETPLAY_DISCONNECT,
+            MENU_ENUM_LABEL_NETPLAY_DISCONNECT_STR,
+            MENU_ENUM_LABEL_NETPLAY_DISCONNECT);
+   }
+
+   count += menu_entries_append_action(list,
+         MENU_ENUM_LABEL_VALUE_NETPLAY_ENABLE_CLIENT,
+         MENU_ENUM_LABEL_NETPLAY_ENABLE_CLIENT_STR,
+         MENU_ENUM_LABEL_NETPLAY_ENABLE_CLIENT);
+   return count;
+}
+
+static unsigned menu_displaylist_netplay_invite(menu_rows_t *list)
+{
+   unsigned count = 0;
+#ifdef HAVE_RQR
+   if (config_get_ptr()->bools.qr_code_enable
+         && networking_state_get_ptr()->host_room.id > 0
+         && netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_SERVER, NULL))
+      count += menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_INVITE), "",
+            MSG_PROFILE_QR_INVITE, MENU_SETTING_QR_SHARE, 0, MSG_PROFILE_QR_INVITE, NULL) ? 1 : 0;
+#endif
+   return count;
+}
+
+static unsigned menu_displaylist_netplay_actions(menu_rows_t *list)
+{
+   unsigned count = menu_displaylist_netplay_controls(list);
+   return count + menu_displaylist_netplay_invite(list);
+}
+
+const char *menu_link_play_hint(void)
+{
+   if (netplay_link_active())
+      return msg_hash_to_str(MSG_LINK_PLAY_READY);
+   if (!config_get_ptr()->bools.netplay_link)
+      return msg_hash_to_str(MSG_LINK_PLAY_HELP);
+   if ((runloop_get_flags() & RUNLOOP_FLAG_CORE_RUNNING)
+         && !retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL))
+      return msg_hash_to_str(MSG_LINK_PLAY_RELOAD);
+   return msg_hash_to_str(MSG_OZONE_LINK_ENABLED);
+}
+
+#ifdef HAVE_OZONE
+
+/* Direct Connect already prompts unless a server is configured. Keep
+ * the alternate address shortcut last to match its saved layout key. */
+static void ozone_net_alternate_address(menu_rows_t *list, const settings_t *settings)
+{
+   if (*settings->paths.netplay_server && !settings->bools.kiosk_mode_enable
+         && !settings->uints.menu_ozone_main_menu_layout
+         && string_is_equal(menu_driver_ident(), "ozone"))
+      menu_entries_append_action(list, MSG_OZONE_JOIN_ADDRESS,
+            "ozone_netplay_address", MSG_OZONE_JOIN_ADDRESS);
+}
+
+static bool ozone_net_home(const settings_t *settings)
+{
+   menu_list_t *lists = menu_state_get_ptr()->entries.list;
+   menu_rows_t *stack = lists ? MENU_LIST_GET(lists, 0) : NULL;
+   return !settings->uints.menu_ozone_main_menu_layout
+         && string_is_equal(menu_driver_ident(), "ozone")
+         && stack && stack->size > 1 && stack->list[0].type == MENU_NETPLAY_TAB;
+}
+
+/* Arrange only shortcut positions. Never hide session controls or peers.
+ * Always retain a way into the editor if all present shortcuts are hidden. */
+static unsigned ozone_net_arrange(menu_rows_t *rows, unsigned page)
+{
+   unsigned char order[OZ_NET_KEYS];
+   unsigned i, j, hidden, count = 0, visible = 0;
+   unsigned rank[OZ_NET_KEYS], pos[OZ_NET_KEYS];
+   const struct ozone_net_slot *slots = ozone_net_slots(page);
+   settings_t *settings = config_get_ptr();
+   if (settings->bools.kiosk_mode_enable || settings->uints.menu_ozone_main_menu_layout
+         || !settings->arrays.ozone_net_layout[page][0]
+         || !string_is_equal(menu_driver_ident(), "ozone"))
+      return rows->size;
+   ozone_net_order(page, order, &hidden);
+   for (i = 0; i < rows->size && count < OZ_NET_KEYS; i++)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)rows->list[i].actiondata;
+      const struct ozone_net_slot *slot = slots;
+      if (!cbs)
+         continue;
+      while (slot->key && slot->id != cbs->enum_idx)
+         slot++;
+      if (!slot->key)
+         continue;
+      for (j = 0; j < OZ_NET_KEYS; j++)
+         if (order[j] == slot->key - 'A')
+            break;
+      pos[count] = i;
+      rank[count++] = j;
+      if (!(hidden & (1u << (slot->key - 'A'))))
+         visible++;
+   }
+   for (i = count; i > 0; i--)
+   {
+      unsigned index = pos[i - 1];
+      if (hidden & (1u << order[rank[i - 1]]) && (visible || i > 1))
+      {
+         struct menu_row row = rows->list[index];
+         memmove(rows->list + index, rows->list + index + 1,
+               (rows->size - index - 1) * sizeof(row));
+         rows->list[rows->size - 1] = row;
+         menu_rows_pop(rows, NULL);
+         for (j = i; j < count; j++)
+         {
+            pos[j - 1] = pos[j] - 1;
+            rank[j - 1] = rank[j];
+         }
+         count--;
+      }
+   }
+   for (i = 1; i < count; i++)
+   {
+      struct menu_row row = rows->list[pos[i]];
+      unsigned target = rank[i];
+      for (j = i; j && rank[j - 1] > target; j--)
+      {
+         rows->list[pos[j]] = rows->list[pos[j - 1]];
+         rank[j] = rank[j - 1];
+      }
+      rows->list[pos[j]] = row;
+      rank[j] = target;
+   }
+   return rows->size;
+}
+#endif
+
+static unsigned menu_displaylist_link_play(menu_rows_t *list,
+      settings_t *settings)
+{
+   unsigned count = 0;
+   bool online = netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL);
+   bool ready = netplay_link_active();
+
+#if defined(CORE_INSTANCE_HAVE_CONSOLES) && defined(HAVE_DYNAMIC)
+   if (core_session_pending())
+      return menu_entries_append_info(list, msg_hash_to_str(core_session_linked()
+               ? MSG_SESSION_LINKED : MSG_LINK_PLAY_LOCAL_ACTIVE),
+            MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, 0);
+#endif
+   if (online && !ready)
+      return menu_entries_append_info(list, msg_hash_to_str(MSG_LINK_PLAY_BUSY),
+            MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, 0);
+
+   /* The setting is sampled when the core requests its link interface.
+    * Only an actual interface makes the current game ready to host. */
+   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+            MENU_ENUM_LABEL_NETPLAY_LINK, PARSE_ONLY_BOOL, false) == 0)
+      count++;
+   /* Home draws the instructions above the actions. */
+#ifdef HAVE_OZONE
+   if (settings->uints.menu_ozone_main_menu_layout
+         || !string_is_equal(menu_driver_ident(), "ozone"))
+#endif
+      count += menu_entries_append_info(list, menu_link_play_hint(),
+            MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, 0);
+   if (ready)
+   {
+      count += menu_displaylist_netplay_actions(list);
+      count += menu_entries_append_action(list, MSG_OZONE_BROWSE_ROOMS,
+            MENU_ENUM_LABEL_NETPLAY_STR, MENU_ENUM_LABEL_NETPLAY);
+   }
+   else if (settings->bools.netplay_link && settings->bools.menu_show_load_content)
+      count += menu_entries_append_action(list, MSG_LINK_PLAY_LOAD,
+            MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+
+#if defined(CORE_INSTANCE_HAVE_CONSOLES) && defined(HAVE_DYNAMIC)
+   if (!online && settings->bools.menu_show_load_content)
+      count += menu_entries_append_action(list, MSG_LINK_PLAY_LOCAL,
+            MENU_ENUM_LABEL_SESSION_SETUP_STR, MENU_ENUM_LABEL_SESSION_SETUP);
+#endif
+#ifdef HAVE_OZONE
+   if (ready)
+      ozone_net_alternate_address(list, settings);
+   count = ozone_net_arrange(list, OZ_NET_LINK);
+#endif
+   return count;
+}
+
+static unsigned menu_displaylist_netplay_hub(menu_rows_t *list,
+      settings_t *settings, uint32_t flags)
+{
+   unsigned count = 0;
+   bool running = (flags & RUNLOOP_FLAG_CORE_RUNNING)
+         && !retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL);
+
+   count += menu_entries_append_action(list, MSG_OZONE_BROWSE_ROOMS,
+         MENU_ENUM_LABEL_NETPLAY_STR, MENU_ENUM_LABEL_NETPLAY);
+   if (!settings->bools.kiosk_mode_enable)
+      count += menu_entries_append_action(list, MSG_LINK_PLAY,
+            msg_hash_to_str(MSG_LINK_PLAY), MSG_LINK_PLAY);
+   count += menu_displaylist_netplay_actions(list);
+#ifdef HAVE_REMOTE_RETROPAD
+   if (!settings->bools.kiosk_mode_enable)
+   {
+      if (!running && settings->bools.menu_show_load_core)
+         count += menu_entries_append_action(list, MSG_REMOTE_PAD_MENU,
+               MENU_ENUM_LABEL_START_NET_RETROPAD_STR, MENU_ENUM_LABEL_START_NET_RETROPAD);
+      count += menu_entries_append_action(list, MSG_REMOTE_PAD_RECEIVE,
+            msg_hash_to_str(MSG_REMOTE_PAD_RECEIVE), MSG_REMOTE_PAD_RECEIVE);
+   }
+#endif
+#ifdef HAVE_PYROWAVE
+   if (!settings->bools.kiosk_mode_enable)
+   {
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_PYROWAVE_DEVICES,
+            MENU_ENUM_LABEL_PYROWAVE_DEVICES_STR, MENU_ENUM_LABEL_PYROWAVE_DEVICES);
+      count += menu_displaylist_pyrowave_actions(list);
+   }
+#endif
+   if (running && recording_state_get_ptr()->enable)
+   {
+      if (recording_state_get_ptr()->streaming_enable)
+         count += menu_entries_append_action(list,
+               MENU_ENUM_LABEL_VALUE_QUICK_MENU_STOP_STREAMING,
+               MENU_ENUM_LABEL_QUICK_MENU_STOP_STREAMING_STR,
+               MENU_ENUM_LABEL_QUICK_MENU_STOP_STREAMING);
+   }
+   else if (running && !settings->bools.kiosk_mode_enable
+         && settings->bools.quick_menu_show_start_streaming
+         && recording_driver_can_stream(settings->arrays.record_driver))
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_QUICK_MENU_START_STREAMING,
+            MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING_STR,
+            MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING);
+   if (!settings->bools.kiosk_mode_enable)
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_NETWORK_SETTINGS,
+            MENU_ENUM_LABEL_NETWORK_SETTINGS_STR, MENU_ENUM_LABEL_NETWORK_SETTINGS);
+#ifdef HAVE_OZONE
+   ozone_net_alternate_address(list, settings);
+   count = ozone_net_arrange(list, OZ_NET_HUB);
+#endif
+   return count;
+}
+
 static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
 {
    int i, j;
@@ -11618,37 +12081,30 @@ static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
       settings->bools.netplay_show_only_installed_cores;
    bool show_passworded           = settings->bools.netplay_show_passworded;
 
+   bool browser = false;
+#ifdef HAVE_OZONE
+   browser = ozone_net_home(settings);
+   if (browser)
+      memset(menu_state_get_ptr()->ozone_room_counts, 0,
+            sizeof(menu_state_get_ptr()->ozone_room_counts));
+#endif
+
    menu_entries_clear(list);
 
-   count += menu_entries_append_action(list,
-         MENU_ENUM_LABEL_VALUE_NETWORK_HOSTING_SETTINGS,
-         MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS_STR,
-         MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS);
-
-   if (      netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL)
-         && !netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_SERVER, NULL)
-         &&  netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_CONNECTED, NULL))
+   /* Home already offers hosting, direct connect and settings one
+    * level up. Put room discovery first in its browser. */
+   if (!browser)
    {
+      count += menu_displaylist_netplay_controls(list);
       count += menu_entries_append_action(list,
-            MENU_ENUM_LABEL_VALUE_NETPLAY_DISCONNECT,
-            MENU_ENUM_LABEL_NETPLAY_DISCONNECT_STR,
-            MENU_ENUM_LABEL_NETPLAY_DISCONNECT);
+            MENU_ENUM_LABEL_VALUE_NETWORK_SETTINGS,
+            MENU_ENUM_LABEL_NETWORK_SETTINGS_STR,
+            MENU_ENUM_LABEL_NETWORK_SETTINGS);
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_NETPLAY_LOBBY_FILTERS,
+            MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS_STR,
+            MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS);
    }
-
-   count += menu_entries_append_action(list,
-         MENU_ENUM_LABEL_VALUE_NETPLAY_ENABLE_CLIENT,
-         MENU_ENUM_LABEL_NETPLAY_ENABLE_CLIENT_STR,
-         MENU_ENUM_LABEL_NETPLAY_ENABLE_CLIENT);
-
-   count += menu_entries_append_action(list,
-         MENU_ENUM_LABEL_VALUE_NETWORK_SETTINGS,
-         MENU_ENUM_LABEL_NETWORK_SETTINGS_STR,
-         MENU_ENUM_LABEL_NETWORK_SETTINGS);
-
-   count += menu_entries_append_action(list,
-         MENU_ENUM_LABEL_VALUE_NETPLAY_LOBBY_FILTERS,
-         MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS_STR,
-         MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS);
 
    count += menu_entries_append_action(list,
          MENU_ENUM_LABEL_VALUE_NETPLAY_REFRESH_ROOMS,
@@ -11662,10 +12118,17 @@ static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
          MENU_ENUM_LABEL_NETPLAY_REFRESH_LAN);
 #endif
 
+   if (browser)
+      count += menu_entries_append_action(list,
+            MENU_ENUM_LABEL_VALUE_NETPLAY_LOBBY_FILTERS,
+            MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS_STR,
+            MENU_ENUM_LABEL_NETPLAY_LOBBY_FILTERS);
+
 #ifdef HAVE_RQR
    if (net_st->host_room.id > 0 && netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_SERVER, NULL))
    {
-      if (menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_INVITE), "",
+      if (settings->bools.qr_code_enable &&
+            menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_INVITE), "",
                MSG_PROFILE_QR_INVITE, MENU_SETTING_QR_SHARE, 0, MSG_PROFILE_QR_INVITE, NULL))
          count++;
    }
@@ -11674,9 +12137,19 @@ static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
       if (menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_JOIN_PASTE), "",
                MSG_PROFILE_QR_JOIN_PASTE, MENU_SETTING_QR_PASTE, 0, MSG_PROFILE_QR_INVITE, NULL))
          count++;
-      if (menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_JOIN_SCAN), "",
+      if (settings->bools.qr_code_enable &&
+            menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_JOIN_SCAN), "",
                MSG_PROFILE_QR_JOIN_SCAN, MENU_SETTING_QR_SCAN, 0, MSG_PROFILE_QR_INVITE, NULL))
          count++;
+   }
+#endif
+#ifdef HAVE_OZONE
+   if (browser)
+   {
+      if (!settings->bools.kiosk_mode_enable)
+         count += menu_entries_append_action(list, MSG_OZONE_JOIN_ADDRESS,
+               "ozone_netplay_address", MSG_OZONE_JOIN_ADDRESS);
+      count = ozone_net_arrange(list, OZ_NET_ROOMS);
    }
 #endif
    core_info_get_list(&coreinfos);
@@ -11692,6 +12165,7 @@ static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
    {
       size_t _len = 0;
       struct netplay_room *room = &net_st->room_list[i];
+      bool installed = false;
 
       /* Get rid of any room that is not running RetroArch. */
       if (!room->is_retroarch)
@@ -11701,35 +12175,43 @@ static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
       if (!netplay_compatible_version(room->retroarch_version))
          continue;
 
-      /* Get rid of any room that is not connectable,
-         if the user opt-in. */
-      if (!room->connectable)
+      /* Classify the complete compatible list once. The filter screen
+       * can preview any combination without polling the lobby or doing
+       * core lookups while drawing. */
+      if (!browser && show_only_connectable && !room->connectable)
+         continue;
+      if (show_only_installed_cores || browser)
       {
-         if (show_only_connectable)
-            continue;
-
-         room_type = msg_int_nc;
+         for (j = 0; coreinfos && j < (int)coreinfos->count; j++)
+         {
+            if (string_is_equal_case_insensitive(coreinfos->list[j].core_name,
+                  room->corename))
+            {
+               installed = true;
+               break;
+            }
+         }
       }
+#ifdef HAVE_OZONE
+      if (browser)
+      {
+         unsigned mask = (room->connectable ? 0 : OZ_ROOM_UNREACHABLE)
+               | (installed ? 0 : OZ_ROOM_MISSING_CORE)
+               | (room->has_password || room->has_spectate_password ? OZ_ROOM_LOCKED : 0);
+         menu_state_get_ptr()->ozone_room_counts[mask]++;
+      }
+#endif
+      if ((show_only_installed_cores && !installed)
+            || (show_only_connectable && !room->connectable))
+         continue;
+      if (!room->connectable)
+         room_type = msg_int_nc;
       else if (room->lan)
          room_type = msg_local;
       else if (room->host_method == NETPLAY_HOST_METHOD_MITM)
          room_type = msg_int_relay;
       else
          room_type = msg_int;
-
-      /* Get rid of any room running a core that we don't have installed,
-         if the user opt-in. */
-      if (show_only_installed_cores)
-      {
-         for (j = 0; j < (int)coreinfos->count; j++)
-         {
-            if (string_is_equal_case_insensitive(coreinfos->list[j].core_name,
-                  room->corename))
-               break;
-         }
-         if (j >= (int)coreinfos->count)
-            continue;
-      }
 
       /* Get rid of any room that is passworded,
          if the user opt-in. */
@@ -11753,9 +12235,11 @@ static unsigned menu_displaylist_netplay_refresh_rooms(menu_rows_t *list)
          strlcpy_lit(s + _len, ")", sizeof(s) - _len);
       }
 
+      /* Keep the original room index in type for joining and QR
+       * matching. Cache the core lookup for the Ozone card in entry_idx. */
       if (menu_entries_append(list, s, cnc_netplay_room,
             MENU_ENUM_LABEL_CONNECT_NETPLAY_ROOM,
-            (unsigned)MENU_SETTINGS_NETPLAY_ROOMS_START + i, 0, 0, NULL))
+            (unsigned)MENU_SETTINGS_NETPLAY_ROOMS_START + i, 0, browser && installed, NULL))
          count++;
    }
 
@@ -13438,6 +13922,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_PLAYLIST_USE_FILENAME,               PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_PLAYLIST_ALLOW_NON_PNG,              PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_PLAYLIST_THUMBNAIL_OTHER_REGIONS,    PARSE_ONLY_BOOL, true},
+               {MENU_ENUM_LABEL_PLAYLIST_ENTRY_ACTION,             PARSE_ONLY_UINT, true},
                {MENU_ENUM_LABEL_MENU_SINGLECLICK_PLAYLISTS,          PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_HISTORY_LIST_ENABLE,                 PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_CONTENT_HISTORY_SIZE,                PARSE_ONLY_UINT, false},
@@ -13467,6 +13952,12 @@ unsigned menu_displaylist_build_list(
             {
                switch (build_list[i].enum_idx)
                {
+                  case MENU_ENUM_LABEL_PLAYLIST_ENTRY_ACTION:
+                     build_list[i].checked = menu_driver_has_playlist_actions();
+                     break;
+                  case MENU_ENUM_LABEL_MENU_SINGLECLICK_PLAYLISTS:
+                     build_list[i].checked = !menu_driver_has_playlist_actions();
+                     break;
                   case MENU_ENUM_LABEL_PLAYLIST_SUBLABEL_RUNTIME_TYPE:
                   case MENU_ENUM_LABEL_PLAYLIST_SUBLABEL_LAST_PLAYED_STYLE:
                      build_list[i].checked = playlist_show_sublabels;
@@ -13593,7 +14084,8 @@ unsigned menu_displaylist_build_list(
          count += menu_entries_append_action(list, MSG_REMOTE_PAD_ADDRESS,
                "remote_pad_address", MSG_REMOTE_PAD_ADDRESS);
 #ifdef HAVE_RQR
-         if (menu_entries_append(list, msg_hash_to_str(MSG_REMOTE_PAD_SCAN),
+         if (settings->bools.qr_code_enable &&
+               menu_entries_append(list, msg_hash_to_str(MSG_REMOTE_PAD_SCAN),
                   "remote_pad_scan", MSG_REMOTE_PAD_SCAN, MENU_SETTING_QR_SCAN, 0, 0, NULL))
             count++;
 #endif
@@ -13628,17 +14120,40 @@ unsigned menu_displaylist_build_list(
             count += menu_entries_append_action(list, MSG_REMOTE_PAD_FORGET,
                   "remote_pad_forget", MSG_REMOTE_PAD_FORGET);
          }
+#ifdef HAVE_OZONE
+         if (ozone_net_home(settings))
+            count = ozone_net_arrange(list, OZ_NET_PAD);
+#endif
          break;
       }
 #ifdef HAVE_OVERLAY
       case DISPLAYLIST_REMOTE_PAD_LAYOUT:
       {
          const char *selected = settings->paths.remote_pad_overlay;
-
+         unsigned position, presets = ARRAY_SIZE(overlay_builtin_pads) + 1;
+#ifdef HAVE_OZONE
+         unsigned indices[ARRAY_SIZE(overlay_builtin_pads)], mine = 0;
+         bool hide_mine = false;
+         bool picker = ozone_net_home(settings) && !settings->bools.kiosk_mode_enable;
+         if (picker)
+            presets = 1 + ozone_pad_indices(indices, OZ_NET_PICKER, selected, &mine, &hide_mine);
+#endif
          if (*settings->paths.path_overlay)
             count += menu_entries_append_action(list, MSG_REMOTE_PAD_CURRENT,
                   "remote_pad_current", MSG_REMOTE_PAD_CURRENT);
-         for (i = 0; i <= ARRAY_SIZE(overlay_builtin_pads); i++)
+         for (position = 0; position <= presets; position++)
+         {
+#ifdef HAVE_OZONE
+            if (picker && position == mine + 1)
+               count += ozone_saved_layouts(list, selected, hide_mine, true, false);
+#endif
+            if (position == presets)
+               break;
+            i = position;
+#ifdef HAVE_OZONE
+            if (picker && position)
+               i = indices[position - 1] + 1;
+#endif
             if (menu_entries_append(list, i ? overlay_builtin_pads[i - 1].name :
                      msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO),
                      "", MSG_REMOTE_PAD_CURRENT, MENU_SETTING_ACTION, 0, i + 1, NULL))
@@ -13653,30 +14168,58 @@ unsigned menu_displaylist_build_list(
                }
                count++;
             }
+         }
          break;
       }
 #endif
       case DISPLAYLIST_REMOTE_PAD_RECEIVE:
       {
          char text[NAME_MAX_LENGTH];
+         unsigned position;
+#ifdef HAVE_OZONE
+         bool home = ozone_net_home(settings) && !settings->bools.kiosk_mode_enable;
+         unsigned char order[OZ_NET_KEYS];
+         unsigned hidden = 0;
+#endif
 #ifdef HAVE_IFINFO
          net_ifinfo_t interfaces = {0};
          if (network_init())
             net_ifinfo_new(&interfaces);
 #endif
+#ifdef HAVE_OZONE
+         if (home)
+            ozone_net_order(OZ_NET_RECEIVER, order, &hidden);
+#endif
          snprintf(text, sizeof(text), "%s%s%s", msg_hash_to_str(MSG_REMOTE_PAD_NAME),
                *settings->arrays.remote_pad_name ? "  " : "", settings->arrays.remote_pad_name);
          if (menu_entries_append(list, text, "", MSG_REMOTE_PAD_NAME, MENU_SETTING_ACTION, 0, 0, NULL))
             count++;
-         count += menu_entries_append_info(list, msg_hash_to_str(MSG_REMOTE_PAD_TRUST),
-               MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, 0);
-         for (i = 0; i < settings->uints.input_max_users && i < MAX_USERS; i++)
+#ifdef HAVE_OZONE
+         if (!home)
+#endif
+            count += menu_entries_append_info(list, msg_hash_to_str(MSG_REMOTE_PAD_TRUST),
+                  MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, 0);
+         for (position = 0; position < MAX_USERS; position++)
          {
-            unsigned port = settings->uints.network_remote_base_port + i;
+            unsigned port;
             uint32_t address;
-            bool heard;
-            bool active = input_remote_info(i, &port, &address, &heard);
-            enum msg_hash_enums id = active ? MSG_REMOTE_PAD_DISABLE : MSG_REMOTE_PAD_ENABLE;
+            bool heard, active;
+            enum msg_hash_enums id;
+            i = position;
+#ifdef HAVE_OZONE
+            if (home && position < OZ_NET_KEYS)
+               i = order[position];
+#endif
+            if (i >= settings->uints.input_max_users)
+               continue;
+            port = settings->uints.network_remote_base_port + i;
+            active = input_remote_info(i, &port, &address, &heard);
+#ifdef HAVE_OZONE
+            /* A listening port must always have a visible stop action. */
+            if (!active && (hidden & (1u << i)))
+               continue;
+#endif
+            id = active ? MSG_REMOTE_PAD_DISABLE : MSG_REMOTE_PAD_ENABLE;
             snprintf(text, sizeof(text), msg_hash_to_str(id), i + 1, port);
             if (menu_entries_append(list, text, "", id, MENU_SETTING_ACTION, 0, i, NULL))
                count++;
@@ -13695,13 +14238,16 @@ unsigned menu_displaylist_build_list(
                   snprintf(text, sizeof(text), msg_hash_to_str(MSG_REMOTE_PAD_SHOW),
                         i + 1, endpoint);
 #ifdef HAVE_RQR
-                  strlcat(text, " (QR)", sizeof(text));
-                  if (menu_entries_append(list, text, endpoint, MSG_REMOTE_PAD_SHOW,
-                           MENU_SETTING_QR_SHARE, 0, i, NULL))
-                     count++;
-#else
-                  count += menu_entries_append_info(list, text, MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, i);
+                  if (settings->bools.qr_code_enable)
+                  {
+                     strlcat(text, " (QR)", sizeof(text));
+                     if (menu_entries_append(list, text, endpoint, MSG_REMOTE_PAD_SHOW,
+                              MENU_SETTING_QR_SHARE, 0, i, NULL))
+                        count++;
+                     continue;
+                  }
 #endif
+                  count += menu_entries_append_info(list, text, MENU_ENUM_LABEL_NETWORK_INFO_ENTRY, i);
                }
             }
 #endif
@@ -13954,6 +14500,16 @@ unsigned menu_displaylist_build_list(
 #endif
          }
          break;
+      case DISPLAYLIST_LINK_PLAY:
+#ifdef HAVE_NETWORKING
+         count = menu_displaylist_link_play(list, settings);
+#endif
+         break;
+      case DISPLAYLIST_NETPLAY_HUB:
+#ifdef HAVE_NETWORKING
+         count = menu_displaylist_netplay_hub(list, settings, flags);
+#endif
+         break;
       case DISPLAYLIST_NETPLAY_ROOM_LIST:
 #ifdef HAVE_NETWORKING
          count = menu_displaylist_netplay_refresh_rooms(list);
@@ -13962,6 +14518,7 @@ unsigned menu_displaylist_build_list(
       case DISPLAYLIST_CONTENT_SETTINGS:
          count = menu_displaylist_parse_load_content_settings(list,
                settings, false);
+         count += quick_finish_rows(list, settings);
 
          if (count == 0)
             if (menu_displaylist_append_message(list,
@@ -14079,7 +14636,8 @@ unsigned menu_displaylist_build_list(
       case DISPLAYLIST_SYSTEM_INFO:
          count              = menu_displaylist_parse_system_info(list);
 #ifdef HAVE_RQR
-         if (menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_DIAG), "",
+         if (settings->bools.qr_code_enable &&
+               menu_entries_append(list, msg_hash_to_str(MSG_PROFILE_QR_DIAG), "",
                   MSG_PROFILE_QR_DIAG, MENU_SETTING_QR_SHARE, 0, MSG_PROFILE_QR_DIAG, NULL))
             count++;
 #endif
@@ -14475,6 +15033,10 @@ unsigned menu_displaylist_build_list(
          }
          break;
 #endif
+      case DISPLAYLIST_MANAGE_DRIVES:
+         if (!settings->bools.kiosk_mode_enable)
+            count += menu_content_drives_append(list, true);
+         break;
       case DISPLAYLIST_LOAD_CONTENT_LIST:
       case DISPLAYLIST_LOAD_CONTENT_SPECIAL:
       case DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST:
@@ -14512,7 +15074,15 @@ unsigned menu_displaylist_build_list(
                   MENU_SETTING_ACTION))
                count++;
 
-         if (!settings->bools.kiosk_mode_enable)
+         if (!settings->bools.kiosk_mode_enable &&
+               type != DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST)
+         {
+            count += menu_content_drives_append(list, false);
+            count += menu_content_bookmarks_append(list);
+            count += menu_entries_append_action(list, MSG_MANAGE_DRIVES,
+                  msg_hash_to_str(MSG_MANAGE_DRIVES), MSG_MANAGE_DRIVES);
+         }
+         else if (!settings->bools.kiosk_mode_enable)
          {
             size_t previous_size = list->size;
             if (frontend_driver_parse_drive_list(list, true) != 0)
@@ -14575,6 +15145,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_MENU_INPUT_SWAP_SCROLL,             PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_INPUT_UNIFIED_MENU_CONTROLS,        PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_INPUT_ALL_USERS_CONTROL_MENU,       PARSE_ONLY_BOOL, true},
+               {MENU_ENUM_LABEL_PLAYLIST_ENTRY_ACTION,             PARSE_ONLY_UINT, true},
                {MENU_ENUM_LABEL_MENU_SINGLECLICK_PLAYLISTS,         PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_MENU_ALLOW_TABS_BACK,               PARSE_ONLY_BOOL, true},
                {MENU_ENUM_LABEL_MENU_SCROLL_QUICK,                  PARSE_ONLY_BOOL, true},
@@ -14590,6 +15161,12 @@ unsigned menu_displaylist_build_list(
             {
                switch (build_list[i].enum_idx)
                {
+                  case MENU_ENUM_LABEL_PLAYLIST_ENTRY_ACTION:
+                     build_list[i].checked = menu_driver_has_playlist_actions();
+                     break;
+                  case MENU_ENUM_LABEL_MENU_SINGLECLICK_PLAYLISTS:
+                     build_list[i].checked = !menu_driver_has_playlist_actions();
+                     break;
                   case MENU_ENUM_LABEL_MENU_ALLOW_TABS_BACK:
                      build_list[i].checked = (!strcmp(menu_driver, "rgui"));
                      break;
@@ -15623,6 +16200,14 @@ unsigned menu_displaylist_build_list(
 
             count += menu_displaylist_parse_selective_list(list, settings,
                   build_list, ARRAY_SIZE(build_list), include_everything);
+#if defined(HAVE_OZONE) && defined(HAVE_NETWORKING)
+            if (!include_everything && ozone_net_home(settings) && !settings->bools.kiosk_mode_enable)
+            {
+               count = ozone_net_arrange(list, OZ_NET_FILTERS);
+               count += menu_entries_append_action(list, MSG_OZONE_FILTER_CLEAR,
+                     "ozone_clear_room_filters", MSG_OZONE_FILTER_CLEAR);
+            }
+#endif
          }
          break;
       case DISPLAYLIST_CHEAT_SEARCH_SETTINGS_LIST:
@@ -15800,6 +16385,10 @@ unsigned menu_displaylist_build_list(
          break;
       case DISPLAYLIST_RECORDING_SETTINGS_LIST:
          {
+#if defined(HAVE_OZONE) && defined(HAVE_PYROWAVE)
+            bool devices = ozone_net_home(settings) && !settings->bools.kiosk_mode_enable
+                  && MENU_LIST_GET(menu_state_get_ptr()->entries.list, 0)->size == 2;
+#endif
             unsigned streaming_mode = settings->uints.streaming_mode;
             const record_driver_t *driver = recording_driver_find(settings->arrays.record_driver);
             bool is_ffmpeg          = driver && !strcmp(driver->ident, "ffmpeg");
@@ -15853,8 +16442,13 @@ unsigned menu_displaylist_build_list(
                }
             }
 
-            count += menu_displaylist_parse_selective_list(list, settings,
-                  build_list, ARRAY_SIZE(build_list), false);
+#if defined(HAVE_OZONE) && defined(HAVE_PYROWAVE)
+            /* The hub enters this list through PyroWave Devices. Keep
+             * unrelated recording options in the normal settings route. */
+            if (!devices)
+#endif
+               count += menu_displaylist_parse_selective_list(list, settings,
+                     build_list, ARRAY_SIZE(build_list), false);
 #ifdef HAVE_PYROWAVE
             {
                static const menu_displaylist_build_info_t lan_settings[] = {
@@ -15867,31 +16461,18 @@ unsigned menu_displaylist_build_list(
                for (peer_index = 0; peer_index < ARRAY_SIZE(lan_settings); peer_index++)
                   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, lan_settings[peer_index].enum_idx,
                            lan_settings[peer_index].parse_type, false) == 0) count++;
-               if (record_pyrowave_receiver_incoming())
+#ifdef HAVE_OZONE
+               if (devices)
                {
-                  count += menu_entries_append_action(list,
-                        MENU_ENUM_LABEL_VALUE_PYROWAVE_ACCEPT,
-                        MENU_ENUM_LABEL_PYROWAVE_ACCEPT_STR,
-                        MENU_ENUM_LABEL_PYROWAVE_ACCEPT);
-                  count += menu_entries_append_action(list,
-                        MENU_ENUM_LABEL_VALUE_PYROWAVE_DECLINE,
-                        MENU_ENUM_LABEL_PYROWAVE_DECLINE_STR,
-                        MENU_ENUM_LABEL_PYROWAVE_DECLINE);
+                  if (settings->bools.settings_show_recording)
+                     count += menu_entries_append_action(list,
+                           MENU_ENUM_LABEL_VALUE_RECORDING_SETTINGS,
+                           MENU_ENUM_LABEL_RECORDING_SETTINGS_STR,
+                           MENU_ENUM_LABEL_RECORDING_SETTINGS);
+                  count = ozone_net_arrange(list, OZ_NET_PYRO);
                }
-               if (record_pyrowave_receiver_active() || record_pyrowave_lan_sending())
-                  count += menu_entries_append_action(list,
-                        MENU_ENUM_LABEL_VALUE_PYROWAVE_STOP,
-                        MENU_ENUM_LABEL_PYROWAVE_STOP_STR,
-                        MENU_ENUM_LABEL_PYROWAVE_STOP);
-               for (peer_index = 0; peer_index < record_pyrowave_lan_count(); peer_index++)
-               {
-                  const record_pyrowave_lan_peer_t *peer = record_pyrowave_lan_peer(peer_index);
-                  char text[160];
-                  if (!peer) continue;
-                  snprintf(text, sizeof(text), "%s %s", msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PYROWAVE_SEND), peer->name);
-                  if (menu_entries_append(list, text, peer->key, MENU_ENUM_LABEL_PYROWAVE_SEND,
-                           MENU_SETTING_ACTION, 0, 0, NULL)) count++;
-               }
+#endif
+               count += menu_displaylist_pyrowave_actions(list);
             }
 #endif
          }
@@ -16051,6 +16632,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS,                             PARSE_ACTION,      true},
 #endif
                {MENU_ENUM_LABEL_MENU_FILE_BROWSER_SETTINGS,                            PARSE_ACTION,      true},
+               {MENU_ENUM_LABEL_MENU_QUICK_CLASSIC,                                     PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_PAUSE_LIBRETRO,                                        PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_PAUSE_NONACTIVE,                                       PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_PAUSE_ON_DISCONNECT,                                   PARSE_ONLY_BOOL,   true},
@@ -17017,6 +17599,9 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_SETTINGS_VIEWS_SETTINGS,                               PARSE_ACTION, true     },
                {MENU_ENUM_LABEL_MENU_SHOW_LOAD_CORE,                                   PARSE_ONLY_BOOL, true  },
                {MENU_ENUM_LABEL_MENU_SHOW_LOAD_CONTENT,                                PARSE_ONLY_BOOL, true  },
+#if defined(CORE_INSTANCE_HAVE_CONSOLES) && defined(HAVE_DYNAMIC)
+               {MENU_ENUM_LABEL_MENU_SHOW_START_SESSION,                               PARSE_ONLY_BOOL, true  },
+#endif
                {MENU_ENUM_LABEL_MENU_SHOW_LOAD_DISC,                                   PARSE_ONLY_BOOL, true  },
                {MENU_ENUM_LABEL_MENU_SHOW_DUMP_DISC,                                   PARSE_ONLY_BOOL, true  },
 #if defined(HAVE_CDROM) && defined(HAVE_LAKKA)
@@ -17057,6 +17642,9 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_TIMEDATE_ENABLE,                                       PARSE_ONLY_BOOL, true  },
                {MENU_ENUM_LABEL_BATTERY_LEVEL_ENABLE,                                  PARSE_ONLY_BOOL, true  },
                {MENU_ENUM_LABEL_CORE_ENABLE,                                           PARSE_ONLY_BOOL, true  },
+#ifdef HAVE_RQR
+               {MENU_ENUM_LABEL_QR_CODE_ENABLE,                                        PARSE_ONLY_BOOL, true  },
+#endif
                {MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS,                                   PARSE_ONLY_BOOL, true  },
                {MENU_ENUM_LABEL_MENU_SHOW_CONFIRM,                                     PARSE_ONLY_BOOL, true  },
                {MENU_ENUM_LABEL_RGUI_SHOW_START_SCREEN,                                PARSE_ONLY_BOOL, true  },
@@ -17328,6 +17916,7 @@ unsigned menu_displaylist_build_list(
          {
             static const menu_displaylist_settings_row_t dl_rows_13[] = {
                { MENU_ENUM_LABEL_OSK_OVERLAY_PRESET, PARSE_ONLY_PATH, false },
+               { MENU_ENUM_LABEL_OSK_OVERLAY_THEME, PARSE_ONLY_UINT, false },
                { MENU_ENUM_LABEL_INPUT_OSK_OVERLAY_AUTO_SCALE, PARSE_ONLY_BOOL, false },
                { MENU_ENUM_LABEL_OSK_OVERLAY_OPACITY, PARSE_ONLY_FLOAT, false },
             };
@@ -18664,6 +19253,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_XMB_LAYOUT,                                   PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_MENU_RGUI_SHADOWS,                            PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_SHADOWS_ENABLE,                           PARSE_ONLY_BOOL,   true},
+               {MENU_ENUM_LABEL_XMB_SELECTION_GLOW,                           PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_PLASTIC_EFFECT_ENABLE,                    PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_MENU_BACKDROP_BLUR,                           PARSE_ONLY_BOOL,   false},
                {MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING,                      PARSE_ONLY_BOOL,   true},
@@ -19538,24 +20128,49 @@ static bool menu_displaylist_ctl_internal(
                         MENU_SETTING_ACTION);
                }
 
-               for (i = 0; i < ARRAY_SIZE(build_list); i++)
+#ifdef HAVE_OZONE
+               if (ozone_net_home(settings) && ozone_net_host_page()
+                     && !settings->bools.kiosk_mode_enable)
                {
-                  switch (build_list[i].enum_idx)
+                  const struct ozone_net_slot *slot = ozone_net_slots(OZ_NET_HOST);
+                  menu_displaylist_netplay_invite(list);
+                  /* Keep session commands pinned. Reuse native setting
+                   * callbacks, including the masked password dialogs. */
+                  for (; slot->key; slot++)
                   {
-                     case MENU_ENUM_LABEL_NETPLAY_REQUIRE_SLAVES:
-                        build_list[i].checked = netplay_allow_slaves;
-                        break;
-                     case MENU_ENUM_LABEL_NETPLAY_MITM_SERVER:
-                     case MENU_ENUM_LABEL_NETPLAY_CUSTOM_MITM_SERVER:
-                        build_list[i].checked = netplay_use_mitm_server;
-                        break;
-                     default:
-                        break;
+                     if (slot->id == MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS)
+                        menu_entries_append_action(list, slot->label,
+                              MENU_ENUM_LABEL_NETWORK_HOSTING_SETTINGS_STR, slot->id);
+                     else
+                        MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, slot->id,
+                              (slot->id == MENU_ENUM_LABEL_NETPLAY_PASSWORD ||
+                               slot->id == MENU_ENUM_LABEL_NETPLAY_SPECTATE_PASSWORD)
+                              ? PARSE_ONLY_STRING : PARSE_ONLY_BOOL, false);
                   }
+                  count = ozone_net_arrange(list, OZ_NET_HOST);
                }
+               else
+#endif
+               {
+                  for (i = 0; i < ARRAY_SIZE(build_list); i++)
+                  {
+                     switch (build_list[i].enum_idx)
+                     {
+                        case MENU_ENUM_LABEL_NETPLAY_REQUIRE_SLAVES:
+                           build_list[i].checked = netplay_allow_slaves;
+                           break;
+                        case MENU_ENUM_LABEL_NETPLAY_MITM_SERVER:
+                        case MENU_ENUM_LABEL_NETPLAY_CUSTOM_MITM_SERVER:
+                           build_list[i].checked = netplay_use_mitm_server;
+                           break;
+                        default:
+                           break;
+                     }
+                  }
 
-               count += menu_displaylist_parse_selective_list(list, settings,
-                     build_list, ARRAY_SIZE(build_list), false);
+                  count += menu_displaylist_parse_selective_list(list, settings,
+                        build_list, ARRAY_SIZE(build_list), false);
+               }
             }
 #endif
             info->flags       |= MD_FLAG_NEED_REFRESH
@@ -19580,12 +20195,6 @@ static bool menu_displaylist_ctl_internal(
             break;
          case DISPLAYLIST_OPTIONS_REMAPPINGS_PORT:
             {
-#ifdef HAVE_RGUI
-               const char *port_label = settings->uints.input_max_users > 1
-                     && !settings->bools.menu_show_sublabels
-                     && !strcmp(menu_driver_ident(), "rgui")
-                     ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PORT) : NULL;
-#endif
                menu_rows_t *list           = info->list;
                unsigned port               = string_to_unsigned(info->path);
                unsigned mapped_port        = input_remapping_user_port(port);
@@ -19678,11 +20287,6 @@ static bool menu_displaylist_ctl_internal(
                            descriptor = labeled;
                         }
 
-#ifdef HAVE_RGUI
-                        if (port_label)
-                           snprintf(descriptor + desc_len, sizeof(bind) - desc_len,
-                                 " [ %s %u]", port_label, port + 1);
-#endif
                         strlcpy(suffix, input_config_bind_map_get_base(retro_id), room);
                         if (menu_entries_append(list, descriptor, name,
                               MSG_UNKNOWN, base + retro_id, 0, 0, NULL))
@@ -20616,8 +21220,8 @@ static bool menu_displaylist_ctl_internal(
                               !menu_core_categories(info->list, entry->categories, false, category, search_terms, 0))
                            continue;
                         if (systems &&
-                              !menu_core_categories(info->list, string_is_empty(entry->databases)
-                                    ? entry->system_name : entry->databases, true, system_name, search_terms, 0))
+                              !menu_core_categories(info->list, menu_core_systems(entry->databases,
+                                    entry->system_name), true, system_name, search_terms, 0))
                            continue;
 
                         if (search_terms)
@@ -20677,7 +21281,7 @@ static bool menu_displaylist_ctl_internal(
 #ifdef HAVE_OZONE
                            if (split)
                               menu_core_sidebar_index(count, entry->categories,
-                                    string_is_empty(entry->databases) ? entry->system_name : entry->databases);
+                                    menu_core_systems(entry->databases, entry->system_name));
 #endif
                            count++;
                         }
@@ -21851,6 +22455,7 @@ static bool menu_displaylist_ctl_internal(
 #ifdef HAVE_LAKKA
          case DISPLAYLIST_EJECT_DISC:
 #endif
+         case DISPLAYLIST_MANAGE_DRIVES:
          case DISPLAYLIST_LOAD_CONTENT_LIST:
          case DISPLAYLIST_LOAD_CONTENT_SPECIAL:
          case DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST:
@@ -21878,6 +22483,8 @@ static bool menu_displaylist_ctl_internal(
          case DISPLAYLIST_AUDIO_MIXER_SETTINGS_LIST:
          case DISPLAYLIST_BROWSE_URL_START:
          case DISPLAYLIST_CONTENT_SETTINGS:
+         case DISPLAYLIST_LINK_PLAY:
+         case DISPLAYLIST_NETPLAY_HUB:
          case DISPLAYLIST_NETPLAY_ROOM_LIST:
          case DISPLAYLIST_SHADER_PRESET_MANAGER:
          case DISPLAYLIST_INPUT_RETROPAD_BINDS_LIST:
@@ -21919,6 +22526,13 @@ static bool menu_displaylist_ctl_internal(
                const menu_search_terms_t *terms = menu_entries_search_get_terms();
                if (terms && terms->settings_scope)
                   count = menu_settings_search_build(info->list, settings, terms);
+#if defined(HAVE_OZONE) && defined(HAVE_OVERLAY)
+               else if (type == DISPLAYLIST_ONSCREEN_OVERLAY_SETTINGS_LIST
+                     && string_is_equal(info->path, OZ_OVERLAY_HOME_PATH)
+                     && !settings->bools.kiosk_mode_enable && !settings->uints.menu_ozone_main_menu_layout
+                     && string_is_equal(menu_driver_ident(), "ozone"))
+                  count = ozone_overlay_home_rows(info->list);
+#endif
                else
                   count = menu_displaylist_build_list(info->list, settings, type, false);
             }
@@ -21937,6 +22551,7 @@ static bool menu_displaylist_ctl_internal(
                   case DISPLAYLIST_MENU_BOTTOM_SETTINGS_LIST:
 #endif
                   case DISPLAYLIST_ADD_CONTENT_LIST:
+                  case DISPLAYLIST_MANAGE_DRIVES:
                   case DISPLAYLIST_LOAD_CONTENT_LIST:
                   case DISPLAYLIST_LOAD_CONTENT_SPECIAL:
                   case DISPLAYLIST_MANUAL_CONTENT_SCAN_DIR_LIST:
@@ -22061,6 +22676,27 @@ static bool menu_displaylist_ctl_internal(
                ret = 0;
             }
             break;
+         case DISPLAYLIST_PLAYLIST_VIEW_EDIT:
+            menu_entries_clear(info->list);
+            {
+               static const enum msg_hash_enums layouts[XMB_PLAYLIST_LAYOUT_LAST] = {
+                  MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_DEFAULT,
+                  MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_INLINE,
+                  MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_TWO_LINES,
+                  MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_DETAILS,
+                  MENU_ENUM_LABEL_VALUE_XMB_PLAYLIST_TITLE
+               };
+               unsigned i, current = settings->uints.xmb_playlist_layout;
+               if (current >= XMB_PLAYLIST_LAYOUT_LAST)
+                  current = XMB_PLAYLIST_DEFAULT;
+               for (i = 0; i < XMB_PLAYLIST_LAYOUT_LAST; i++)
+                  menu_entries_append_dropdown(info->list,
+                        msg_hash_to_str(layouts[i]), "", MENU_ENUM_LABEL_NO_ITEMS,
+                        MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_EDIT, 0, 0, current == i);
+            }
+            info->flags |= MD_FLAG_NEED_REFRESH | MD_FLAG_NEED_PUSH;
+            ret = 0;
+            break;
          case DISPLAYLIST_PLAYLIST_VIEW_SORT:
          case DISPLAYLIST_PLAYLIST_VIEW_GROUP:
             menu_entries_clear(info->list);
@@ -22094,10 +22730,13 @@ static bool menu_displaylist_ctl_internal(
             break;
          case DISPLAYLIST_PLAYLIST_VIEW_OPTIONS:
          case DISPLAYLIST_HORIZONTAL_CONTENT_ACTIONS:
+         {
+            bool running = type == DISPLAYLIST_HORIZONTAL_CONTENT_ACTIONS &&
+                  menu_quick_playlist_running(menu);
             menu_entries_clear(info->list);
             ret = type == DISPLAYLIST_PLAYLIST_VIEW_OPTIONS ? 0
                   : menu_displaylist_parse_horizontal_content_actions(menu,
-                        settings, info->list);
+                        settings, info->list, running);
             if (string_is_equal(menu_driver_ident(), "xmb"))
             {
                menu_entries_append(info->list,
@@ -22108,10 +22747,17 @@ static bool menu_displaylist_ctl_internal(
                      msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PLAYLIST_VIEW_GROUP),
                      MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP_STR,
                      MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP, MENU_SETTING_ACTION, 0, 0, NULL);
+               if (!settings->bools.kiosk_mode_enable)
+                  menu_entries_append(info->list, msg_hash_to_str(MSG_MEDIA_LAYOUT_EDIT),
+                        MENU_ENUM_LABEL_PLAYLIST_VIEW_EDIT_STR,
+                        MENU_ENUM_LABEL_PLAYLIST_VIEW_EDIT, MENU_SETTING_ACTION, 0, 0, NULL);
             }
+            if (running)
+               quick_finish_rows(info->list, settings);
             info->flags       |=  MD_FLAG_NEED_REFRESH
                                |  MD_FLAG_NEED_PUSH;
             break;
+         }
          case DISPLAYLIST_OPTIONS:
             menu_entries_clear(info->list);
             count = menu_displaylist_parse_online_updater(
@@ -22253,7 +22899,8 @@ static bool menu_displaylist_ctl_internal(
                   }
 
 #if defined(CORE_INSTANCE_HAVE_CONSOLES) && defined(HAVE_DYNAMIC)
-                  if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(info->list,
+                  if (settings->bools.menu_show_start_session &&
+                        MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(info->list,
                            MENU_ENUM_LABEL_SESSION_SETUP,
                            PARSE_ACTION, false) == 0)
                      count++;
@@ -22839,14 +23486,50 @@ static bool menu_displaylist_ctl_internal(
             menu_entries_clear(info->list);
             filebrowser_clear_type();
 #ifdef HAVE_OVERLAY
-            if (type == DISPLAYLIST_OVERLAYS && string_is_equal(info->path, OVERLAY_V2_PICKER_PATH))
+            if ((type == DISPLAYLIST_OVERLAYS && (string_is_equal(info->path, OVERLAY_V2_PICKER_PATH)
+                        || menu_overlay_is_chooser(info->path)))
+                  || (type == DISPLAYLIST_OSK_OVERLAYS && string_is_equal(info->path, OVERLAY_V2_OSK_PICKER_PATH)))
             {
-               unsigned pad;
-               for (pad = 0; pad < ARRAY_SIZE(overlay_builtin_pads); pad++)
-                  if (menu_entries_append(info->list, overlay_builtin_pads[pad].name,
-                           "", MSG_UNKNOWN, FILE_TYPE_OVERLAY_BUILTIN, 0, pad, NULL))
+               bool osk = type == DISPLAYLIST_OSK_OVERLAYS;
+               unsigned presets = osk ? ARRAY_SIZE(overlay_builtin_keyboards) : ARRAY_SIZE(overlay_builtin_pads);
+               const char *selected = osk ? settings->paths.path_osk_overlay : settings->paths.path_overlay;
+               unsigned pad, position;
+               bool browse_first = false;
+#ifdef HAVE_OZONE
+               unsigned indices[ARRAY_SIZE(overlay_builtin_pads)], mine = 0;
+               bool hide_mine = false;
+               bool picker = !osk && !settings->uints.menu_ozone_main_menu_layout
+                     && !settings->bools.kiosk_mode_enable && string_is_equal(menu_driver_ident(), "ozone");
+               if (picker)
+               {
+                  selected = input_overlay_gameplay_path();
+                  presets = ozone_pad_indices(indices, OZ_OVERLAY_PICKER, selected, &mine, &hide_mine);
+                  browse_first = menu_entries_append(info->list, msg_hash_to_str(MSG_OVERLAY_BROWSE_PRESETS),
+                        "", MSG_UNKNOWN, FILE_TYPE_OVERLAY_BROWSE, 0, 0, NULL);
+                  if (browse_first)
+                     count++;
+               }
+#endif
+               for (position = 0; position <= presets; position++)
+               {
+#ifdef HAVE_OZONE
+                  if (picker && position == mine)
+                     count += ozone_saved_layouts(info->list, selected, hide_mine, false,
+                           menu_overlay_is_chooser(info->path));
+#endif
+                  if (position == presets)
+                     break;
+                  pad = position;
+#ifdef HAVE_OZONE
+                  if (picker)
+                     pad = indices[position];
+#endif
+                  if (menu_entries_append(info->list,
+                           osk ? overlay_builtin_keyboards[pad].name : overlay_builtin_pads[pad].name,
+                           "", MSG_UNKNOWN, osk ? FILE_TYPE_OSK_BUILTIN : FILE_TYPE_OVERLAY_BUILTIN, 0, pad, NULL))
                   {
-                     if (string_is_equal(settings->paths.path_overlay, overlay_builtin_pads[pad].path))
+                     if (string_is_equal(selected,
+                              osk ? overlay_builtin_keyboards[pad].path : overlay_builtin_pads[pad].path))
                      {
                         menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
                               info->list->list[count].actiondata;
@@ -22856,8 +23539,9 @@ static bool menu_displaylist_ctl_internal(
                      }
                      count++;
                   }
-               if (menu_entries_append(info->list, msg_hash_to_str(MSG_OVERLAY_BROWSE_PRESETS),
-                        "", MSG_UNKNOWN, FILE_TYPE_OVERLAY_BROWSE, 0, 0, NULL))
+               }
+               if (!browse_first && menu_entries_append(info->list, msg_hash_to_str(MSG_OVERLAY_BROWSE_PRESETS),
+                        "", MSG_UNKNOWN, osk ? FILE_TYPE_OSK_BROWSE : FILE_TYPE_OVERLAY_BROWSE, 0, 0, NULL))
                   count++;
                info->flags |= MD_FLAG_NEED_REFRESH | MD_FLAG_NEED_PUSH;
                break;
@@ -23527,6 +24211,10 @@ parse_browser:
                   multimedia_builtin_imageviewer_enable,
                   filter_supported_extensions_enable
                   );
+
+            if (type == DISPLAYLIST_SHADER_PRESET && !settings->bools.menu_quick_classic
+                  && !settings->bools.kiosk_mode_enable)
+               menu_quick_preset_order(info->list,info->path);
 
             /* Apply pending selection */
             if (pending_selection && *pending_selection)

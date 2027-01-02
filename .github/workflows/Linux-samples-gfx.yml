@@ -1482,6 +1482,16 @@ jobs:
           EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 "$T/gles_lend"
           rm -rf "$T"
 
+      - name: glcore's ring of menu, text and overlay vertices
+        run: |
+          set -eu
+          CFLAGS='-g -fsanitize=address,undefined' sh samples/gfx/gl_vertex_ring/run.sh
+
+      - name: Menu glow and backdrop blur ask nothing of GL (surfaceless OpenGL)
+        run: |
+          set -eu
+          ASAN_OPTIONS=detect_leaks=0 CFLAGS='-g -fsanitize=address,undefined' sh samples/gfx/gl_menu_glow/run.sh
+
       - name: GL2 and GL3 persistent menu uploads (desktop GL and GLES3)
         run: |
           set -eu
@@ -2665,6 +2675,9 @@ jobs:
           make -C samples/gfx/d3d8_cleanup clean check SANITIZER=address,undefined
           make -C samples/gfx/d3d8_cleanup clean check CC=x86_64-w64-mingw32-gcc EXE=.exe RUNNER=wine
           make -C samples/gfx/d3d8_cleanup clean
+          # Its menu's vertices: a ring that never waits for the GPU
+          CFLAGS='-g -fsanitize=address,undefined' sh samples/gfx/d3d8_menu_ring/run.sh
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all sh samples/gfx/d3d8_menu_ring/run.sh
 
       - name: D3D11/12 shader feedback lifecycle (Linux and mingw + Wine)
         shell: bash
@@ -3944,6 +3957,11 @@ jobs:
 
       - name: MinGW strict C89 float math
         run: CC=x86_64-w64-mingw32-gcc WINEDEBUG=-all python3 samples/gfx/mingw_c89_math/run.py
+
+      - name: Vulkan frame textures and their spare
+        run: |
+          set -eu
+          CFLAGS='-g -fsanitize=address,undefined' sh samples/gfx/vulkan_frame_spare/run.sh
 
       - name: Vulkan synchronous readback slot
         run: python3 samples/gfx/vulkan_readback_slot/run.py
